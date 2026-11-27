@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 enum class DriveUploadState(val value: String) {
     QUEUED("queued"),
     RUNNING("running"),
+    WAITING_NETWORK("waiting_network"),
     COMPLETED("completed"),
     FAILED("failed"),
     NEEDS_AUTH("needs_auth");

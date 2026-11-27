@@ -57,8 +57,10 @@ class DrivePrototypeService {
     await _channel.invokeMethod<void>('signOut');
   }
 
-  static Future<void> testBackgroundToken() async {
-    await _channel.invokeMethod<void>('testBackgroundToken');
+  static Future<void> testBackgroundToken({int delayMs = 10000}) async {
+    await _channel.invokeMethod<void>('testBackgroundToken', {
+      'delayMs': delayMs,
+    });
   }
 
   static Future<String?> ensureEasySaveFolder() async {
@@ -71,12 +73,21 @@ class DrivePrototypeService {
     required String fileName,
     required String mimeType,
     String? assetId,
+    bool slowMode = false,
   }) async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('uploadFile', {
       'filePath': filePath,
       'fileName': fileName,
       'mimeType': mimeType,
+      'slowMode': slowMode,
       if (assetId != null) 'assetId': assetId,
+    });
+    return res?['uploadId'] as String?;
+  }
+
+  static Future<String?> resumeLatestUpload({bool slowMode = false}) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('resumeLatestUpload', {
+      'slowMode': slowMode,
     });
     return res?['uploadId'] as String?;
   }
@@ -85,4 +96,3 @@ class DrivePrototypeService {
     return _channel.invokeMapMethod<Object?, Object?>('getLatestUploadSession');
   }
 }
-

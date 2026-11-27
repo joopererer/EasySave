@@ -36,30 +36,36 @@
   3. OAuth Consent Screen 处于 **Testing（测试）模式**，非内部应用授权超过 **7 天** 导致底层 refresh token 失效；
   4. Google 账号密码修改、安全风控或设备上移除了该 Google 账号；
   5. 调用 `authorize()` 返回 `hasResolution() == true`（后台 Service 无法弹窗，必须挂起任务并通知用户点击通知回到 UI 完成 `PendingIntent` 授权）。
-- **真机实测结果**：**待真机实测**（已在本原型调试页提供「在 TransferService 后台服务中静默获取 Token」测试按钮，待用户在真机验证包上实测后回填实际结果与耗时）。
+- **真机实测结果（用户已确认）**：
+  - 前台登录、申请 `drive.file`、创建 `EasySave` 文件夹、分片上传均成功；Drive 上文件可正常播放、大小一致；
+  - 首次授权后，后续调用 `authorizeDriveScope` 均静默成功（`silent_ok=true`）；
+  - **待补充实测**：切到后台后在 `TransferService`（`dataSync` 前台服务，无 `Activity`）中调用 `authorize()` 并列出 `EasySave` 文件夹文件数（原型页已提供「后台服务测试」入口）。
 
 ---
 
 ## 2. `drive.file` Scope 分类、测试模式限制与正式发布审核
 
 ### 2.1 Scope 分类
-- `https://www.googleapis.com/auth/drive.file`（仅访问本应用创建或用户显式打开的文件/文件夹）属于 **Sensitive（敏感）** scope，**不属于 Restricted（受限）** scope（`drive`、`drive.readonly` 等全盘权限才属于 Restricted）。
+- 根据 Google Drive API 官方文档，**`https://www.googleapis.com/auth/drive.file`**（仅访问本应用创建或用户显式打开的文件/文件夹）与 `drive.appdata` 均被明确列为 **Non-sensitive（非敏感，官方推荐）** scope，**不属于** Sensitive 或 Restricted scope（`drive`、`drive.readonly` 等全盘权限才属于 Restricted）。
 - 官方文档：[Google Drive API Scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
-### 2.2 Testing（测试）模式下的限制
-- **测试用户数上限**：最多 **100 名** 测试用户（需在 Google Cloud Console → OAuth consent screen → Test users 中手动添加邮箱）。
-- **7 天授权失效**：当 OAuth Consent Screen 处于 **Testing** 状态且请求了 `drive.file` 等敏感 scope 时，Google 签发的授权（refresh token）会在 **7 天** 后自动过期，用户必须重新走一次同意授权流程。
-- **未发布生产（Unverified in Production）**：若切到 Production 但未通过审核，存在 **100 名新用户** 的终生授权上限，且登录时会出现「Google hasn't verified this app」警告页。
-- 官方文档：[OAuth API verification FAQs / Testing limits](https://support.google.com/cloud/answer/10311615)
+### 2.2 Testing（测试）模式 vs Production（正式）模式限制
+- **Testing 模式限制**：
+  - **测试用户数上限**：最多 **100 名** 测试用户（需在 Google Cloud Console → Test users 手动添加）。
+  - **7 天授权失效**：处于 **Testing** 状态时，签发给外部测试用户的授权（refresh token）会在 **7 天** 后自动过期，需重新授权。
+- **仅使用 Non-sensitive scope 切换至 Production 后**：
+  - **7 天过期规则**：**不再适用**（Testing 模式特有的 7 天失效限制解除）。
+  - **100 名用户上限**：**解除**（Testing 模式的 100 名测试用户限制解除；100 名新用户终生上限仅针对未通过审核的 Sensitive / Restricted scope，不适用于纯 Non-sensitive scope）。
+- 官方文档：[OAuth API verification FAQs](https://support.google.com/cloud/answer/10311615)
 
-### 2.3 正式发布需要的审核项
-- 因为 `drive.file` 是 **Sensitive** scope 而非 Restricted scope，**无需** 第三方安全评估（CASA / Tier 2+ 审计），但必须完成 Google **OAuth App Verification（敏感权限审核）**：
-  1. 将 OAuth Consent Screen 发布状态从 Testing 切换为 In Production；
-  2. 提供可公开访问的隐私政策链接（Privacy Policy URL）及应用主页；
-  3. 提交 `drive.file` scope 的业务合理性说明（为何仅需读写应用自身创建的备份文件）；
-  4. 录制并提交 YouTube 演示视频，展示应用 OAuth 同意页、client ID 及实际使用 `drive.file` 创建/上传备份的完整流程；
-  5. 完成 Android 应用包名（`com.joopererer.easysave`）与发布签名 SHA-1 指纹的归属验证。
-- 官方文档：[OAuth API Verification](https://support.google.com/cloud/answer/9110914)
+### 2.3 正式发布需要的审核项（仅 Non-sensitive scope）
+- 因为 `drive.file` 属于 **Non-sensitive** scope，切换到 Production **不需要** 敏感/受限权限的数据访问审核（也不需要 CASA 安全审计或录屏说明 scope 用途）。
+- **品牌验证（Brand Verification）**：仅当需要向外部用户展示自定义应用名称与 Logo、避免出现未验证警告时，需完成轻量级的品牌验证，包含以下 4 项：
+  1. **应用名称（App Name）**：需与首页展示的应用名称一致；
+  2. **应用 Logo（App Logo）**：符合 Google 品牌规范；
+  3. **隐私政策链接（Privacy Policy URI）**：托管在已授权域名下，且在应用首页有链接；
+  4. **授权域名（Authorized Domains）**：通过 Google Search Console 验证域名所有权。
+- 官方文档：[OAuth API Verification / Brand Verification](https://support.google.com/cloud/answer/9110914)
 
 ---
 

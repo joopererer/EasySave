@@ -50,5 +50,13 @@ object DriveLog {
     fun http(op: String, host: String, status: Int, bytes: Long, durationMs: Long) {
         d("[DRIVE] op=$op host=$host status=$status bytes=$bytes ms=$durationMs")
     }
+
+    fun retry(op: String, errorClass: String, state: String, uploaded: Long, total: Long) {
+        w("[DRIVE] op=$op error=$errorClass state=$state uploaded=$uploaded/$total")
+    }
+
+    fun bgAuthorize(hasResolution: Boolean, silentOk: Boolean, listStatus: String) {
+        d("[DRIVE] bg_authorize context=service hasResolution=$hasResolution silent_ok=$silentOk list_status=$listStatus")
+    }
 }
 

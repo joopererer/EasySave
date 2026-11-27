@@ -1,8 +1,10 @@
 package com.james.easysave.drive
 
+import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -12,6 +14,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class DriveApiClientTest {
@@ -339,5 +342,146 @@ class DriveApiClientTest {
         assertEquals("Bearer expired_tok", req1.headers["Authorization"])
         val req2 = server.takeRequest()
         assertEquals("Bearer fresh_tok", req2.headers["Authorization"])
+    }
+
+    @Test
+    fun `network error enters waiting_network and resumes via offset probe on recovery`() = runBlocking {
+        val file = writeTempFile("netwait.bin", 2048)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/netwait").toString()
+
+        // 1. Session init succeeds
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        // 2. First chunk succeeds (0-1023)
+        server.enqueue(MockResponse.Builder().code(308).addHeader("Range", "bytes=0-1023").build())
+        // 3. Second chunk drops socket (IOException) while network is not validated
+        server.enqueue(
+            MockResponse.Builder()
+                .onResponseStart(SocketEffect.CloseSocket())
+                .build(),
+        )
+        // 4. After network recovers: offset probe returns 308 Range: bytes=0-1023
+        server.enqueue(MockResponse.Builder().code(308).addHeader("Range", "bytes=0-1023").build())
+        // 5. Second chunk succeeds (1024-2047)
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_net_ok","md5Checksum":"$localMd5","size":"2048"}""")
+                .build(),
+        )
+
+        val validated = AtomicBoolean(true)
+        val statesSeen = mutableListOf<DriveUploadState>()
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated(): Boolean = validated.get()
+        }
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        // Flip network offline right after first chunk completes
+        var chunkCount = 0
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_netwait",
+            file = file,
+            fileName = "netwait.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = null,
+            tokenProvider = tokenProvider,
+            store = store,
+            networkChecker = checker,
+            waitForNetwork = {
+                assertEquals(DriveUploadState.WAITING_NETWORK, store.get("up_netwait")?.state)
+                validated.set(true)
+            },
+            backoffSeconds = listOf(0L, 0L),
+            onProgress = { _, _, _, _ ->
+                chunkCount++
+                if (chunkCount == 1) {
+                    validated.set(false)
+                }
+            },
+            onStateChanged = { state, _, _ ->
+                statesSeen.add(state)
+            },
+        )
+
+        assertEquals("drv_net_ok", result.driveFileId)
+        assertTrue(statesSeen.contains(DriveUploadState.WAITING_NETWORK))
+        assertEquals(DriveUploadState.COMPLETED, store.get("up_netwait")?.state)
+
+        // Verify requests: POST init, PUT chunk0, PUT chunk1 (dropped), PUT probe (bytes */2048), PUT chunk1
+        assertEquals("POST", server.takeRequest().method)
+        assertEquals("bytes 0-1023/2048", server.takeRequest().headers["Content-Range"])
+        server.takeRequest() // dropped chunk1
+        val probeReq = server.takeRequest()
+        assertEquals("bytes */2048", probeReq.headers["Content-Range"])
+        val resumedReq = server.takeRequest()
+        assertEquals("bytes 1024-2047/2048", resumedReq.headers["Content-Range"])
+    }
+
+    @Test
+    fun `multi-chunk resume after interruption uploads remaining chunks at exact offsets`() = runBlocking {
+        // 3000 bytes with 1024-byte chunks -> 3 chunks: 0-1023, 1024-2047, 2048-2999
+        val file = writeTempFile("multichunk.bin", 3000)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/multichunk").toString()
+
+        store.upsert(
+            DriveUploadSession(
+                uploadId = "up_multichunk",
+                localPath = file.absolutePath,
+                fileName = "multichunk.bin",
+                mimeType = "application/octet-stream",
+                folderId = "fld_1",
+                assetId = null,
+                fileSize = 3000L,
+                localMd5 = localMd5,
+                sessionUri = sessionUrl,
+                uploadedBytes = 1024L,
+                state = DriveUploadState.RUNNING,
+            ),
+        )
+
+        // Probe returns 308 with Range: bytes=0-1023 -> resume at 1024
+        server.enqueue(MockResponse.Builder().code(308).addHeader("Range", "bytes=0-1023").build())
+        // Chunk 2 (1024-2047) -> 308
+        server.enqueue(MockResponse.Builder().code(308).addHeader("Range", "bytes=0-2047").build())
+        // Chunk 3 (2048-2999) -> 200
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_multi","md5Checksum":"$localMd5","size":"3000"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_multichunk",
+            file = file,
+            fileName = "multichunk.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = null,
+            tokenProvider = tokenProvider,
+            store = store,
+        )
+
+        assertEquals("drv_multi", result.driveFileId)
+        assertEquals(3000L, result.uploadedBytes)
+
+        assertEquals("bytes */3000", server.takeRequest().headers["Content-Range"])
+        val c2 = server.takeRequest()
+        assertEquals("bytes 1024-2047/3000", c2.headers["Content-Range"])
+        assertEquals(1024L, c2.bodySize)
+        val c3 = server.takeRequest()
+        assertEquals("bytes 2048-2999/3000", c3.headers["Content-Range"])
+        assertEquals(952L, c3.bodySize)
     }
 }

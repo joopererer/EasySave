@@ -7,14 +7,17 @@ import android.content.IntentSender
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.james.easysave.transfer.AndroidNetworkCapabilityChecker
 import com.james.easysave.transfer.TransferService
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -36,12 +39,36 @@ object DrivePrototypeBridge {
     private const val EXTRA_FILE_NAME = "drive_file_name"
     private const val EXTRA_MIME_TYPE = "drive_mime_type"
     private const val EXTRA_ASSET_ID = "drive_asset_id"
+    private const val EXTRA_SLOW_MODE = "drive_slow_mode"
+    private const val EXTRA_DELAY_MS = "drive_delay_ms"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val eventSinks = CopyOnWriteArrayList<EventChannel.EventSink>()
 
+    @Volatile
+    private var networkWaiter: CompletableDeferred<Unit>? = null
+    private val waiterLock = Any()
+
     private var pendingAuthResult: MethodChannel.Result? = null
+
+    fun onNetworkChanged(isAvailable: Boolean) {
+        if (isAvailable) {
+            synchronized(waiterLock) {
+                networkWaiter?.complete(Unit)
+                networkWaiter = null
+            }
+        }
+    }
+
+    private suspend fun waitForNetwork(checker: AndroidNetworkCapabilityChecker) {
+        if (checker.isDefaultNetworkValidated()) return
+        val deferred = synchronized(waiterLock) {
+            if (checker.isDefaultNetworkValidated()) return
+            networkWaiter ?: CompletableDeferred<Unit>().also { networkWaiter = it }
+        }
+        deferred.await()
+    }
 
     fun register(activity: Activity, messenger: BinaryMessenger) {
         val appContext = activity.applicationContext
@@ -72,7 +99,7 @@ object DrivePrototypeBridge {
             val granted = try {
                 DriveAuthManager(context).handleAuthorizationIntent(data)
             } catch (t: Throwable) {
-                pending?.error("AUTH_FAILED", t.message, null)
+                pending?.error("AUTH_FAILED", "授权失败，请重试", null)
                 return true
             }
             pending?.success(mapOf("authorized" to granted))
@@ -114,8 +141,9 @@ object DrivePrototypeBridge {
                             )
                         }
                     } catch (t: Throwable) {
+                        DriveLog.w("[DRIVE] signIn error=${t.javaClass.simpleName}")
                         mainHandler.post {
-                            result.error("SIGN_IN_FAILED", t.message ?: t.javaClass.simpleName, null)
+                            result.error("SIGN_IN_FAILED", "登录失败，请重试", null)
                         }
                     }
                 }
@@ -131,7 +159,7 @@ object DrivePrototypeBridge {
                                 val intentSender = outcome.result.pendingIntent?.intentSender
                                 if (intentSender == null) {
                                     mainHandler.post {
-                                        result.error("AUTH_FAILED", "Missing PendingIntent", null)
+                                        result.error("AUTH_FAILED", "授权失败，请重试", null)
                                     }
                                     return@launch
                                 }
@@ -149,14 +177,15 @@ object DrivePrototypeBridge {
                                         )
                                     } catch (e: IntentSender.SendIntentException) {
                                         pendingAuthResult = null
-                                        result.error("AUTH_FAILED", e.message, null)
+                                        result.error("AUTH_FAILED", "无法打开授权页面", null)
                                     }
                                 }
                             }
                         }
                     } catch (t: Throwable) {
+                        DriveLog.w("[DRIVE] authorizeDrive error=${t.javaClass.simpleName}")
                         mainHandler.post {
-                            result.error("AUTH_FAILED", t.message ?: t.javaClass.simpleName, null)
+                            result.error("AUTH_FAILED", "授权失败，请重试", null)
                         }
                     }
                 }
@@ -168,8 +197,11 @@ object DrivePrototypeBridge {
                 }
             }
             "testBackgroundToken" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                val delayMs = (args["delayMs"] as? Number)?.toLong() ?: 0L
                 val intent = Intent(appContext, TransferService::class.java).apply {
                     action = ACTION_DRIVE_BG_TOKEN_TEST
+                    putExtra(EXTRA_DELAY_MS, delayMs)
                 }
                 ContextCompat.startForegroundService(appContext, intent)
                 result.success(true)
@@ -183,8 +215,9 @@ object DrivePrototypeBridge {
                         )
                         mainHandler.post { result.success(mapOf("folderId" to folderId)) }
                     } catch (t: Throwable) {
+                        DriveLog.w("[DRIVE] ensureFolder error=${t.javaClass.simpleName}")
                         mainHandler.post {
-                            result.error("FOLDER_FAILED", t.message ?: t.javaClass.simpleName, null)
+                            result.error("FOLDER_FAILED", "创建或查询文件夹失败，请重试", null)
                         }
                     }
                 }
@@ -195,10 +228,11 @@ object DrivePrototypeBridge {
                 val fileName = args["fileName"] as? String
                 val mimeType = (args["mimeType"] as? String) ?: "application/octet-stream"
                 val assetId = args["assetId"] as? String
+                val slowMode = args["slowMode"] == true
                 val uploadId = (args["uploadId"] as? String)?.takeIf { it.isNotBlank() }
                     ?: UUID.randomUUID().toString()
                 if (filePath.isNullOrBlank() || fileName.isNullOrBlank()) {
-                    result.error("INVALID_ARGS", "filePath and fileName are required", null)
+                    result.error("INVALID_ARGS", "请选择有效的本地文件", null)
                     return
                 }
                 val intent = Intent(appContext, TransferService::class.java).apply {
@@ -207,10 +241,35 @@ object DrivePrototypeBridge {
                     putExtra(EXTRA_FILE_PATH, filePath)
                     putExtra(EXTRA_FILE_NAME, fileName)
                     putExtra(EXTRA_MIME_TYPE, mimeType)
+                    putExtra(EXTRA_SLOW_MODE, slowMode)
                     if (!assetId.isNullOrBlank()) putExtra(EXTRA_ASSET_ID, assetId)
                 }
                 ContextCompat.startForegroundService(appContext, intent)
                 result.success(mapOf("uploadId" to uploadId))
+            }
+            "resumeLatestUpload" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                val slowMode = args["slowMode"] == true
+                scope.launch {
+                    val session = DriveUploadStore(appContext).getLatest()
+                    if (session == null || session.state == DriveUploadState.COMPLETED) {
+                        mainHandler.post {
+                            result.error("NO_SESSION", "没有可继续的未完成上传", null)
+                        }
+                        return@launch
+                    }
+                    val intent = Intent(appContext, TransferService::class.java).apply {
+                        action = ACTION_DRIVE_UPLOAD
+                        putExtra(EXTRA_UPLOAD_ID, session.uploadId)
+                        putExtra(EXTRA_FILE_PATH, session.localPath)
+                        putExtra(EXTRA_FILE_NAME, session.fileName)
+                        putExtra(EXTRA_MIME_TYPE, session.mimeType)
+                        putExtra(EXTRA_SLOW_MODE, slowMode)
+                        if (!session.assetId.isNullOrBlank()) putExtra(EXTRA_ASSET_ID, session.assetId)
+                    }
+                    ContextCompat.startForegroundService(appContext, intent)
+                    mainHandler.post { result.success(mapOf("uploadId" to session.uploadId)) }
+                }
             }
             "getLatestUploadSession" -> {
                 scope.launch {
@@ -227,7 +286,6 @@ object DrivePrototypeBridge {
                                     "uploadedBytes" to session.uploadedBytes,
                                     "state" to session.state.value,
                                     "driveFileId" to session.driveFileId,
-                                    "errorMessage" to session.errorMessage,
                                     "hasSessionUri" to !session.sessionUri.isNullOrBlank(),
                                 ),
                             )
@@ -246,29 +304,57 @@ object DrivePrototypeBridge {
         val action = intent?.action ?: return false
         return when (action) {
             ACTION_DRIVE_BG_TOKEN_TEST -> {
+                val delayMs = intent.getLongExtra(EXTRA_DELAY_MS, 0L)
                 serviceScope.launch(Dispatchers.IO) {
+                    if (delayMs > 0L) {
+                        delay(delayMs)
+                    }
                     val startMs = System.currentTimeMillis()
                     val auth = DriveAuthManager(service)
+                    val api = DriveApiClient()
                     try {
-                        when (auth.authorizeDriveScope(service)) {
+                        when (val outcome = auth.authorizeDriveScope(service)) {
                             is DriveAuthOutcome.Authorized -> {
+                                val tokenProvider = object : DriveTokenProvider {
+                                    override suspend fun getAccessToken() = outcome.accessToken
+                                    override suspend fun refreshAccessToken() = auth.tokenProvider(service).getAccessToken()
+                                }
+                                var listStatus = "error"
+                                var fileCount = -1
+                                try {
+                                    val folderId = api.ensureFolder("EasySave", tokenProvider)
+                                    val (code, count) = api.listFolderFilesCount(folderId, tokenProvider)
+                                    listStatus = code.toString()
+                                    fileCount = count
+                                } catch (e: DriveApiException) {
+                                    listStatus = (e.statusCode ?: e.code).toString()
+                                } catch (t: Throwable) {
+                                    listStatus = t.javaClass.simpleName
+                                }
                                 val elapsed = System.currentTimeMillis() - startMs
+                                DriveLog.bgAuthorize(hasResolution = false, silentOk = true, listStatus = listStatus)
                                 emitEvent(
                                     mapOf(
                                         "type" to "bg_token_test",
-                                        "ok" to true,
+                                        "ok" to (listStatus == "200"),
                                         "hasResolution" to false,
+                                        "silentOk" to true,
+                                        "listStatus" to listStatus,
+                                        "fileCount" to fileCount,
                                         "durationMs" to elapsed,
                                     ),
                                 )
                             }
                             is DriveAuthOutcome.NeedsResolution -> {
                                 val elapsed = System.currentTimeMillis() - startMs
+                                DriveLog.bgAuthorize(hasResolution = true, silentOk = false, listStatus = "skipped")
                                 emitEvent(
                                     mapOf(
                                         "type" to "bg_token_test",
                                         "ok" to false,
                                         "hasResolution" to true,
+                                        "silentOk" to false,
+                                        "listStatus" to "skipped",
                                         "durationMs" to elapsed,
                                     ),
                                 )
@@ -276,11 +362,14 @@ object DrivePrototypeBridge {
                         }
                     } catch (t: Throwable) {
                         val elapsed = System.currentTimeMillis() - startMs
+                        DriveLog.bgAuthorize(hasResolution = false, silentOk = false, listStatus = t.javaClass.simpleName)
                         emitEvent(
                             mapOf(
                                 "type" to "bg_token_test",
                                 "ok" to false,
-                                "error" to (t.message ?: t.javaClass.simpleName),
+                                "hasResolution" to false,
+                                "silentOk" to false,
+                                "listStatus" to t.javaClass.simpleName,
                                 "durationMs" to elapsed,
                             ),
                         )
@@ -294,12 +383,14 @@ object DrivePrototypeBridge {
                 val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: File(filePath).name
                 val mimeType = intent.getStringExtra(EXTRA_MIME_TYPE) ?: "application/octet-stream"
                 val assetId = intent.getStringExtra(EXTRA_ASSET_ID)
+                val slowMode = intent.getBooleanExtra(EXTRA_SLOW_MODE, false)
 
                 serviceScope.launch(Dispatchers.IO) {
                     val auth = DriveAuthManager(service)
                     val api = DriveApiClient()
                     val store = DriveUploadStore(service)
                     val tokenProvider = auth.tokenProvider(service)
+                    val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(service)
                     try {
                         val folderId = api.ensureFolder("EasySave", tokenProvider)
                         val res = api.uploadFileResumable(
@@ -311,11 +402,28 @@ object DrivePrototypeBridge {
                             assetId = assetId,
                             tokenProvider = tokenProvider,
                             store = store,
-                            onProgress = { uploaded, total ->
+                            chunkSizeBytesOverride = if (slowMode) DriveApiClient.SLOW_CHUNK_SIZE_BYTES else null,
+                            chunkDelayMs = if (slowMode) 2000L else 0L,
+                            networkChecker = checker,
+                            waitForNetwork = { waitForNetwork(checker) },
+                            onProgress = { uploaded, total, chunkIdx, totalChunks ->
                                 emitEvent(
                                     mapOf(
                                         "type" to "upload_progress",
                                         "uploadId" to uploadId,
+                                        "uploadedBytes" to uploaded,
+                                        "totalBytes" to total,
+                                        "chunkIndex" to chunkIdx,
+                                        "totalChunks" to totalChunks,
+                                    ),
+                                )
+                            },
+                            onStateChanged = { state, uploaded, total ->
+                                emitEvent(
+                                    mapOf(
+                                        "type" to "upload_state",
+                                        "uploadId" to uploadId,
+                                        "state" to state.value,
                                         "uploadedBytes" to uploaded,
                                         "totalBytes" to total,
                                     ),
@@ -331,12 +439,29 @@ object DrivePrototypeBridge {
                                 "uploadedBytes" to res.uploadedBytes,
                             ),
                         )
-                    } catch (t: Throwable) {
+                    } catch (e: DriveApiException) {
+                        val friendlyMsg = when (e.code) {
+                            "needs_auth" -> "授权已失效，请重新授权后重试"
+                            "md5_mismatch" -> "文件校验不一致，请重试"
+                            "file_not_found" -> "本地文件不存在"
+                            else -> "上传失败，请重试"
+                        }
                         emitEvent(
                             mapOf(
                                 "type" to "upload_error",
                                 "uploadId" to uploadId,
-                                "error" to (t.message ?: t.javaClass.simpleName),
+                                "code" to e.code,
+                                "message" to friendlyMsg,
+                            ),
+                        )
+                    } catch (t: Throwable) {
+                        DriveLog.retry("upload", t.javaClass.simpleName, "failed", 0L, 0L)
+                        emitEvent(
+                            mapOf(
+                                "type" to "upload_error",
+                                "uploadId" to uploadId,
+                                "code" to "upload_failed",
+                                "message" to "上传失败，请重试",
                             ),
                         )
                     }
@@ -358,4 +483,3 @@ object DrivePrototypeBridge {
         }
     }
 }
-
