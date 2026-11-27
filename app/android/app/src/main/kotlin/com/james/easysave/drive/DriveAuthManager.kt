@@ -17,6 +17,11 @@ import com.google.android.gms.tasks.Task
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -31,16 +36,54 @@ data class DriveSignInResult(
 )
 
 /**
- * Manages Sign in with Google (Credential Manager) and drive.file scope authorization
- * (Google Identity Services AuthorizationClient).
+ * Pure-memory access token cache (never persisted to disk).
+ * Refreshes when within [refreshMarginMs] of expiry (default 5 minutes) or explicitly invalidated.
+ */
+class DriveTokenCache(
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+    private val refreshMarginMs: Long = DEFAULT_REFRESH_MARGIN_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) {
+    companion object {
+        const val DEFAULT_TTL_MS = 3600_000L // 1 hour
+        const val DEFAULT_REFRESH_MARGIN_MS = 5 * 60_000L // 5 minutes
+    }
+
+    private var token: String? = null
+    private var expiresAtMs: Long = 0L
+
+    @Synchronized
+    fun getIfValid(): String? {
+        val current = token ?: return null
+        val now = clockMs()
+        if (now + refreshMarginMs >= expiresAtMs) {
+            return null
+        }
+        return current
+    }
+
+    @Synchronized
+    fun put(accessToken: String) {
+        token = accessToken
+        expiresAtMs = clockMs() + ttlMs
+    }
+
+    @Synchronized
+    fun invalidate() {
+        token = null
+        expiresAtMs = 0L
+    }
+}
+
+/**
+ * Singleton authentication & authorization manager for Google Drive.
  *
  * Security rules:
  * - Only uses Web serverClientId (never any client secret).
- * - Never writes access tokens or refresh tokens to logs, files, or SharedPreferences.
- * - Only stores the signed-in account identifier (email) so background Service calls
- *   can scope AuthorizationRequest to the same Google account.
+ * - Access tokens are cached ONLY in memory ([DriveTokenCache]); never written to logs, files, or SharedPreferences.
+ * - Only stores account state (email, displayName, hasDriveScope, needsReauth) in SharedPreferences.
  */
-class DriveAuthManager(private val context: Context) {
+class DriveAuthManager private constructor(context: Context) {
 
     companion object {
         const val SERVER_CLIENT_ID =
@@ -50,10 +93,22 @@ class DriveAuthManager(private val context: Context) {
         private const val KEY_ACCOUNT_EMAIL = "account_email"
         private const val KEY_DISPLAY_NAME = "display_name"
         private const val KEY_HAS_DRIVE_SCOPE = "has_drive_scope"
+        private const val KEY_NEEDS_REAUTH = "needs_reauth"
+
+        @Volatile
+        private var instance: DriveAuthManager? = null
+
+        fun getInstance(context: Context): DriveAuthManager {
+            return instance ?: synchronized(this) {
+                instance ?: DriveAuthManager(context.applicationContext).also { instance = it }
+            }
+        }
     }
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val tokenCache = DriveTokenCache()
+    private val refreshMutex = Mutex()
 
     fun isSignedIn(): Boolean = !getStoredEmail().isNullOrBlank()
 
@@ -63,7 +118,13 @@ class DriveAuthManager(private val context: Context) {
 
     fun hasDriveScopeCached(): Boolean = prefs.getBoolean(KEY_HAS_DRIVE_SCOPE, false)
 
+    fun needsReauth(): Boolean = prefs.getBoolean(KEY_NEEDS_REAUTH, false)
+
     private fun getStoredEmail(): String? = prefs.getString(KEY_ACCOUNT_EMAIL, null)
+
+    private fun markNeedsReauth(needed: Boolean) {
+        prefs.edit().putBoolean(KEY_NEEDS_REAUTH, needed).apply()
+    }
 
     suspend fun signIn(activity: Activity): DriveSignInResult {
         val googleIdOption = GetGoogleIdOption.Builder()
@@ -91,9 +152,11 @@ class DriveAuthManager(private val context: Context) {
             val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
             val email = googleCred.id
             val displayName = googleCred.displayName
+            tokenCache.invalidate()
             prefs.edit()
                 .putString(KEY_ACCOUNT_EMAIL, email)
                 .putString(KEY_DISPLAY_NAME, displayName)
+                .putBoolean(KEY_NEEDS_REAUTH, false)
                 .apply()
             val masked = DriveLog.maskEmail(email)
             DriveLog.d("[DRIVE] signIn success account=$masked")
@@ -103,7 +166,11 @@ class DriveAuthManager(private val context: Context) {
         throw IllegalStateException("Unexpected credential type: ${cred.type}")
     }
 
-    suspend fun signOut() {
+    /**
+     * Local sign-out only: clears Credential Manager state, in-memory token cache, and local prefs.
+     */
+    suspend fun signOutOnly() {
+        tokenCache.invalidate()
         try {
             CredentialManager.create(appContext)
                 .clearCredentialState(ClearCredentialStateRequest())
@@ -111,13 +178,42 @@ class DriveAuthManager(private val context: Context) {
             DriveLog.w("[DRIVE] clearCredentialState error=${t.javaClass.simpleName}")
         }
         prefs.edit().clear().apply()
-        DriveLog.d("[DRIVE] signed out")
+        DriveLog.d("[DRIVE] signed out (local only)")
     }
 
     /**
-     * Requests an OAuth 2.0 access token for drive.file.
-     * Can be called from either an Activity Context or a Service Context (e.g. TransferService).
-     * Never logs or persists the returned token.
+     * Disconnects and revokes Drive OAuth access via Google's OAuth2 revocation endpoint,
+     * then clears local state. Existing backed-up files on Google Drive are NOT deleted.
+     */
+    suspend fun disconnectAndRevoke(callerContext: Context = appContext) {
+        try {
+            val token = tokenCache.getIfValid() ?: when (val outcome = authorizeDriveScope(callerContext)) {
+                is DriveAuthOutcome.Authorized -> outcome.accessToken
+                is DriveAuthOutcome.NeedsResolution -> null
+            }
+            if (!token.isNullOrBlank()) {
+                val formBody = FormBody.Builder()
+                    .add("token", token)
+                    .build()
+                val req = Request.Builder()
+                    .url("https://oauth2.googleapis.com/revoke")
+                    .post(formBody)
+                    .build()
+                val startMs = System.currentTimeMillis()
+                OkHttpClient().newCall(req).execute().use { resp ->
+                    val elapsedMs = System.currentTimeMillis() - startMs
+                    DriveLog.http("oauth_revoke", "oauth2.googleapis.com", resp.code, 0L, elapsedMs)
+                }
+            }
+        } catch (t: Throwable) {
+            DriveLog.w("[DRIVE] revokeAccess error=${t.javaClass.simpleName}")
+        }
+        signOutOnly()
+    }
+
+    /**
+     * Requests an OAuth 2.0 access token for drive.file via GIS AuthorizationClient.
+     * Updates the in-memory [DriveTokenCache] on success and marks [needsReauth] when resolution is required.
      */
     suspend fun authorizeDriveScope(callerContext: Context = appContext): DriveAuthOutcome {
         val builder = AuthorizationRequest.builder()
@@ -129,15 +225,25 @@ class DriveAuthManager(private val context: Context) {
 
         val authResult = Identity.getAuthorizationClient(callerContext).authorize(request).awaitTask()
         return if (authResult.hasResolution()) {
-            prefs.edit().putBoolean(KEY_HAS_DRIVE_SCOPE, false).apply()
+            tokenCache.invalidate()
+            prefs.edit()
+                .putBoolean(KEY_HAS_DRIVE_SCOPE, false)
+                .putBoolean(KEY_NEEDS_REAUTH, true)
+                .apply()
             DriveLog.d("[DRIVE] authorizeDriveScope hasResolution=true")
             DriveAuthOutcome.NeedsResolution(authResult)
         } else {
             val token = authResult.accessToken
             if (token.isNullOrBlank()) {
-                throw DriveApiException("needs_auth", "AuthorizationResult had no accessToken")
+                tokenCache.invalidate()
+                markNeedsReauth(true)
+                throw DriveApiException("needs_auth", "授权已失效，请重新授权")
             }
-            prefs.edit().putBoolean(KEY_HAS_DRIVE_SCOPE, true).apply()
+            tokenCache.put(token)
+            prefs.edit()
+                .putBoolean(KEY_HAS_DRIVE_SCOPE, true)
+                .putBoolean(KEY_NEEDS_REAUTH, false)
+                .apply()
             DriveLog.d("[DRIVE] authorizeDriveScope hasResolution=false silent_ok=true")
             DriveAuthOutcome.Authorized(token)
         }
@@ -146,27 +252,39 @@ class DriveAuthManager(private val context: Context) {
     fun handleAuthorizationIntent(data: Intent?): Boolean {
         if (data == null) return false
         val authResult = Identity.getAuthorizationClient(appContext).getAuthorizationResultFromIntent(data)
-        val granted = !authResult.accessToken.isNullOrBlank()
-        prefs.edit().putBoolean(KEY_HAS_DRIVE_SCOPE, granted).apply()
+        val token = authResult.accessToken
+        val granted = !token.isNullOrBlank()
+        if (granted) {
+            tokenCache.put(token!!)
+            prefs.edit()
+                .putBoolean(KEY_HAS_DRIVE_SCOPE, true)
+                .putBoolean(KEY_NEEDS_REAUTH, false)
+                .apply()
+        } else {
+            tokenCache.invalidate()
+            prefs.edit()
+                .putBoolean(KEY_HAS_DRIVE_SCOPE, false)
+                .putBoolean(KEY_NEEDS_REAUTH, true)
+                .apply()
+        }
         DriveLog.d("[DRIVE] handleAuthorizationIntent granted=$granted")
         return granted
     }
 
     fun tokenProvider(callerContext: Context = appContext): DriveTokenProvider {
-        return object : DriveTokenProvider {
-            override suspend fun getAccessToken(): String {
-                return when (val outcome = authorizeDriveScope(callerContext)) {
+        return CachedDriveTokenProvider(
+            cache = tokenCache,
+            refreshMutex = refreshMutex,
+            fetcher = {
+                when (val outcome = authorizeDriveScope(callerContext)) {
                     is DriveAuthOutcome.Authorized -> outcome.accessToken
                     is DriveAuthOutcome.NeedsResolution -> {
-                        throw DriveApiException("needs_auth", "Interactive Drive authorization required", 401)
+                        throw DriveApiException("needs_auth", "需要重新授权", 401)
                     }
                 }
-            }
-
-            override suspend fun refreshAccessToken(): String {
-                return getAccessToken()
-            }
-        }
+            },
+            onReauthRequired = { markNeedsReauth(true) },
+        )
     }
 
     private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
@@ -179,3 +297,39 @@ class DriveAuthManager(private val context: Context) {
     }
 }
 
+class CachedDriveTokenProvider(
+    private val cache: DriveTokenCache,
+    private val refreshMutex: Mutex = Mutex(),
+    private val fetcher: suspend () -> String,
+    private val onReauthRequired: (() -> Unit)? = null,
+) : DriveTokenProvider {
+
+    override suspend fun getAccessToken(): String {
+        cache.getIfValid()?.let { return it }
+        return refreshMutex.withLock {
+            cache.getIfValid()?.let { return@withLock it }
+            try {
+                val fresh = fetcher()
+                cache.put(fresh)
+                fresh
+            } catch (e: DriveApiException) {
+                if (e.code == "needs_auth") onReauthRequired?.invoke()
+                throw e
+            }
+        }
+    }
+
+    override suspend fun refreshAccessToken(): String {
+        return refreshMutex.withLock {
+            cache.invalidate()
+            try {
+                val fresh = fetcher()
+                cache.put(fresh)
+                fresh
+            } catch (e: DriveApiException) {
+                if (e.code == "needs_auth") onReauthRequired?.invoke()
+                throw e
+            }
+        }
+    }
+}

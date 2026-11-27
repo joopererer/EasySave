@@ -20,11 +20,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * MethodChannel + EventChannel bridge and TransferService runner for the P1-0 Drive prototype.
+ * MethodChannel + EventChannel bridge and TransferService runner for Google Drive (P1-0 / P1-1).
  */
 object DrivePrototypeBridge {
     const val METHOD_CHANNEL_NAME = "easysave/drive_prototype"
@@ -51,6 +54,7 @@ object DrivePrototypeBridge {
     private val waiterLock = Any()
 
     private var pendingAuthResult: MethodChannel.Result? = null
+    private var pendingConnectStep: Boolean = false
 
     fun onNetworkChanged(isAvailable: Boolean) {
         if (isAvailable) {
@@ -94,17 +98,44 @@ object DrivePrototypeBridge {
     fun onActivityResult(context: Context, requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != AUTH_REQUEST_CODE) return false
         val pending = pendingAuthResult
+        val isConnect = pendingConnectStep
         pendingAuthResult = null
+        pendingConnectStep = false
+        val auth = DriveAuthManager.getInstance(context)
         if (resultCode == Activity.RESULT_OK && data != null) {
             val granted = try {
-                DriveAuthManager(context).handleAuthorizationIntent(data)
+                auth.handleAuthorizationIntent(data)
             } catch (t: Throwable) {
                 pending?.error("AUTH_FAILED", "授权失败，请重试", null)
                 return true
             }
-            pending?.success(mapOf("authorized" to granted))
+            if (isConnect) {
+                pending?.success(
+                    mapOf(
+                        "signedIn" to auth.isSignedIn(),
+                        "authorized" to granted,
+                        "needsReauth" to auth.needsReauth(),
+                        "maskedEmail" to auth.getMaskedEmail(),
+                        "displayName" to auth.getDisplayName(),
+                    ),
+                )
+            } else {
+                pending?.success(mapOf("authorized" to granted))
+            }
         } else {
-            pending?.success(mapOf("authorized" to false))
+            if (isConnect) {
+                pending?.success(
+                    mapOf(
+                        "signedIn" to auth.isSignedIn(),
+                        "authorized" to false,
+                        "needsReauth" to auth.needsReauth(),
+                        "maskedEmail" to auth.getMaskedEmail(),
+                        "displayName" to auth.getDisplayName(),
+                    ),
+                )
+            } else {
+                pending?.success(mapOf("authorized" to false))
+            }
         }
         return true
     }
@@ -115,7 +146,7 @@ object DrivePrototypeBridge {
         call: MethodCall,
         result: MethodChannel.Result,
     ) {
-        val auth = DriveAuthManager(appContext)
+        val auth = DriveAuthManager.getInstance(appContext)
         when (call.method) {
             "getAuthState" -> {
                 result.success(
@@ -124,8 +155,66 @@ object DrivePrototypeBridge {
                         "maskedEmail" to auth.getMaskedEmail(),
                         "displayName" to auth.getDisplayName(),
                         "hasDriveScope" to auth.hasDriveScopeCached(),
+                        "needsReauth" to auth.needsReauth(),
                     ),
                 )
+            }
+            "connectDrive" -> {
+                scope.launch {
+                    try {
+                        if (!auth.isSignedIn()) {
+                            auth.signIn(activity)
+                        }
+                        when (val outcome = auth.authorizeDriveScope(activity)) {
+                            is DriveAuthOutcome.Authorized -> {
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            "signedIn" to auth.isSignedIn(),
+                                            "authorized" to true,
+                                            "needsReauth" to false,
+                                            "maskedEmail" to auth.getMaskedEmail(),
+                                            "displayName" to auth.getDisplayName(),
+                                        ),
+                                    )
+                                }
+                            }
+                            is DriveAuthOutcome.NeedsResolution -> {
+                                val intentSender = outcome.result.pendingIntent?.intentSender
+                                if (intentSender == null) {
+                                    mainHandler.post {
+                                        result.error("AUTH_FAILED", "无法打开授权页面", null)
+                                    }
+                                    return@launch
+                                }
+                                mainHandler.post {
+                                    pendingAuthResult = result
+                                    pendingConnectStep = true
+                                    try {
+                                        activity.startIntentSenderForResult(
+                                            intentSender,
+                                            AUTH_REQUEST_CODE,
+                                            null,
+                                            0,
+                                            0,
+                                            0,
+                                            null,
+                                        )
+                                    } catch (e: IntentSender.SendIntentException) {
+                                        pendingAuthResult = null
+                                        pendingConnectStep = false
+                                        result.error("AUTH_FAILED", "无法打开授权页面", null)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        DriveLog.w("[DRIVE] connectDrive error=${t.javaClass.simpleName}")
+                        mainHandler.post {
+                            result.error("CONNECT_FAILED", "连接失败，请重试", null)
+                        }
+                    }
+                }
             }
             "signIn" -> {
                 scope.launch {
@@ -165,6 +254,7 @@ object DrivePrototypeBridge {
                                 }
                                 mainHandler.post {
                                     pendingAuthResult = result
+                                    pendingConnectStep = false
                                     try {
                                         activity.startIntentSenderForResult(
                                             intentSender,
@@ -190,10 +280,45 @@ object DrivePrototypeBridge {
                     }
                 }
             }
-            "signOut" -> {
+            "signOut", "disconnectOnly" -> {
                 scope.launch {
-                    auth.signOut()
+                    auth.signOutOnly()
+                    DriveUploadStore(appContext).clearAllFolders()
                     mainHandler.post { result.success(true) }
+                }
+            }
+            "disconnectAndRevoke" -> {
+                scope.launch {
+                    auth.disconnectAndRevoke(activity)
+                    DriveUploadStore(appContext).clearAllFolders()
+                    mainHandler.post { result.success(true) }
+                }
+            }
+            "getStorageQuota" -> {
+                scope.launch {
+                    try {
+                        val quota = DriveApiClient().getStorageQuota(auth.tokenProvider(appContext))
+                        mainHandler.post {
+                            result.success(
+                                mapOf(
+                                    "limitBytes" to quota.limitBytes,
+                                    "usageBytes" to quota.usageBytes,
+                                    "usageInDriveBytes" to quota.usageInDriveBytes,
+                                    "usageInDriveTrashBytes" to quota.usageInDriveTrashBytes,
+                                ),
+                            )
+                        }
+                    } catch (e: DriveApiException) {
+                        val code = if (e.code == "needs_auth") "NEEDS_REAUTH" else "QUOTA_FAILED"
+                        mainHandler.post {
+                            result.error(code, e.message, null)
+                        }
+                    } catch (t: Throwable) {
+                        DriveLog.w("[DRIVE] getStorageQuota error=${t.javaClass.simpleName}")
+                        mainHandler.post {
+                            result.error("QUOTA_FAILED", "无法获取云端空间信息", null)
+                        }
+                    }
                 }
             }
             "testBackgroundToken" -> {
@@ -209,11 +334,15 @@ object DrivePrototypeBridge {
             "ensureEasySaveFolder" -> {
                 scope.launch {
                     try {
-                        val folderId = DriveApiClient().ensureFolder(
-                            folderName = "EasySave",
-                            tokenProvider = auth.tokenProvider(appContext),
-                        )
+                        val store = DriveUploadStore(appContext)
+                        val api = DriveApiClient()
+                        val tp = auth.tokenProvider(appContext)
+                        val folderId = api.ensureFolder("EasySave", tp, null, store)
+                        api.ensurePostsFolder(tp, store)
                         mainHandler.post { result.success(mapOf("folderId" to folderId)) }
+                    } catch (e: DriveApiException) {
+                        val code = if (e.code == "needs_auth") "NEEDS_REAUTH" else "FOLDER_FAILED"
+                        mainHandler.post { result.error(code, e.message, null) }
                     } catch (t: Throwable) {
                         DriveLog.w("[DRIVE] ensureFolder error=${t.javaClass.simpleName}")
                         mainHandler.post {
@@ -310,20 +439,18 @@ object DrivePrototypeBridge {
                         delay(delayMs)
                     }
                     val startMs = System.currentTimeMillis()
-                    val auth = DriveAuthManager(service)
+                    val auth = DriveAuthManager.getInstance(service)
                     val api = DriveApiClient()
+                    val store = DriveUploadStore(service)
                     try {
                         when (val outcome = auth.authorizeDriveScope(service)) {
                             is DriveAuthOutcome.Authorized -> {
-                                val tokenProvider = object : DriveTokenProvider {
-                                    override suspend fun getAccessToken() = outcome.accessToken
-                                    override suspend fun refreshAccessToken() = auth.tokenProvider(service).getAccessToken()
-                                }
+                                val tp = auth.tokenProvider(service)
                                 var listStatus = "error"
                                 var fileCount = -1
                                 try {
-                                    val folderId = api.ensureFolder("EasySave", tokenProvider)
-                                    val (code, count) = api.listFolderFilesCount(folderId, tokenProvider)
+                                    val folderId = api.ensureFolder("EasySave", tp, null, store)
+                                    val (code, count) = api.listFolderFilesCount(folderId, tp)
                                     listStatus = code.toString()
                                     fileCount = count
                                 } catch (e: DriveApiException) {
@@ -386,13 +513,23 @@ object DrivePrototypeBridge {
                 val slowMode = intent.getBooleanExtra(EXTRA_SLOW_MODE, false)
 
                 serviceScope.launch(Dispatchers.IO) {
-                    val auth = DriveAuthManager(service)
+                    val auth = DriveAuthManager.getInstance(service)
                     val api = DriveApiClient()
                     val store = DriveUploadStore(service)
                     val tokenProvider = auth.tokenProvider(service)
                     val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(service)
+                    val ym = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
+                    val platform = assetId?.substringBefore(':', "other") ?: "other"
+                    val postId = assetId?.substringAfter(':', "")?.substringBefore('#', "") ?: ""
+                    val itemIdx = assetId?.substringAfter('#', "")?.toIntOrNull() ?: 1
+                    val props = if (postId.isNotBlank()) {
+                        DriveApiClient.buildMediaAppProperties(platform, postId, itemIdx)
+                    } else {
+                        emptyMap()
+                    }
                     try {
-                        val folderId = api.ensureFolder("EasySave", tokenProvider)
+                        val folderId = api.ensureMediaFolderPath(platform, ym, tokenProvider, store)
+                        api.ensurePostsFolder(tokenProvider, store)
                         val res = api.uploadFileResumable(
                             uploadId = uploadId,
                             file = File(filePath),
@@ -402,6 +539,11 @@ object DrivePrototypeBridge {
                             assetId = assetId,
                             tokenProvider = tokenProvider,
                             store = store,
+                            appProperties = props,
+                            folderRecovery = {
+                                store.clearAllFolders()
+                                api.ensureMediaFolderPath(platform, ym, tokenProvider, store, verifyCached = true)
+                            },
                             chunkSizeBytesOverride = if (slowMode) DriveApiClient.SLOW_CHUNK_SIZE_BYTES else null,
                             chunkDelayMs = if (slowMode) 2000L else 0L,
                             networkChecker = checker,

@@ -22,6 +22,7 @@ import '../services/settings.dart';
 import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
+import 'cloud_backup_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
 import 'drive_prototype_page.dart';
@@ -1018,6 +1019,21 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
           Card(
             child: Column(
               children: [
+                ListTile(
+                  key: const Key('mine_cloud_backup_entry'),
+                  leading: const Icon(Icons.cloud_outlined),
+                  title: const Text('云备份'),
+                  subtitle: const Text('备份到 Google Drive'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const CloudBackupPage(),
+                      ),
+                    );
+                    await _load();
+                  },
+                ),
                 ListTile(
                   leading: const Icon(Icons.backup_outlined),
                   title: const Text('备份与恢复'),

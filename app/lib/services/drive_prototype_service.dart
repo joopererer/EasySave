@@ -6,12 +6,14 @@ class DriveAuthState {
     this.maskedEmail,
     this.displayName,
     required this.hasDriveScope,
+    this.needsReauth = false,
   });
 
   final bool signedIn;
   final String? maskedEmail;
   final String? displayName;
   final bool hasDriveScope;
+  final bool needsReauth;
 
   factory DriveAuthState.fromMap(Map<Object?, Object?> map) {
     return DriveAuthState(
@@ -19,6 +21,33 @@ class DriveAuthState {
       maskedEmail: map['maskedEmail'] as String?,
       displayName: map['displayName'] as String?,
       hasDriveScope: map['hasDriveScope'] == true,
+      needsReauth: map['needsReauth'] == true,
+    );
+  }
+}
+
+class DriveStorageQuota {
+  DriveStorageQuota({
+    required this.limitBytes,
+    required this.usageBytes,
+    required this.usageInDriveBytes,
+    required this.usageInDriveTrashBytes,
+  });
+
+  final int? limitBytes;
+  final int usageBytes;
+  final int usageInDriveBytes;
+  final int usageInDriveTrashBytes;
+
+  int? get remainingBytes =>
+      limitBytes != null ? (limitBytes! - usageBytes).clamp(0, limitBytes!) : null;
+
+  factory DriveStorageQuota.fromMap(Map<Object?, Object?> map) {
+    return DriveStorageQuota(
+      limitBytes: (map['limitBytes'] as num?)?.toInt(),
+      usageBytes: (map['usageBytes'] as num?)?.toInt() ?? 0,
+      usageInDriveBytes: (map['usageInDriveBytes'] as num?)?.toInt() ?? 0,
+      usageInDriveTrashBytes: (map['usageInDriveTrashBytes'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -35,6 +64,18 @@ class DrivePrototypeService {
   static Future<DriveAuthState> getAuthState() async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('getAuthState');
     return DriveAuthState.fromMap(res ?? const {});
+  }
+
+  static Future<DriveAuthState> connectDrive() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('connectDrive');
+    final map = res ?? const {};
+    return DriveAuthState(
+      signedIn: map['signedIn'] == true,
+      maskedEmail: map['maskedEmail'] as String?,
+      displayName: map['displayName'] as String?,
+      hasDriveScope: map['authorized'] == true,
+      needsReauth: map['needsReauth'] == true,
+    );
   }
 
   static Future<DriveAuthState> signIn() async {
@@ -54,7 +95,20 @@ class DrivePrototypeService {
   }
 
   static Future<void> signOut() async {
-    await _channel.invokeMethod<void>('signOut');
+    await _channel.invokeMethod<void>('disconnectOnly');
+  }
+
+  static Future<void> disconnectOnly() async {
+    await _channel.invokeMethod<void>('disconnectOnly');
+  }
+
+  static Future<void> disconnectAndRevoke() async {
+    await _channel.invokeMethod<void>('disconnectAndRevoke');
+  }
+
+  static Future<DriveStorageQuota> getStorageQuota() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('getStorageQuota');
+    return DriveStorageQuota.fromMap(res ?? const {});
   }
 
   static Future<void> testBackgroundToken({int delayMs = 10000}) async {

@@ -8,6 +8,7 @@ import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -16,6 +17,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class DriveApiClientTest {
 
@@ -29,6 +31,22 @@ class DriveApiClientTest {
 
         override fun getLatest(): DriveUploadSession? =
             map.values.maxByOrNull { it.updatedAt }
+    }
+
+    private class InMemoryDriveFolderCache : DriveFolderCache {
+        private val map = LinkedHashMap<String, String>()
+        override fun getFolderId(folderKey: String): String? = map[folderKey]
+        override fun putFolderId(folderKey: String, folderId: String, parentId: String, name: String) {
+            map[folderKey] = folderId
+        }
+
+        override fun deleteFolderId(folderKey: String) {
+            map.remove(folderKey)
+        }
+
+        override fun clearAllFolders() {
+            map.clear()
+        }
     }
 
     private lateinit var server: MockWebServer
@@ -483,5 +501,163 @@ class DriveApiClientTest {
         val c3 = server.takeRequest()
         assertEquals("bytes 2048-2999/3000", c3.headers["Content-Range"])
         assertEquals(952L, c3.bodySize)
+    }
+
+    @Test
+    fun `folder cache 404 or trashed reuses existing non-trashed folder without duplicating`() = runBlocking {
+        val folderCache = InMemoryDriveFolderCache()
+        folderCache.putFolderId("root/EasySave", "stale_404_id", "root", "EasySave")
+
+        // 1. Verify cached folder returns 404 -> cache invalidated -> search finds existing folder
+        server.enqueue(MockResponse.Builder().code(404).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"files":[{"id":"existing_ok_id","name":"EasySave"}]}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val resolved1 = createClient().ensureFolder(
+            folderName = "EasySave",
+            tokenProvider = tokenProvider,
+            parentId = null,
+            folderCache = folderCache,
+            verifyCached = true,
+        )
+        assertEquals("existing_ok_id", resolved1)
+        assertEquals("existing_ok_id", folderCache.getFolderId("root/EasySave"))
+
+        // 2. Cached folder is trashed=true -> cache invalidated -> search returns empty -> creates new folder
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"existing_ok_id","trashed":true}""")
+                .build(),
+        )
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"recreated_id"}""").build())
+
+        val resolved2 = createClient().ensureFolder(
+            folderName = "EasySave",
+            tokenProvider = tokenProvider,
+            parentId = null,
+            folderCache = folderCache,
+            verifyCached = true,
+        )
+        assertEquals("recreated_id", resolved2)
+        assertEquals("recreated_id", folderCache.getFolderId("root/EasySave"))
+    }
+
+    @Test
+    fun `upload recovers when cached parent folder returns 404 on session init`() = runBlocking {
+        val file = writeTempFile("folder_recover.bin", 400)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/rec").toString()
+
+        // 1. session_init on stale folder returns 404
+        server.enqueue(MockResponse.Builder().code(404).build())
+        // 2. session_init on recovered folder succeeds
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        // 3. chunk upload succeeds
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_rec","md5Checksum":"$localMd5","size":"400"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val props = DriveApiClient.buildMediaAppProperties("xhs", "p123", 2)
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_rec",
+            file = file,
+            fileName = "p123_2.jpg",
+            mimeType = "image/jpeg",
+            folderId = "stale_folder",
+            assetId = "xhs:p123#2",
+            tokenProvider = tokenProvider,
+            store = store,
+            appProperties = props,
+            folderRecovery = { "recovered_folder" },
+        )
+
+        assertEquals("drv_rec", result.driveFileId)
+        assertEquals("recovered_folder", store.get("up_rec")?.folderId)
+
+        server.takeRequest() // 404 init
+        val initReq2 = server.takeRequest()
+        val body2 = initReq2.body?.utf8().orEmpty()
+        assertTrue(body2.contains("recovered_folder"))
+        assertTrue(body2.contains("\"kind\":\"media\""))
+        assertTrue(body2.contains("\"schema\":\"1\""))
+    }
+
+    @Test
+    fun `getStorageQuota parses limit and usage from about get`() = runBlocking {
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"storageQuota":{"limit":"16106127360","usage":"2147483648","usageInDrive":"1073741824","usageInDriveTrash":"0"}}""")
+                .build(),
+        )
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val quota = createClient().getStorageQuota(tokenProvider)
+        assertEquals(16106127360L, quota.limitBytes)
+        assertEquals(2147483648L, quota.usageBytes)
+        assertEquals(1073741824L, quota.usageInDriveBytes)
+        assertEquals(0L, quota.usageInDriveTrashBytes)
+    }
+
+    @Test
+    fun `token memory cache reuses valid token and refreshes near expiry or on 401`() = runBlocking {
+        val nowMs = AtomicLong(1_000_000L)
+        val cache = DriveTokenCache(
+            ttlMs = 3_600_000L, // 60 min
+            refreshMarginMs = 300_000L, // 5 min
+            clockMs = { nowMs.get() },
+        )
+        val fetchCount = AtomicInteger(0)
+        val provider = CachedDriveTokenProvider(
+            cache = cache,
+            fetcher = {
+                val n = fetchCount.incrementAndGet()
+                "token_$n"
+            },
+        )
+
+        // First call fetches token_1
+        assertEquals("token_1", provider.getAccessToken())
+        assertEquals(1, fetchCount.get())
+
+        // 50 minutes later (10 min remaining > 5 min margin): reuses token_1
+        nowMs.addAndGet(50 * 60_000L)
+        assertEquals("token_1", provider.getAccessToken())
+        assertEquals(1, fetchCount.get())
+
+        // 6 minutes later (4 min remaining < 5 min margin): refreshes to token_2
+        nowMs.addAndGet(6 * 60_000L)
+        assertEquals("token_2", provider.getAccessToken())
+        assertEquals(2, fetchCount.get())
+
+        // Explicit 401 refresh invalidates and fetches token_3 once
+        assertEquals("token_3", provider.refreshAccessToken())
+        assertEquals(3, fetchCount.get())
+        assertNotNull(cache.getIfValid())
+
+        cache.invalidate()
+        assertNull(cache.getIfValid())
     }
 }

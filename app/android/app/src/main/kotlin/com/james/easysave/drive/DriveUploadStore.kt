@@ -42,18 +42,28 @@ interface DriveSessionStore {
     fun getLatest(): DriveUploadSession?
 }
 
+interface DriveFolderCache {
+    fun getFolderId(folderKey: String): String?
+    fun putFolderId(folderKey: String, folderId: String, parentId: String, name: String)
+    fun deleteFolderId(folderKey: String)
+    fun clearAllFolders()
+}
+
 /**
- * Independent SQLite store (drive_upload.db) for persisting Drive resumable upload sessions.
- * Does not modify transfer.db schema. Never stores access tokens or refresh tokens.
+ * Independent SQLite store (drive_upload.db) for persisting Drive resumable upload sessions
+ * and cached folder IDs. Does not modify transfer.db schema.
+ * Never stores access tokens or refresh tokens.
  */
 class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
     SQLiteOpenHelper(context, dbName, null, DB_VERSION),
-    DriveSessionStore {
+    DriveSessionStore,
+    DriveFolderCache {
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
         const val TABLE_SESSIONS = "drive_upload_sessions"
+        const val TABLE_FOLDERS = "drive_folders"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -77,10 +87,27 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             )
             """.trimIndent(),
         )
+        createFoldersTable(db)
+    }
+
+    private fun createFoldersTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_FOLDERS (
+                folder_key TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                parent_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Initial version 1
+        if (oldVersion < 2) {
+            createFoldersTable(db)
+        }
     }
 
     override fun upsert(session: DriveUploadSession) {
@@ -163,5 +190,38 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             )
         }
     }
-}
 
+    override fun getFolderId(folderKey: String): String? {
+        readableDatabase.query(
+            TABLE_FOLDERS,
+            arrayOf("folder_id"),
+            "folder_key = ?",
+            arrayOf(folderKey),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return cursor.getString(0)
+        }
+    }
+
+    override fun putFolderId(folderKey: String, folderId: String, parentId: String, name: String) {
+        val cv = ContentValues().apply {
+            put("folder_key", folderKey)
+            put("folder_id", folderId)
+            put("parent_id", parentId)
+            put("name", name)
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict(TABLE_FOLDERS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun deleteFolderId(folderKey: String) {
+        writableDatabase.delete(TABLE_FOLDERS, "folder_key = ?", arrayOf(folderKey))
+    }
+
+    override fun clearAllFolders() {
+        writableDatabase.delete(TABLE_FOLDERS, null, null)
+    }
+}
