@@ -159,6 +159,7 @@ class TransferService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        com.james.easysave.drive.DrivePrototypeBridge.handleServiceIntent(this, intent, serviceScope)
         return START_NOT_STICKY
     }
 

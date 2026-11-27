@@ -1,0 +1,343 @@
+package com.james.easysave.drive
+
+import kotlinx.coroutines.runBlocking
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+
+class DriveApiClientTest {
+
+    private class InMemoryDriveSessionStore : DriveSessionStore {
+        private val map = LinkedHashMap<String, DriveUploadSession>()
+        override fun upsert(session: DriveUploadSession) {
+            map[session.uploadId] = session
+        }
+
+        override fun get(uploadId: String): DriveUploadSession? = map[uploadId]
+
+        override fun getLatest(): DriveUploadSession? =
+            map.values.maxByOrNull { it.updatedAt }
+    }
+
+    private lateinit var server: MockWebServer
+    private lateinit var store: InMemoryDriveSessionStore
+    private lateinit var tempDir: File
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        store = InMemoryDriveSessionStore()
+        tempDir = Files.createTempDirectory("drive_test_").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        tempDir.deleteRecursively()
+        try {
+            server.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun createClient(chunkSizeBytes: Long = 1024L): DriveApiClient {
+        val base = server.url("/")
+        val uploadBase = server.url("/upload")
+        return DriveApiClient(
+            apiBaseUrl = base,
+            uploadBaseUrl = uploadBase,
+            chunkSizeBytes = chunkSizeBytes,
+        )
+    }
+
+    private fun writeTempFile(name: String, sizeBytes: Int): File {
+        val file = File(tempDir, name)
+        val data = ByteArray(sizeBytes) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        file.writeBytes(data)
+        return file
+    }
+
+    @Test
+    fun `chunk boundary upload splits into exact chunks and verifies md5`() = runBlocking {
+        // 2500 bytes with 1024-byte chunk -> 3 chunks: 0-1023, 1024-2047, 2048-2499
+        val file = writeTempFile("boundary.bin", 2500)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/1").toString()
+
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("Location", sessionUrl)
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(308)
+                .addHeader("Range", "bytes=0-1023")
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(308)
+                .addHeader("Range", "bytes=0-2047")
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_123","md5Checksum":"$localMd5","size":"2500"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_boundary",
+            file = file,
+            fileName = "boundary.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = "xhs:post1#1",
+            tokenProvider = tokenProvider,
+            store = store,
+        )
+
+        assertEquals("drv_123", result.driveFileId)
+        assertEquals(localMd5, result.md5Checksum)
+        assertEquals(2500L, result.uploadedBytes)
+
+        val initReq = server.takeRequest()
+        assertEquals("POST", initReq.method)
+        assertTrue(initReq.body?.utf8()?.contains("xhs:post1#1") == true)
+
+        val req1 = server.takeRequest()
+        assertEquals("bytes 0-1023/2500", req1.headers["Content-Range"])
+        assertEquals(1024L, req1.bodySize)
+
+        val req2 = server.takeRequest()
+        assertEquals("bytes 1024-2047/2500", req2.headers["Content-Range"])
+        assertEquals(1024L, req2.bodySize)
+
+        val req3 = server.takeRequest()
+        assertEquals("bytes 2048-2499/2500", req3.headers["Content-Range"])
+        assertEquals(452L, req3.bodySize)
+
+        val saved = store.get("up_boundary")
+        assertNotNull(saved)
+        assertEquals(DriveUploadState.COMPLETED, saved!!.state)
+    }
+
+    @Test
+    fun `resume queries offset with Content-Range bytes star and parses 308 Range header`() = runBlocking {
+        val file = writeTempFile("resume.bin", 2048)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/resume").toString()
+
+        store.upsert(
+            DriveUploadSession(
+                uploadId = "up_resume",
+                localPath = file.absolutePath,
+                fileName = "resume.bin",
+                mimeType = "application/octet-stream",
+                folderId = "fld_1",
+                assetId = null,
+                fileSize = 2048L,
+                localMd5 = localMd5,
+                sessionUri = sessionUrl,
+                uploadedBytes = 1024L,
+                state = DriveUploadState.RUNNING,
+            ),
+        )
+
+        // Probe returns 308 with Range: bytes=0-1023 -> next offset 1024
+        server.enqueue(
+            MockResponse.Builder()
+                .code(308)
+                .addHeader("Range", "bytes=0-1023")
+                .build(),
+        )
+        // Remaining chunk 1024-2047 completes upload
+        server.enqueue(
+            MockResponse.Builder()
+                .code(201)
+                .body("""{"id":"drv_resumed","md5Checksum":"$localMd5","size":"2048"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_resume",
+            file = file,
+            fileName = "resume.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = null,
+            tokenProvider = tokenProvider,
+            store = store,
+        )
+
+        assertEquals("drv_resumed", result.driveFileId)
+
+        val probeReq = server.takeRequest()
+        assertEquals("PUT", probeReq.method)
+        assertEquals("bytes */2048", probeReq.headers["Content-Range"])
+        assertEquals(0L, probeReq.bodySize)
+
+        val putReq = server.takeRequest()
+        assertEquals("bytes 1024-2047/2048", putReq.headers["Content-Range"])
+        assertEquals(1024L, putReq.bodySize)
+    }
+
+    @Test
+    fun `expired session 404 or 410 recreates session and uploads from zero`() = runBlocking {
+        val file = writeTempFile("expired.bin", 1000)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val oldSession = server.url("/upload/session/old").toString()
+        val newSession = server.url("/upload/session/new").toString()
+
+        store.upsert(
+            DriveUploadSession(
+                uploadId = "up_expired",
+                localPath = file.absolutePath,
+                fileName = "expired.bin",
+                mimeType = "application/octet-stream",
+                folderId = "fld_1",
+                assetId = null,
+                fileSize = 1000L,
+                localMd5 = localMd5,
+                sessionUri = oldSession,
+                uploadedBytes = 512L,
+                state = DriveUploadState.RUNNING,
+            ),
+        )
+
+        // Probe returns 410 Gone
+        server.enqueue(MockResponse.Builder().code(410).build())
+        // New session init
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", newSession).build())
+        // Full upload succeeds
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_new","md5Checksum":"$localMd5","size":"1000"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val result = createClient(chunkSizeBytes = 2048L).uploadFileResumable(
+            uploadId = "up_expired",
+            file = file,
+            fileName = "expired.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = null,
+            tokenProvider = tokenProvider,
+            store = store,
+        )
+
+        assertEquals("drv_new", result.driveFileId)
+        assertEquals(newSession, store.get("up_expired")?.sessionUri)
+    }
+
+    @Test
+    fun `md5 mismatch fails upload and marks store failed`() = runBlocking {
+        val file = writeTempFile("badmd5.bin", 500)
+        val sessionUrl = server.url("/upload/session/md5").toString()
+
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_bad","md5Checksum":"00000000000000000000000000000000","size":"500"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        try {
+            createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+                uploadId = "up_md5",
+                file = file,
+                fileName = "badmd5.bin",
+                mimeType = "application/octet-stream",
+                folderId = "fld_1",
+                assetId = null,
+                tokenProvider = tokenProvider,
+                store = store,
+            )
+            fail("Expected DriveApiException for md5_mismatch")
+        } catch (e: DriveApiException) {
+            assertEquals("md5_mismatch", e.code)
+        }
+
+        assertEquals(DriveUploadState.FAILED, store.get("up_md5")?.state)
+    }
+
+    @Test
+    fun `401 refreshes token once and retries request`() = runBlocking {
+        val file = writeTempFile("authretry.bin", 300)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/auth").toString()
+
+        // First init returns 401 -> refresh token -> retry init returns 200
+        server.enqueue(MockResponse.Builder().code(401).build())
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_auth_ok","md5Checksum":"$localMd5","size":"300"}""")
+                .build(),
+        )
+
+        val refreshCount = AtomicInteger(0)
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "expired_tok"
+            override suspend fun refreshAccessToken(): String {
+                refreshCount.incrementAndGet()
+                return "fresh_tok"
+            }
+        }
+
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_auth",
+            file = file,
+            fileName = "authretry.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = null,
+            tokenProvider = tokenProvider,
+            store = store,
+        )
+
+        assertEquals("drv_auth_ok", result.driveFileId)
+        assertEquals(1, refreshCount.get())
+
+        val req1 = server.takeRequest()
+        assertEquals("Bearer expired_tok", req1.headers["Authorization"])
+        val req2 = server.takeRequest()
+        assertEquals("Bearer fresh_tok", req2.headers["Authorization"])
+    }
+}

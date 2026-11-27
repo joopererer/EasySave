@@ -24,6 +24,7 @@ import '../services/update_service.dart';
 import 'backup_restore_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
+import 'drive_prototype_page.dart';
 import 'transfer_self_check_page.dart';
 import 'transfer_new_pipeline_page.dart';
 
@@ -1181,6 +1182,19 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       Navigator.of(context).push(
                         MaterialPageRoute(
                           builder: (_) => const TransferNewPipelinePage(),
+                        ),
+                      );
+                    },
+                  ),
+                  ListTile(
+                    key: const Key('drive_prototype_entry'),
+                    title: const Text('Google Drive 云备份原型（P1-0）'),
+                    subtitle: const Text('登录、drive.file 授权、后台静默取 Token 与 8MB 分片上传测试'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const DrivePrototypePage(),
                         ),
                       );
                     },

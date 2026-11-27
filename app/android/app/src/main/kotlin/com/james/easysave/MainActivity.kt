@@ -289,6 +289,8 @@ class MainActivity : FlutterActivity() {
                     else -> if (!SafStorageBridge(applicationContext).handle(call, result)) result.notImplemented()
                 }
             }
+
+        com.james.easysave.drive.DrivePrototypeBridge.register(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     /// Ask the system to add the Quick Settings tile (Android 13+ shows a
@@ -320,6 +322,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (com.james.easysave.drive.DrivePrototypeBridge.onActivityResult(this, requestCode, resultCode, data)) {
+            return
+        }
         when (requestCode) {
             DELETE_REQUEST_CODE -> {
                 val reply = pendingDeleteResult

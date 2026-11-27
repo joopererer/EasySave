@@ -1,0 +1,54 @@
+package com.james.easysave.drive
+
+import android.util.Log
+import com.james.easysave.NativeLog
+import okhttp3.HttpUrl
+
+/**
+ * Privacy-safe logger for Google Drive prototype operations.
+ *
+ * Security rules:
+ * - Never log access tokens, refresh tokens, file names, file paths, or URL queries.
+ * - Only log host, HTTP status code, byte counts, and elapsed milliseconds.
+ * - Emails are masked to first char + domain (e.g., "a***@gmail.com").
+ */
+object DriveLog {
+    private const val TAG = "EasySaveDrive"
+
+    fun maskEmail(email: String?): String {
+        if (email.isNullOrBlank()) return "none"
+        val at = email.indexOf('@')
+        if (at <= 0 || at >= email.length - 1) return "***"
+        return "${email[0]}***${email.substring(at)}"
+    }
+
+    fun hostOf(url: HttpUrl?): String = url?.host ?: "unknown"
+
+    fun d(message: String) {
+        try {
+            Log.d(TAG, message)
+        } catch (_: Throwable) {
+            // Unit tests on JVM without Robolectric Log shadow
+        }
+        try {
+            NativeLog.i(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun w(message: String) {
+        try {
+            Log.w(TAG, message)
+        } catch (_: Throwable) {
+        }
+        try {
+            NativeLog.w(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun http(op: String, host: String, status: Int, bytes: Long, durationMs: Long) {
+        d("[DRIVE] op=$op host=$host status=$status bytes=$bytes ms=$durationMs")
+    }
+}
+
