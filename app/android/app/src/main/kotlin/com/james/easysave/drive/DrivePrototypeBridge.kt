@@ -240,7 +240,7 @@ object DrivePrototypeBridge {
             "authorizeDrive" -> {
                 scope.launch {
                     try {
-                        when (val outcome = auth.authorizeDriveScope(activity)) {
+                        when (val outcome = auth.authorizeDriveScope(activity, forceClearToken = true)) {
                             is DriveAuthOutcome.Authorized -> {
                                 mainHandler.post { result.success(mapOf("authorized" to true)) }
                             }

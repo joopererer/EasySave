@@ -61,10 +61,10 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool clearNotice = true}) async {
     setState(() {
       _loading = true;
-      _notice = null;
+      if (clearNotice) _notice = null;
     });
     try {
       final auth = await widget.gateway.getAuthState();
@@ -157,8 +157,15 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
         setState(() {
           _notice = '授权未完成，请重试';
         });
+        return;
       }
-      await _load();
+      await _load(clearNotice: false);
+      if (!mounted) return;
+      if (_auth?.needsReauth == true || _auth?.hasDriveScope != true) {
+        setState(() {
+          _notice = '授权校验未通过，请尝试「断开连接」后重新连接';
+        });
+      }
     } on PlatformException catch (e) {
       if (!mounted) return;
       setState(() {

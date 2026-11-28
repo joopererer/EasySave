@@ -9,6 +9,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialException
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
@@ -16,9 +17,11 @@ import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -51,6 +54,9 @@ class DriveTokenCache(
 
     private var token: String? = null
     private var expiresAtMs: Long = 0L
+
+    @Synchronized
+    fun peek(): String? = token
 
     @Synchronized
     fun getIfValid(): String? {
@@ -215,7 +221,24 @@ class DriveAuthManager private constructor(context: Context) {
      * Requests an OAuth 2.0 access token for drive.file via GIS AuthorizationClient.
      * Updates the in-memory [DriveTokenCache] on success and marks [needsReauth] when resolution is required.
      */
-    suspend fun authorizeDriveScope(callerContext: Context = appContext): DriveAuthOutcome {
+    suspend fun authorizeDriveScope(
+        callerContext: Context = appContext,
+        forceClearToken: Boolean = false,
+    ): DriveAuthOutcome {
+        if (forceClearToken) {
+            val stale = tokenCache.peek()
+            tokenCache.invalidate()
+            if (!stale.isNullOrBlank()) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        GoogleAuthUtil.clearToken(appContext, stale)
+                    }
+                    DriveLog.d("[DRIVE] clearToken success")
+                } catch (t: Throwable) {
+                    DriveLog.w("[DRIVE] clearToken error=${t.javaClass.simpleName}")
+                }
+            }
+        }
         val builder = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
         getStoredEmail()?.takeIf { it.isNotBlank() }?.let { email ->
@@ -283,6 +306,14 @@ class DriveAuthManager private constructor(context: Context) {
                     }
                 }
             },
+            refresher = {
+                when (val outcome = authorizeDriveScope(callerContext, forceClearToken = true)) {
+                    is DriveAuthOutcome.Authorized -> outcome.accessToken
+                    is DriveAuthOutcome.NeedsResolution -> {
+                        throw DriveApiException("needs_auth", "需要重新授权", 401)
+                    }
+                }
+            },
             onReauthRequired = { markNeedsReauth(true) },
         )
     }
@@ -301,6 +332,7 @@ class CachedDriveTokenProvider(
     private val cache: DriveTokenCache,
     private val refreshMutex: Mutex = Mutex(),
     private val fetcher: suspend () -> String,
+    private val refresher: (suspend () -> String)? = null,
     private val onReauthRequired: (() -> Unit)? = null,
 ) : DriveTokenProvider {
 
@@ -323,7 +355,7 @@ class CachedDriveTokenProvider(
         return refreshMutex.withLock {
             cache.invalidate()
             try {
-                val fresh = fetcher()
+                val fresh = (refresher ?: fetcher)()
                 cache.put(fresh)
                 fresh
             } catch (e: DriveApiException) {
