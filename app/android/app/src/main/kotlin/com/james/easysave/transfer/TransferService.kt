@@ -39,6 +39,7 @@ class TransferService : Service() {
     companion object {
         const val NOTIFICATION_CHANNEL_ID = "easysave_transfer"
         const val NOTIFICATION_ID = 9200
+        const val SUMMARY_NOTIFICATION_ID = 9201
         const val IDLE_STOP_DELAY_MS = 60_000L
 
         const val ACTION_START = "com.james.easysave.transfer.action.START"
@@ -186,6 +187,7 @@ class TransferService : Service() {
         contentText: String = "后台传输服务运行中",
         progressPct: Int? = null,
         openRoute: String? = null,
+        ongoing: Boolean = true,
     ): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -194,13 +196,15 @@ class TransferService : Service() {
             }
         }
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, flags)
+        val pendingIntent = PendingIntent.getActivity(this, if (openRoute != null) 1 else 0, launchIntent, flags)
 
         val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(contentTitle)
             .setContentText(contentText)
-            .setOngoing(true)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            .setOngoing(ongoing)
+            .setAutoCancel(!ongoing)
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -256,54 +260,68 @@ class TransferService : Service() {
 
         val ulTotalCount = ulSummary.totalCount
         val ulDoneCount = ulSummary.doneCount
+        val ulFailedCount = ulSummary.failedCount
         val ulPct = if (ulSummary.totalBytes > 0) {
             ((ulSummary.uploadedBytes * 100) / ulSummary.totalBytes).toInt().coerceIn(0, 100)
         } else {
             null
         }
 
-        val title: String
-        val text: String
-        val pct: Int?
-        val openRoute: String?
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-        if (dlActive && ulActive) {
-            title = "EasySave 传输中"
-            text = "下载 $dlDoneCount/$dlTotalCount · 备份 $ulDoneCount/$ulTotalCount"
-            pct = dlPct ?: ulPct
-            openRoute = null
-        } else if (dlActive) {
-            title = "EasySave 下载中 ($dlDoneCount/$dlTotalCount)"
-            text = if (dlPct != null) "当前进度 $dlPct% · 已完成 $dlDoneCount/$dlTotalCount" else "正在传输 ($dlDoneCount/$dlTotalCount)"
-            pct = dlPct
-            openRoute = null
-        } else if (ulActive) {
-            openRoute = "upload_queue"
-            if (pausedReason == "needs_reauth") {
+        if (dlActive || ulActive) {
+            nm.cancel(SUMMARY_NOTIFICATION_ID)
+            val title: String
+            val text: String
+            val pct: Int?
+            val openRoute: String?
+            if (!dlActive && pausedReason == "needs_reauth") {
                 title = "Google Drive 需要重新授权"
                 text = "云备份已暂停，请打开应用重新授权"
                 pct = null
-            } else if (pausedReason == "storage_quota_exceeded") {
+                openRoute = "upload_queue"
+            } else if (!dlActive && pausedReason == "storage_quota_exceeded") {
                 title = "Google Drive 空间不足"
                 text = "云备份已暂停，请清理空间后重试"
                 pct = null
+                openRoute = "upload_queue"
             } else {
-                title = "EasySave 正在备份 $ulDoneCount/$ulTotalCount"
-                text = if (ulPct != null) "当前进度 $ulPct% · 已完成 $ulDoneCount/$ulTotalCount" else "正在上传 ($ulDoneCount/$ulTotalCount)"
-                pct = ulPct
+                val activeParts = mutableListOf<String>()
+                if (dlActive) activeParts.add("正在下载 $dlDoneCount/$dlTotalCount")
+                if (ulActive) activeParts.add("正在备份 $ulDoneCount/$ulTotalCount")
+                title = "EasySave 传输中"
+                text = activeParts.joinToString(" · ")
+                pct = when {
+                    dlActive && ulActive -> dlPct ?: ulPct
+                    dlActive -> dlPct
+                    else -> ulPct
+                }
+                openRoute = if (ulActive && !dlActive) "upload_queue" else null
             }
+            nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct, openRoute, ongoing = true))
         } else {
-            title = "EasySave 传输完成"
-            val parts = mutableListOf<String>()
-            if (dlTotalCount > 0) parts.add("下载 $dlDoneCount/$dlTotalCount")
-            if (ulTotalCount > 0) parts.add("备份 $ulDoneCount/$ulTotalCount")
-            text = if (parts.isEmpty()) "已完成传输" else "已完成 " + parts.joinToString(" · ")
-            pct = null
-            openRoute = if (ulTotalCount > 0 && dlTotalCount == 0) "upload_queue" else null
+            val doneParts = mutableListOf<String>()
+            if (dlTotalCount > 0) {
+                if (dlSnap.postCount > 0) {
+                    doneParts.add("已下载 ${dlSnap.postCount} 个帖子（$dlDoneCount 项）")
+                } else {
+                    doneParts.add("已下载 $dlDoneCount 项")
+                }
+            }
+            if (ulDoneCount > 0) {
+                doneParts.add("已备份 $ulDoneCount 项")
+            }
+            val title = "EasySave 传输完成"
+            val summaryLine = if (doneParts.isEmpty()) "已完成传输" else doneParts.joinToString(" · ")
+            val text = if (ulFailedCount > 0) {
+                "$summaryLine\n$ulFailedCount 项备份失败，点击查看"
+            } else {
+                summaryLine
+            }
+            val openRoute = if (ulFailedCount > 0 || (ulTotalCount > 0 && dlTotalCount == 0)) "upload_queue" else null
+            nm.notify(NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = true))
+            nm.notify(SUMMARY_NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = false))
         }
-
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct, openRoute))
     }
 
     private fun startForegroundNotification() {

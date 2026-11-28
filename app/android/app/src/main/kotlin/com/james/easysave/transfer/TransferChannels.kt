@@ -72,28 +72,6 @@ object TransferChannels {
                     MainThreadLagMonitor.start(channelScope)
                 }
 
-                val job = TransferJob(
-                    jobId = jobId,
-                    direction = direction,
-                    category = category,
-                    batchId = batchId,
-                    pairId = pairId,
-                    fakePlan = fakePlan,
-                    batchTotalCount = batchTotalCount,
-                )
-                com.james.easysave.HostService.dismissParsingNotification(context)
-
-                val url = args["url"] as? String
-                val headersRaw = (args["headers"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
-                val headers = headersRaw.entries.associate { it.key.toString() to it.value.toString() }
-                val cookie = args["cookie"] as? String
-                val allowedCookieDomains = (args["allowedCookieDomains"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                val policyHostsRaw = (args["policyHosts"] as? List<*>)?.mapNotNull { it as? Map<*, *> } ?: emptyList()
-                val policyHosts = policyHostsRaw.mapNotNull {
-                    val domain = it["domain"] as? String ?: return@mapNotNull null
-                    val includeSubdomains = (it["includeSubdomains"] as? Boolean) ?: false
-                    com.james.easysave.policy.MediaPolicyRedirects.HostRule(domain, includeSubdomains)
-                }
                 val mime = args["mime"] as? String
                 val policyKey = args["policyKey"] as? String
                 val provenanceRaw = args["provenance"] as? Map<*, *>
@@ -108,6 +86,37 @@ object TransferChannels {
                         }
                     }
                     convert(raw)
+                }
+                val provPlatform = (provenance?.get("platform") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: policyKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                val provPostId = (provenance?.get("sourceId") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val provItemIndex = (provenance?.get("itemIndex") as? Number)?.toInt() ?: 1
+
+                val job = TransferJob(
+                    jobId = jobId,
+                    direction = direction,
+                    category = category,
+                    batchId = batchId,
+                    pairId = pairId,
+                    fakePlan = fakePlan,
+                    batchTotalCount = batchTotalCount,
+                    platform = provPlatform,
+                    postId = provPostId,
+                    itemIndex = provItemIndex,
+                    mime = mime,
+                )
+                com.james.easysave.HostService.dismissParsingNotification(context)
+
+                val url = args["url"] as? String
+                val headersRaw = (args["headers"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
+                val headers = headersRaw.entries.associate { it.key.toString() to it.value.toString() }
+                val cookie = args["cookie"] as? String
+                val allowedCookieDomains = (args["allowedCookieDomains"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                val policyHostsRaw = (args["policyHosts"] as? List<*>)?.mapNotNull { it as? Map<*, *> } ?: emptyList()
+                val policyHosts = policyHostsRaw.mapNotNull {
+                    val domain = it["domain"] as? String ?: return@mapNotNull null
+                    val includeSubdomains = (it["includeSubdomains"] as? Boolean) ?: false
+                    com.james.easysave.policy.MediaPolicyRedirects.HostRule(domain, includeSubdomains)
                 }
 
                 if (!url.isNullOrBlank()) {

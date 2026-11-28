@@ -33,6 +33,7 @@ data class TransferNotificationSnapshot(
     val totalBytes: Long,
     val readBytes: Long,
     val isIdle: Boolean,
+    val postCount: Int = 0,
 )
 
 class CoroutineTransferClock(
@@ -153,9 +154,13 @@ class TransferScheduler(
     // 内存中的任务镜像（仅限 Actor 线程读写；外部读取请使用下方的不可变快照）
     val jobs = LinkedHashMap<String, TransferJob>()
 
+    // 本轮活跃统计（仅限 Actor 线程读写）：从转为活跃开始，到全部空闲为止，不跨轮次累计
+    private val roundJobIds = LinkedHashSet<String>()
+    private var roundActive = false
+
     @Volatile
     var notificationSnapshot: TransferNotificationSnapshot =
-        TransferNotificationSnapshot(0, 0, 0, 0L, 0L, true)
+        TransferNotificationSnapshot(0, 0, 0, 0L, 0L, true, 0)
         private set
 
     @Volatile
@@ -940,13 +945,23 @@ class TransferScheduler(
     private fun publishSnapshots() {
         val all = jobs.values
         val active = all.filter { !it.state.isTerminal }
-        val batchJobs = active.firstOrNull()?.batchId?.let { bId ->
-            all.filter { it.batchId == bId }
-        } ?: all.toList()
-        val totalCount = batchJobs.size
-        val doneCount = batchJobs.count { it.state == JobState.DONE }
-        val totalBytes = batchJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
-        val readBytes = batchJobs.sumOf {
+        if (active.isNotEmpty()) {
+            if (!roundActive) {
+                roundJobIds.clear()
+                roundActive = true
+            }
+            for (j in active) {
+                roundJobIds.add(j.jobId)
+            }
+        } else {
+            roundActive = false
+        }
+        val roundJobs = roundJobIds.mapNotNull { jobs[it] }.filter { it.state != JobState.CANCELED }
+        val totalCount = roundJobs.size
+        val doneCount = roundJobs.count { it.state == JobState.DONE }
+        val postCount = roundJobs.mapNotNull { it.batchId?.takeIf { b -> b.isNotBlank() } }.distinct().size
+        val totalBytes = roundJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
+        val readBytes = roundJobs.sumOf {
             if (it.state == JobState.DONE && it.fileSize > 0) it.fileSize else it.bytesRead
         }
         notificationSnapshot = TransferNotificationSnapshot(
@@ -956,6 +971,7 @@ class TransferScheduler(
             totalBytes = totalBytes,
             readBytes = readBytes,
             isIdle = active.isEmpty(),
+            postCount = postCount,
         )
         jobsSnapshot = all.map { it.copy() }
     }

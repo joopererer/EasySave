@@ -90,16 +90,16 @@ class DriveBackupBadge extends StatelessWidget {
     switch (state) {
       case DriveBackupState.done:
         iconWidget = const SizedBox(
-          width: 16,
-          height: 14,
+          width: 17,
+          height: 15,
           child: Stack(
             alignment: Alignment.center,
             children: [
-              Icon(Icons.cloud_outlined, size: 13, color: Colors.white),
+              Icon(Icons.cloud_outlined, size: 14, color: Colors.white),
               Positioned(
-                right: 0,
-                bottom: 0,
-                child: Icon(Icons.check_circle, size: 8, color: kBackedUpGreen),
+                right: -1,
+                bottom: -1,
+                child: Icon(Icons.check_rounded, size: 11, color: kBackedUpGreen),
               ),
             ],
           ),

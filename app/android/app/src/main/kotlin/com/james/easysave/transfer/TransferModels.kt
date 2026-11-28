@@ -61,6 +61,10 @@ data class TransferJob(
     var readbackMatch: Boolean? = null,
     var historyPending: Boolean = false,
     val batchTotalCount: Int = 0,
+    val platform: String? = null,
+    val postId: String? = null,
+    val itemIndex: Int = 1,
+    val mime: String? = null,
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "jobId" to jobId,

@@ -80,4 +80,79 @@ class DriveUploadStoreMigrationTest {
             assertEquals("xhs:1#1:main", store.getJob("xhs:1#1:main")?.assetId)
         }
     }
+
+    @Test
+    fun `cleanupOldRecords deletes cancelled and hides old done from queue while preserving driveFileId`() {
+        val context = RuntimeEnvironment.getApplication()
+        val now = 1_700_000_000_000L
+        val thirtyOneDaysMs = 31L * 24L * 3600L * 1000L
+        val fiveDaysMs = 5L * 24L * 3600L * 1000L
+
+        DriveUploadStore(context).use { store ->
+            store.upsertJob(
+                DriveUploadJob(
+                    assetId = "xhs:old_done#1:main",
+                    mediaId = "1",
+                    platform = "xhs",
+                    postId = "old_done",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "old.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = now - thirtyOneDaysMs,
+                    expectedSize = 100L,
+                    state = DriveJobState.DONE,
+                    driveFileId = "drv_old_1",
+                    updatedAt = now - thirtyOneDaysMs,
+                ),
+            )
+            store.upsertJob(
+                DriveUploadJob(
+                    assetId = "xhs:recent_done#1:main",
+                    mediaId = "2",
+                    platform = "xhs",
+                    postId = "recent_done",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "recent.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = now - fiveDaysMs,
+                    expectedSize = 100L,
+                    state = DriveJobState.DONE,
+                    driveFileId = "drv_recent_2",
+                    updatedAt = now - fiveDaysMs,
+                ),
+            )
+            store.upsertJob(
+                DriveUploadJob(
+                    assetId = "xhs:cancelled_1#1:main",
+                    mediaId = "3",
+                    platform = "xhs",
+                    postId = "cancelled_1",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "cancel.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = now,
+                    expectedSize = 100L,
+                    state = DriveJobState.CANCELLED,
+                    updatedAt = now,
+                ),
+            )
+
+            val cleaned = store.cleanupOldRecords(nowMs = now)
+            assertEquals(2, cleaned)
+
+            // Queue view only shows recent done; old done & cancelled are excluded
+            val visible = store.getAllJobs()
+            assertEquals(listOf("xhs:recent_done#1:main"), visible.map { it.assetId })
+
+            // Cancelled row was deleted, while old done preserves driveFileId mapping
+            assertEquals(null, store.getJob("xhs:cancelled_1#1:main"))
+            val preserved = store.getJob("xhs:old_done#1:main")
+            assertNotNull(preserved)
+            assertEquals("drv_old_1", preserved?.driveFileId)
+            assertEquals(DriveJobState.DONE, preserved?.state)
+        }
+    }
 }

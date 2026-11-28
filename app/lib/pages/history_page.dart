@@ -1838,7 +1838,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return ValueListenableBuilder<DriveQueueSummary>(
       valueListenable: DriveBackupCoordinator.instance.queueSummaryNotifier,
       builder: (context, summary, _) {
-        if (!summary.hasVisibleQueue) return const SizedBox.shrink();
         final activeCount = summary.activeCount;
         final hasFailed = summary.failedCount > 0;
         final cs = Theme.of(context).colorScheme;
@@ -1847,7 +1846,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           child: Tooltip(
             message: activeCount > 0
                 ? '云备份队列（$activeCount 项进行中/排队）'
-                : '云备份队列（有失败任务）',
+                : (hasFailed ? '云备份队列（有失败任务）' : '云备份队列'),
             child: InkWell(
               borderRadius: BorderRadius.circular(999),
               onTap: () async {

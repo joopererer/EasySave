@@ -34,6 +34,7 @@ data class DriveNotificationSummary(
     val uploadedBytes: Long = 0L,
     val pausedReason: String? = null,
     val isIdle: Boolean = activeCount == 0,
+    val failedCount: Int = 0,
 )
 
 sealed interface DriveSchedulerEvent {
@@ -220,16 +221,36 @@ class DriveUploadScheduler(
         }
     }
 
+    // 本轮活跃统计（仅限 Actor 线程读写）：从转为活跃开始，到全部空闲为止，不跨轮次累计
+    private val roundAssetIds = LinkedHashSet<String>()
+    private var roundActive = false
+
     fun notificationSummary(): DriveNotificationSummary = notificationSnapshot
 
     private fun computeNotificationSummary(): DriveNotificationSummary {
-        val relevant = jobs.values.filter {
+        val nonTerminal = jobs.values.filter {
+            !it.state.isTerminal &&
+                !(it.state == DriveJobState.DONE && it.reason == "existing")
+        }
+        if (nonTerminal.isNotEmpty()) {
+            if (!roundActive) {
+                roundAssetIds.clear()
+                roundActive = true
+            }
+            for (j in nonTerminal) {
+                roundAssetIds.add(j.assetId)
+            }
+        } else {
+            roundActive = false
+        }
+        val relevant = roundAssetIds.mapNotNull { jobs[it] }.filter {
             it.state != DriveJobState.CANCELLED &&
                 it.state != DriveJobState.SKIPPED &&
                 !(it.state == DriveJobState.DONE && it.reason == "existing")
         }
-        val activeCount = relevant.count { !it.state.isTerminal }
+        val activeCount = nonTerminal.size
         val doneCount = relevant.count { it.state == DriveJobState.DONE }
+        val failedCount = relevant.count { it.state == DriveJobState.FAILED }
         val totalBytes = relevant.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
         val uploadedBytes = relevant.sumOf {
             if (it.state == DriveJobState.DONE) it.expectedSize else it.uploadedBytes
@@ -242,6 +263,7 @@ class DriveUploadScheduler(
             uploadedBytes = uploadedBytes,
             pausedReason = queuePausedReason,
             isIdle = activeCount == 0,
+            failedCount = failedCount,
         )
     }
 
@@ -276,6 +298,7 @@ class DriveUploadScheduler(
     private fun processEvent(event: DriveSchedulerEvent) {
         when (event) {
             is DriveSchedulerEvent.Restore -> {
+                jobStore.cleanupOldRecords()
                 val stored = jobStore.getAllJobs()
                 for (j in stored) {
                     val restored = if (!j.state.isTerminal && j.state != DriveJobState.QUEUED) {

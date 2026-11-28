@@ -6,6 +6,7 @@ import 'package:easysave/services/settings.dart';
 import 'package:easysave/widgets/delete_records_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeCloudBackupGateway implements CloudBackupGateway {
   _FakeCloudBackupGateway({
@@ -162,6 +163,10 @@ Widget _wrap(Widget child, {ThemeMode themeMode = ThemeMode.light}) {
 }
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
   testWidgets('CloudBackupPage disconnected state renders connect CTA and disabled switches',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(412, 820));

@@ -877,11 +877,14 @@ class DriveUploadSchedulerTest {
                 ),
             ),
         )
-        waitUntil { sched.snapshot().size == 2 }
+        waitUntil { sched.snapshot().size == 2 && sched.notificationSummary().totalCount == 2 }
         assertEquals(2, sched.notificationSummary().totalCount)
 
         sched.cancel("xhs:pc1#1:main")
-        waitUntil { jobStore.getJob("xhs:pc1#1:main")?.state == DriveJobState.CANCELLED }
+        waitUntil {
+            jobStore.getJob("xhs:pc1#1:main")?.state == DriveJobState.CANCELLED &&
+                sched.notificationSummary().totalCount == 1
+        }
         assertEquals(1, sched.notificationSummary().totalCount)
 
         // Illegal state transitions rejected by transition table
@@ -962,5 +965,58 @@ class DriveUploadSchedulerTest {
             reader.join(3000L)
         }
         assertEquals(null, errorRef.get())
+    }
+
+    @Test
+    fun `enqueue dedupes identical assetId and notificationSummary counts per round`() = runBlocking {
+        val payload = "hello-round".toByteArray()
+        val md5 = md5Hex(payload)
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+        folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
+        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
+        // 1. findByAssetId
+        server.enqueue(MockResponse(code = 200, body = """{"files":[]}"""))
+        // 2-5. verifyCached 4 levels
+        repeat(4) {
+            server.enqueue(MockResponse(code = 200, body = """{"id":"ok","trashed":false}"""))
+        }
+        // 6. resumable session init
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("Location", server.url("/upload/r1").toString())
+                .build(),
+        )
+        // 7. upload chunk
+        server.enqueue(MockResponse(code = 200, body = """{"id":"drv_r1","md5Checksum":"$md5","size":"${payload.size}"}"""))
+
+        val sched = makeScheduler(
+            mapOf(
+                "501" to ResolvedDriveSource(ByteArraySource(payload), payload.size.toLong(), "image/jpeg", "r1.jpg"),
+            ),
+        )
+        val job1 = DriveUploadJob(
+            assetId = "xhs:pr1#1:main",
+            mediaId = "501",
+            platform = "xhs",
+            postId = "pr1",
+            itemIndex = 1,
+            role = "main",
+            fileName = "r1.jpg",
+            mimeType = "image/jpeg",
+            downloadedAt = 1700000000000L,
+            expectedSize = payload.size.toLong(),
+        )
+        sched.enqueue(listOf(job1))
+        // Second enqueue of same assetId while active/done must not duplicate
+        sched.enqueue(listOf(job1))
+        waitUntil {
+            jobStore.getJob("xhs:pr1#1:main")?.state == DriveJobState.DONE &&
+                sched.notificationSummary().doneCount == 1
+        }
+        assertEquals(1, sched.snapshot().size)
+        assertEquals(1, sched.notificationSummary().totalCount)
+        assertEquals(1, sched.notificationSummary().doneCount)
     }
 }

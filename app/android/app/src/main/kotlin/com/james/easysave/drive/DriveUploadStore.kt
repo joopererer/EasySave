@@ -123,6 +123,10 @@ interface DriveJobStore {
     fun deleteJob(assetId: String)
     fun clearCompletedJobs()
     fun clearAllJobs()
+    fun cleanupOldRecords(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 30L * 24L * 3600L * 1000L,
+    ): Int = 0
 }
 
 /**
@@ -138,7 +142,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 3
+        const val DB_VERSION = 4
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -203,7 +207,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 drive_file_id TEXT,
                 folder_id TEXT,
                 session_uri TEXT,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                queue_hidden INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -215,6 +220,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         }
         if (oldVersion < 3) {
             createJobsTable(db)
+        }
+        if (oldVersion == 3) {
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN queue_hidden INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -352,6 +360,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("folder_id", job.folderId)
             put("session_uri", job.sessionUri)
             put("updated_at", job.updatedAt)
+            put("queue_hidden", if (job.state == DriveJobState.CANCELLED) 1 else 0)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -376,7 +385,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         readableDatabase.query(
             TABLE_JOBS,
             null,
-            null,
+            "queue_hidden = 0 AND state != 'cancelled'",
             null,
             null,
             null,
@@ -387,6 +396,27 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             }
         }
         return list
+    }
+
+    override fun cleanupOldRecords(nowMs: Long, maxAgeMs: Long): Int {
+        val deletedCancelled = writableDatabase.delete(
+            TABLE_JOBS,
+            "state = 'cancelled'",
+            null,
+        )
+        val cutoff = nowMs - maxAgeMs
+        val cv = ContentValues().apply {
+            put("queue_hidden", 1)
+            putNull("session_uri")
+            putNull("reason")
+        }
+        val hiddenDone = writableDatabase.update(
+            TABLE_JOBS,
+            cv,
+            "state = 'done' AND queue_hidden = 0 AND updated_at < ?",
+            arrayOf(cutoff.toString()),
+        )
+        return deletedCancelled + hiddenDone
     }
 
     override fun deleteJob(assetId: String) {

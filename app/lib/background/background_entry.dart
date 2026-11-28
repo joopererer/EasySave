@@ -846,13 +846,6 @@ Future<void> _awaitBatchAndNotify(
     failed = batch.itemFailed;
     final secs = DateTime.now().difference(started).inSeconds;
     if (failed > 0) {
-      final firstFailed = batch.jobs.firstWhere(
-        (j) => j.state == JobState.failed,
-      );
-      // Never the raw exception ("Bad state: …") in a notification: the
-      // download manager already stores a per-item sentence, and history uses
-      // shortFailureReason() for the same reason.
-      final firstError = userFacingFailureReason(firstFailed);
       await _log(
         channel,
         'DOWNLOAD failed: $ok/$total ok, $failed failed, ${secs}s '
@@ -860,7 +853,6 @@ Future<void> _awaitBatchAndNotify(
         'failedFiles=${batch.failedCount})',
       );
       if (toasts) await _toast(channel, '下载失败：成功 $ok/$total 项');
-      await _notify(channel, '下载失败：成功 $ok/$total 项 —— $firstError');
     } else {
       await _log(
         channel,
@@ -879,12 +871,6 @@ Future<void> _awaitBatchAndNotify(
               : '下载完成：$ok/$total 项 · $formatNote',
         );
       }
-      await _notify(
-        channel,
-        formatNote == null
-            ? '下载完成：$ok/$total 项'
-            : '下载完成：$ok/$total 项 —— $formatNote',
-      );
     }
     await _invoke(channel, 'historyChanged');
   } finally {

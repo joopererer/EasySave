@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/drive_backup_state.dart';
 import '../services/drive_prototype_service.dart';
@@ -127,6 +128,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   List<DriveUploadJobStatus> _jobs = const [];
   String? _pausedReason;
   bool _loading = true;
+  bool _refreshingRemote = false;
   bool _busy = false;
   bool _quotaFailed = false;
   String? _notice;
@@ -173,16 +175,92 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
     } catch (_) {}
   }
 
-  Future<void> _load({bool clearNotice = true, bool checkAccountSwitch = false}) async {
-    setState(() {
-      _loading = true;
-      if (clearNotice) _notice = null;
-    });
+  Future<(DriveAuthState?, DriveStorageQuota?)> _readCachedRemoteState() async {
     try {
-      final auth = await widget.gateway.getAuthState();
+      final prefs = await SharedPreferences.getInstance().timeout(
+        const Duration(milliseconds: 200),
+      );
+      final signedIn = prefs.getBool('driveCachedSignedIn');
+      if (signedIn == null) return (null, null);
+      final cachedAuth = DriveAuthState(
+        signedIn: signedIn,
+        maskedEmail: prefs.getString('driveCachedEmail'),
+        hasDriveScope: signedIn && !(prefs.getBool('driveCachedNeedsReauth') ?? false),
+        needsReauth: prefs.getBool('driveCachedNeedsReauth') ?? false,
+      );
+      final used = prefs.getInt('driveCachedQuotaUsed');
+      final limit = prefs.getInt('driveCachedQuotaTotal');
+      final cachedQuota = used != null
+          ? DriveStorageQuota(
+              usageBytes: used,
+              limitBytes: limit,
+              usageInDriveBytes: 0,
+              usageInDriveTrashBytes: 0,
+            )
+          : null;
+      return (cachedAuth, cachedQuota);
+    } catch (_) {
+      return (null, null);
+    }
+  }
+
+  Future<void> _writeCachedRemoteState(
+    DriveAuthState auth,
+    DriveStorageQuota? quota,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance().timeout(
+        const Duration(milliseconds: 200),
+      );
+      await prefs.setBool('driveCachedSignedIn', auth.signedIn);
+      if (auth.maskedEmail != null && auth.maskedEmail!.isNotEmpty) {
+        await prefs.setString('driveCachedEmail', auth.maskedEmail!);
+      } else {
+        await prefs.remove('driveCachedEmail');
+      }
+      await prefs.setBool('driveCachedNeedsReauth', auth.needsReauth || !auth.hasDriveScope);
+      if (quota != null) {
+        await prefs.setInt('driveCachedQuotaUsed', quota.usageBytes);
+        if (quota.limitBytes != null) {
+          await prefs.setInt('driveCachedQuotaTotal', quota.limitBytes!);
+        } else {
+          await prefs.remove('driveCachedQuotaTotal');
+        }
+      } else if (!auth.signedIn) {
+        await prefs.remove('driveCachedQuotaUsed');
+        await prefs.remove('driveCachedQuotaTotal');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _load({bool clearNotice = true, bool checkAccountSwitch = false}) async {
+    if (_auth == null && _settings == null) {
+      setState(() {
+        _loading = true;
+        if (clearNotice) _notice = null;
+      });
+    } else if (clearNotice) {
+      setState(() => _notice = null);
+    }
+    try {
+      // Phase 1: Immediately display local non-network state (cached account/quota, settings, queue).
+      final (cachedAuth, cachedQuota) = await _readCachedRemoteState();
       final settings = await widget.gateway.loadSettings();
       final jobs = await widget.gateway.getQueueSnapshot();
       final status = await widget.gateway.getQueueStatus();
+      if (!mounted) return;
+      setState(() {
+        _auth ??= cachedAuth;
+        _quota ??= cachedQuota;
+        _settings = settings;
+        _jobs = jobs;
+        _pausedReason = status.pausedReason;
+        _loading = false;
+        _refreshingRemote = true;
+      });
+
+      // Phase 2: Refresh network-dependent auth & quota + local history summary in background.
+      final auth = await widget.gateway.getAuthState();
       final records = await widget.gateway.loadAllRecords();
       if (widget.gateway is DefaultCloudBackupGateway) {
         unawaited(DriveBackupCoordinator.instance.refresh());
@@ -222,7 +300,6 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
           settings.driveAccountHash != _accountIdentityKey(resolvedAuth) &&
           jobs.isNotEmpty;
 
-      // Account switch handling
       if (resolvedAuth.signedIn && resolvedAuth.hasDriveScope && !resolvedAuth.needsReauth) {
         final newHash = _accountIdentityKey(resolvedAuth);
         if (settings.driveAccountHash != newHash) {
@@ -238,17 +315,21 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       var updatedJobs = await widget.gateway.getQueueSnapshot();
       var updatedStatus = await widget.gateway.getQueueStatus();
       var summary = DriveBackupCoordinator.instance.computeUnbackedSummary(records);
+      await _writeCachedRemoteState(resolvedAuth, quota ?? _quota);
 
       if (!mounted) return;
       setState(() {
         _auth = resolvedAuth;
-        _quota = quota;
+        if (quota != null || !resolvedAuth.signedIn) {
+          _quota = quota;
+        }
         _quotaFailed = quotaFailed;
         _settings = settings;
         _jobs = updatedJobs;
         _pausedReason = updatedStatus.pausedReason;
         _unbacked = summary;
         _loading = false;
+        _refreshingRemote = false;
       });
 
       if (shouldAskClearOld && mounted) {
@@ -262,6 +343,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _refreshingRemote = false;
         _notice = '加载云备份状态失败，请稍后重试';
       });
     }
@@ -643,6 +725,13 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                           leading: Icon(Icons.cloud_done_outlined, color: cs.primary),
                           title: Text(auth?.maskedEmail ?? '已连接 Google 账号'),
                           subtitle: const Text('授权状态：已连接（仅应用文件权限）'),
+                          trailing: _refreshingRemote
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : null,
                         ),
                         if (_quota != null)
                           ListTile(
@@ -652,6 +741,17 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                               _quota!.remainingBytes != null
                                   ? '剩余 ${_formatBytes(_quota!.remainingBytes!)} · 已用 ${_formatBytes(_quota!.usageBytes)} / ${_formatBytes(_quota!.limitBytes!)}'
                                   : '已用 ${_formatBytes(_quota!.usageBytes)}',
+                            ),
+                          )
+                        else if (_refreshingRemote)
+                          const ListTile(
+                            leading: Icon(Icons.storage_outlined),
+                            title: Text('Google Drive 空间'),
+                            subtitle: Text('正在获取空间信息…'),
+                            trailing: SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
                             ),
                           )
                         else if (_quotaFailed)
@@ -810,10 +910,10 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                     title: const Text('上传队列'),
                     subtitle: Text(
                       activeCount > 0
-                          ? '进行中 $activeCount 项 · 已完成 $doneCount/$totalCount${failedCount > 0 ? ' · 失败 $failedCount' : ''}'
+                          ? '进行中 $activeCount 项 · 已完成 $doneCount 项${failedCount > 0 ? ' · 失败 $failedCount' : ''}'
                           : (failedCount > 0
                               ? '$failedCount 项失败，点击查看或重试'
-                              : (_jobs.isEmpty ? '暂无上传任务' : '共 ${_jobs.length} 条记录')),
+                              : (doneCount > 0 ? '已完成 $doneCount 项' : '暂无上传任务')),
                     ),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () async {

@@ -1090,4 +1090,29 @@ class TransferSchedulerTest {
         assertEquals(null, errorRef.get())
         scheduler.shutdown()
     }
+
+    @Test
+    fun testNotificationSnapshotCountsPerRoundAndExcludesCanceled() = runBlocking {
+        val scheduler = TransferScheduler(
+            store = store,
+            workerFactory = { _ -> FakeWorker() },
+            networkChecker = TestNetworkChecker(isValidated = true),
+            scope = testScope,
+        )
+
+        // Round 1: 2 jobs in batch_r1, 1 canceled -> round totalCount = 1, doneCount = 1, postCount = 1
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = "r1_1", batchId = "batch_r1", category = JobCategory.IMAGE, fakePlan = "fast_ok")))
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = "r1_2", batchId = "batch_r1", category = JobCategory.IMAGE, fakePlan = "slow_ok")))
+        scheduler.send(SchedulerEvent.Cancel("r1_2"))
+        pollUntil { scheduler.notificationSnapshot.isIdle && scheduler.notificationSnapshot.doneCount == 1 }
+        assertEquals(1, scheduler.notificationSnapshot.totalCount)
+        assertEquals(1, scheduler.notificationSnapshot.postCount)
+
+        // Round 2: new active round resets counts instead of accumulating Round 1
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = "r2_1", batchId = "batch_r2", category = JobCategory.IMAGE, fakePlan = "fast_ok")))
+        pollUntil { scheduler.notificationSnapshot.isIdle && scheduler.notificationSnapshot.totalCount == 1 && scheduler.notificationSnapshot.doneCount == 1 }
+        assertEquals(1, scheduler.notificationSnapshot.totalCount)
+        assertEquals(1, scheduler.notificationSnapshot.postCount)
+        scheduler.shutdown()
+    }
 }
