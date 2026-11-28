@@ -81,6 +81,7 @@ object TransferChannels {
                     fakePlan = fakePlan,
                     batchTotalCount = batchTotalCount,
                 )
+                com.james.easysave.HostService.dismissParsingNotification(context)
 
                 val url = args["url"] as? String
                 val headersRaw = (args["headers"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
@@ -280,6 +281,11 @@ object TransferChannels {
                 val jobIds = (args["jobIds"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
                 channelScope.launch(Dispatchers.IO) {
                     scheduler.store.clearHistoryPending(jobIds)
+                    com.james.easysave.drive.DriveUploadChannels.maybeAutoEnqueueFromAck(
+                        context,
+                        jobIds,
+                        scheduler.store,
+                    )
                     mainHandler.post { result.success(true) }
                 }
             }

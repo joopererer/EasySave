@@ -888,5 +888,79 @@ class DriveUploadSchedulerTest {
         assertEquals(false, DriveJobState.isValidTransition(DriveJobState.FAILED, DriveJobState.VERIFYING))
         assertEquals(false, DriveJobState.isValidTransition(DriveJobState.CANCELLED, DriveJobState.DONE))
         assertEquals(true, DriveJobState.isValidTransition(DriveJobState.CANCELLED, DriveJobState.QUEUED))
+        assertEquals(true, DriveJobState.isValidTransition(DriveJobState.FAILED, DriveJobState.CANCELLED))
+    }
+
+    @Test
+    fun `removeAllFailed transitions FAILED jobs to CANCELLED and concurrent snapshot reads never throw`() = runBlocking {
+        val sched = makeScheduler(emptyMap())
+        sched.pauseQueue("user")
+
+        val jobs = (1..20).map { idx ->
+            DriveUploadJob(
+                assetId = "xhs:pconc#$idx:main",
+                mediaId = "${100 + idx}",
+                platform = "xhs",
+                postId = "pconc",
+                itemIndex = idx,
+                role = "main",
+                fileName = "conc_$idx.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1700000000000L + idx,
+                expectedSize = 100L,
+                state = if (idx <= 10) DriveJobState.FAILED else DriveJobState.QUEUED,
+                reason = if (idx <= 10) "network_error" else null,
+            )
+        }
+        jobs.forEach { jobStore.upsertJob(it) }
+        sched.send(DriveSchedulerEvent.Restore)
+        waitUntil { sched.snapshot().size == 20 }
+
+        sched.removeAllFailed()
+        waitUntil {
+            (1..10).all { jobStore.getJob("xhs:pconc#$it:main")?.state == DriveJobState.CANCELLED }
+        }
+        assertTrue((11..20).all { jobStore.getJob("xhs:pconc#$it:main")?.state == DriveJobState.QUEUED })
+
+        // Concurrency test: writer mutates queue while reader polls notificationSnapshot at high frequency
+        val errorRef = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val done = AtomicBoolean(false)
+        val reader = Thread {
+            try {
+                while (!done.get()) {
+                    val snap = sched.notificationSnapshot
+                    assertTrue(snap.totalCount >= 0)
+                }
+            } catch (t: Throwable) {
+                errorRef.set(t)
+            }
+        }
+        reader.start()
+        try {
+            for (round in 1..150) {
+                val aid = "xhs:pconc_dyn#$round:main"
+                sched.enqueue(
+                    listOf(
+                        DriveUploadJob(
+                            assetId = aid,
+                            mediaId = "${2000 + round}",
+                            platform = "xhs",
+                            postId = "pconc_dyn",
+                            itemIndex = round,
+                            role = "main",
+                            fileName = "dyn_$round.jpg",
+                            mimeType = "image/jpeg",
+                            downloadedAt = 1700000000000L + round,
+                            expectedSize = 100L,
+                        ),
+                    ),
+                )
+                if (round % 3 == 0) sched.cancel(aid)
+            }
+        } finally {
+            done.set(true)
+            reader.join(3000L)
+        }
+        assertEquals(null, errorRef.get())
     }
 }

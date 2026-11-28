@@ -30,12 +30,17 @@ data class DriveNotificationSummary(
     val activeCount: Int,
     val doneCount: Int,
     val totalCount: Int,
+    val totalBytes: Long = 0L,
+    val uploadedBytes: Long = 0L,
+    val pausedReason: String? = null,
+    val isIdle: Boolean = activeCount == 0,
 )
 
 sealed interface DriveSchedulerEvent {
     data class Enqueue(val jobs: List<DriveUploadJob>) : DriveSchedulerEvent
     data class Cancel(val assetId: String) : DriveSchedulerEvent
     data object CancelAllQueued : DriveSchedulerEvent
+    data object RemoveAllFailed : DriveSchedulerEvent
     data class Retry(val assetId: String) : DriveSchedulerEvent
     data object RetryAllFailed : DriveSchedulerEvent
     data object ClearCompleted : DriveSchedulerEvent
@@ -120,6 +125,10 @@ class DriveUploadScheduler(
         private set
 
     @Volatile
+    var notificationSnapshot: DriveNotificationSummary = DriveNotificationSummary(0, 0, 0)
+        private set
+
+    @Volatile
     private var lastNetworkChangeAtMs: Long? = null
 
     private var activeAssetId: String? = null
@@ -139,10 +148,15 @@ class DriveUploadScheduler(
             for (event in actorChannel) {
                 try {
                     processEvent(event)
+                    publishNotificationSnapshot()
                 } catch (_: Throwable) {
                 }
             }
         }
+    }
+
+    private fun publishNotificationSnapshot() {
+        notificationSnapshot = computeNotificationSummary()
     }
 
     fun send(event: DriveSchedulerEvent) {
@@ -183,6 +197,7 @@ class DriveUploadScheduler(
 
     fun cancel(assetId: String) = send(DriveSchedulerEvent.Cancel(assetId))
     fun cancelAllQueued() = send(DriveSchedulerEvent.CancelAllQueued)
+    fun removeAllFailed() = send(DriveSchedulerEvent.RemoveAllFailed)
     fun retry(assetId: String) = send(DriveSchedulerEvent.Retry(assetId))
     fun retryAllFailed() = send(DriveSchedulerEvent.RetryAllFailed)
     fun clearCompleted() = send(DriveSchedulerEvent.ClearCompleted)
@@ -205,7 +220,9 @@ class DriveUploadScheduler(
         }
     }
 
-    fun notificationSummary(): DriveNotificationSummary {
+    fun notificationSummary(): DriveNotificationSummary = notificationSnapshot
+
+    private fun computeNotificationSummary(): DriveNotificationSummary {
         val relevant = jobs.values.filter {
             it.state != DriveJobState.CANCELLED &&
                 it.state != DriveJobState.SKIPPED &&
@@ -213,10 +230,18 @@ class DriveUploadScheduler(
         }
         val activeCount = relevant.count { !it.state.isTerminal }
         val doneCount = relevant.count { it.state == DriveJobState.DONE }
+        val totalBytes = relevant.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
+        val uploadedBytes = relevant.sumOf {
+            if (it.state == DriveJobState.DONE) it.expectedSize else it.uploadedBytes
+        }
         return DriveNotificationSummary(
             activeCount = activeCount,
             doneCount = doneCount,
             totalCount = relevant.size,
+            totalBytes = totalBytes,
+            uploadedBytes = uploadedBytes,
+            pausedReason = queuePausedReason,
+            isIdle = activeCount == 0,
         )
     }
 
@@ -284,7 +309,7 @@ class DriveUploadScheduler(
             }
             is DriveSchedulerEvent.Cancel -> {
                 val cur = jobs[event.assetId] ?: return
-                if (cur.state.isTerminal) return
+                if (cur.state.isTerminal && cur.state != DriveJobState.FAILED) return
                 if (activeAssetId == event.assetId) {
                     activeCoroutineJob?.cancel()
                     activeCoroutineJob = null
@@ -293,6 +318,14 @@ class DriveUploadScheduler(
                 updateJobState(cur, DriveJobState.CANCELLED, reason = "cancelled")
                 notifyIdleChanged()
                 dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.RemoveAllFailed -> {
+                for (cur in jobs.values.toList()) {
+                    if (cur.state == DriveJobState.FAILED) {
+                        updateJobState(cur, DriveJobState.CANCELLED, reason = "cancelled")
+                    }
+                }
+                notifyIdleChanged()
             }
             is DriveSchedulerEvent.CancelAllQueued -> {
                 activeCoroutineJob?.cancel()

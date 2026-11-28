@@ -40,6 +40,98 @@ object DriveUploadChannels {
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
+    /**
+     * Native auto-backup trigger called when TransferService history write is acknowledged
+     * (works for both main UI and background bubble engines without depending on Dart channels).
+     */
+    fun maybeAutoEnqueueFromAck(
+        context: Context,
+        jobIds: List<String>,
+        store: com.james.easysave.transfer.TransferStore,
+    ) {
+        if (jobIds.isEmpty()) return
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val autoBackup = prefs.getBoolean("flutter.driveAutoBackup", false)
+        if (!autoBackup) {
+            DriveLog.autoEnqueue(jobIds.first(), "native", 0, "auto_backup_disabled")
+            return
+        }
+        val auth = DriveAuthManager.getInstance(appContext)
+        if (!auth.isSignedIn() || !auth.hasDriveScopeCached() || auth.needsReauth()) {
+            DriveLog.autoEnqueue(jobIds.first(), "native", 0, "not_connected")
+            return
+        }
+
+        val transfersDir = java.io.File(appContext.filesDir, "transfers")
+        val driveJobs = mutableListOf<DriveUploadJob>()
+        val postIds = mutableSetOf<String>()
+
+        for (jobId in jobIds) {
+            val tJob = store.getJob(jobId) ?: continue
+            val mediaId = tJob.mediaId?.trim().orEmpty()
+            if (mediaId.isEmpty()) continue
+            val metaFile = java.io.File(transfersDir, "$jobId.meta")
+            val meta = com.james.easysave.transfer.TransferMeta.read(metaFile)
+            val prov = meta?.provenance
+            val platform = (prov?.get("platform") as? String)?.trim()?.lowercase().orEmpty()
+            val postId = (prov?.get("sourceId") as? String)?.trim().orEmpty()
+            val itemIndex = (prov?.get("itemIndex") as? Number)?.toInt() ?: 1
+            if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS || postId.isBlank()) {
+                continue
+            }
+            postIds.add(postId)
+            val mimeType = meta?.mime?.takeIf { it.isNotBlank() }
+                ?: if (tJob.category == com.james.easysave.transfer.JobCategory.IMAGE) "image/jpeg" else "video/mp4"
+            val role = if (!tJob.pairId.isNullOrBlank() && mimeType.startsWith("video/")) "live_video" else "main"
+            val assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, role)
+            val fileName = tJob.title?.takeIf { it.isNotBlank() } ?: "${postId}_$itemIndex"
+            driveJobs.add(
+                DriveUploadJob(
+                    assetId = assetId,
+                    mediaId = mediaId,
+                    platform = platform,
+                    postId = postId,
+                    itemIndex = itemIndex,
+                    role = role,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    downloadedAt = tJob.createdAt,
+                    expectedSize = tJob.fileSize,
+                ),
+            )
+            if (role == "main") {
+                val sidecar = findSidecarMedia(appContext, mediaId)
+                if (sidecar != null) {
+                    val (xmpMediaId, xmpName, xmpSize) = sidecar
+                    driveJobs.add(
+                        DriveUploadJob(
+                            assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, "xmp"),
+                            mediaId = xmpMediaId,
+                            platform = platform,
+                            postId = postId,
+                            itemIndex = itemIndex,
+                            role = "xmp",
+                            fileName = xmpName,
+                            mimeType = "application/rdf+xml",
+                            downloadedAt = tJob.createdAt,
+                            expectedSize = xmpSize,
+                        ),
+                    )
+                }
+            }
+        }
+
+        if (driveJobs.isEmpty()) {
+            DriveLog.autoEnqueue(jobIds.first(), "native", 0, "no_eligible_media")
+            return
+        }
+        TransferService.startService(appContext)
+        val enqueued = getOrCreateScheduler(appContext).enqueue(driveJobs)
+        val postLabel = postIds.firstOrNull() ?: jobIds.first()
+        DriveLog.autoEnqueue(postLabel, "native", enqueued, "none")
+    }
+
     @Synchronized
     fun getOrCreateScheduler(context: Context): DriveUploadScheduler {
         sharedScheduler?.let { return it }
@@ -236,6 +328,12 @@ object DriveUploadChannels {
             "retryAllFailed" -> {
                 TransferService.startService(context)
                 scheduler.retryAllFailed()
+                result.success(null)
+            }
+            "removeAllFailed" -> {
+                scheduler.removeAllFailed()
+                TransferService.instance?.checkCombinedIdle()
+                TransferService.instance?.updateNotificationNow()
                 result.success(null)
             }
             "clearCompleted" -> {

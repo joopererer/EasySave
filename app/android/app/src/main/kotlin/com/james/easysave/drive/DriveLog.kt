@@ -77,6 +77,10 @@ object DriveLog {
         d("[DRIVE] job asset=${shortHash(assetId)} role=$role state=$oldState->$newState reason=${reason ?: "none"}")
     }
 
+    fun autoEnqueue(postId: String, engine: String, files: Int, skipped: String) {
+        d("[DRIVE] auto_enqueue post=${shortHash(postId)} engine=$engine files=$files skipped=$skipped")
+    }
+
     fun shortHash(value: String): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         val bytes = md.digest(value.toByteArray(Charsets.UTF_8))

@@ -341,8 +341,26 @@ DownloadStatusPresentation resolveDownloadStatus({
     );
   }
 
-  // Done
-  if (job?.state == JobState.done || (batch != null && batch.isTerminal && batch.failedCount == 0)) {
+  // Interrupted / Paused (must be checked before Done so partial batches never say 全部完成)
+  if (batch != null &&
+      !batch.isTerminal &&
+      batch.jobs.any((j) => j.state == JobState.paused)) {
+    return const DownloadStatusPresentation(
+      kind: DownloadStatusKind.interrupted,
+      label: '已中断，点继续',
+      shortLabel: '已中断',
+      icon: Icons.pause_circle_outline_rounded,
+      actionTip: '继续下载',
+      actionIcon: Icons.play_arrow_rounded,
+    );
+  }
+
+  // Done: only when ALL jobs in the batch (if batch is provided) are actually done,
+  // never when a batch is partial/paused/canceled.
+  final bool batchAllDone = batch != null &&
+      batch.jobs.isNotEmpty &&
+      batch.jobs.every((j) => j.state == JobState.done);
+  if ((batch == null && job?.state == JobState.done) || batchAllDone) {
     return const DownloadStatusPresentation(
       kind: DownloadStatusKind.done,
       label: '全部完成 ✓',

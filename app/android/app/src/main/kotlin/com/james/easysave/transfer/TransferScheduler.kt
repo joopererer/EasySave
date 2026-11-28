@@ -26,6 +26,15 @@ interface CancellableTimer {
     fun cancel()
 }
 
+data class TransferNotificationSnapshot(
+    val totalCount: Int,
+    val doneCount: Int,
+    val activeCount: Int,
+    val totalBytes: Long,
+    val readBytes: Long,
+    val isIdle: Boolean,
+)
+
 class CoroutineTransferClock(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
@@ -141,8 +150,17 @@ class TransferScheduler(
 
     private val channel = Channel<SchedulerEvent>(Channel.UNLIMITED)
 
-    // 内存中的任务镜像
+    // 内存中的任务镜像（仅限 Actor 线程读写；外部读取请使用下方的不可变快照）
     val jobs = LinkedHashMap<String, TransferJob>()
+
+    @Volatile
+    var notificationSnapshot: TransferNotificationSnapshot =
+        TransferNotificationSnapshot(0, 0, 0, 0L, 0L, true)
+        private set
+
+    @Volatile
+    var jobsSnapshot: List<TransferJob> = emptyList()
+        private set
 
     // 运行中的 Worker 协程 Handle
     private val runningWorkers = ConcurrentHashMap<String, Job>()
@@ -178,6 +196,7 @@ class TransferScheduler(
                 }
                 try {
                     handleEvent(event)
+                    publishSnapshots()
                 } catch (t: Throwable) {
                     TransferLog.e("Error processing event $event: ${t.message}", t)
                 } finally {
@@ -916,6 +935,29 @@ class TransferScheduler(
 
     private fun cancelWorker(jobId: String) {
         runningWorkers.remove(jobId)?.cancel(CancellationException("cancelled_by_scheduler"))
+    }
+
+    private fun publishSnapshots() {
+        val all = jobs.values
+        val active = all.filter { !it.state.isTerminal }
+        val batchJobs = active.firstOrNull()?.batchId?.let { bId ->
+            all.filter { it.batchId == bId }
+        } ?: all.toList()
+        val totalCount = batchJobs.size
+        val doneCount = batchJobs.count { it.state == JobState.DONE }
+        val totalBytes = batchJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
+        val readBytes = batchJobs.sumOf {
+            if (it.state == JobState.DONE && it.fileSize > 0) it.fileSize else it.bytesRead
+        }
+        notificationSnapshot = TransferNotificationSnapshot(
+            totalCount = totalCount,
+            doneCount = doneCount,
+            activeCount = active.size,
+            totalBytes = totalBytes,
+            readBytes = readBytes,
+            isIdle = active.isEmpty(),
+        )
+        jobsSnapshot = all.map { it.copy() }
     }
 
     private fun emitStateChange(jobId: String, from: JobState, to: JobState, reason: String?, retryCount: Int) {

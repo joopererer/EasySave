@@ -1474,9 +1474,6 @@ Future<void> writeBatchHistory(
     downloadStartedAt: batch.startedAt,
     source: recovered ? 'download-recovery' : 'download',
   );
-  if (!recovered && files.isNotEmpty) {
-    unawaited(maybeAutoBackupRecord(record));
-  }
 }
 
 /// Automatically enqueues [record] to Google Drive when auto-backup is enabled
@@ -8753,12 +8750,41 @@ class DownloadManager extends ChangeNotifier {
             continue;
           }
           final tId = job.transferJobId;
-          // Batch just created (e.g. from the other engine) and job has not
-          // yet received its service transferJobId: skip missing check.
-          if (tId == null || tId.isEmpty) continue;
-          final snap = byJobId[tId];
+          TransferJobSnapshot? snap = (tId != null && tId.isNotEmpty) ? byJobId[tId] : null;
+          if (snap == null) {
+            // Fallback match by (batchId, itemIndex/title) in case crash happened before transferJobId persisted.
+            snap = snapshots.cast<TransferJobSnapshot?>().firstWhere(
+              (s) =>
+                  s != null &&
+                  s.batchId == batch.batchId &&
+                  ((s.itemIndex != null && s.itemIndex == job.itemIndex) ||
+                      (s.title != null && s.title == job.filename)),
+              orElse: () => null,
+            );
+            if (snap != null) {
+              job.transferJobId = snap.jobId;
+            }
+          }
           if (snap != null) {
             _applyTransferSnapshotToJob(job, snap);
+            batchChanged = true;
+            changed = true;
+            continue;
+          }
+          if (tId == null || tId.isEmpty) {
+            final hasSiblingProgress = batch.jobs.any((j) =>
+                j.state == JobState.done ||
+                (j.transferJobId != null && j.transferJobId!.isNotEmpty));
+            if (!hasSiblingProgress && job.state == JobState.queued) {
+              continue;
+            }
+            // Unenqueued job after crash: mark interrupted so user can retry and batch doesn't claim 100% done.
+            job.state = JobState.paused;
+            job.userPaused = false;
+            job.transferState = 'interrupted';
+            job.isFinishing = false;
+            job.saved = false;
+            job.error = '已中断，点继续';
             batchChanged = true;
             changed = true;
             continue;

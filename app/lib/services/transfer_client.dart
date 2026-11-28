@@ -25,6 +25,7 @@ class TransferJobSnapshot {
     this.provenanceStatus,
     this.historyPending = false,
     this.batchTotalCount = 0,
+    this.itemIndex,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -49,6 +50,7 @@ class TransferJobSnapshot {
       provenanceStatus: map['provenanceStatus'] as String?,
       historyPending: (map['historyPending'] as bool?) ?? false,
       batchTotalCount: (map['batchTotalCount'] as num?)?.toInt() ?? 0,
+      itemIndex: (map['itemIndex'] as num?)?.toInt(),
     );
   }
 
@@ -72,6 +74,7 @@ class TransferJobSnapshot {
   final String? provenanceStatus;
   final bool historyPending;
   final int batchTotalCount;
+  final int? itemIndex;
 }
 
 /// 传输事件基类

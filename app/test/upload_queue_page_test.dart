@@ -21,6 +21,8 @@ class _FakeUploadQueueGateway implements UploadQueueGateway {
   int cancelAllCalls = 0;
   int retryAllCalls = 0;
   int clearCompletedCalls = 0;
+  int removeAllFailedCalls = 0;
+  final List<String> cancelCalls = [];
 
   @override
   Future<List<DriveUploadJobStatus>> snapshot() async => jobs;
@@ -45,6 +47,7 @@ class _FakeUploadQueueGateway implements UploadQueueGateway {
 
   @override
   Future<void> cancel(String assetId) async {
+    cancelCalls.add(assetId);
     jobs = jobs.where((j) => j.assetId != assetId).toList();
   }
 
@@ -68,6 +71,14 @@ class _FakeUploadQueueGateway implements UploadQueueGateway {
     clearCompletedCalls++;
     jobs = jobs.where((j) => !j.state.isTerminal || j.state == DriveBackupState.failed).toList();
     return 1;
+  }
+
+  @override
+  Future<int> removeAllFailed() async {
+    removeAllFailedCalls++;
+    final count = jobs.where((j) => j.state == DriveBackupState.failed).length;
+    jobs = jobs.where((j) => j.state != DriveBackupState.failed).toList();
+    return count;
   }
 
   void dispose() => _controller.close();
@@ -126,7 +137,8 @@ void main() {
     addTearDown(gw.dispose);
 
     await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gw)));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
 
     expect(find.text('上传队列'), findsOneWidget);
     expect(find.text('XHS · p_up'), findsOneWidget);
@@ -134,7 +146,8 @@ void main() {
     expect(find.text('全部暂停'), findsOneWidget);
 
     await tester.tap(find.text('全部暂停'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
     expect(gw.pauseCalls, 1);
   });
 
@@ -161,6 +174,52 @@ void main() {
       ),
     );
     expect(find.byType(Container), findsNothing);
+  });
+
+  testWidgets('UploadQueuePage supports removing failed item, failed group, and all failed',
+      (tester) async {
+    final gw = _FakeUploadQueueGateway(
+      jobs: [
+        _job('p_fail_1', 1, DriveBackupState.failed),
+        _job('p_fail_2', 1, DriveBackupState.failed),
+        _job('p_fail_2', 2, DriveBackupState.failed),
+      ],
+    );
+    addTearDown(gw.dispose);
+
+    await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gw)));
+    await tester.pumpAndSettle();
+
+    // Single failed item removal
+    await tester.tap(find.byTooltip('移除').first);
+    await tester.pumpAndSettle();
+    expect(gw.cancelCalls, ['xhs:p_fail_1#1:main']);
+    expect(gw.jobs.length, 2);
+
+    // Group failed removal
+    await tester.tap(find.byTooltip('移除整组').first);
+    await tester.pumpAndSettle();
+    expect(gw.cancelCalls, [
+      'xhs:p_fail_1#1:main',
+      'xhs:p_fail_2#1:main',
+      'xhs:p_fail_2#2:main',
+    ]);
+    expect(gw.jobs, isEmpty);
+
+    // Top menu removeAllFailed
+    gw.jobs = [
+      _job('p_fail_3', 1, DriveBackupState.failed),
+      _job('p_wait', 1, DriveBackupState.waitingNetwork),
+    ];
+    await tester.pumpWidget(MaterialApp(home: UploadQueuePage(key: UniqueKey(), gateway: gw)));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(PopupMenuButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('移除全部失败'));
+    await tester.pumpAndSettle();
+    expect(gw.removeAllFailedCalls, 1);
+    expect(gw.jobs.map((j) => j.postId).toList(), ['p_wait']);
   });
 }
 

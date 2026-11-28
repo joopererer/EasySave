@@ -109,6 +109,7 @@ abstract class UploadQueueGateway {
   Future<void> cancelAllQueued();
   Future<void> retry(String assetId);
   Future<int> retryAllFailed();
+  Future<void> removeAllFailed();
   Future<int> clearCompleted();
 }
 
@@ -141,6 +142,9 @@ class DefaultUploadQueueGateway implements UploadQueueGateway {
 
   @override
   Future<int> retryAllFailed() => DriveUploadService.retryAllFailed();
+
+  @override
+  Future<void> removeAllFailed() => DriveUploadService.removeAllFailed();
 
   @override
   Future<int> clearCompleted() => DriveUploadService.clearCompleted();
@@ -300,6 +304,8 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                   await widget.gateway.cancelAllQueued();
                 case 'retry_failed':
                   await widget.gateway.retryAllFailed();
+                case 'remove_failed':
+                  await widget.gateway.removeAllFailed();
                 case 'clear_completed':
                   await widget.gateway.clearCompleted();
               }
@@ -308,8 +314,10 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
             itemBuilder: (_) => [
               if (hasQueuedOrActive)
                 const PopupMenuItem(value: 'cancel_all', child: Text('取消全部排队')),
-              if (hasFailed)
+              if (hasFailed) ...[
                 const PopupMenuItem(value: 'retry_failed', child: Text('重试全部失败')),
+                const PopupMenuItem(value: 'remove_failed', child: Text('移除全部失败')),
+              ],
               if (completedGroups.isNotEmpty)
                 const PopupMenuItem(value: 'clear_completed', child: Text('清除已完成')),
             ],
@@ -386,11 +394,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           padding: const EdgeInsets.fromLTRB(16, 12, 8, 6),
           child: Row(
             children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(color: stateColor, shape: BoxShape.circle),
-              ),
+              DriveBackupBadge(state: group.worstState, compact: true),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -404,7 +408,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
                 style: TextStyle(fontSize: 12, color: stateColor, fontWeight: FontWeight.w500),
               ),
-              if (hasGroupFailed)
+              if (hasGroupFailed) ...[
                 IconButton(
                   tooltip: '重试整组',
                   icon: const Icon(Icons.refresh, size: 18),
@@ -417,6 +421,19 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                     await _load();
                   },
                 ),
+                IconButton(
+                  tooltip: '移除整组',
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  onPressed: () async {
+                    for (final j in group.jobs) {
+                      if (j.state == DriveBackupState.failed) {
+                        await widget.gateway.cancel(j.assetId);
+                      }
+                    }
+                    await _load();
+                  },
+                ),
+              ],
               if (hasGroupActive)
                 IconButton(
                   tooltip: '取消整组',
@@ -476,13 +493,26 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                     },
                   )
                 : (job.state == DriveBackupState.failed
-                    ? IconButton(
-                        tooltip: '重试',
-                        icon: const Icon(Icons.refresh, size: 18),
-                        onPressed: () async {
-                          await widget.gateway.retry(job.assetId);
-                          await _load();
-                        },
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: '重试',
+                            icon: const Icon(Icons.refresh, size: 18),
+                            onPressed: () async {
+                              await widget.gateway.retry(job.assetId);
+                              await _load();
+                            },
+                          ),
+                          IconButton(
+                            tooltip: '移除',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () async {
+                              await widget.gateway.cancel(job.assetId);
+                              await _load();
+                            },
+                          ),
+                        ],
                       )
                     : null),
           ),

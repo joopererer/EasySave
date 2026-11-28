@@ -221,6 +221,10 @@ class DriveUploadService {
     return (res?['retried'] as num?)?.toInt() ?? 0;
   }
 
+  static Future<void> removeAllFailed() async {
+    await _channel.invokeMethod<void>('removeAllFailed');
+  }
+
   static Future<int> clearCompleted() async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('clearCompleted');
     return (res?['cleared'] as num?)?.toInt() ?? 0;

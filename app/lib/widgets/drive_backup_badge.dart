@@ -2,12 +2,17 @@ import 'package:flutter/material.dart';
 
 import '../services/drive_upload_service.dart';
 
-/// 4-state cloud backup badge distinguished clearly by color and icon:
-/// 1. Backed up (`done`): cloud + check, subtle white/teal
-/// 2. In progress (`queued` / `uploading` / `verifying`): cloud + blue progress ring
-/// 3. Waiting (`waitingNetwork` / `waitingWifi` / paused): cloud + pause, grey
-/// 4. Failed (`failed`): cloud + exclamation, red/amber
-/// `none`, `skipped`, and `cancelled` render nothing.
+/// Unified 4-state cloud backup badge used across History cards, Fullscreen Viewer,
+/// and Upload Queue Page.
+///
+/// Visual spec:
+/// - All badges have a dark translucent rounded pill (`Colors.black54`).
+/// - Backed up (`done`): white cloud + soft green check (`#8BC34A`).
+/// - Queued (`queued`): white cloud + clock at 60% opacity.
+/// - Uploading/Verifying (`uploading`, `verifying`): white cloud + up arrow + blue ring.
+/// - Waiting (`waitingNetwork`, `waitingWifi`): grey cloud + pause.
+/// - Failed (`failed`): white cloud + deep orange triangle exclamation (`#F57C00`).
+/// - `none`, `skipped`, and `cancelled` render nothing.
 class DriveBackupBadge extends StatelessWidget {
   const DriveBackupBadge({
     super.key,
@@ -19,6 +24,10 @@ class DriveBackupBadge extends StatelessWidget {
   final DriveBackupState state;
   final String? pausedReason;
   final bool compact;
+
+  static const Color kBackedUpGreen = Color(0xFF8BC34A);
+  static const Color kUploadingBlue = Color(0xFF42A5F5);
+  static const Color kFailedOrange = Color(0xFFF57C00);
 
   static bool isVisibleState(DriveBackupState state) =>
       state != DriveBackupState.none &&
@@ -53,16 +62,17 @@ class DriveBackupBadge extends StatelessWidget {
   static Color colorFor(DriveBackupState state, BuildContext context, {bool onDark = true}) {
     switch (state) {
       case DriveBackupState.done:
-        return onDark ? Colors.white.withValues(alpha: 0.9) : Colors.teal;
+        return kBackedUpGreen;
       case DriveBackupState.queued:
+        return onDark ? Colors.white70 : Colors.grey.shade600;
       case DriveBackupState.uploading:
       case DriveBackupState.verifying:
-        return const Color(0xFF42A5F5); // Blue
+        return kUploadingBlue;
       case DriveBackupState.waitingNetwork:
       case DriveBackupState.waitingWifi:
-        return onDark ? Colors.grey.shade400 : Colors.grey.shade600;
+        return Colors.grey.shade400;
       case DriveBackupState.failed:
-        return const Color(0xFFFF5252); // Red
+        return kFailedOrange;
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:
@@ -76,64 +86,92 @@ class DriveBackupBadge extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
-    final color = colorFor(state, context, onDark: true);
-
     Widget iconWidget;
     switch (state) {
       case DriveBackupState.done:
-        iconWidget = Icon(Icons.cloud_done_outlined, size: 13, color: color);
-      case DriveBackupState.queued:
-      case DriveBackupState.uploading:
-      case DriveBackupState.verifying:
-        iconWidget = SizedBox(
-          width: 15,
-          height: 15,
+        iconWidget = const SizedBox(
+          width: 16,
+          height: 14,
           child: Stack(
             alignment: Alignment.center,
             children: [
-              SizedBox(
-                width: 14,
-                height: 14,
+              Icon(Icons.cloud_outlined, size: 13, color: Colors.white),
+              Positioned(
+                right: 0,
+                bottom: 0,
+                child: Icon(Icons.check_circle, size: 8, color: kBackedUpGreen),
+              ),
+            ],
+          ),
+        );
+      case DriveBackupState.queued:
+        iconWidget = const Opacity(
+          opacity: 0.6,
+          child: SizedBox(
+            width: 16,
+            height: 14,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Icon(Icons.cloud_outlined, size: 13, color: Colors.white),
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: Icon(Icons.schedule, size: 8, color: Colors.white),
+                ),
+              ],
+            ),
+          ),
+        );
+      case DriveBackupState.uploading:
+      case DriveBackupState.verifying:
+        iconWidget = SizedBox(
+          width: 16,
+          height: 16,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              const SizedBox(
+                width: 15,
+                height: 15,
                 child: CircularProgressIndicator(
                   strokeWidth: 1.6,
-                  value: state == DriveBackupState.queued ? 0.0 : null,
-                  color: color,
-                  backgroundColor: color.withValues(alpha: 0.25),
+                  color: kUploadingBlue,
                 ),
               ),
-              Icon(Icons.cloud, size: 8, color: color),
+              const Icon(Icons.cloud_upload_outlined, size: 9, color: Colors.white),
             ],
           ),
         );
       case DriveBackupState.waitingNetwork:
       case DriveBackupState.waitingWifi:
         iconWidget = SizedBox(
-          width: 15,
+          width: 16,
           height: 14,
           child: Stack(
             alignment: Alignment.center,
             children: [
-              Icon(Icons.cloud_outlined, size: 13, color: color),
+              Icon(Icons.cloud_outlined, size: 13, color: Colors.grey.shade400),
               Positioned(
                 right: 0,
                 bottom: 0,
-                child: Icon(Icons.pause_circle_filled, size: 8, color: color),
+                child: Icon(Icons.pause_circle_filled, size: 8, color: Colors.grey.shade400),
               ),
             ],
           ),
         );
       case DriveBackupState.failed:
-        iconWidget = SizedBox(
-          width: 15,
+        iconWidget = const SizedBox(
+          width: 16,
           height: 14,
           child: Stack(
             alignment: Alignment.center,
             children: [
-              Icon(Icons.cloud_outlined, size: 13, color: color),
+              Icon(Icons.cloud_outlined, size: 13, color: Colors.white),
               Positioned(
                 right: 0,
                 bottom: 0,
-                child: Icon(Icons.error, size: 8, color: color),
+                child: Icon(Icons.warning_rounded, size: 9, color: kFailedOrange),
               ),
             ],
           ),
@@ -144,21 +182,10 @@ class DriveBackupBadge extends StatelessWidget {
         return const SizedBox.shrink();
     }
 
-    if (!compact) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: iconWidget,
-      );
-    }
-
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 7, vertical: compact ? 3 : 4),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.45),
+        color: Colors.black.withValues(alpha: 0.52),
         borderRadius: BorderRadius.circular(10),
       ),
       child: iconWidget,

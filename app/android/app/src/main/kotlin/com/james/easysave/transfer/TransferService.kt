@@ -64,7 +64,7 @@ class TransferService : Service() {
         }
 
         fun getSnapshotJobs(context: Context): List<TransferJob> {
-            sharedScheduler?.let { return it.jobs.values.toList() }
+            sharedScheduler?.let { return it.jobsSnapshot }
             return try {
                 TransferStore(context.applicationContext).getAllJobs()
             } catch (_: Throwable) {
@@ -235,62 +235,44 @@ class TransferService : Service() {
     }
 
     private fun updateCombinedNotification() {
-        val dlAll = scheduler.jobs.values
-        val dlActive = dlAll.filter { !it.state.isTerminal }
+        val dlSnap = scheduler.notificationSnapshot
+        val dlActive = dlSnap.activeCount > 0
 
         val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
-        val ulJobs = driveScheduler?.snapshot() ?: emptyList()
-        val ulSummary = driveScheduler?.notificationSummary()
+        val ulSummary = driveScheduler?.notificationSnapshot
             ?: com.james.easysave.drive.DriveNotificationSummary(0, 0, 0)
         val ulActive = ulSummary.activeCount > 0
-        val pausedReason = driveScheduler?.queuePausedReason
+        val pausedReason = ulSummary.pausedReason
 
-        if (dlActive.isEmpty() && !ulActive && dlAll.isEmpty() && ulSummary.totalCount == 0) return
+        if (!dlActive && !ulActive && dlSnap.totalCount == 0 && ulSummary.totalCount == 0) return
 
-        val dlTotalCount: Int
-        val dlDoneCount: Int
-        val dlPct: Int?
-        if (dlAll.isNotEmpty()) {
-            val batchJobs = dlActive.firstOrNull()?.batchId?.let { bId ->
-                dlAll.filter { it.batchId == bId }
-            } ?: dlAll.toList()
-            dlTotalCount = batchJobs.size
-            dlDoneCount = batchJobs.count { it.state == JobState.DONE }
-            val totalBytes = batchJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
-            val readBytes = batchJobs.sumOf {
-                if (it.state == JobState.DONE && it.fileSize > 0) it.fileSize else it.bytesRead
-            }
-            dlPct = if (totalBytes > 0) ((readBytes * 100) / totalBytes).toInt().coerceIn(0, 100) else null
+        val dlTotalCount = dlSnap.totalCount
+        val dlDoneCount = dlSnap.doneCount
+        val dlPct = if (dlSnap.totalBytes > 0) {
+            ((dlSnap.readBytes * 100) / dlSnap.totalBytes).toInt().coerceIn(0, 100)
         } else {
-            dlTotalCount = 0
-            dlDoneCount = 0
-            dlPct = null
+            null
         }
 
         val ulTotalCount = ulSummary.totalCount
         val ulDoneCount = ulSummary.doneCount
-        val ulRelevant = ulJobs.filter {
-            it.state != com.james.easysave.drive.DriveJobState.CANCELLED &&
-                it.state != com.james.easysave.drive.DriveJobState.SKIPPED &&
-                !(it.state == com.james.easysave.drive.DriveJobState.DONE && it.reason == "existing")
+        val ulPct = if (ulSummary.totalBytes > 0) {
+            ((ulSummary.uploadedBytes * 100) / ulSummary.totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            null
         }
-        val ulTotalBytes = ulRelevant.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
-        val ulUploadedBytes = ulRelevant.sumOf {
-            if (it.state == com.james.easysave.drive.DriveJobState.DONE) it.expectedSize else it.uploadedBytes
-        }
-        val ulPct = if (ulTotalBytes > 0) ((ulUploadedBytes * 100) / ulTotalBytes).toInt().coerceIn(0, 100) else null
 
         val title: String
         val text: String
         val pct: Int?
         val openRoute: String?
 
-        if (dlActive.isNotEmpty() && ulActive) {
+        if (dlActive && ulActive) {
             title = "EasySave 传输中"
             text = "下载 $dlDoneCount/$dlTotalCount · 备份 $ulDoneCount/$ulTotalCount"
             pct = dlPct ?: ulPct
             openRoute = null
-        } else if (dlActive.isNotEmpty()) {
+        } else if (dlActive) {
             title = "EasySave 下载中 ($dlDoneCount/$dlTotalCount)"
             text = if (dlPct != null) "当前进度 $dlPct% · 已完成 $dlDoneCount/$dlTotalCount" else "正在传输 ($dlDoneCount/$dlTotalCount)"
             pct = dlPct
@@ -343,9 +325,9 @@ class TransferService : Service() {
 
     fun checkCombinedIdle() {
         mainHandler.post {
-            val dlIdle = scheduler.jobs.values.none { !it.state.isTerminal }
+            val dlIdle = scheduler.notificationSnapshot.isIdle
             val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
-            val ulIdle = driveScheduler == null || driveScheduler.isIdle()
+            val ulIdle = driveScheduler == null || driveScheduler.notificationSnapshot.isIdle
             val combinedIdle = dlIdle && ulIdle
             if (combinedIdle) {
                 MainThreadLagMonitor.stop()

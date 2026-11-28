@@ -41,6 +41,7 @@ import '../services/site_registry.dart';
 import '../theme/app_theme.dart';
 import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
+import '../widgets/drive_backup_badge.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
@@ -1838,11 +1839,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       valueListenable: DriveBackupCoordinator.instance.queueSummaryNotifier,
       builder: (context, summary, _) {
         if (!summary.hasVisibleQueue) return const SizedBox.shrink();
-        final badgeCount = summary.activeCount + summary.failedCount;
+        final activeCount = summary.activeCount;
+        final hasFailed = summary.failedCount > 0;
+        final cs = Theme.of(context).colorScheme;
         return Padding(
-          padding: const EdgeInsets.only(right: 4),
+          padding: const EdgeInsets.only(right: 8),
           child: Tooltip(
-            message: '云备份上传队列',
+            message: activeCount > 0
+                ? '云备份队列（$activeCount 项进行中/排队）'
+                : '云备份队列（有失败任务）',
             child: InkWell(
               borderRadius: BorderRadius.circular(999),
               onTap: () async {
@@ -1852,21 +1857,59 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 if (!mounted) return;
                 unawaited(DriveBackupCoordinator.instance.refresh());
               },
-              child: Container(
-                width: 40,
-                height: 40,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: summary.failedCount > 0
-                      ? Theme.of(context).colorScheme.errorContainer
-                      : SecondaryBg.pink(context),
-                  shape: BoxShape.circle,
-                ),
-                child: Badge(
-                  isLabelVisible: badgeCount > 0,
-                  label: Text('$badgeCount'),
-                  child: const Icon(Icons.cloud_upload_outlined, size: 22),
-                ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: activeCount > 0
+                          ? SecondaryBg.pink(context)
+                          : cs.surfaceContainerHighest,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.cloud_upload_outlined, size: 24),
+                  ),
+                  if (activeCount > 0)
+                    Positioned(
+                      top: -4,
+                      right: -4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: cs.primary,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '$activeCount',
+                          style: TextStyle(
+                            color: cs.onPrimary,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (hasFailed)
+                    Positioned(
+                      bottom: 0,
+                      right: 0,
+                      child: Container(
+                        width: 9,
+                        height: 9,
+                        decoration: BoxDecoration(
+                          color: DriveBackupBadge.kFailedOrange,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: Theme.of(context).scaffoldBackgroundColor,
+                            width: 1.5,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ),

@@ -59,7 +59,8 @@ enum class DriveJobState(val value: String) {
                 WAITING_WIFI -> to in setOf(
                     QUEUED, WAITING_NETWORK, UPLOADING, FAILED, CANCELLED
                 )
-                DONE, FAILED, SKIPPED, CANCELLED -> to == QUEUED
+                DONE, SKIPPED, CANCELLED -> to == QUEUED
+                FAILED -> to == QUEUED || to == CANCELLED
             }
         }
     }
