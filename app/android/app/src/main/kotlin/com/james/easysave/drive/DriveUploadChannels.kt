@@ -1,9 +1,14 @@
 package com.james.easysave.drive
 
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import com.james.easysave.C2paStoragePolicy
 import com.james.easysave.MediaStoreBridge
+import com.james.easysave.ProvenancePairWriter
 import com.james.easysave.transfer.AndroidNetworkCapabilityChecker
 import com.james.easysave.transfer.TransferService
 import io.flutter.plugin.common.BinaryMessenger
@@ -13,10 +18,11 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Formal Flutter <-> Kotlin bridge for Google Drive upload queue (P1-2).
+ * Formal Flutter <-> Kotlin bridge for Google Drive upload queue (P1-2 / P1-3).
  *
  * MethodChannel: "easysave/drive"
  * EventChannel: "easysave/drive/events"
@@ -32,6 +38,8 @@ object DriveUploadChannels {
     @Volatile
     private var sharedScheduler: DriveUploadScheduler? = null
 
+    fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
+
     @Synchronized
     fun getOrCreateScheduler(context: Context): DriveUploadScheduler {
         sharedScheduler?.let { return it }
@@ -41,6 +49,8 @@ object DriveUploadChannels {
         val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(appContext).also {
             TransferService.sharedNetworkChecker = it
         }
+        val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
         val scheduler = DriveUploadScheduler(
             jobStore = store,
             folderCache = store,
@@ -57,7 +67,14 @@ object DriveUploadChannels {
             },
             networkChecker = checker,
             scope = scope,
-            eventListener = { event -> broadcastEvent(event) },
+            eventListener = { event ->
+                broadcastEvent(event)
+                TransferService.instance?.onDriveEvent(event)
+            },
+            onIdleChanged = { _ ->
+                TransferService.instance?.checkCombinedIdle()
+            },
+            initialWifiOnly = initialWifiOnly,
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
@@ -89,58 +106,115 @@ object DriveUploadChannels {
         })
     }
 
+    private fun findSidecarMedia(context: Context, mainMediaId: String): Triple<String, String, Long>? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val resolver = context.contentResolver
+        val mainIdLong = mainMediaId.toLongOrNull() ?: return null
+        val mediaName = resolver.query(
+            MediaStore.Files.getContentUri("external"),
+            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH),
+            "${MediaStore.MediaColumns._ID} = ?",
+            arrayOf(mainIdLong.toString()),
+            null,
+        )?.use { c ->
+            if (c.moveToFirst() && c.getString(1) == C2paStoragePolicy.RELATIVE_PATH) c.getString(0) else null
+        } ?: return null
+
+        val xmpName = ProvenancePairWriter.sidecarName(mediaName)
+        return resolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE),
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+            arrayOf(xmpName, C2paStoragePolicy.RELATIVE_PATH),
+            null,
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                Triple(c.getLong(0).toString(), xmpName, c.getLong(1))
+            } else {
+                null
+            }
+        }
+    }
+
     private fun handleMethodCall(context: Context, call: MethodCall, result: MethodChannel.Result) {
         val scheduler = getOrCreateScheduler(context)
         when (call.method) {
             "enqueueUpload" -> {
                 val filesRaw = (call.arguments as? Map<*, *>)?.get("files") as? List<*> ?: emptyList<Any?>()
-                val jobs = filesRaw.mapNotNull { item ->
-                    val map = item as? Map<*, *> ?: return@mapNotNull null
-                    val mediaId = (map["mediaId"] as? String)?.trim().orEmpty()
-                    val platform = (map["platform"] as? String)?.trim().orEmpty()
-                    val postId = (map["postId"] as? String)?.trim().orEmpty()
-                    val itemIndex = (map["itemIndex"] as? Number)?.toInt() ?: 1
-                    val role = (map["role"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: "main"
-                    val assetId = (map["assetId"] as? String)?.trim()?.takeIf { it.isNotBlank() }
-                        ?: DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, role)
-                    val fileName = (map["fileName"] as? String)?.trim().orEmpty()
-                    val mimeType = (map["mimeType"] as? String)?.trim()?.takeIf { it.isNotBlank() }
-                        ?: "application/octet-stream"
-                    val downloadedAt = (map["downloadedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
-                    val expectedSize = (map["expectedSize"] as? Number)?.toLong() ?: 0L
+                scope.launch(Dispatchers.IO) {
+                    val jobs = mutableListOf<DriveUploadJob>()
+                    for (item in filesRaw) {
+                        val map = item as? Map<*, *> ?: continue
+                        val mediaId = (map["mediaId"] as? String)?.trim().orEmpty()
+                        val platform = (map["platform"] as? String)?.trim().orEmpty()
+                        val postId = (map["postId"] as? String)?.trim().orEmpty()
+                        val itemIndex = (map["itemIndex"] as? Number)?.toInt() ?: 1
+                        val role = (map["role"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: "main"
+                        val assetId = (map["assetId"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                            ?: DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, role)
+                        val fileName = (map["fileName"] as? String)?.trim().orEmpty()
+                        val mimeType = (map["mimeType"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+                            ?: "application/octet-stream"
+                        val downloadedAt = (map["downloadedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                        val expectedSize = (map["expectedSize"] as? Number)?.toLong() ?: 0L
 
-                    if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS) {
-                        DriveLog.enqueueRejected("no_platform")
-                        return@mapNotNull null
-                    }
-                    if (mediaId.isBlank() || postId.isBlank()) {
-                        return@mapNotNull null
+                        if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS) {
+                            DriveLog.enqueueRejected("no_platform")
+                            continue
+                        }
+                        if (mediaId.isBlank() || postId.isBlank()) continue
+
+                        jobs.add(
+                            DriveUploadJob(
+                                assetId = assetId,
+                                mediaId = mediaId,
+                                platform = platform,
+                                postId = postId,
+                                itemIndex = itemIndex,
+                                role = role,
+                                fileName = fileName,
+                                mimeType = mimeType,
+                                downloadedAt = downloadedAt,
+                                expectedSize = expectedSize,
+                            ),
+                        )
+
+                        // Discover C2PA .xmp sidecar in Download/EasySave/ if present
+                        if (role == "main") {
+                            val sidecar = findSidecarMedia(context, mediaId)
+                            if (sidecar != null) {
+                                val (xmpMediaId, xmpName, xmpSize) = sidecar
+                                val xmpAssetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, "xmp")
+                                jobs.add(
+                                    DriveUploadJob(
+                                        assetId = xmpAssetId,
+                                        mediaId = xmpMediaId,
+                                        platform = platform,
+                                        postId = postId,
+                                        itemIndex = itemIndex,
+                                        role = "xmp",
+                                        fileName = xmpName,
+                                        mimeType = "application/rdf+xml",
+                                        downloadedAt = downloadedAt,
+                                        expectedSize = xmpSize,
+                                    ),
+                                )
+                            }
+                        }
                     }
 
-                    DriveUploadJob(
-                        assetId = assetId,
-                        mediaId = mediaId,
-                        platform = platform,
-                        postId = postId,
-                        itemIndex = itemIndex,
-                        role = role,
-                        fileName = fileName,
-                        mimeType = mimeType,
-                        downloadedAt = downloadedAt,
-                        expectedSize = expectedSize,
-                    )
+                    val enqueued = if (jobs.isNotEmpty()) {
+                        TransferService.startService(context)
+                        scheduler.enqueue(jobs)
+                    } else {
+                        0
+                    }
+                    mainHandler.post { result.success(mapOf("enqueued" to enqueued)) }
                 }
-                if (jobs.isNotEmpty()) {
-                    TransferService.startService(context)
-                    scheduler.send(DriveSchedulerEvent.Enqueue(jobs))
-                }
-                result.success(mapOf("enqueued" to jobs.size))
             }
             "cancel" -> {
                 val assetId = call.argument<String>("assetId")
-                if (!assetId.isNullOrBlank()) {
-                    scheduler.cancel(assetId)
-                }
+                if (!assetId.isNullOrBlank()) scheduler.cancel(assetId)
                 result.success(null)
             }
             "retry" -> {
@@ -151,30 +225,91 @@ object DriveUploadChannels {
                 }
                 result.success(null)
             }
-            "snapshot" -> {
-                val list = scheduler.snapshot().map { job ->
-                    mapOf(
-                        "assetId" to job.assetId,
-                        "mediaId" to job.mediaId,
-                        "platform" to job.platform,
-                        "postId" to job.postId,
-                        "itemIndex" to job.itemIndex,
-                        "role" to job.role,
-                        "fileName" to job.fileName,
-                        "mimeType" to job.mimeType,
-                        "downloadedAt" to job.downloadedAt,
-                        "expectedSize" to job.expectedSize,
-                        "uploadedBytes" to job.uploadedBytes,
-                        "state" to job.state.value,
-                        "reason" to job.reason,
-                        "driveFileId" to job.driveFileId,
-                    )
+            "retryAllFailed" -> {
+                TransferService.startService(context)
+                scheduler.retryAllFailed()
+                result.success(null)
+            }
+            "clearCompleted" -> {
+                scheduler.clearCompleted()
+                result.success(null)
+            }
+            "clearAllJobs" -> {
+                scheduler.clearAll()
+                result.success(null)
+            }
+            "setUploadPolicy" -> {
+                val wifiOnly = call.argument<Boolean>("wifiOnly") ?: true
+                scheduler.setWifiOnly(wifiOnly)
+                result.success(null)
+            }
+            "pauseQueue" -> {
+                val reason = call.argument<String>("reason") ?: "disconnected"
+                scheduler.pauseQueue(reason)
+                result.success(null)
+            }
+            "resumeQueue" -> {
+                TransferService.startService(context)
+                scheduler.resumeQueue()
+                result.success(null)
+            }
+            "deleteDriveBackups" -> {
+                val assetIds = call.argument<List<*>>("assetIds")?.mapNotNull { it as? String } ?: emptyList()
+                scope.launch(Dispatchers.IO) {
+                    val api = DriveApiClient()
+                    val tp = DriveAuthManager.getInstance(context).tokenProvider(context)
+                    var deleted = 0
+                    var failed = 0
+                    for (assetId in assetIds.distinct()) {
+                        try {
+                            if (api.deleteByAssetId(assetId, tp)) {
+                                deleted++
+                            }
+                            DriveUploadStore(context).deleteJob(assetId)
+                            scheduler.jobs.remove(assetId)
+                        } catch (_: Throwable) {
+                            failed++
+                        }
+                    }
+                    mainHandler.post {
+                        result.success(mapOf("deleted" to deleted, "failed" to failed))
+                    }
                 }
+            }
+            "snapshot" -> {
+                val list = scheduler.snapshot().map { jobToMap(it) }
                 result.success(list)
+            }
+            "getQueueStatus" -> {
+                val list = scheduler.snapshot().map { jobToMap(it) }
+                result.success(
+                    mapOf(
+                        "pausedReason" to scheduler.queuePausedReason,
+                        "wifiOnly" to scheduler.wifiOnly,
+                        "jobs" to list,
+                    ),
+                )
             }
             else -> result.notImplemented()
         }
     }
+
+    private fun jobToMap(job: DriveUploadJob): Map<String, Any?> = mapOf(
+        "assetId" to job.assetId,
+        "mediaId" to job.mediaId,
+        "platform" to job.platform,
+        "postId" to job.postId,
+        "itemIndex" to job.itemIndex,
+        "role" to job.role,
+        "fileName" to job.fileName,
+        "mimeType" to job.mimeType,
+        "downloadedAt" to job.downloadedAt,
+        "expectedSize" to job.expectedSize,
+        "uploadedBytes" to job.uploadedBytes,
+        "state" to job.state.value,
+        "reason" to job.reason,
+        "driveFileId" to job.driveFileId,
+    )
 
     private fun broadcastEvent(event: DriveUploadProgressEvent) {
         val payload = mapOf(
@@ -185,6 +320,7 @@ object DriveUploadChannels {
             "totalBytes" to event.totalBytes,
             "reason" to event.reason,
             "driveFileId" to event.driveFileId,
+            "pausedReason" to event.pausedReason,
         )
         mainHandler.post {
             eventSinks.forEach { sink ->
@@ -196,4 +332,3 @@ object DriveUploadChannels {
         }
     }
 }
-

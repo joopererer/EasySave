@@ -4,6 +4,7 @@ enum DriveBackupState {
   none,
   queued,
   waitingNetwork,
+  waitingWifi,
   uploading,
   verifying,
   done,
@@ -16,6 +17,8 @@ enum DriveBackupState {
         return DriveBackupState.queued;
       case 'waiting_network':
         return DriveBackupState.waitingNetwork;
+      case 'waiting_wifi':
+        return DriveBackupState.waitingWifi;
       case 'uploading':
         return DriveBackupState.uploading;
       case 'verifying':
@@ -30,6 +33,18 @@ enum DriveBackupState {
         return DriveBackupState.none;
     }
   }
+
+  bool get isTerminal =>
+      this == DriveBackupState.done ||
+      this == DriveBackupState.failed ||
+      this == DriveBackupState.skipped;
+
+  bool get isInFlight =>
+      this == DriveBackupState.queued ||
+      this == DriveBackupState.waitingNetwork ||
+      this == DriveBackupState.waitingWifi ||
+      this == DriveBackupState.uploading ||
+      this == DriveBackupState.verifying;
 }
 
 class DriveUploadRequestItem {
@@ -133,6 +148,7 @@ class DriveUploadEvent {
     required this.totalBytes,
     this.reason,
     this.driveFileId,
+    this.pausedReason,
   });
 
   final String type;
@@ -142,6 +158,7 @@ class DriveUploadEvent {
   final int totalBytes;
   final String? reason;
   final String? driveFileId;
+  final String? pausedReason;
 
   factory DriveUploadEvent.fromMap(Map<Object?, Object?> map) {
     return DriveUploadEvent(
@@ -152,8 +169,19 @@ class DriveUploadEvent {
       totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
       reason: map['reason'] as String?,
       driveFileId: map['driveFileId'] as String?,
+      pausedReason: map['pausedReason'] as String?,
     );
   }
+}
+
+class DriveQueueStatus {
+  DriveQueueStatus({
+    required this.pausedReason,
+    required this.wifiOnly,
+  });
+
+  final String? pausedReason;
+  final bool wifiOnly;
 }
 
 class DriveUploadService {
@@ -178,6 +206,49 @@ class DriveUploadService {
 
   static Future<void> retry(String assetId) async {
     await _channel.invokeMethod<void>('retry', {'assetId': assetId});
+  }
+
+  static Future<int> retryAllFailed() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('retryAllFailed');
+    return (res?['retried'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<int> clearCompleted() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('clearCompleted');
+    return (res?['cleared'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<int> clearAllJobs() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('clearAllJobs');
+    return (res?['cleared'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<void> setUploadPolicy({required bool wifiOnly}) async {
+    await _channel.invokeMethod<void>('setUploadPolicy', {'wifiOnly': wifiOnly});
+  }
+
+  static Future<void> pauseQueue(String reason) async {
+    await _channel.invokeMethod<void>('pauseQueue', {'reason': reason});
+  }
+
+  static Future<void> resumeQueue() async {
+    await _channel.invokeMethod<void>('resumeQueue');
+  }
+
+  static Future<Map<String, dynamic>> deleteDriveBackups(List<String> assetIds) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'deleteDriveBackups',
+      {'assetIds': assetIds},
+    );
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  static Future<DriveQueueStatus> getQueueStatus() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('getQueueStatus');
+    return DriveQueueStatus(
+      pausedReason: res?['pausedReason'] as String?,
+      wifiOnly: res?['wifiOnly'] as bool? ?? true,
+    );
   }
 
   static Future<List<DriveUploadJobStatus>> snapshot() async {

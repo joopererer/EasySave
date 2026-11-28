@@ -40,6 +40,17 @@ class DriveUploadSchedulerTest {
         override fun deleteJob(assetId: String) {
             map.remove(assetId)
         }
+
+        @Synchronized
+        override fun clearCompletedJobs() {
+            val toRemove = map.values.filter { it.state == DriveJobState.DONE || it.state == DriveJobState.SKIPPED }.map { it.assetId }
+            toRemove.forEach { map.remove(it) }
+        }
+
+        @Synchronized
+        override fun clearAllJobs() {
+            map.clear()
+        }
     }
 
     private class InMemoryFolderCache : DriveFolderCache {
@@ -605,5 +616,157 @@ class DriveUploadSchedulerTest {
         waitUntil { jobStore.getJob("xhs:a401#1:main")?.state == DriveJobState.DONE }
         assertTrue(cleared.get())
         assertEquals(2, authCalls.get())
+    }
+
+    @Test
+    fun `wifiOnly enters waiting_wifi on metered network and resumes on unmetered`() = runBlocking {
+        val bytes = ByteArray(128) { 4 }
+        val md5 = md5Hex(bytes)
+        val unmetered = AtomicBoolean(false)
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated() = true
+            override fun isDefaultNetworkUnmetered() = unmetered.get()
+        }
+
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
+        }
+        val sUrl = server.url("/upload/wifi/1").toString()
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_wifi_ok","md5Checksum":"$md5","size":"128"}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("50" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "wifi.jpg")),
+            networkChecker = checker,
+        )
+        sched.setWifiOnly(true)
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:pwifi#1:main",
+                    mediaId = "50",
+                    platform = "xhs",
+                    postId = "pwifi",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "wifi.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 128L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("xhs:pwifi#1:main")?.state == DriveJobState.WAITING_WIFI }
+
+        unmetered.set(true)
+        sched.send(DriveSchedulerEvent.NetworkChanged(isAvailable = true))
+
+        waitUntil { jobStore.getJob("xhs:pwifi#1:main")?.state == DriveJobState.DONE }
+        assertEquals("drv_wifi_ok", jobStore.getJob("xhs:pwifi#1:main")?.driveFileId)
+    }
+
+    @Test
+    fun `storageQuotaExceeded pauses queue without retry loop`() = runBlocking {
+        val bytes = ByteArray(128) { 5 }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
+        }
+        server.enqueue(
+            MockResponse.Builder()
+                .code(403)
+                .body("""{"error":{"code":403,"errors":[{"reason":"storageQuotaExceeded"}]}}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("51" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "q.jpg")),
+        )
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:pquota#1:main",
+                    mediaId = "51",
+                    platform = "xhs",
+                    postId = "pquota",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "q.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 128L,
+                ),
+            ),
+        )
+
+        waitUntil { sched.queuePausedReason == "storage_quota_exceeded" }
+        assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:pquota#1:main")?.state)
+        assertEquals("storage_quota_exceeded", sched.queuePausedReason)
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun `needs_reauth pauses queue and resumeQueue completes job`() = runBlocking {
+        val bytes = ByteArray(128) { 6 }
+        val md5 = md5Hex(bytes)
+        var failAuth = true
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken(): String {
+                if (failAuth) throw DriveApiException("needs_reauth", "Needs user consent")
+                return "tok_ok"
+            }
+
+            override suspend fun refreshAccessToken(failedToken: String) = getAccessToken()
+        }
+
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
+        }
+        val sUrl = server.url("/upload/reauth/1").toString()
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_reauth_ok","md5Checksum":"$md5","size":"128"}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("52" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "r.jpg")),
+            tokenProvider = tokenProvider,
+        )
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:preauth#1:main",
+                    mediaId = "52",
+                    platform = "xhs",
+                    postId = "preauth",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "r.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 128L,
+                ),
+            ),
+        )
+
+        waitUntil { sched.queuePausedReason == "needs_reauth" }
+        assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:preauth#1:main")?.state)
+
+        failAuth = false
+        sched.resumeQueue()
+
+        waitUntil { jobStore.getJob("xhs:preauth#1:main")?.state == DriveJobState.DONE }
+        assertEquals(null, sched.queuePausedReason)
     }
 }

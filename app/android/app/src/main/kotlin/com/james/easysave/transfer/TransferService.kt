@@ -211,30 +211,98 @@ class TransferService : Service() {
         if (event is TransferEvent.Progress && now - lastNotifyMs < 800L) return
         lastNotifyMs = now
         mainHandler.post {
-            val all = scheduler.jobs.values
-            val active = all.filter { !it.state.isTerminal }
-            if (active.isEmpty() && all.isEmpty()) return@post
-            val batchJobs = active.firstOrNull()?.batchId?.let { bId ->
-                all.filter { it.batchId == bId }
-            } ?: all.toList()
-            val totalCount = batchJobs.size
-            val doneCount = batchJobs.count { it.state == JobState.DONE }
+            updateCombinedNotification()
+        }
+    }
+
+    fun onDriveEvent(event: com.james.easysave.drive.DriveUploadProgressEvent) {
+        val now = System.currentTimeMillis()
+        if (event.type == "progress" && now - lastNotifyMs < 800L) return
+        lastNotifyMs = now
+        mainHandler.post {
+            updateCombinedNotification()
+        }
+    }
+
+    private fun updateCombinedNotification() {
+        val dlAll = scheduler.jobs.values
+        val dlActive = dlAll.filter { !it.state.isTerminal }
+
+        val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
+        val ulJobs = driveScheduler?.snapshot() ?: emptyList()
+        val ulActive = ulJobs.filter { !it.state.isTerminal }
+        val pausedReason = driveScheduler?.queuePausedReason
+
+        if (dlActive.isEmpty() && ulActive.isEmpty() && dlAll.isEmpty() && ulJobs.isEmpty()) return
+
+        val dlTotalCount: Int
+        val dlDoneCount: Int
+        val dlPct: Int?
+        if (dlAll.isNotEmpty()) {
+            val batchJobs = dlActive.firstOrNull()?.batchId?.let { bId ->
+                dlAll.filter { it.batchId == bId }
+            } ?: dlAll.toList()
+            dlTotalCount = batchJobs.size
+            dlDoneCount = batchJobs.count { it.state == JobState.DONE }
             val totalBytes = batchJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
             val readBytes = batchJobs.sumOf {
                 if (it.state == JobState.DONE && it.fileSize > 0) it.fileSize else it.bytesRead
             }
-            val pct = if (totalBytes > 0) ((readBytes * 100) / totalBytes).toInt().coerceIn(0, 100) else null
-            val title = if (active.isEmpty()) "EasySave 传输完成" else "EasySave 下载中 ($doneCount/$totalCount)"
-            val text = if (active.isEmpty()) {
-                "已完成 $doneCount/$totalCount 项"
-            } else if (pct != null) {
-                "当前进度 $pct% · 已完成 $doneCount/$totalCount"
-            } else {
-                "正在传输 ($doneCount/$totalCount)"
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(NOTIFICATION_ID, buildNotification(title, text, if (active.isEmpty()) null else pct))
+            dlPct = if (totalBytes > 0) ((readBytes * 100) / totalBytes).toInt().coerceIn(0, 100) else null
+        } else {
+            dlTotalCount = 0
+            dlDoneCount = 0
+            dlPct = null
         }
+
+        val ulActiveOrRecent = ulJobs.filter {
+            !it.state.isTerminal || it.state == com.james.easysave.drive.DriveJobState.DONE
+        }
+        val ulTotalCount = ulActiveOrRecent.size
+        val ulDoneCount = ulActiveOrRecent.count { it.state == com.james.easysave.drive.DriveJobState.DONE }
+        val ulTotalBytes = ulActiveOrRecent.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
+        val ulUploadedBytes = ulActiveOrRecent.sumOf {
+            if (it.state == com.james.easysave.drive.DriveJobState.DONE) it.expectedSize else it.uploadedBytes
+        }
+        val ulPct = if (ulTotalBytes > 0) ((ulUploadedBytes * 100) / ulTotalBytes).toInt().coerceIn(0, 100) else null
+
+        val title: String
+        val text: String
+        val pct: Int?
+
+        if (dlActive.isNotEmpty() && ulActive.isNotEmpty()) {
+            title = "EasySave 传输中"
+            text = "下载 $dlDoneCount/$dlTotalCount · 备份 $ulDoneCount/$ulTotalCount"
+            pct = dlPct ?: ulPct
+        } else if (dlActive.isNotEmpty()) {
+            title = "EasySave 下载中 ($dlDoneCount/$dlTotalCount)"
+            text = if (dlPct != null) "当前进度 $dlPct% · 已完成 $dlDoneCount/$dlTotalCount" else "正在传输 ($dlDoneCount/$dlTotalCount)"
+            pct = dlPct
+        } else if (ulActive.isNotEmpty()) {
+            if (pausedReason == "needs_reauth") {
+                title = "Google Drive 需要重新授权"
+                text = "云备份已暂停，请打开应用重新授权"
+                pct = null
+            } else if (pausedReason == "storage_quota_exceeded") {
+                title = "Google Drive 空间不足"
+                text = "云备份已暂停，请清理空间后重试"
+                pct = null
+            } else {
+                title = "EasySave 正在备份 $ulDoneCount/$ulTotalCount"
+                text = if (ulPct != null) "当前进度 $ulPct% · 已完成 $ulDoneCount/$ulTotalCount" else "正在上传 ($ulDoneCount/$ulTotalCount)"
+                pct = ulPct
+            }
+        } else {
+            title = "EasySave 传输完成"
+            val parts = mutableListOf<String>()
+            if (dlTotalCount > 0) parts.add("下载 $dlDoneCount/$dlTotalCount")
+            if (ulTotalCount > 0) parts.add("备份 $ulDoneCount/$ulTotalCount")
+            text = if (parts.isEmpty()) "已完成传输" else "已完成 " + parts.joinToString(" · ")
+            pct = null
+        }
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct))
     }
 
     private fun startForegroundNotification() {
@@ -250,9 +318,17 @@ class TransferService : Service() {
         }
     }
 
-    fun onIdleChanged(isIdle: Boolean) {
+    fun onIdleChanged(@Suppress("UNUSED_PARAMETER") isIdle: Boolean) {
+        checkCombinedIdle()
+    }
+
+    fun checkCombinedIdle() {
         mainHandler.post {
-            if (isIdle) {
+            val dlIdle = scheduler.jobs.values.none { !it.state.isTerminal }
+            val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
+            val ulIdle = driveScheduler == null || driveScheduler.isIdle()
+            val combinedIdle = dlIdle && ulIdle
+            if (combinedIdle) {
                 MainThreadLagMonitor.stop()
                 if (idleRunnable == null) {
                     TransferLog.i("No active transfer tasks, 60s idle countdown started")

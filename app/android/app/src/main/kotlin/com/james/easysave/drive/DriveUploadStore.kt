@@ -22,6 +22,7 @@ enum class DriveUploadState(val value: String) {
 enum class DriveJobState(val value: String) {
     QUEUED("queued"),
     WAITING_NETWORK("waiting_network"),
+    WAITING_WIFI("waiting_wifi"),
     UPLOADING("uploading"),
     VERIFYING("verifying"),
     DONE("done"),
@@ -92,6 +93,8 @@ interface DriveJobStore {
     fun getJob(assetId: String): DriveUploadJob?
     fun getAllJobs(): List<DriveUploadJob>
     fun deleteJob(assetId: String)
+    fun clearCompletedJobs()
+    fun clearAllJobs()
 }
 
 /**
@@ -360,6 +363,14 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     override fun deleteJob(assetId: String) {
         writableDatabase.delete(TABLE_JOBS, "asset_id = ?", arrayOf(assetId))
+    }
+
+    override fun clearCompletedJobs() {
+        writableDatabase.delete(TABLE_JOBS, "state IN ('done', 'skipped')", null)
+    }
+
+    override fun clearAllJobs() {
+        writableDatabase.delete(TABLE_JOBS, null, null)
     }
 
     private fun cursorToJob(cursor: android.database.Cursor): DriveUploadJob {

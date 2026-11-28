@@ -16,6 +16,7 @@ import 'package:video_player/video_player.dart';
 import '../core/models.dart';
 import '../core/dev_log.dart';
 import '../core/media_request.dart';
+import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/live_pairs.dart';
@@ -982,6 +983,8 @@ class GalleryBrowserPage extends StatefulWidget {
     this.showSave = false,
     this.aiLabel,
     this.aiLabelSource,
+    this.driveBackupState,
+    this.onBackupPost,
   });
 
   final List<GalleryBrowserItem> items;
@@ -992,6 +995,8 @@ class GalleryBrowserPage extends StatefulWidget {
   final String postUrl;
   final String? aiLabel;
   final String? aiLabelSource;
+  final DriveBackupState? driveBackupState;
+  final Future<void> Function()? onBackupPost;
 
   /// How many media items the post had when it was parsed. The counter reads
   /// "position / total" — the item's own place in the post, not its place in
@@ -2253,6 +2258,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           onSave: widget.showSave
                               ? () => Navigator.of(context).pop(true)
                               : null,
+                          driveBackupState: widget.driveBackupState,
+                          onBackupPost: widget.onBackupPost,
                         ),
                       ],
                     ),
@@ -2268,7 +2275,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 }
 
 /// What the 「更多」 menu keeps once the bar cannot fit them all.
-enum _BrowserMoreAction { openOriginal, redownloadMissing }
+enum _BrowserMoreAction { openOriginal, redownloadMissing, backupPost }
 
 /// Bottom action bar of the fullscreen viewer.
 ///
@@ -2292,6 +2299,8 @@ class _BrowserActionBar extends StatelessWidget {
     required this.onShare,
     required this.onOpenOriginal,
     required this.onSave,
+    this.driveBackupState,
+    this.onBackupPost,
   });
 
   final int selectionCount;
@@ -2304,6 +2313,8 @@ class _BrowserActionBar extends StatelessWidget {
   final Future<void> Function()? onShare;
   final VoidCallback? onOpenOriginal;
   final VoidCallback? onSave;
+  final DriveBackupState? driveBackupState;
+  final Future<void> Function()? onBackupPost;
 
   /// One button slot: 48 dp high, and 48 dp wide keeps four of them side by
   /// side with the hint or the missing-items button on a 320 dp screen.
@@ -2565,11 +2576,21 @@ class _BrowserActionBar extends StatelessWidget {
           onOpenOriginal?.call();
         case _BrowserMoreAction.redownloadMissing:
           onRedownloadMissing?.call();
+        case _BrowserMoreAction.backupPost:
+          onBackupPost?.call();
       }
     },
     itemBuilder: (context) => [
       if (onOpenOriginal != null)
         _menuItem(_BrowserMoreAction.openOriginal, Icons.open_in_new, '打开原帖'),
+      if (onBackupPost != null && driveBackupState != DriveBackupState.done)
+        _menuItem(
+          _BrowserMoreAction.backupPost,
+          Icons.cloud_upload_outlined,
+          driveBackupState == DriveBackupState.failed
+              ? '重试云备份'
+              : (driveBackupState?.isInFlight == true ? '云备份中…' : '备份此帖'),
+        ),
       if (missingInMenu && missingCount > 0 && onRedownloadMissing != null)
         _menuItem(
           _BrowserMoreAction.redownloadMissing,

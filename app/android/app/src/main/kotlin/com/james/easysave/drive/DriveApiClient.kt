@@ -254,6 +254,15 @@ class DriveApiClient(
         }
     }
 
+    suspend fun deleteByAssetId(
+        assetId: String,
+        tokenProvider: DriveTokenProvider,
+    ): Boolean {
+        val existing = findByAssetId(assetId, tokenProvider) ?: return false
+        deleteFile(existing.id, tokenProvider)
+        return true
+    }
+
     suspend fun isFolderValid(
         folderId: String,
         tokenProvider: DriveTokenProvider,
@@ -615,6 +624,7 @@ class DriveApiClient(
                                 localMd5 = localMd5,
                                 totalSize = totalSize,
                                 assetId = assetId ?: mergedProps["assetId"],
+                                allowDeleteOnMismatch = existingFileId == null,
                                 tokenProvider = tokenProvider,
                             )
                             persist(DriveUploadState.COMPLETED, sessionUri, totalSize, result.driveFileId, null)
@@ -686,6 +696,7 @@ class DriveApiClient(
                         localMd5 = localMd5,
                         totalSize = 0L,
                         assetId = assetId ?: mergedProps["assetId"],
+                        allowDeleteOnMismatch = existingFileId == null,
                         tokenProvider = tokenProvider,
                     )
                     persist(DriveUploadState.COMPLETED, sessionUri, 0L, result.driveFileId, null)
@@ -756,6 +767,7 @@ class DriveApiClient(
                             localMd5 = localMd5,
                             totalSize = totalSize,
                             assetId = assetId ?: mergedProps["assetId"],
+                            allowDeleteOnMismatch = existingFileId == null,
                             tokenProvider = tokenProvider,
                         )
                         persist(DriveUploadState.COMPLETED, currentSessionUri, totalSize, result.driveFileId, null)
@@ -841,6 +853,9 @@ class DriveApiClient(
             builder.build()
         }.use { resp ->
             if (!resp.isSuccessful) {
+                if (resp.code == 403 && resp.body.string().contains("storageQuotaExceeded")) {
+                    throw DriveApiException("storage_quota_exceeded", "Google Drive 空间不足", 403)
+                }
                 throw DriveApiException("session_init_failed", "HTTP ${resp.code}", resp.code)
             }
             val location = resp.header("Location")
@@ -939,6 +954,12 @@ class DriveApiClient(
                 308 -> ChunkUploadResult.Incomplete(parseRangeNextOffset(resp.header("Range")))
                 200, 201 -> ChunkUploadResult.Completed(JSONObject(resp.body.string()))
                 404, 410 -> ChunkUploadResult.SessionExpired
+                403 -> {
+                    if (resp.body.string().contains("storageQuotaExceeded")) {
+                        throw DriveApiException("storage_quota_exceeded", "Google Drive 空间不足", 403)
+                    }
+                    throw DriveApiException("chunk_put_failed", "HTTP 403", 403)
+                }
                 else -> throw DriveApiException("chunk_put_failed", "HTTP ${resp.code}", resp.code)
             }
         }
@@ -949,6 +970,7 @@ class DriveApiClient(
         localMd5: String,
         totalSize: Long,
         assetId: String?,
+        allowDeleteOnMismatch: Boolean = true,
         tokenProvider: DriveTokenProvider,
     ): DriveUploadResult {
         val driveFileId = json.optString("id")
@@ -961,9 +983,11 @@ class DriveApiClient(
             DriveLog.verify(assetId, match, totalSize)
         }
         if (!match) {
-            try {
-                deleteFile(driveFileId, tokenProvider)
-            } catch (_: Throwable) {
+            if (allowDeleteOnMismatch) {
+                try {
+                    deleteFile(driveFileId, tokenProvider)
+                } catch (_: Throwable) {
+                }
             }
             throw DriveApiException(
                 "md5_mismatch",

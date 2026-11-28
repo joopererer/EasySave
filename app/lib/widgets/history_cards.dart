@@ -12,14 +12,16 @@ import '../core/models.dart';
 import '../pages/download_queue_page.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
+import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../theme/app_theme.dart';
+import 'ai_label_badge.dart';
+import 'drive_backup_badge.dart';
 import 'shared.dart';
 import 'verified_asset_image.dart';
-import 'ai_label_badge.dart';
 
 /// Short saved-time label, e.g. "今天 18:24", "昨天 09:10", "10-12 09:10".
 String formatSavedAt(DateTime time) {
@@ -896,6 +898,8 @@ class WaterfallPostCard extends StatelessWidget {
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
+    this.driveBackupState,
+    this.driveBackupProgress,
   });
 
   final HistoryRecord record;
@@ -927,6 +931,8 @@ class WaterfallPostCard extends StatelessWidget {
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
+  final DriveBackupState? driveBackupState;
+  final double? driveBackupProgress;
 
   @override
   Widget build(BuildContext context) {
@@ -1046,6 +1052,19 @@ class WaterfallPostCard extends StatelessWidget {
                           onCancel: selectionMode ? null : onCancelDownload,
                         ),
                       ),
+                    if (!selectionMode &&
+                        driveBackupState != null &&
+                        driveBackupState != DriveBackupState.none &&
+                        driveBackupState != DriveBackupState.skipped)
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: DriveBackupBadge(
+                          state: driveBackupState!,
+                          progress: driveBackupProgress,
+                          compact: true,
+                        ),
+                      ),
                     if (selectionMode)
                       Positioned(
                         top: 6,
@@ -1160,6 +1179,8 @@ class ListPostRow extends StatelessWidget {
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
+    this.driveBackupState,
+    this.driveBackupProgress,
   });
 
   final HistoryRecord record;
@@ -1185,6 +1206,8 @@ class ListPostRow extends StatelessWidget {
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
+  final DriveBackupState? driveBackupState;
+  final double? driveBackupProgress;
 
   @override
   Widget build(BuildContext context) {
@@ -1318,12 +1341,29 @@ class ListPostRow extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 4),
-                    Text(
-                      '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppTokens.textSecondary,
-                      ),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTokens.textSecondary,
+                            ),
+                          ),
+                        ),
+                        if (driveBackupState != null &&
+                            driveBackupState != DriveBackupState.none &&
+                            driveBackupState != DriveBackupState.skipped) ...[
+                          const SizedBox(width: 6),
+                          DriveBackupBadge(
+                            state: driveBackupState!,
+                            progress: driveBackupProgress,
+                          ),
+                        ],
+                      ],
                     ),
                   ],
                 ),

@@ -9,11 +9,15 @@ import android.net.NetworkCapabilities
  */
 interface NetworkCapabilityChecker {
     fun isDefaultNetworkValidated(): Boolean
+    fun isDefaultNetworkUnmetered(): Boolean = isDefaultNetworkValidated()
 }
 
 class AndroidNetworkCapabilityChecker(private val context: Context) : NetworkCapabilityChecker {
     @Volatile
     var simulatedValidated: Boolean? = null
+
+    @Volatile
+    var simulatedUnmetered: Boolean? = null
 
     override fun isDefaultNetworkValidated(): Boolean {
         simulatedValidated?.let { return it }
@@ -22,6 +26,16 @@ class AndroidNetworkCapabilityChecker(private val context: Context) : NetworkCap
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    override fun isDefaultNetworkUnmetered(): Boolean {
+        simulatedUnmetered?.let { return it }
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 }
 

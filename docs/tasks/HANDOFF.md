@@ -144,6 +144,7 @@
 ### 6.4 下一步
 
 - **v2.0 阶段 1**：Google Drive 登录授权与云端备份队列（复用阶段 0 的 `TransferService`）。
+  - **P1-3 已知问题（P1-4 修复）**：`DriveUploadChannels.findSidecarMedia` 目前按 `_display_name = "<mediaName>.xmp"` 精确匹配 `Download/EasySave/` 下的 C2PA `.xmp` 边车。若系统在保存重名文件时对 `.xmp` 做了改名（例如加上 `" (1)"` 后缀），该精确查询会漏掉边车；P1-4 需在入队或写入阶段直接记录/关联边车 `mediaId`（或按前缀/来源标识匹配）。
 - **v2.0 阶段 2–4**：备份清单同步、换机恢复、仅在云端与空间释放。
 - **后续版本**：实况合成为系统动态照片（先小米 MicroVideo）。
 - 完整列表见 `docs/roadmap.md`。

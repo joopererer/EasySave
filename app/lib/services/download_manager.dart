@@ -27,6 +27,9 @@ import 'backup/saf_service.dart';
 import 'dev_download_failure.dart';
 import 'download_failure_snapshots.dart';
 import 'download_status_display.dart';
+import 'drive_backup_state.dart';
+import 'drive_prototype_service.dart';
+import 'drive_upload_service.dart';
 import 'gallery_locator_service.dart';
 import 'history_db.dart';
 import 'history_io.dart';
@@ -1446,23 +1449,24 @@ Future<void> writeBatchHistory(
     'history write post=${batch.postId} recovered=$recovered '
     'restoreDeleted=${!recovered} files=${files.length}',
   );
+  final record = HistoryRecord(
+    platform: batch.platform,
+    postId: batch.postId,
+    authorName: batch.authorName,
+    title: batch.title,
+    caption: batch.caption,
+    aiLabel: batch.aiLabel,
+    aiLabelSource: batch.aiLabelSource,
+    thumbnailUrl: thumb,
+    postUrl: batch.postUrl,
+    fileCount: files.length,
+    createdAt: DateTime.now(),
+    itemsJson: batch.itemsJson,
+    files: files,
+    downloadError: downloadError,
+  );
   await db.upsert(
-    HistoryRecord(
-      platform: batch.platform,
-      postId: batch.postId,
-      authorName: batch.authorName,
-      title: batch.title,
-      caption: batch.caption,
-      aiLabel: batch.aiLabel,
-      aiLabelSource: batch.aiLabelSource,
-      thumbnailUrl: thumb,
-      postUrl: batch.postUrl,
-      fileCount: files.length,
-      createdAt: DateTime.now(),
-      itemsJson: batch.itemsJson,
-      files: files,
-      downloadError: downloadError,
-    ),
+    record,
     // User-initiated downloads (live updates): restore deleted records.
     // Startup-resumed / interrupted batches: preserve deletion state.
     restoreDeleted: !recovered,
@@ -1470,6 +1474,30 @@ Future<void> writeBatchHistory(
     downloadStartedAt: batch.startedAt,
     source: recovered ? 'download-recovery' : 'download',
   );
+  if (!recovered && files.isNotEmpty) {
+    unawaited(maybeAutoBackupRecord(record));
+  }
+}
+
+/// Automatically enqueues [record] to Google Drive when auto-backup is enabled
+/// and the user has an active Drive authorization.
+Future<int> maybeAutoBackupRecord(
+  HistoryRecord record, {
+  Future<AppSettings> Function()? loadSettings,
+  Future<DriveAuthState> Function()? getAuthState,
+  Future<int> Function(List<DriveUploadRequestItem>)? enqueueUpload,
+}) async {
+  try {
+    final settings = await (loadSettings ?? AppSettings.load)();
+    if (!settings.driveAutoBackup) return 0;
+    final auth = await (getAuthState ?? DrivePrototypeService.getAuthState)();
+    if (!auth.signedIn || !auth.hasDriveScope || auth.needsReauth) return 0;
+    final items = DriveBackupCoordinator.instance.buildUploadItemsForRecord(record);
+    if (items.isEmpty) return 0;
+    return await (enqueueUpload ?? DriveUploadService.enqueueUpload)(items);
+  } catch (_) {
+    return 0;
+  }
 }
 
 /// Write a file-less history record as soon as a batch starts, so the post is

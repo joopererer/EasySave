@@ -69,6 +69,14 @@ object DriveLog {
         w("[DRIVE] enqueue_rejected reason=$reason")
     }
 
+    fun enqueueSummary(postId: String, files: Int, roles: List<String>, rejected: Int) {
+        d("[DRIVE] enqueue post=${shortHash(postId)} files=$files roles=${roles.joinToString(",")} rejected=$rejected")
+    }
+
+    fun jobTransition(assetId: String, role: String, oldState: String, newState: String, reason: String?) {
+        d("[DRIVE] job asset=${shortHash(assetId)} role=$role state=$oldState->$newState reason=${reason ?: "none"}")
+    }
+
     fun shortHash(value: String): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         val bytes = md.digest(value.toByteArray(Charsets.UTF_8))

@@ -752,4 +752,70 @@ class DriveApiClientTest {
         assertEquals("new_root", folderCache.getFolderId("root/EasySave"))
         assertEquals("new_ym", folderCache.getFolderId("new_xhs/2026-11"))
     }
+
+    @Test
+    fun `files update md5 mismatch does not delete existing Drive file`() = runBlocking {
+        val file = writeTempFile("update_badmd5.bin", 500)
+        val sessionUrl = server.url("/upload/session/update_md5").toString()
+
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_existing","md5Checksum":"00000000000000000000000000000000","size":"500"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        try {
+            createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+                uploadId = "up_update_md5",
+                file = file,
+                fileName = "update_badmd5.bin",
+                mimeType = "application/octet-stream",
+                folderId = "fld_1",
+                assetId = "xhs:p1#1:main",
+                existingFileId = "drv_existing",
+                tokenProvider = tokenProvider,
+                store = store,
+            )
+            fail("Expected md5_mismatch DriveApiException")
+        } catch (e: DriveApiException) {
+            assertEquals("md5_mismatch", e.code)
+        }
+
+        assertEquals(2, server.requestCount)
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("PATCH", req1.method)
+        assertEquals("PUT", req2.method)
+    }
+
+    @Test
+    fun `deleteByAssetId deletes matching non-trashed Drive file`() = runBlocking {
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"files":[{"id":"drv_del_1","size":"123"}]}""")
+                .build(),
+        )
+        server.enqueue(MockResponse.Builder().code(204).build())
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        val deleted = createClient().deleteByAssetId("xhs:p9#1:main", tokenProvider)
+        assertTrue(deleted)
+        val searchReq = server.takeRequest()
+        val delReq = server.takeRequest()
+        assertEquals("GET", searchReq.method)
+        assertEquals("DELETE", delReq.method)
+        assertTrue(delReq.url.encodedPath.contains("drv_del_1"))
+    }
 }
