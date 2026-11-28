@@ -337,8 +337,8 @@ object DrivePrototypeBridge {
                         val store = DriveUploadStore(appContext)
                         val api = DriveApiClient()
                         val tp = auth.tokenProvider(appContext)
-                        val folderId = api.ensureFolder("EasySave", tp, null, store)
-                        api.ensurePostsFolder(tp, store)
+                        val folderId = api.ensureFolder("EasySave", tp, null, store, verifyCached = true)
+                        api.ensurePostsFolder(tp, store, verifyCached = true)
                         mainHandler.post { result.success(mapOf("folderId" to folderId)) }
                     } catch (e: DriveApiException) {
                         val code = if (e.code == "needs_auth") "NEEDS_REAUTH" else "FOLDER_FAILED"
@@ -449,7 +449,7 @@ object DrivePrototypeBridge {
                                 var listStatus = "error"
                                 var fileCount = -1
                                 try {
-                                    val folderId = api.ensureFolder("EasySave", tp, null, store)
+                                    val folderId = api.ensureFolder("EasySave", tp, null, store, verifyCached = true)
                                     val (code, count) = api.listFolderFilesCount(folderId, tp)
                                     listStatus = code.toString()
                                     fileCount = count
@@ -528,8 +528,8 @@ object DrivePrototypeBridge {
                         emptyMap()
                     }
                     try {
-                        val folderId = api.ensureMediaFolderPath(platform, ym, tokenProvider, store)
-                        api.ensurePostsFolder(tokenProvider, store)
+                        val folderId = api.ensureMediaFolderPath(platform, ym, tokenProvider, store, verifyCached = true)
+                        api.ensurePostsFolder(tokenProvider, store, verifyCached = true)
                         val res = api.uploadFileResumable(
                             uploadId = uploadId,
                             file = File(filePath),

@@ -660,4 +660,46 @@ class DriveApiClientTest {
         cache.invalidate()
         assertNull(cache.getIfValid())
     }
+
+    @Test
+    fun `ensureMediaFolderPath recreates hierarchy when cached EasySave root is trashed`() = runBlocking {
+        val folderCache = InMemoryDriveFolderCache()
+        folderCache.putFolderId("root/EasySave", "trashed_root", "root", "EasySave")
+        folderCache.putFolderId("trashed_root/media", "old_media", "trashed_root", "media")
+        folderCache.putFolderId("old_media/xhs", "old_xhs", "old_media", "xhs")
+        folderCache.putFolderId("old_xhs/2026-11", "old_ym", "old_xhs", "2026-11")
+
+        // 1. Verify cached root -> trashed=true
+        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"trashed_root","trashed":true}""").build())
+        // 2. Search non-trashed EasySave -> empty
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        // 3. Create new EasySave root
+        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_root"}""").build())
+        // 4. Search & create media under new_root
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_media"}""").build())
+        // 5. Search & create xhs under new_media
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_xhs"}""").build())
+        // 6. Search & create 2026-11 under new_xhs
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_ym"}""").build())
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken() = "tok_2"
+        }
+
+        val leafId = createClient().ensureMediaFolderPath(
+            platform = "xhs",
+            yearMonth = "2026-11",
+            tokenProvider = tokenProvider,
+            folderCache = folderCache,
+            verifyCached = true,
+        )
+
+        assertEquals("new_ym", leafId)
+        assertEquals("new_root", folderCache.getFolderId("root/EasySave"))
+        assertEquals("new_ym", folderCache.getFolderId("new_xhs/2026-11"))
+    }
 }
