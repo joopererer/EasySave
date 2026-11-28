@@ -291,6 +291,7 @@ class MainActivity : FlutterActivity() {
             }
 
         com.james.easysave.drive.DrivePrototypeBridge.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        com.james.easysave.drive.DriveUploadChannels.register(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     /// Ask the system to add the Quick Settings tile (Android 13+ shows a

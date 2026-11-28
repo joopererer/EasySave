@@ -19,6 +19,44 @@ enum class DriveUploadState(val value: String) {
     }
 }
 
+enum class DriveJobState(val value: String) {
+    QUEUED("queued"),
+    WAITING_NETWORK("waiting_network"),
+    UPLOADING("uploading"),
+    VERIFYING("verifying"),
+    DONE("done"),
+    FAILED("failed"),
+    SKIPPED("skipped");
+
+    val isTerminal: Boolean
+        get() = this == DONE || this == FAILED || this == SKIPPED
+
+    companion object {
+        fun fromValue(v: String?): DriveJobState =
+            entries.firstOrNull { it.value == v } ?: QUEUED
+    }
+}
+
+data class DriveUploadJob(
+    val assetId: String,
+    val mediaId: String,
+    val platform: String,
+    val postId: String,
+    val itemIndex: Int,
+    val role: String, // main | live_video | xmp
+    val fileName: String,
+    val mimeType: String,
+    val downloadedAt: Long,
+    val expectedSize: Long,
+    val uploadedBytes: Long = 0L,
+    val state: DriveJobState = DriveJobState.QUEUED,
+    val reason: String? = null,
+    val driveFileId: String? = null,
+    val folderId: String? = null,
+    val sessionUri: String? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
 data class DriveUploadSession(
     val uploadId: String,
     val localPath: String,
@@ -49,21 +87,30 @@ interface DriveFolderCache {
     fun clearAllFolders()
 }
 
+interface DriveJobStore {
+    fun upsertJob(job: DriveUploadJob)
+    fun getJob(assetId: String): DriveUploadJob?
+    fun getAllJobs(): List<DriveUploadJob>
+    fun deleteJob(assetId: String)
+}
+
 /**
- * Independent SQLite store (drive_upload.db) for persisting Drive resumable upload sessions
- * and cached folder IDs. Does not modify transfer.db schema.
+ * Independent SQLite store (drive_upload.db) for persisting Drive resumable upload sessions,
+ * upload queue jobs, and cached folder IDs. Does not modify transfer.db schema.
  * Never stores access tokens or refresh tokens.
  */
 class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
     SQLiteOpenHelper(context, dbName, null, DB_VERSION),
     DriveSessionStore,
-    DriveFolderCache {
+    DriveFolderCache,
+    DriveJobStore {
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
+        const val TABLE_JOBS = "drive_upload_jobs"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -88,6 +135,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             """.trimIndent(),
         )
         createFoldersTable(db)
+        createJobsTable(db)
     }
 
     private fun createFoldersTable(db: SQLiteDatabase) {
@@ -104,9 +152,38 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         )
     }
 
+    private fun createJobsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_JOBS (
+                asset_id TEXT PRIMARY KEY,
+                media_id TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                post_id TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                downloaded_at INTEGER NOT NULL,
+                expected_size INTEGER NOT NULL,
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL,
+                reason TEXT,
+                drive_file_id TEXT,
+                folder_id TEXT,
+                session_uri TEXT,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createFoldersTable(db)
+        }
+        if (oldVersion < 3) {
+            createJobsTable(db)
         }
     }
 
@@ -223,5 +300,87 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     override fun clearAllFolders() {
         writableDatabase.delete(TABLE_FOLDERS, null, null)
+    }
+
+    override fun upsertJob(job: DriveUploadJob) {
+        val cv = ContentValues().apply {
+            put("asset_id", job.assetId)
+            put("media_id", job.mediaId)
+            put("platform", job.platform)
+            put("post_id", job.postId)
+            put("item_index", job.itemIndex)
+            put("role", job.role)
+            put("file_name", job.fileName)
+            put("mime_type", job.mimeType)
+            put("downloaded_at", job.downloadedAt)
+            put("expected_size", job.expectedSize)
+            put("uploaded_bytes", job.uploadedBytes)
+            put("state", job.state.value)
+            put("reason", job.reason)
+            put("drive_file_id", job.driveFileId)
+            put("folder_id", job.folderId)
+            put("session_uri", job.sessionUri)
+            put("updated_at", job.updatedAt)
+        }
+        writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun getJob(assetId: String): DriveUploadJob? {
+        readableDatabase.query(
+            TABLE_JOBS,
+            null,
+            "asset_id = ?",
+            arrayOf(assetId),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return cursorToJob(cursor)
+        }
+    }
+
+    override fun getAllJobs(): List<DriveUploadJob> {
+        val list = mutableListOf<DriveUploadJob>()
+        readableDatabase.query(
+            TABLE_JOBS,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "downloaded_at DESC, updated_at DESC",
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(cursorToJob(cursor))
+            }
+        }
+        return list
+    }
+
+    override fun deleteJob(assetId: String) {
+        writableDatabase.delete(TABLE_JOBS, "asset_id = ?", arrayOf(assetId))
+    }
+
+    private fun cursorToJob(cursor: android.database.Cursor): DriveUploadJob {
+        return DriveUploadJob(
+            assetId = cursor.getString(cursor.getColumnIndexOrThrow("asset_id")),
+            mediaId = cursor.getString(cursor.getColumnIndexOrThrow("media_id")),
+            platform = cursor.getString(cursor.getColumnIndexOrThrow("platform")),
+            postId = cursor.getString(cursor.getColumnIndexOrThrow("post_id")),
+            itemIndex = cursor.getInt(cursor.getColumnIndexOrThrow("item_index")),
+            role = cursor.getString(cursor.getColumnIndexOrThrow("role")),
+            fileName = cursor.getString(cursor.getColumnIndexOrThrow("file_name")),
+            mimeType = cursor.getString(cursor.getColumnIndexOrThrow("mime_type")),
+            downloadedAt = cursor.getLong(cursor.getColumnIndexOrThrow("downloaded_at")),
+            expectedSize = cursor.getLong(cursor.getColumnIndexOrThrow("expected_size")),
+            uploadedBytes = cursor.getLong(cursor.getColumnIndexOrThrow("uploaded_bytes")),
+            state = DriveJobState.fromValue(cursor.getString(cursor.getColumnIndexOrThrow("state"))),
+            reason = cursor.getString(cursor.getColumnIndexOrThrow("reason")),
+            driveFileId = cursor.getString(cursor.getColumnIndexOrThrow("drive_file_id")),
+            folderId = cursor.getString(cursor.getColumnIndexOrThrow("folder_id")),
+            sessionUri = cursor.getString(cursor.getColumnIndexOrThrow("session_uri")),
+            updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+        )
     }
 }

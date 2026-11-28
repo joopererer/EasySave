@@ -87,16 +87,19 @@ class TransferNetworkMonitor(
             wasOffline = true
             scheduler.send(SchedulerEvent.NetworkChanged(isAvailable = false, wasOffline = true))
             com.james.easysave.drive.DrivePrototypeBridge.onNetworkChanged(isAvailable = false)
+            com.james.easysave.drive.DriveUploadChannels.onNetworkChanged(isAvailable = false)
         } else {
             if (wasOffline) {
                 // 从「无可用」变为「可用」：通知调度器网络恢复（需稳定 3 秒后重排）
                 wasOffline = false
                 scheduler.send(SchedulerEvent.NetworkChanged(isAvailable = true, wasOffline = true))
                 com.james.easysave.drive.DrivePrototypeBridge.onNetworkChanged(isAvailable = true)
+                com.james.easysave.drive.DriveUploadChannels.onNetworkChanged(isAvailable = true)
             } else if (networkSwitched) {
                 // 默认网络切换（如 Wi-Fi <-> 蜂窝）：通知调度器刷新 15 秒宽限窗口，不触发恢复重排
                 scheduler.send(SchedulerEvent.NetworkChanged(isAvailable = true, wasOffline = false))
                 com.james.easysave.drive.DrivePrototypeBridge.onNetworkChanged(isAvailable = true)
+                com.james.easysave.drive.DriveUploadChannels.onNetworkChanged(isAvailable = true)
             } else {
                 // 原来就可用，初次回调或未断网变动：不算恢复，不唤醒
                 TransferLog.i("net_callback online without disconnect -> no recovery needed")

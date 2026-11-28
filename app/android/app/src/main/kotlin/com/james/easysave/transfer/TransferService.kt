@@ -139,6 +139,7 @@ class TransferService : Service() {
         super.onCreate()
         instance = this
         scheduler = getOrCreateScheduler(this)
+        com.james.easysave.drive.DriveUploadChannels.getOrCreateScheduler(this)
 
         val checker = sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(applicationContext).also {
             sharedNetworkChecker = it

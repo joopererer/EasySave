@@ -1,5 +1,7 @@
 package com.james.easysave.drive
 
+import android.content.ContentResolver
+import android.net.Uri
 import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.delay
 import okhttp3.HttpUrl
@@ -15,13 +17,56 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 interface DriveTokenProvider {
     suspend fun getAccessToken(): String
-    suspend fun refreshAccessToken(): String
+    suspend fun refreshAccessToken(failedToken: String): String
+}
+
+interface DriveUploadSource {
+    val totalSize: Long
+    fun openInputStream(offset: Long): InputStream
+}
+
+class FileUploadSource(private val file: File) : DriveUploadSource {
+    override val totalSize: Long get() = file.length()
+    override fun openInputStream(offset: Long): InputStream {
+        val raf = RandomAccessFile(file, "r")
+        raf.seek(offset)
+        return object : InputStream() {
+            override fun read(): Int = raf.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int = raf.read(b, off, len)
+            override fun close() = raf.close()
+        }
+    }
+}
+
+class ContentUriUploadSource(
+    private val contentResolver: ContentResolver,
+    private val uri: Uri,
+    override val totalSize: Long,
+) : DriveUploadSource {
+    override fun openInputStream(offset: Long): InputStream {
+        val stream = contentResolver.openInputStream(uri)
+            ?: throw IOException("Unable to open MediaStore content URI")
+        var remaining = offset
+        val skipBuf = ByteArray(16 * 1024)
+        while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else {
+                val n = stream.read(skipBuf, 0, minOf(skipBuf.size.toLong(), remaining).toInt())
+                if (n <= 0) break
+                remaining -= n
+            }
+        }
+        return stream
+    }
 }
 
 class DriveApiException(
@@ -36,6 +81,12 @@ data class DriveUploadResult(
     val uploadedBytes: Long,
 )
 
+data class DriveExistingFile(
+    val id: String,
+    val size: Long,
+    val md5Checksum: String?,
+)
+
 data class DriveStorageQuota(
     val limitBytes: Long?,
     val usageBytes: Long,
@@ -48,13 +99,10 @@ data class DriveStorageQuota(
  * - Hierarchical folder lookup & creation (EasySave/media/<platform>/<YYYY-MM> & EasySave/posts)
  *   with SQLite folder ID cache and automatic 404/trashed recovery without duplicates
  * - Storage quota query (about.get?fields=storageQuota)
+ * - appProperties assetId deduplication query + files.update on size change
  * - Resumable upload with configurable chunk size (default 8 MiB, slow mode 256 KiB)
- * - Resume offset query via "Content-Range: bytes * /<total>"
- * - 308 Resume Incomplete + Range header parsing
- * - 404/410 expired session recreation
- * - 401 single token refresh & retry
- * - Network loss handling (waiting_network without consuming retry budget) + 5/15/30/60/120s backoff
- * - md5Checksum verification against local MD5
+ * - Single-pass synchronous MD5 calculation during upload + post-upload verification & delete on mismatch
+ * - 401 handling: clearToken(failedToken) -> authorize() -> retry once -> needs_auth
  */
 class DriveApiClient(
     private val client: OkHttpClient = defaultClient(),
@@ -97,15 +145,20 @@ class DriveApiClient(
             return (end + 1L).coerceAtLeast(0L)
         }
 
+        fun buildMediaAssetId(platform: String, postId: String, itemIndex: Int, role: String): String =
+            "$platform:$postId#$itemIndex:$role"
+
         fun buildMediaAppProperties(
             platform: String,
             postId: String,
             itemIndex: Int,
+            role: String = "main",
         ): Map<String, String> = mapOf(
-            "assetId" to "$platform:$postId#$itemIndex",
+            "assetId" to buildMediaAssetId(platform, postId, itemIndex, role),
             "platform" to platform,
             "postId" to postId,
             "itemIndex" to itemIndex.toString(),
+            "role" to role,
             "kind" to "media",
             "schema" to "1",
         )
@@ -140,6 +193,64 @@ class DriveApiClient(
                 usageInDriveBytes = usageInDrive,
                 usageInDriveTrashBytes = usageInDriveTrash,
             )
+        }
+    }
+
+    suspend fun findByAssetId(
+        assetId: String,
+        tokenProvider: DriveTokenProvider,
+    ): DriveExistingFile? {
+        val escaped = assetId.replace("'", "\\'")
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addQueryParameter(
+                "q",
+                "appProperties has { key='assetId' and value='$escaped' } and trashed=false",
+            )
+            .addQueryParameter("fields", "files(id,size,md5Checksum)")
+            .addQueryParameter("spaces", "drive")
+            .addQueryParameter("pageSize", "1")
+            .build()
+
+        executeWithAuthRetry("asset_query", tokenProvider) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }.use { resp ->
+            if (!resp.isSuccessful) {
+                throw DriveApiException("asset_query_failed", "HTTP ${resp.code}", resp.code)
+            }
+            val files = JSONObject(resp.body.string()).optJSONArray("files") ?: JSONArray()
+            if (files.length() == 0) return null
+            val obj = files.getJSONObject(0)
+            val id = obj.optString("id")
+            if (id.isBlank()) return null
+            val size = obj.optString("size", "0").toLongOrNull() ?: 0L
+            val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
+            return DriveExistingFile(id = id, size = size, md5Checksum = md5)
+        }
+    }
+
+    suspend fun deleteFile(
+        fileId: String,
+        tokenProvider: DriveTokenProvider,
+    ) {
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addPathSegment(fileId)
+            .build()
+        executeWithAuthRetry("file_delete", tokenProvider) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .delete()
+                .build()
+        }.use { resp ->
+            if (!resp.isSuccessful && resp.code != 404) {
+                throw DriveApiException("file_delete_failed", "HTTP ${resp.code}", resp.code)
+            }
         }
     }
 
@@ -253,9 +364,6 @@ class DriveApiClient(
         }
     }
 
-    /**
-     * Ensures `EasySave/media/<platform>/<YYYY-MM>` and returns the leaf folderId.
-     */
     suspend fun ensureMediaFolderPath(
         platform: String,
         yearMonth: String,
@@ -269,9 +377,6 @@ class DriveApiClient(
         return ensureFolder(yearMonth, tokenProvider, platformId, folderCache, verifyCached)
     }
 
-    /**
-     * Ensures `EasySave/posts` and returns its folderId.
-     */
     suspend fun ensurePostsFolder(
         tokenProvider: DriveTokenProvider,
         folderCache: DriveFolderCache? = null,
@@ -319,6 +424,7 @@ class DriveApiClient(
         tokenProvider: DriveTokenProvider,
         store: DriveSessionStore? = null,
         appProperties: Map<String, String> = emptyMap(),
+        existingFileId: String? = null,
         folderRecovery: (suspend () -> String)? = null,
         chunkSizeBytesOverride: Long? = null,
         chunkDelayMs: Long = 0L,
@@ -331,18 +437,98 @@ class DriveApiClient(
         if (!file.isFile) {
             throw DriveApiException("file_not_found", "本地文件不存在")
         }
+        return uploadSourceResumable(
+            uploadId = uploadId,
+            source = FileUploadSource(file),
+            sourceLabel = file.absolutePath,
+            fileName = fileName,
+            mimeType = mimeType,
+            folderId = folderId,
+            assetId = assetId,
+            tokenProvider = tokenProvider,
+            store = store,
+            appProperties = appProperties,
+            existingFileId = existingFileId,
+            folderRecovery = folderRecovery,
+            chunkSizeBytesOverride = chunkSizeBytesOverride,
+            chunkDelayMs = chunkDelayMs,
+            networkChecker = networkChecker,
+            waitForNetwork = waitForNetwork,
+            backoffSeconds = backoffSeconds,
+            onProgress = onProgress,
+            onStateChanged = onStateChanged,
+        )
+    }
+
+    /**
+     * Uploads any [DriveUploadSource] (e.g. MediaStore content URI or File) using Drive resumable upload.
+     * Computes local MD5 synchronously in a single pass during upload without re-reading the entire file.
+     * Deletes the uploaded Drive file if post-upload md5Checksum verification fails.
+     */
+    suspend fun uploadSourceResumable(
+        uploadId: String,
+        source: DriveUploadSource,
+        sourceLabel: String,
+        fileName: String,
+        mimeType: String,
+        folderId: String,
+        assetId: String?,
+        tokenProvider: DriveTokenProvider,
+        store: DriveSessionStore? = null,
+        appProperties: Map<String, String> = emptyMap(),
+        existingFileId: String? = null,
+        initialSessionUri: String? = null,
+        folderRecovery: (suspend () -> String)? = null,
+        chunkSizeBytesOverride: Long? = null,
+        chunkDelayMs: Long = 0L,
+        networkChecker: NetworkCapabilityChecker? = null,
+        waitForNetwork: (suspend () -> Unit)? = null,
+        backoffSeconds: List<Long> = DEFAULT_BACKOFF_SECONDS,
+        onProgress: ((uploadedBytes: Long, totalBytes: Long, chunkIndex: Int, totalChunks: Int) -> Unit)? = null,
+        onStateChanged: ((state: DriveUploadState, uploadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+        onSessionCreated: ((sessionUri: String) -> Unit)? = null,
+        onVerifying: (() -> Unit)? = null,
+    ): DriveUploadResult {
         val effectiveChunkSize = (chunkSizeBytesOverride ?: chunkSizeBytes).coerceAtLeast(1L)
-        val totalSize = file.length()
+        val totalSize = source.totalSize
         val totalChunks = if (totalSize == 0L) 1 else ((totalSize + effectiveChunkSize - 1L) / effectiveChunkSize).toInt()
-        val localMd5 = computeFileMd5(file)
         val existing = store?.get(uploadId)
 
         var targetFolderId = folderId
         var folderRecoveredOnce = false
-        var sessionUri = existing?.sessionUri?.takeIf { it.isNotBlank() }
+        var sessionUri = initialSessionUri?.takeIf { it.isNotBlank() }
+            ?: existing?.sessionUri?.takeIf { it.isNotBlank() }
         var offset = 0L
         var retryCount = 0
         var needsOffsetProbe = sessionUri != null
+
+        // Single-pass incremental MD5 state
+        val md5Digest = MessageDigest.getInstance("MD5")
+        var md5DigestedBytes = 0L
+        var cachedLocalMd5: String? = null
+
+        fun catchUpMd5IfNeeded(targetOffset: Long) {
+            if (targetOffset <= md5DigestedBytes) return
+            val buf = ByteArray(64 * 1024)
+            source.openInputStream(md5DigestedBytes).use { input ->
+                var left = targetOffset - md5DigestedBytes
+                while (left > 0) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (n <= 0) break
+                    md5Digest.update(buf, 0, n)
+                    md5DigestedBytes += n
+                    left -= n
+                }
+            }
+        }
+
+        fun finalizeLocalMd5(): String {
+            cachedLocalMd5?.let { return it }
+            catchUpMd5IfNeeded(totalSize)
+            return md5Digest.digest().joinToString("") { "%02x".format(it) }.also {
+                cachedLocalMd5 = it
+            }
+        }
 
         val mergedProps = LinkedHashMap<String, String>().apply {
             if (!assetId.isNullOrBlank()) put("assetId", assetId)
@@ -359,13 +545,13 @@ class DriveApiClient(
             store?.upsert(
                 DriveUploadSession(
                     uploadId = uploadId,
-                    localPath = file.absolutePath,
+                    localPath = sourceLabel,
                     fileName = fileName,
                     mimeType = mimeType,
                     folderId = targetFolderId,
                     assetId = assetId ?: mergedProps["assetId"],
                     fileSize = totalSize,
-                    localMd5 = localMd5,
+                    localMd5 = cachedLocalMd5 ?: "",
                     sessionUri = currentUri,
                     uploadedBytes = uploaded,
                     state = state,
@@ -422,13 +608,22 @@ class DriveApiClient(
                     needsOffsetProbe = false
                     when (probe) {
                         is OffsetProbeResult.Completed -> {
-                            val result = verifyAndBuildResult(probe.json, localMd5, totalSize)
+                            onVerifying?.invoke()
+                            val localMd5 = finalizeLocalMd5()
+                            val result = verifyAndBuildResult(
+                                json = probe.json,
+                                localMd5 = localMd5,
+                                totalSize = totalSize,
+                                assetId = assetId ?: mergedProps["assetId"],
+                                tokenProvider = tokenProvider,
+                            )
                             persist(DriveUploadState.COMPLETED, sessionUri, totalSize, result.driveFileId, null)
                             onProgress?.invoke(totalSize, totalSize, totalChunks, totalChunks)
                             return result
                         }
                         is OffsetProbeResult.ResumeAt -> {
                             offset = probe.offset.coerceIn(0L, totalSize)
+                            catchUpMd5IfNeeded(offset)
                             val chunkIdx = ((offset / effectiveChunkSize).toInt()).coerceIn(0, totalChunks)
                             onProgress?.invoke(offset, totalSize, chunkIdx, totalChunks)
                         }
@@ -447,13 +642,14 @@ class DriveApiClient(
                             folderId = targetFolderId,
                             appProperties = mergedProps,
                             totalSize = totalSize,
+                            existingFileId = existingFileId,
                             tokenProvider = tokenProvider,
                         )
                     } catch (e: IOException) {
                         handleTransientFailure("session_init", e.javaClass.simpleName)
                         continue
                     } catch (e: DriveApiException) {
-                        if (e.statusCode == 404 && folderRecovery != null && !folderRecoveredOnce) {
+                        if (e.statusCode == 404 && folderRecovery != null && !folderRecoveredOnce && existingFileId == null) {
                             folderRecoveredOnce = true
                             targetFolderId = folderRecovery.invoke()
                             continue
@@ -466,6 +662,7 @@ class DriveApiClient(
                     }
                     offset = 0L
                     needsOffsetProbe = false
+                    onSessionCreated?.invoke(sessionUri)
                     persist(DriveUploadState.RUNNING, sessionUri, 0L)
                 }
 
@@ -482,7 +679,15 @@ class DriveApiClient(
                         }
                         throw e
                     }
-                    val result = verifyAndBuildResult(completedJson, localMd5, 0L)
+                    onVerifying?.invoke()
+                    val localMd5 = finalizeLocalMd5()
+                    val result = verifyAndBuildResult(
+                        json = completedJson,
+                        localMd5 = localMd5,
+                        totalSize = 0L,
+                        assetId = assetId ?: mergedProps["assetId"],
+                        tokenProvider = tokenProvider,
+                    )
                     persist(DriveUploadState.COMPLETED, sessionUri, 0L, result.driveFileId, null)
                     onProgress?.invoke(0L, 0L, 1, 1)
                     return result
@@ -499,14 +704,24 @@ class DriveApiClient(
                 val currentChunkIndex = ((offset / effectiveChunkSize).toInt() + 1).coerceIn(1, totalChunks)
 
                 val chunkResult = try {
-                    uploadChunk(
+                    uploadChunkFromSource(
                         sessionUri = currentSessionUri,
-                        file = file,
+                        source = source,
                         offset = offset,
                         chunkLen = chunkLen,
                         totalSize = totalSize,
                         mimeType = mimeType,
                         tokenProvider = tokenProvider,
+                        onBytesStreamed = { streamOffset, data, len ->
+                            val endByte = streamOffset + len
+                            if (endByte > md5DigestedBytes) {
+                                val skip = (md5DigestedBytes - streamOffset).coerceAtLeast(0L).toInt()
+                                if (skip < len) {
+                                    md5Digest.update(data, skip, len - skip)
+                                    md5DigestedBytes = endByte
+                                }
+                            }
+                        },
                     )
                 } catch (e: IOException) {
                     handleTransientFailure("chunk_put", e.javaClass.simpleName)
@@ -534,7 +749,15 @@ class DriveApiClient(
                         }
                     }
                     is ChunkUploadResult.Completed -> {
-                        val result = verifyAndBuildResult(chunkResult.json, localMd5, totalSize)
+                        onVerifying?.invoke()
+                        val localMd5 = finalizeLocalMd5()
+                        val result = verifyAndBuildResult(
+                            json = chunkResult.json,
+                            localMd5 = localMd5,
+                            totalSize = totalSize,
+                            assetId = assetId ?: mergedProps["assetId"],
+                            tokenProvider = tokenProvider,
+                        )
                         persist(DriveUploadState.COMPLETED, currentSessionUri, totalSize, result.driveFileId, null)
                         onProgress?.invoke(totalSize, totalSize, totalChunks, totalChunks)
                         return result
@@ -579,17 +802,24 @@ class DriveApiClient(
         folderId: String,
         appProperties: Map<String, String>,
         totalSize: Long,
+        existingFileId: String? = null,
         tokenProvider: DriveTokenProvider,
     ): String {
-        val url = uploadBaseUrl.newBuilder()
+        val urlBuilder = uploadBaseUrl.newBuilder()
             .addPathSegments("drive/v3/files")
+        if (!existingFileId.isNullOrBlank()) {
+            urlBuilder.addPathSegment(existingFileId)
+        }
+        val url = urlBuilder
             .addQueryParameter("uploadType", "resumable")
             .addQueryParameter("fields", "id,name,md5Checksum,size")
             .build()
 
         val metadata = JSONObject().apply {
             put("name", fileName)
-            put("parents", JSONArray().put(folderId))
+            if (existingFileId.isNullOrBlank()) {
+                put("parents", JSONArray().put(folderId))
+            }
             if (appProperties.isNotEmpty()) {
                 val propsJson = JSONObject()
                 appProperties.forEach { (k, v) -> propsJson.put(k, v) }
@@ -598,13 +828,17 @@ class DriveApiClient(
         }.toString()
 
         executeWithAuthRetry("session_init", tokenProvider) { token ->
-            Request.Builder()
+            val builder = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $token")
                 .header("X-Upload-Content-Type", mimeType)
                 .header("X-Upload-Content-Length", totalSize.toString())
-                .post(metadata.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
+            if (!existingFileId.isNullOrBlank()) {
+                builder.patch(metadata.toRequestBody(JSON_MEDIA_TYPE))
+            } else {
+                builder.post(metadata.toRequestBody(JSON_MEDIA_TYPE))
+            }
+            builder.build()
         }.use { resp ->
             if (!resp.isSuccessful) {
                 throw DriveApiException("session_init_failed", "HTTP ${resp.code}", resp.code)
@@ -659,14 +893,15 @@ class DriveApiClient(
         }
     }
 
-    private suspend fun uploadChunk(
+    private suspend fun uploadChunkFromSource(
         sessionUri: String,
-        file: File,
+        source: DriveUploadSource,
         offset: Long,
         chunkLen: Long,
         totalSize: Long,
         mimeType: String,
         tokenProvider: DriveTokenProvider,
+        onBytesStreamed: (streamOffset: Long, data: ByteArray, len: Int) -> Unit,
     ): ChunkUploadResult {
         val url = sessionUri.toHttpUrl()
         val end = offset + chunkLen - 1L
@@ -678,14 +913,16 @@ class DriveApiClient(
                 override fun contentLength() = chunkLen
                 override fun writeTo(sink: BufferedSink) {
                     val buf = ByteArray(64 * 1024)
-                    RandomAccessFile(file, "r").use { raf ->
-                        raf.seek(offset)
+                    source.openInputStream(offset).use { input ->
+                        var pos = offset
                         var left = chunkLen
                         while (left > 0) {
                             val toRead = minOf(buf.size.toLong(), left).toInt()
-                            val n = raf.read(buf, 0, toRead)
+                            val n = input.read(buf, 0, toRead)
                             if (n <= 0) break
                             sink.write(buf, 0, n)
+                            onBytesStreamed(pos, buf, n)
+                            pos += n
                             left -= n
                         }
                     }
@@ -707,17 +944,27 @@ class DriveApiClient(
         }
     }
 
-    private fun verifyAndBuildResult(
+    private suspend fun verifyAndBuildResult(
         json: JSONObject,
         localMd5: String,
         totalSize: Long,
+        assetId: String?,
+        tokenProvider: DriveTokenProvider,
     ): DriveUploadResult {
         val driveFileId = json.optString("id")
         val remoteMd5 = json.optString("md5Checksum")
         if (driveFileId.isBlank()) {
             throw DriveApiException("missing_file_id", "服务端未返回文件 ID")
         }
-        if (remoteMd5.isBlank() || !remoteMd5.equals(localMd5, ignoreCase = true)) {
+        val match = remoteMd5.isNotBlank() && remoteMd5.equals(localMd5, ignoreCase = true)
+        if (!assetId.isNullOrBlank()) {
+            DriveLog.verify(assetId, match, totalSize)
+        }
+        if (!match) {
+            try {
+                deleteFile(driveFileId, tokenProvider)
+            } catch (_: Throwable) {
+            }
             throw DriveApiException(
                 "md5_mismatch",
                 "文件校验不一致，请重试",
@@ -748,7 +995,7 @@ class DriveApiClient(
             if (resp.code == 401 && attempt == 0) {
                 resp.close()
                 attempt++
-                token = tokenProvider.refreshAccessToken()
+                token = tokenProvider.refreshAccessToken(token)
                 continue
             }
             if (resp.code == 401) {

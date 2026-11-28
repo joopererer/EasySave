@@ -58,5 +58,21 @@ object DriveLog {
     fun bgAuthorize(hasResolution: Boolean, silentOk: Boolean, listStatus: String) {
         d("[DRIVE] bg_authorize context=service hasResolution=$hasResolution silent_ok=$silentOk list_status=$listStatus")
     }
+
+    fun verify(assetId: String, md5Match: Boolean, bytes: Long) {
+        val shortHash = shortHash(assetId)
+        val matchFlag = if (md5Match) "y" else "n"
+        d("[DRIVE] verify asset=$shortHash md5_match=$matchFlag bytes=$bytes")
+    }
+
+    fun enqueueRejected(reason: String) {
+        w("[DRIVE] enqueue_rejected reason=$reason")
+    }
+
+    fun shortHash(value: String): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
+        return bytes.take(4).joinToString("") { "%02x".format(it) }
+    }
 }
 

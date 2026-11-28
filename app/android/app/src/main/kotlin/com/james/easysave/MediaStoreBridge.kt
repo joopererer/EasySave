@@ -31,9 +31,93 @@ import java.util.concurrent.Executors
  * Without read permission, Android 10+ MediaStore still returns the files this
  * app created (OWNER_PACKAGE_NAME), so EasySave's own saves stay visible.
  */
+data class PresentMediaInfo(
+    val uri: Uri,
+    val size: Long,
+    val mimeType: String,
+    val displayName: String,
+)
+
 class MediaStoreBridge(private val context: Context) {
     companion object {
         const val CHANNEL = "easysave/media"
+
+        fun resolvePresentMedia(context: Context, mediaIdStr: String?): PresentMediaInfo? {
+            val mediaId = mediaIdStr?.toLongOrNull() ?: return null
+            val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            val filesUri = MediaStore.Files.getContentUri("external")
+            val projection = buildList {
+                add(MediaStore.MediaColumns._ID)
+                add(MediaStore.MediaColumns.SIZE)
+                add(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                add(MediaStore.MediaColumns.MIME_TYPE)
+                add(MediaStore.MediaColumns.DISPLAY_NAME)
+                if (modern) {
+                    add(MediaStore.MediaColumns.RELATIVE_PATH)
+                }
+            }.toTypedArray()
+            val selection = buildString {
+                append("${MediaStore.MediaColumns._ID} = ?")
+                append(" AND ${MediaStore.MediaColumns.SIZE} > 0")
+                if (modern) {
+                    append(" AND (${MediaStore.MediaColumns.IS_PENDING} IS NULL OR ${MediaStore.MediaColumns.IS_PENDING} = 0)")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    append(" AND (${MediaStore.MediaColumns.IS_TRASHED} IS NULL OR ${MediaStore.MediaColumns.IS_TRASHED} = 0)")
+                }
+            }
+            var size = 0L
+            var mediaType = MediaStore.Files.FileColumns.MEDIA_TYPE_NONE
+            var mimeType = "application/octet-stream"
+            var displayName = ""
+            var relPath: String? = null
+            var rowFound = false
+            try {
+                context.contentResolver.query(
+                    filesUri,
+                    projection,
+                    selection,
+                    arrayOf(mediaId.toString()),
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        size = cursor.getLong(1)
+                        mediaType = cursor.getInt(2)
+                        mimeType = cursor.getString(3) ?: "application/octet-stream"
+                        displayName = cursor.getString(4) ?: ""
+                        relPath = if (modern) cursor.getString(5) else null
+                        if (size > 0L) rowFound = true
+                    }
+                }
+            } catch (_: Exception) {
+                return null
+            }
+            if (!rowFound) return null
+            if (modern && !relPath.isNullOrBlank()) {
+                val lower = relPath!!.lowercase()
+                if (lower.contains("/.") || lower.startsWith(".")) return null
+            }
+            val collection = when (mediaType) {
+                MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                else -> filesUri
+            }
+            val itemUri = ContentUris.withAppendedId(collection, mediaId)
+            return try {
+                val pfd = context.contentResolver.openFileDescriptor(itemUri, "r") ?: return null
+                pfd.use {
+                    if (it.statSize == 0L) return null
+                }
+                PresentMediaInfo(
+                    uri = itemUri,
+                    size = size,
+                    mimeType = mimeType,
+                    displayName = displayName,
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
 
         /** Most bytes one header decision may read from one file. */
         const val MAX_READ_BYTES = 256 * 1024

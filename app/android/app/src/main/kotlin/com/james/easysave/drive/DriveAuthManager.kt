@@ -229,14 +229,7 @@ class DriveAuthManager private constructor(context: Context) {
             val stale = tokenCache.peek()
             tokenCache.invalidate()
             if (!stale.isNullOrBlank()) {
-                try {
-                    withContext(Dispatchers.IO) {
-                        GoogleAuthUtil.clearToken(appContext, stale)
-                    }
-                    DriveLog.d("[DRIVE] clearToken success")
-                } catch (t: Throwable) {
-                    DriveLog.w("[DRIVE] clearToken error=${t.javaClass.simpleName}")
-                }
+                clearTokenFromPlayServices(stale)
             }
         }
         val builder = AuthorizationRequest.builder()
@@ -294,6 +287,18 @@ class DriveAuthManager private constructor(context: Context) {
         return granted
     }
 
+    suspend fun clearTokenFromPlayServices(token: String) {
+        if (token.isBlank()) return
+        try {
+            withContext(Dispatchers.IO) {
+                GoogleAuthUtil.clearToken(appContext, token)
+            }
+            DriveLog.d("[DRIVE] clearToken success")
+        } catch (t: Throwable) {
+            DriveLog.w("[DRIVE] clearToken error=${t.javaClass.simpleName}")
+        }
+    }
+
     fun tokenProvider(callerContext: Context = appContext): DriveTokenProvider {
         return CachedDriveTokenProvider(
             cache = tokenCache,
@@ -306,13 +311,8 @@ class DriveAuthManager private constructor(context: Context) {
                     }
                 }
             },
-            refresher = {
-                when (val outcome = authorizeDriveScope(callerContext, forceClearToken = true)) {
-                    is DriveAuthOutcome.Authorized -> outcome.accessToken
-                    is DriveAuthOutcome.NeedsResolution -> {
-                        throw DriveApiException("needs_auth", "需要重新授权", 401)
-                    }
-                }
+            clearToken = { failedToken ->
+                clearTokenFromPlayServices(failedToken)
             },
             onReauthRequired = { markNeedsReauth(true) },
         )
@@ -332,7 +332,7 @@ class CachedDriveTokenProvider(
     private val cache: DriveTokenCache,
     private val refreshMutex: Mutex = Mutex(),
     private val fetcher: suspend () -> String,
-    private val refresher: (suspend () -> String)? = null,
+    private val clearToken: (suspend (String) -> Unit)? = null,
     private val onReauthRequired: (() -> Unit)? = null,
 ) : DriveTokenProvider {
 
@@ -351,11 +351,14 @@ class CachedDriveTokenProvider(
         }
     }
 
-    override suspend fun refreshAccessToken(): String {
+    override suspend fun refreshAccessToken(failedToken: String): String {
         return refreshMutex.withLock {
             cache.invalidate()
             try {
-                val fresh = (refresher ?: fetcher)()
+                if (failedToken.isNotBlank()) {
+                    clearToken?.invoke(failedToken)
+                }
+                val fresh = fetcher()
                 cache.put(fresh)
                 fresh
             } catch (e: DriveApiException) {

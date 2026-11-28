@@ -121,7 +121,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
@@ -199,7 +199,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
@@ -262,7 +262,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val result = createClient(chunkSizeBytes = 2048L).uploadFileResumable(
@@ -292,10 +292,11 @@ class DriveApiClientTest {
                 .body("""{"id":"drv_bad","md5Checksum":"00000000000000000000000000000000","size":"500"}""")
                 .build(),
         )
+        server.enqueue(MockResponse.Builder().code(204).build()) // DELETE drv_bad
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         try {
@@ -336,7 +337,7 @@ class DriveApiClientTest {
         val refreshCount = AtomicInteger(0)
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "expired_tok"
-            override suspend fun refreshAccessToken(): String {
+            override suspend fun refreshAccessToken(failedToken: String): String {
                 refreshCount.incrementAndGet()
                 return "fresh_tok"
             }
@@ -395,7 +396,7 @@ class DriveApiClientTest {
         }
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         // Flip network offline right after first chunk completes
@@ -477,7 +478,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
@@ -519,7 +520,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val resolved1 = createClient().ensureFolder(
@@ -573,7 +574,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val props = DriveApiClient.buildMediaAppProperties("xhs", "p123", 2)
@@ -611,7 +612,7 @@ class DriveApiClientTest {
         )
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val quota = createClient().getStorageQuota(tokenProvider)
@@ -653,12 +654,61 @@ class DriveApiClientTest {
         assertEquals(2, fetchCount.get())
 
         // Explicit 401 refresh invalidates and fetches token_3 once
-        assertEquals("token_3", provider.refreshAccessToken())
+        assertEquals("token_3", provider.refreshAccessToken("token_2"))
         assertEquals(3, fetchCount.get())
         assertNotNull(cache.getIfValid())
 
         cache.invalidate()
         assertNull(cache.getIfValid())
+    }
+
+    @Test
+    fun `401 clears failed token before calling authorize so stale token recovers in one 401`() = runBlocking {
+        val file = writeTempFile("clear_order.bin", 200)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val sessionUrl = server.url("/upload/session/clearorder").toString()
+
+        // 1. session_init with stale_tok returns 401
+        server.enqueue(MockResponse.Builder().code(401).build())
+        // 2. Retry session_init with fresh_tok returns 200
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        // 3. chunk_put succeeds
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_clear_ok","md5Checksum":"$localMd5","size":"200"}""")
+                .build(),
+        )
+
+        val cleared = AtomicBoolean(false)
+        val events = mutableListOf<String>()
+        val cache = DriveTokenCache()
+        val provider = CachedDriveTokenProvider(
+            cache = cache,
+            fetcher = {
+                events.add("authorize")
+                if (!cleared.get()) "stale_tok" else "fresh_tok"
+            },
+            clearToken = { failed ->
+                assertEquals("stale_tok", failed)
+                events.add("clearToken")
+                cleared.set(true)
+            },
+        )
+
+        val res = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_clear",
+            file = file,
+            fileName = "clear.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = "xhs:p1#1:main",
+            tokenProvider = provider,
+            store = store,
+        )
+
+        assertEquals("drv_clear_ok", res.driveFileId)
+        assertEquals(listOf("authorize", "clearToken", "authorize"), events)
     }
 
     @Test
@@ -687,7 +737,7 @@ class DriveApiClientTest {
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
-            override suspend fun refreshAccessToken() = "tok_2"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
         val leafId = createClient().ensureMediaFolderPath(

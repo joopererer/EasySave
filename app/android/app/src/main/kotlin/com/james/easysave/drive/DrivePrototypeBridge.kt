@@ -519,9 +519,21 @@ object DrivePrototypeBridge {
                     val tokenProvider = auth.tokenProvider(service)
                     val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(service)
                     val ym = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
-                    val platform = assetId?.substringBefore(':', "other") ?: "other"
+                    val platform = assetId?.substringBefore(':', "")?.trim().orEmpty()
+                    if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS) {
+                        DriveLog.enqueueRejected("no_platform")
+                        emitEvent(
+                            mapOf(
+                                "type" to "upload_error",
+                                "uploadId" to uploadId,
+                                "code" to "no_platform",
+                                "message" to "缺少有效平台信息，已拒绝入队",
+                            ),
+                        )
+                        return@launch
+                    }
                     val postId = assetId?.substringAfter(':', "")?.substringBefore('#', "") ?: ""
-                    val itemIdx = assetId?.substringAfter('#', "")?.toIntOrNull() ?: 1
+                    val itemIdx = assetId?.substringAfter('#', "")?.substringBefore(':', "")?.toIntOrNull() ?: 1
                     val props = if (postId.isNotBlank()) {
                         DriveApiClient.buildMediaAppProperties(platform, postId, itemIdx)
                     } else {

@@ -2,12 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:photo_manager/photo_manager.dart';
 
 import '../services/drive_prototype_service.dart';
+import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
 
-/// 开发者选项：Google Drive 云备份原型（P1-0）。
+/// 开发者选项：Google Drive 云备份原型（P1-0 / P1-2 队列接入）。
 class DrivePrototypePage extends StatefulWidget {
   const DrivePrototypePage({super.key});
 
@@ -19,30 +19,31 @@ class _DrivePrototypePageState extends State<DrivePrototypePage> {
   DriveAuthState? _authState;
   String? _folderId;
   String _statusText = '就绪';
-  double? _progress;
-  bool _slowMode = false;
-  Map<Object?, Object?>? _unfinishedSession;
   List<_PickableHistoryItem> _historyItems = const [];
-  StreamSubscription<Map<Object?, Object?>>? _sub;
+  final Set<String> _selectedMediaIds = <String>{};
+  List<DriveUploadJobStatus> _queueJobs = const [];
+  StreamSubscription<Map<Object?, Object?>>? _protoSub;
+  StreamSubscription<DriveUploadEvent>? _queueSub;
   bool _busy = false;
 
   @override
   void initState() {
     super.initState();
-    _sub = DrivePrototypeService.events.listen(_onDriveEvent);
+    _protoSub = DrivePrototypeService.events.listen(_onProtoEvent);
+    _queueSub = DriveUploadService.events.listen(_onQueueEvent);
     _refresh();
   }
 
   @override
   void dispose() {
-    _sub?.cancel();
+    _protoSub?.cancel();
+    _queueSub?.cancel();
     super.dispose();
   }
 
-  void _onDriveEvent(Map<Object?, Object?> event) {
+  void _onProtoEvent(Map<Object?, Object?> event) {
     if (!mounted) return;
-    final type = event['type'] as String?;
-    if (type == 'bg_token_test') {
+    if (event['type'] == 'bg_token_test') {
       final ok = event['ok'] == true;
       final hasRes = event['hasResolution'] == true;
       final silentOk = event['silentOk'] == true;
@@ -54,49 +55,13 @@ class _DrivePrototypePageState extends State<DrivePrototypePage> {
             ? '后台服务测试成功：silent_ok=$silentOk, hasResolution=$hasRes, list_status=$listStatus, 文件数=$count (${ms}ms)'
             : '后台服务测试未完成：silent_ok=$silentOk, hasResolution=$hasRes, list_status=$listStatus (${ms}ms)';
       });
-    } else if (type == 'upload_state') {
-      final state = event['state'] as String?;
-      final up = (event['uploadedBytes'] as num?)?.toInt() ?? 0;
-      final total = (event['totalBytes'] as num?)?.toInt() ?? 0;
-      setState(() {
-        if (state == 'waiting_network') {
-          _statusText = '网络不可用，恢复后自动继续（已传 $up / $total 字节）';
-        } else if (state == 'running') {
-          _statusText = '正在继续上传（$up / $total 字节）...';
-        }
-      });
-    } else if (type == 'upload_progress') {
-      final up = (event['uploadedBytes'] as num?)?.toInt() ?? 0;
-      final total = (event['totalBytes'] as num?)?.toInt() ?? 0;
-      final chunkIdx = (event['chunkIndex'] as num?)?.toInt() ?? 0;
-      final totalChunks = (event['totalChunks'] as num?)?.toInt() ?? 0;
-      setState(() {
-        _progress = total > 0 ? (up / total).clamp(0.0, 1.0) : null;
-        _statusText = '上传中：$up / $total 字节（分片 $chunkIdx / $totalChunks）';
-      });
-    } else if (type == 'upload_done') {
-      setState(() {
-        _progress = 1.0;
-        _unfinishedSession = null;
-        _statusText =
-            '上传完成并校验 MD5 通过：fileId=${event['driveFileId']} (${event['uploadedBytes']} 字节)';
-      });
-    } else if (type == 'upload_error') {
-      final msg = (event['message'] as String?) ?? '上传失败，请重试';
-      _refreshSessionOnly();
-      setState(() {
-        _statusText = msg;
-      });
     }
   }
 
-  Future<void> _refreshSessionOnly() async {
-    final latest = await DrivePrototypeService.getLatestUploadSession();
+  Future<void> _onQueueEvent(DriveUploadEvent _) async {
+    final snap = await DriveUploadService.snapshot();
     if (!mounted) return;
-    setState(() {
-      _unfinishedSession =
-          (latest != null && latest['state'] != 'completed') ? latest : null;
-    });
+    setState(() => _queueJobs = snap);
   }
 
   Future<void> _refresh() async {
@@ -110,15 +75,14 @@ class _DrivePrototypePageState extends State<DrivePrototypePage> {
           items.add(_PickableHistoryItem(record: rec, file: f));
         }
       }
-      if (items.length >= 15) break;
+      if (items.length >= 20) break;
     }
-    final latest = await DrivePrototypeService.getLatestUploadSession();
+    final snap = await DriveUploadService.snapshot();
     if (!mounted) return;
     setState(() {
       _authState = auth;
       _historyItems = items;
-      _unfinishedSession =
-          (latest != null && latest['state'] != 'completed') ? latest : null;
+      _queueJobs = snap;
     });
   }
 
@@ -140,40 +104,67 @@ class _DrivePrototypePageState extends State<DrivePrototypePage> {
     }
   }
 
-  Future<void> _uploadHistoryItem(_PickableHistoryItem item) async {
+  Future<void> _enqueueSelected() async {
+    final chosen = _historyItems
+        .where((i) => _selectedMediaIds.contains(i.file.mediaId))
+        .toList();
+    if (chosen.isEmpty) {
+      setState(() => _statusText = '请先勾选至少一个历史文件');
+      return;
+    }
     await _runAction(() async {
-      final mediaId = item.file.mediaId!;
-      final entity = await AssetEntity.fromId(mediaId);
-      final localFile = await entity?.file;
-      if (localFile == null || !localFile.existsSync()) {
-        setState(() => _statusText = '无法读取本地文件');
-        return;
-      }
-      final assetId =
-          item.file.assetId ?? '${item.record.platform}:${item.record.postId}#${item.file.itemIndex}';
-      final mime = item.file.isImage ? 'image/jpeg' : 'video/mp4';
+      final requests = chosen.map((item) {
+        final role = item.file.filename.toLowerCase().endsWith('.xmp') ? 'xmp' : 'main';
+        final mime = item.file.isImage ? 'image/jpeg' : 'video/mp4';
+        return DriveUploadRequestItem(
+          mediaId: item.file.mediaId!,
+          platform: item.record.platform,
+          postId: item.record.postId,
+          itemIndex: item.file.itemIndex,
+          role: role,
+          fileName: item.file.filename,
+          mimeType: mime,
+          downloadedAt: item.file.savedAt,
+          expectedSize: item.file.size ?? 0,
+        );
+      }).toList();
+      final count = await DriveUploadService.enqueueUpload(requests);
+      final snap = await DriveUploadService.snapshot();
+      if (!mounted) return;
       setState(() {
-        _progress = 0;
-        _statusText = _slowMode
-            ? '已提交到 TransferService（慢速 256KB 分片模式）...'
-            : '已提交到 TransferService 上传...';
+        _selectedMediaIds.clear();
+        _queueJobs = snap;
+        _statusText = '已入队 $count 个上传任务';
       });
-      await DrivePrototypeService.uploadFile(
-        filePath: localFile.path,
-        fileName: item.file.filename,
-        mimeType: mime,
-        assetId: assetId,
-        slowMode: _slowMode,
-      );
     });
+  }
+
+  static String _stateLabel(DriveUploadJobStatus job) {
+    switch (job.state) {
+      case DriveBackupState.queued:
+        return '排队中';
+      case DriveBackupState.waitingNetwork:
+        return '等待网络';
+      case DriveBackupState.uploading:
+        return '上传中';
+      case DriveBackupState.verifying:
+        return '校验中';
+      case DriveBackupState.done:
+        return job.reason == 'existing' ? '已完成（云端已存在）' : '已完成';
+      case DriveBackupState.failed:
+        return '失败（${job.reason ?? "未知"}）';
+      case DriveBackupState.skipped:
+        return '已跳过（${job.reason ?? "未知"}）';
+      case DriveBackupState.none:
+        return '未开始';
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final auth = _authState;
-    final unfinished = _unfinishedSession;
     return Scaffold(
-      appBar: AppBar(title: const Text('Drive 云备份原型（P1-0）')),
+      appBar: AppBar(title: const Text('Drive 云备份原型（P1-0 / P1-2）')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -192,44 +183,9 @@ class _DrivePrototypePageState extends State<DrivePrototypePage> {
                   if (_folderId != null) Text('EasySave 文件夹 ID：$_folderId'),
                   const SizedBox(height: 8),
                   Text('状态：$_statusText'),
-                  if (_progress != null) ...[
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(value: _progress),
-                  ],
                 ],
               ),
             ),
-          ),
-          if (unfinished != null) ...[
-            const SizedBox(height: 8),
-            Card(
-              color: Theme.of(context).colorScheme.secondaryContainer,
-              child: ListTile(
-                title: Text('存在未完成的上传：${unfinished['fileName']}'),
-                subtitle: Text(
-                  '状态=${unfinished['state']} · 已传 ${unfinished['uploadedBytes']} / ${unfinished['fileSize']} 字节',
-                ),
-                trailing: ElevatedButton(
-                  onPressed: _busy
-                      ? null
-                      : () => _runAction(() async {
-                            setState(() => _statusText = '正在从断点继续上传...');
-                            await DrivePrototypeService.resumeLatestUpload(
-                              slowMode: _slowMode,
-                            );
-                          }),
-                  child: const Text('继续上传'),
-                ),
-              ),
-            ),
-          ],
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('慢速上传（测试续传用）'),
-            subtitle: const Text('256KB 分片，每片完成后休眠 2 秒'),
-            value: _slowMode,
-            onChanged: (v) => setState(() => _slowMode = v),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -297,18 +253,95 @@ class _DrivePrototypePageState extends State<DrivePrototypePage> {
             ],
           ),
           const SizedBox(height: 16),
-          const Text('选择历史文件上传（MD5 校验）', style: TextStyle(fontWeight: FontWeight.w600)),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('上传队列（${_queueJobs.length}）', style: const TextStyle(fontWeight: FontWeight.w600)),
+              IconButton(
+                icon: const Icon(Icons.refresh),
+                onPressed: _refresh,
+              ),
+            ],
+          ),
+          if (_queueJobs.isEmpty)
+            const Text('队列为空')
+          else
+            for (final job in _queueJobs)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(job.fileName, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${job.platform} · ${job.role} · ${_stateLabel(job)}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      if (job.expectedSize > 0) ...[
+                        const SizedBox(height: 4),
+                        LinearProgressIndicator(
+                          value: (job.uploadedBytes / job.expectedSize).clamp(0.0, 1.0),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${job.uploadedBytes} / ${job.expectedSize} 字节',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ],
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          if (job.state == DriveBackupState.failed ||
+                              job.state == DriveBackupState.skipped)
+                            TextButton(
+                              onPressed: () => DriveUploadService.retry(job.assetId),
+                              child: const Text('重试'),
+                            ),
+                          if (job.state == DriveBackupState.queued ||
+                              job.state == DriveBackupState.waitingNetwork ||
+                              job.state == DriveBackupState.uploading)
+                            TextButton(
+                              onPressed: () => DriveUploadService.cancel(job.assetId),
+                              child: const Text('取消'),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text('选择历史文件加入队列', style: TextStyle(fontWeight: FontWeight.w600)),
+              FilledButton(
+                onPressed: _busy ? null : _enqueueSelected,
+                child: Text('入队 (${_selectedMediaIds.length})'),
+              ),
+            ],
+          ),
           const SizedBox(height: 8),
           if (_historyItems.isEmpty)
             const Text('暂无可上传的本地历史文件')
           else
             for (final item in _historyItems)
-              ListTile(
+              CheckboxListTile(
                 dense: true,
+                value: _selectedMediaIds.contains(item.file.mediaId),
                 title: Text(item.file.filename, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text('${item.record.platform} · mediaId=${item.file.mediaId}'),
-                trailing: const Icon(Icons.cloud_upload_outlined),
-                onTap: _busy ? null : () => _uploadHistoryItem(item),
+                subtitle: Text('${item.record.platform} · postId=${item.record.postId} · #${item.file.itemIndex}'),
+                onChanged: (checked) {
+                  setState(() {
+                    if (checked == true) {
+                      _selectedMediaIds.add(item.file.mediaId!);
+                    } else {
+                      _selectedMediaIds.remove(item.file.mediaId);
+                    }
+                  });
+                },
               ),
         ],
       ),

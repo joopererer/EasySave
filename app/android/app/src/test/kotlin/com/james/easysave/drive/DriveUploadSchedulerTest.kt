@@ -1,0 +1,609 @@
+package com.james.easysave.drive
+
+import com.james.easysave.transfer.NetworkCapabilityChecker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.SocketEffect
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class DriveUploadSchedulerTest {
+
+    private class InMemoryJobStore : DriveJobStore {
+        val map = LinkedHashMap<String, DriveUploadJob>()
+        @Synchronized
+        override fun upsertJob(job: DriveUploadJob) {
+            map[job.assetId] = job
+        }
+
+        @Synchronized
+        override fun getJob(assetId: String): DriveUploadJob? = map[assetId]
+
+        @Synchronized
+        override fun getAllJobs(): List<DriveUploadJob> = map.values.toList()
+
+        @Synchronized
+        override fun deleteJob(assetId: String) {
+            map.remove(assetId)
+        }
+    }
+
+    private class InMemoryFolderCache : DriveFolderCache {
+        private val map = LinkedHashMap<String, String>()
+        override fun getFolderId(folderKey: String): String? = map[folderKey]
+        override fun putFolderId(folderKey: String, folderId: String, parentId: String, name: String) {
+            map[folderKey] = folderId
+        }
+
+        override fun deleteFolderId(folderKey: String) {
+            map.remove(folderKey)
+        }
+
+        override fun clearAllFolders() {
+            map.clear()
+        }
+    }
+
+    private class ByteArraySource(private val bytes: ByteArray) : DriveUploadSource {
+        override val totalSize: Long get() = bytes.size.toLong()
+        override fun openInputStream(offset: Long): InputStream =
+            ByteArrayInputStream(bytes, offset.toInt(), bytes.size - offset.toInt())
+    }
+
+    private lateinit var server: MockWebServer
+    private lateinit var jobStore: InMemoryJobStore
+    private lateinit var folderCache: InMemoryFolderCache
+    private lateinit var scope: CoroutineScope
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        jobStore = InMemoryJobStore()
+        folderCache = InMemoryFolderCache()
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
+
+    @After
+    fun tearDown() {
+        scope.cancel()
+        try {
+            server.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun md5Hex(bytes: ByteArray): String {
+        val md = java.security.MessageDigest.getInstance("MD5")
+        return md.digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    private suspend fun waitUntil(timeoutMs: Long = 5000L, predicate: () -> Boolean) {
+        val start = System.currentTimeMillis()
+        while (!predicate()) {
+            if (System.currentTimeMillis() - start > timeoutMs) {
+                throw AssertionError("Timed out waiting for condition")
+            }
+            delay(20L)
+        }
+    }
+
+    private fun makeScheduler(
+        mediaMap: Map<String, ResolvedDriveSource>,
+        networkChecker: NetworkCapabilityChecker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated() = true
+        },
+        tokenProvider: DriveTokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        },
+        eventsOut: MutableList<DriveUploadProgressEvent>? = null,
+    ): DriveUploadScheduler {
+        val apiClient = DriveApiClient(
+            apiBaseUrl = server.url("/"),
+            uploadBaseUrl = server.url("/upload"),
+            chunkSizeBytes = 1024L,
+        )
+        return DriveUploadScheduler(
+            jobStore = jobStore,
+            folderCache = folderCache,
+            apiClient = apiClient,
+            tokenProvider = tokenProvider,
+            mediaResolver = { mediaId -> mediaMap[mediaId] },
+            networkChecker = networkChecker,
+            scope = scope,
+            eventListener = { ev -> eventsOut?.add(ev) },
+            backoffSeconds = listOf(0L, 0L),
+        )
+    }
+
+    @Test
+    fun `rejects enqueue when platform is missing or invalid`() = runBlocking {
+        val sched = makeScheduler(emptyMap())
+        val accepted = sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "other:p1#1:main",
+                    mediaId = "1",
+                    platform = "other",
+                    postId = "p1",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "a.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 100L,
+                ),
+            ),
+        )
+        assertEquals(0, accepted)
+        assertTrue(sched.snapshot().isEmpty())
+    }
+
+    @Test
+    fun `source_missing skips job without failing`() = runBlocking {
+        val events = CopyOnWriteArrayList<DriveUploadProgressEvent>()
+        val sched = makeScheduler(emptyMap(), eventsOut = events)
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:p1#1:main",
+                    mediaId = "999",
+                    platform = "xhs",
+                    postId = "p1",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "missing.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 100L,
+                ),
+            ),
+        )
+        waitUntil { jobStore.getJob("xhs:p1#1:main")?.state == DriveJobState.SKIPPED }
+        assertEquals("source_missing", jobStore.getJob("xhs:p1#1:main")?.reason)
+    }
+
+    @Test
+    fun `existing assetId with same size marks done existing without upload`() = runBlocking {
+        val bytes = ByteArray(256) { 1 }
+        val sched = makeScheduler(
+            mapOf("10" to ResolvedDriveSource(ByteArraySource(bytes), 256L, "image/jpeg", "a.jpg")),
+        )
+        // findByAssetId returns matching size
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"files":[{"id":"drv_existing","size":"256","md5Checksum":"abc"}]}""")
+                .build(),
+        )
+
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:p2#1:main",
+                    mediaId = "10",
+                    platform = "xhs",
+                    postId = "p2",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "a.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 256L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("xhs:p2#1:main")?.state == DriveJobState.DONE }
+        val saved = jobStore.getJob("xhs:p2#1:main")!!
+        assertEquals("existing", saved.reason)
+        assertEquals("drv_existing", saved.driveFileId)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `existing assetId with different size updates via PATCH files update`() = runBlocking {
+        val bytes = ByteArray(512) { 2 }
+        val md5 = md5Hex(bytes)
+        val sessionUrl = server.url("/upload/session/update").toString()
+        val sched = makeScheduler(
+            mapOf("11" to ResolvedDriveSource(ByteArraySource(bytes), 512L, "image/jpeg", "b.jpg")),
+        )
+
+        // 1. findByAssetId returns different size (256 != 512)
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"files":[{"id":"drv_old_ver","size":"256","md5Checksum":"old"}]}""")
+                .build(),
+        )
+        // 2. PATCH resumable session init
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        // 3. PUT chunk completes
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_old_ver","md5Checksum":"$md5","size":"512"}""")
+                .build(),
+        )
+
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "instagram:ig1#1:main",
+                    mediaId = "11",
+                    platform = "instagram",
+                    postId = "ig1",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "b.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 512L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("instagram:ig1#1:main")?.state == DriveJobState.DONE }
+        server.takeRequest() // findByAssetId
+        val initReq = server.takeRequest()
+        assertEquals("PATCH", initReq.method)
+        assertTrue(initReq.url.encodedPath.contains("drv_old_ver"))
+    }
+
+    @Test
+    fun `md5 mismatch deletes uploaded file and marks job failed`() = runBlocking {
+        val bytes = ByteArray(300) { 3 }
+        val sessionUrl = server.url("/upload/session/badmd5").toString()
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+        folderCache.putFolderId("f_media/x", "f_x", "f_media", "x")
+        folderCache.putFolderId("f_x/2023-11", "f_ym", "f_x", "2023-11")
+
+        val sched = makeScheduler(
+            mapOf("12" to ResolvedDriveSource(ByteArraySource(bytes), 300L, "video/mp4", "v.mp4")),
+        )
+
+        // 1. findByAssetId -> empty
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        // 2-5. verifyCached 4 levels
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
+        }
+        // 6. session init
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        // 7. chunk put returns wrong md5Checksum
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_corrupt","md5Checksum":"00000000000000000000000000000000","size":"300"}""")
+                .build(),
+        )
+        // 8. deleteFile called for drv_corrupt
+        server.enqueue(MockResponse.Builder().code(204).build())
+
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "x:xpost#1:main",
+                    mediaId = "12",
+                    platform = "x",
+                    postId = "xpost",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "v.mp4",
+                    mimeType = "video/mp4",
+                    downloadedAt = 1700000000000L, // 2023-11
+                    expectedSize = 300L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("x:xpost#1:main")?.state == DriveJobState.FAILED }
+        assertEquals("md5_mismatch", jobStore.getJob("x:xpost#1:main")?.reason)
+
+        // Confirm DELETE was issued
+        var sawDelete = false
+        repeat(server.requestCount) {
+            val req = server.takeRequest()
+            if (req.method == "DELETE" && req.url.encodedPath.endsWith("drv_corrupt")) {
+                sawDelete = true
+            }
+        }
+        assertTrue(sawDelete)
+    }
+
+    @Test
+    fun `live photo two files and xmp sidecar execute sequentially with concurrency 1 and distinct assetIds`() =
+        runBlocking {
+            val b1 = ByteArray(100) { 1 }
+            val b2 = ByteArray(150) { 2 }
+            val b3 = ByteArray(80) { 3 }
+            folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+            folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+            folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
+            folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
+
+            val events = CopyOnWriteArrayList<DriveUploadProgressEvent>()
+            val sched = makeScheduler(
+                mapOf(
+                    "m1" to ResolvedDriveSource(ByteArraySource(b1), 100L, "image/jpeg", "p_1.jpg"),
+                    "m2" to ResolvedDriveSource(ByteArraySource(b2), 150L, "video/mp4", "p_1.mp4"),
+                    "m3" to ResolvedDriveSource(ByteArraySource(b3), 80L, "application/rdf+xml", "p_1.jpg.xmp"),
+                ),
+                eventsOut = events,
+            )
+
+            // Queue responses for 3 sequential uploads (each: findByAssetId, 4 folder checks, init, put)
+            listOf(b1 to "d1", b2 to "d2", b3 to "d3").forEachIndexed { idx, (bytes, drvId) ->
+                server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+                repeat(4) {
+                    server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
+                }
+                val sUrl = server.url("/upload/seq/$idx").toString()
+                server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sUrl).build())
+                server.enqueue(
+                    MockResponse.Builder()
+                        .code(200)
+                        .body("""{"id":"$drvId","md5Checksum":"${md5Hex(bytes)}","size":"${bytes.size}"}""")
+                        .build(),
+                )
+            }
+
+            sched.enqueue(
+                listOf(
+                    DriveUploadJob(
+                        assetId = "xhs:p9#1:main",
+                        mediaId = "m1",
+                        platform = "xhs",
+                        postId = "p9",
+                        itemIndex = 1,
+                        role = "main",
+                        fileName = "p_1.jpg",
+                        mimeType = "image/jpeg",
+                        downloadedAt = 1700000000000L,
+                        expectedSize = 100L,
+                    ),
+                    DriveUploadJob(
+                        assetId = "xhs:p9#1:live_video",
+                        mediaId = "m2",
+                        platform = "xhs",
+                        postId = "p9",
+                        itemIndex = 1,
+                        role = "live_video",
+                        fileName = "p_1.mp4",
+                        mimeType = "video/mp4",
+                        downloadedAt = 1700000000000L,
+                        expectedSize = 150L,
+                    ),
+                    DriveUploadJob(
+                        assetId = "xhs:p9#1:xmp",
+                        mediaId = "m3",
+                        platform = "xhs",
+                        postId = "p9",
+                        itemIndex = 1,
+                        role = "xmp",
+                        fileName = "p_1.jpg.xmp",
+                        mimeType = "application/rdf+xml",
+                        downloadedAt = 1700000000000L,
+                        expectedSize = 80L,
+                    ),
+                ),
+            )
+
+            waitUntil {
+                jobStore.getJob("xhs:p9#1:main")?.state == DriveJobState.DONE &&
+                    jobStore.getJob("xhs:p9#1:live_video")?.state == DriveJobState.DONE &&
+                    jobStore.getJob("xhs:p9#1:xmp")?.state == DriveJobState.DONE
+            }
+            assertEquals("d1", jobStore.getJob("xhs:p9#1:main")?.driveFileId)
+            assertEquals("d2", jobStore.getJob("xhs:p9#1:live_video")?.driveFileId)
+            assertEquals("d3", jobStore.getJob("xhs:p9#1:xmp")?.driveFileId)
+        }
+
+    @Test
+    fun `restoreFromStore resumes interrupted upload from saved sessionUri`() = runBlocking {
+        val bytes = ByteArray(2048) { it.toByte() }
+        val md5 = md5Hex(bytes)
+        val savedSessionUrl = server.url("/upload/restored/1").toString()
+
+        jobStore.upsertJob(
+            DriveUploadJob(
+                assetId = "tiktok:t1#1:main",
+                mediaId = "20",
+                platform = "tiktok",
+                postId = "t1",
+                itemIndex = 1,
+                role = "main",
+                fileName = "t1.mp4",
+                mimeType = "video/mp4",
+                downloadedAt = 1700000000000L,
+                expectedSize = 2048L,
+                uploadedBytes = 1024L,
+                state = DriveJobState.UPLOADING,
+                folderId = "f_ym",
+                sessionUri = savedSessionUrl,
+            ),
+        )
+
+        // 1. findByAssetId -> empty (not yet finished on Drive)
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        // 2. ensureMediaFolderPath -> verify 4 cached folders (or create if needed)
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+        folderCache.putFolderId("f_media/tiktok", "f_tt", "f_media", "tiktok")
+        folderCache.putFolderId("f_tt/2023-11", "f_ym", "f_tt", "2023-11")
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
+        }
+        // 3. offset probe on savedSessionUrl returns 308 Range: bytes=0-1023
+        server.enqueue(MockResponse.Builder().code(308).addHeader("Range", "bytes=0-1023").build())
+        // 4. remaining chunk 1024-2047 completes
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_restored","md5Checksum":"$md5","size":"2048"}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("20" to ResolvedDriveSource(ByteArraySource(bytes), 2048L, "video/mp4", "t1.mp4")),
+        )
+        sched.restoreFromStore()
+
+        waitUntil { jobStore.getJob("tiktok:t1#1:main")?.state == DriveJobState.DONE }
+        assertEquals("drv_restored", jobStore.getJob("tiktok:t1#1:main")?.driveFileId)
+    }
+
+    @Test
+    fun `waiting_network pauses on IOException and resumes when network becomes validated`() = runBlocking {
+        val bytes = ByteArray(2048) { 7 }
+        val md5 = md5Hex(bytes)
+        val sessionUrl = server.url("/upload/net/1").toString()
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+        folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
+        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
+
+        val validated = AtomicBoolean(true)
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated(): Boolean = validated.get()
+        }
+
+        // 1. findByAssetId
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        // 2. 4 folder checks
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
+        }
+        // 3. session init
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
+        // 4. chunk 0 drops socket
+        server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
+        // 5. after recovery: offset probe -> 308 (no Range -> 0)
+        server.enqueue(MockResponse.Builder().code(308).build())
+        // 6. chunk 0 succeeds
+        server.enqueue(MockResponse.Builder().code(308).addHeader("Range", "bytes=0-1023").build())
+        // 7. chunk 1 succeeds
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_net","md5Checksum":"$md5","size":"2048"}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("30" to ResolvedDriveSource(ByteArraySource(bytes), 2048L, "video/mp4", "n.mp4")),
+            networkChecker = checker,
+        )
+        // Drop network right before chunk 0
+        validated.set(false)
+
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:net1#1:main",
+                    mediaId = "30",
+                    platform = "xhs",
+                    postId = "net1",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "n.mp4",
+                    mimeType = "video/mp4",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 2048L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("xhs:net1#1:main")?.state == DriveJobState.WAITING_NETWORK }
+        validated.set(true)
+        sched.send(DriveSchedulerEvent.NetworkChanged(isAvailable = true))
+
+        waitUntil { jobStore.getJob("xhs:net1#1:main")?.state == DriveJobState.DONE }
+        assertEquals("drv_net", jobStore.getJob("xhs:net1#1:main")?.driveFileId)
+    }
+
+    @Test
+    fun `401 calls clearToken before authorize and recovers with single 401`() = runBlocking {
+        val bytes = ByteArray(200) { 9 }
+        val md5 = md5Hex(bytes)
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+        folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
+        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
+
+        val cleared = AtomicBoolean(false)
+        val authCalls = AtomicInteger(0)
+        val cache = DriveTokenCache()
+        val provider = CachedDriveTokenProvider(
+            cache = cache,
+            fetcher = {
+                authCalls.incrementAndGet()
+                // Simulates Play Services returning the SAME stale token until clearToken is called!
+                if (cleared.get()) "fresh_tok" else "stale_tok"
+            },
+            clearToken = { failedTok ->
+                assertEquals("stale_tok", failedTok)
+                cleared.set(true)
+            },
+        )
+
+        // 1. findByAssetId returns 401 on stale_tok
+        server.enqueue(MockResponse.Builder().code(401).build())
+        // 2. retry findByAssetId with fresh_tok -> 200
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        // 3. 4 folder checks
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
+        }
+        val sUrl = server.url("/upload/401/1").toString()
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_401_ok","md5Checksum":"$md5","size":"200"}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("40" to ResolvedDriveSource(ByteArraySource(bytes), 200L, "image/jpeg", "401.jpg")),
+            tokenProvider = provider,
+        )
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:a401#1:main",
+                    mediaId = "40",
+                    platform = "xhs",
+                    postId = "a401",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "401.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 200L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("xhs:a401#1:main")?.state == DriveJobState.DONE }
+        assertTrue(cleared.get())
+        assertEquals(2, authCalls.get())
+    }
+}
