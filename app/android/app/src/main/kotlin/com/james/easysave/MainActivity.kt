@@ -63,6 +63,7 @@ class MainActivity : FlutterActivity() {
 
     // Url to open on the parse/preview page (from the bubble's "打开 EasySave").
     private var pendingOpen: String? = null
+    private var pendingRoute: String? = null
 
     private var bubbleChannel: MethodChannel? = null
 
@@ -112,9 +113,15 @@ class MainActivity : FlutterActivity() {
         hostChannel?.invokeMethod("openParseError", payload)
     }
 
-    /// Read the "open this url to preview" extra (bubble → 打开 EasySave).
+    /// Read the "open this url to preview" extra (bubble → 打开 EasySave) or route (notification → upload_queue).
     private fun handleOpenIntent(intent: Intent?) {
         val i = intent ?: return
+        val route = i.getStringExtra("open_route")
+        if (!route.isNullOrEmpty()) {
+            i.removeExtra("open_route")
+            pendingRoute = route
+            hostChannel?.invokeMethod("openRoute", route)
+        }
         val url = i.getStringExtra(EXTRA_OPEN_URL) ?: return
         i.removeExtra(EXTRA_OPEN_URL)
         pendingOpen = url
@@ -213,6 +220,11 @@ class MainActivity : FlutterActivity() {
                 "getPendingOpen" -> result.success(pendingOpen)
                 "clearPendingOpen" -> {
                     pendingOpen = null
+                    result.success(null)
+                }
+                "getPendingRoute" -> result.success(pendingRoute)
+                "clearPendingRoute" -> {
+                    pendingRoute = null
                     result.success(null)
                 }
                 else -> result.notImplemented()

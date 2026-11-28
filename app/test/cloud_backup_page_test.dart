@@ -28,6 +28,7 @@ class _FakeCloudBackupGateway implements CloudBackupGateway {
   int disconnectOnlyCalls = 0;
   int disconnectRevokeCalls = 0;
   int clearAllJobsCalls = 0;
+  int cancelAllQueuedCalls = 0;
   int resumeQueueCalls = 0;
   final List<bool> uploadPolicies = [];
   final List<List<HistoryRecord>> enqueuedBatches = [];
@@ -108,6 +109,12 @@ class _FakeCloudBackupGateway implements CloudBackupGateway {
     clearAllJobsCalls++;
     jobs = const [];
     return 1;
+  }
+
+  @override
+  Future<void> cancelAllQueued() async {
+    cancelAllQueuedCalls++;
+    jobs = jobs.where((j) => j.state.isTerminal).toList();
   }
 
   @override
@@ -359,5 +366,57 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(result?.deleteDriveBackup, isTrue);
+  });
+
+  testWidgets('CloudBackupPage shows active backup progress (a/b) and cancel all button',
+      (tester) async {
+    final gw = _FakeCloudBackupGateway(
+      authState: DriveAuthState(
+        signedIn: true,
+        maskedEmail: 'j***@gmail.com',
+        hasDriveScope: true,
+        needsReauth: false,
+      ),
+      jobs: [
+        DriveUploadJobStatus(
+          assetId: 'xhs:p1#1:main',
+          mediaId: '101',
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 1,
+          role: 'main',
+          fileName: 'p1.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1024,
+          uploadedBytes: 1024,
+          state: DriveBackupState.done,
+        ),
+        DriveUploadJobStatus(
+          assetId: 'xhs:p1#2:main',
+          mediaId: '102',
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 2,
+          role: 'main',
+          fileName: 'p2.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1024,
+          uploadedBytes: 256,
+          state: DriveBackupState.uploading,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(_wrap(CloudBackupPage(gateway: gw)));
+    await tester.pumpAndSettle();
+
+    expect(find.text('正在备份 (1/2)'), findsOneWidget);
+    expect(find.byKey(const Key('cloud_cancel_all_button')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('cloud_cancel_all_button')));
+    await tester.pumpAndSettle();
+    expect(gw.cancelAllQueuedCalls, 1);
   });
 }

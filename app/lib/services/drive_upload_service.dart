@@ -9,7 +9,8 @@ enum DriveBackupState {
   verifying,
   done,
   failed,
-  skipped;
+  skipped,
+  cancelled;
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -29,6 +30,8 @@ enum DriveBackupState {
         return DriveBackupState.failed;
       case 'skipped':
         return DriveBackupState.skipped;
+      case 'cancelled':
+        return DriveBackupState.cancelled;
       default:
         return DriveBackupState.none;
     }
@@ -37,7 +40,8 @@ enum DriveBackupState {
   bool get isTerminal =>
       this == DriveBackupState.done ||
       this == DriveBackupState.failed ||
-      this == DriveBackupState.skipped;
+      this == DriveBackupState.skipped ||
+      this == DriveBackupState.cancelled;
 
   bool get isInFlight =>
       this == DriveBackupState.queued ||
@@ -202,6 +206,10 @@ class DriveUploadService {
 
   static Future<void> cancel(String assetId) async {
     await _channel.invokeMethod<void>('cancel', {'assetId': assetId});
+  }
+
+  static Future<void> cancelAllQueued() async {
+    await _channel.invokeMethod<void>('cancelAllQueued');
   }
 
   static Future<void> retry(String assetId) async {

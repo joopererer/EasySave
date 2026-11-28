@@ -215,6 +215,14 @@ object DriveUploadChannels {
             "cancel" -> {
                 val assetId = call.argument<String>("assetId")
                 if (!assetId.isNullOrBlank()) scheduler.cancel(assetId)
+                TransferService.instance?.checkCombinedIdle()
+                TransferService.instance?.updateNotificationNow()
+                result.success(null)
+            }
+            "cancelAllQueued" -> {
+                scheduler.cancelAllQueued()
+                TransferService.instance?.checkCombinedIdle()
+                TransferService.instance?.updateNotificationNow()
                 result.success(null)
             }
             "retry" -> {
@@ -232,10 +240,13 @@ object DriveUploadChannels {
             }
             "clearCompleted" -> {
                 scheduler.clearCompleted()
+                TransferService.instance?.updateNotificationNow()
                 result.success(null)
             }
             "clearAllJobs" -> {
                 scheduler.clearAll()
+                TransferService.instance?.checkCombinedIdle()
+                TransferService.instance?.updateNotificationNow()
                 result.success(null)
             }
             "setUploadPolicy" -> {

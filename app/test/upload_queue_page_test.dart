@@ -1,0 +1,166 @@
+import 'dart:async';
+
+import 'package:easysave/pages/upload_queue_page.dart';
+import 'package:easysave/services/drive_upload_service.dart';
+import 'package:easysave/widgets/drive_backup_badge.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _FakeUploadQueueGateway implements UploadQueueGateway {
+  _FakeUploadQueueGateway({
+    required this.jobs,
+    this.pausedReason,
+  });
+
+  List<DriveUploadJobStatus> jobs;
+  String? pausedReason;
+  final StreamController<DriveUploadEvent> _controller =
+      StreamController<DriveUploadEvent>.broadcast();
+
+  int pauseCalls = 0;
+  int cancelAllCalls = 0;
+  int retryAllCalls = 0;
+  int clearCompletedCalls = 0;
+
+  @override
+  Future<List<DriveUploadJobStatus>> snapshot() async => jobs;
+
+  @override
+  Future<DriveQueueStatus> getQueueStatus() async =>
+      DriveQueueStatus(pausedReason: pausedReason, wifiOnly: true);
+
+  @override
+  Stream<DriveUploadEvent> get progressEvents => _controller.stream;
+
+  @override
+  Future<void> pauseQueue(String reason) async {
+    pauseCalls++;
+    pausedReason = reason;
+  }
+
+  @override
+  Future<void> resumeQueue() async {
+    pausedReason = null;
+  }
+
+  @override
+  Future<void> cancel(String assetId) async {
+    jobs = jobs.where((j) => j.assetId != assetId).toList();
+  }
+
+  @override
+  Future<void> cancelAllQueued() async {
+    cancelAllCalls++;
+    jobs = jobs.where((j) => j.state.isTerminal).toList();
+  }
+
+  @override
+  Future<void> retry(String assetId) async {}
+
+  @override
+  Future<int> retryAllFailed() async {
+    retryAllCalls++;
+    return 1;
+  }
+
+  @override
+  Future<int> clearCompleted() async {
+    clearCompletedCalls++;
+    jobs = jobs.where((j) => !j.state.isTerminal || j.state == DriveBackupState.failed).toList();
+    return 1;
+  }
+
+  void dispose() => _controller.close();
+}
+
+DriveUploadJobStatus _job(
+  String postId,
+  int index,
+  DriveBackupState state, {
+  int downloadedAt = 1700000000000,
+}) =>
+    DriveUploadJobStatus(
+      assetId: 'xhs:$postId#$index:main',
+      mediaId: '${postId}_$index',
+      platform: 'xhs',
+      postId: postId,
+      itemIndex: index,
+      role: 'main',
+      fileName: '${postId}_$index.jpg',
+      mimeType: 'image/jpeg',
+      downloadedAt: downloadedAt,
+      expectedSize: 1000,
+      uploadedBytes: state == DriveBackupState.done ? 1000 : 200,
+      state: state,
+    );
+
+void main() {
+  test('groupAndSortUploadJobs groups by post and sorts in-progress -> queued -> waiting -> failed -> completed', () {
+    final jobs = [
+      _job('p_done', 1, DriveBackupState.done),
+      _job('p_fail', 1, DriveBackupState.failed),
+      _job('p_wait', 1, DriveBackupState.waitingWifi),
+      _job('p_queue', 1, DriveBackupState.queued),
+      _job('p_up', 1, DriveBackupState.uploading),
+      _job('p_up', 2, DriveBackupState.done),
+      _job('p_cancel', 1, DriveBackupState.cancelled),
+    ];
+
+    final res = groupAndSortUploadJobs(jobs);
+    expect(
+      res.activeGroups.map((g) => g.postId).toList(),
+      ['p_up', 'p_queue', 'p_wait', 'p_fail'],
+    );
+    expect(res.activeGroups.first.worstState, DriveBackupState.uploading);
+    expect(res.completedGroups.map((g) => g.postId).toList(), ['p_done']);
+  });
+
+  testWidgets('UploadQueuePage displays grouped jobs, collapsed completed section, and top pause button',
+      (tester) async {
+    final gw = _FakeUploadQueueGateway(
+      jobs: [
+        _job('p_up', 1, DriveBackupState.uploading),
+        _job('p_done', 1, DriveBackupState.done),
+      ],
+    );
+    addTearDown(gw.dispose);
+
+    await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gw)));
+    await tester.pumpAndSettle();
+
+    expect(find.text('上传队列'), findsOneWidget);
+    expect(find.text('XHS · p_up'), findsOneWidget);
+    expect(find.text('已完成 (1)'), findsOneWidget);
+    expect(find.text('全部暂停'), findsOneWidget);
+
+    await tester.tap(find.text('全部暂停'));
+    await tester.pumpAndSettle();
+    expect(gw.pauseCalls, 1);
+  });
+
+  testWidgets('DriveBackupBadge renders 4 visual states and hides none/cancelled', (tester) async {
+    for (final state in [
+      DriveBackupState.done,
+      DriveBackupState.uploading,
+      DriveBackupState.waitingWifi,
+      DriveBackupState.failed,
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DriveBackupBadge(state: state, compact: true)),
+        ),
+      );
+      expect(find.byType(Container), findsWidgets);
+    }
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: DriveBackupBadge(state: DriveBackupState.cancelled, compact: true),
+        ),
+      ),
+    );
+    expect(find.byType(Container), findsNothing);
+  });
+}
+

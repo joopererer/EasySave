@@ -46,6 +46,7 @@ import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
 import 'cloud_backup_page.dart';
 import 'download_queue_page.dart';
+import 'upload_queue_page.dart';
 import 'login_page.dart';
 import 'preview_page.dart';
 
@@ -977,8 +978,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     final batch = _downloadBatches[record.postId];
     final isDownloading = batch != null && !batch.isTerminal;
-    final paused = isDownloading ? _isPaused(record.postId) : false;
-    final failed = isDownloading ? (_isFailed(record.postId) || _recordFailed(record)) : false;
+    if (!isDownloading) {
+      _enterSelection(key);
+      return;
+    }
+    final paused = _isPaused(record.postId);
+    final failed = _isFailed(record.postId) || _recordFailed(record);
     final toggleLabel = failed ? '重试' : (paused ? '继续下载' : '暂停下载');
     showModalBottomSheet(
       context: context,
@@ -986,30 +991,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (isDownloading) ...[
-              ListTile(
-                leading: Icon(failed ? Icons.refresh : (paused ? Icons.play_arrow : Icons.pause)),
-                title: Text(toggleLabel),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _toggleDownload(record.postId);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.close),
-                title: const Text('取消下载'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _cancelDownload(record.postId);
-                },
-              ),
-            ],
             ListTile(
-              leading: const Icon(Icons.cloud_upload_outlined),
-              title: const Text('备份到 Google Drive'),
+              leading: Icon(failed ? Icons.refresh : (paused ? Icons.play_arrow : Icons.pause)),
+              title: Text(toggleLabel),
               onTap: () {
                 Navigator.pop(ctx);
-                unawaited(_backupRecords([record]));
+                _toggleDownload(record.postId);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.close),
+              title: const Text('取消下载'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _cancelDownload(record.postId);
               },
             ),
             ListTile(
@@ -1334,6 +1329,33 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             },
             driveBackupState: DriveBackupCoordinator.instance.statusForRecord(record0),
             onBackupPost: () => _backupRecords([record0]),
+            hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
+            onDeleteDriveItems: (deletedItems) async {
+              final assetIds = <String>[];
+              for (final item in deletedItems) {
+                final matchingFiles = record0.files.where(
+                  (f) => f.itemIndex == item.index || f.itemIndex == item.index + 1,
+                );
+                for (final f in matchingFiles) {
+                  assetIds.addAll(DriveBackupCoordinator.instance.assetIdsForFile(record0, f));
+                }
+              }
+              if (assetIds.isNotEmpty) {
+                try {
+                  await DriveUploadService.deleteDriveBackups(assetIds);
+                  await DriveBackupCoordinator.instance.refresh();
+                } catch (_) {}
+              }
+            },
+            onDeleteDrivePost: () async {
+              final assetIds = DriveBackupCoordinator.instance.assetIdsForRecord(record0);
+              if (assetIds.isNotEmpty) {
+                try {
+                  await DriveUploadService.deleteDriveBackups(assetIds);
+                  await DriveBackupCoordinator.instance.refresh();
+                } catch (_) {}
+              }
+            },
           ),
         ),
       );
@@ -1450,7 +1472,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
     if (!mounted) return;
     final hasDriveBackup = records.any(
-      (r) => DriveBackupCoordinator.instance.statusForRecord(r) == DriveBackupState.done,
+      (r) => DriveBackupCoordinator.instance.hasAnyDriveBackup(r),
     );
     final result = await showDeleteRecordsSheet(
       context,
@@ -1811,6 +1833,48 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Entry to the download queue (right end of the view-switcher row); the
   /// badge counts unfinished batches. Same 34px round look as the other
   /// toolbar buttons.
+  Widget _uploadQueueButton() {
+    return ValueListenableBuilder<DriveQueueSummary>(
+      valueListenable: DriveBackupCoordinator.instance.queueSummaryNotifier,
+      builder: (context, summary, _) {
+        if (!summary.hasVisibleQueue) return const SizedBox.shrink();
+        final badgeCount = summary.activeCount + summary.failedCount;
+        return Padding(
+          padding: const EdgeInsets.only(right: 4),
+          child: Tooltip(
+            message: '云备份上传队列',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(999),
+              onTap: () async {
+                await Navigator.of(context).push(
+                  MaterialPageRoute<void>(builder: (_) => const UploadQueuePage()),
+                );
+                if (!mounted) return;
+                unawaited(DriveBackupCoordinator.instance.refresh());
+              },
+              child: Container(
+                width: 40,
+                height: 40,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: summary.failedCount > 0
+                      ? Theme.of(context).colorScheme.errorContainer
+                      : SecondaryBg.pink(context),
+                  shape: BoxShape.circle,
+                ),
+                child: Badge(
+                  isLabelVisible: badgeCount > 0,
+                  label: Text('$badgeCount'),
+                  child: const Icon(Icons.cloud_upload_outlined, size: 22),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _queueButton() {
     final count = _unfinished.length;
     return Tooltip(
@@ -2284,6 +2348,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 4),
+          _uploadQueueButton(),
           _queueButton(),
         ],
       ),
@@ -2728,15 +2793,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   final key = _postKey(record);
                   return _wrapFirstRow(
                     gi == 0 && index == 0,
-                    _anchored(key, _highlightWrapper(record.postId, ListenableBuilder(
-                  listenable: DriveBackupCoordinator.instance,
-                  builder: (context, _) => WaterfallPostCard(
+                    _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
+                  valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
+                  builder: (context, driveState, _) => WaterfallPostCard(
                   key: ValueKey('wf-${record.id}'),
                   record: record,
                   selectionMode: _selectionMode,
                   selected: _selected.contains(key),
-                  driveBackupState: DriveBackupCoordinator.instance.statusForRecord(record),
-                  driveBackupProgress: DriveBackupCoordinator.instance.progressForPost(record.platform, record.postId),
+                  driveBackupState: driveState,
                   downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
                   downloadBatch: _downloadBatches[record.postId],
                   downloadPaused: _isPaused(record.postId),
@@ -2826,14 +2890,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         await _deleteRecords([record]);
                         return false;
                       },
-                      child: ListenableBuilder(
-                        listenable: DriveBackupCoordinator.instance,
-                        builder: (context, _) => ListPostRow(
+                      child: ValueListenableBuilder<DriveBackupState>(
+                        valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
+                        builder: (context, driveState, _) => ListPostRow(
                         record: record,
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
-                        driveBackupState: DriveBackupCoordinator.instance.statusForRecord(record),
-                        driveBackupProgress: DriveBackupCoordinator.instance.progressForPost(record.platform, record.postId),
+                        driveBackupState: driveState,
                         downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
                   downloadBatch: _downloadBatches[record.postId],
                         downloadPaused: _isPaused(record.postId),

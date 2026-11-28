@@ -220,5 +220,69 @@ void main() {
     expect(onCount, 1);
     expect(enqueued.single.assetId, 'xhs:p_auto#1:main');
   });
+
+  test('job_progress does not trigger badge state notifications and cancelled maps to none', () async {
+    final controller = StreamController<DriveUploadEvent>.broadcast();
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: controller.stream,
+      snapshotLoader: () async => [
+        DriveUploadJobStatus(
+          assetId: 'xhs:p1#1:main',
+          mediaId: '101',
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 1,
+          role: 'main',
+          fileName: 'a.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1000,
+          uploadedBytes: 0,
+          state: DriveBackupState.uploading,
+        ),
+      ],
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    await coord.ensureInitialized();
+
+    var coordinatorNotifications = 0;
+    var postBadgeNotifications = 0;
+    coord.addListener(() => coordinatorNotifications++);
+    final postListenable = coord.postStateListenable('xhs', 'p1');
+    postListenable.addListener(() => postBadgeNotifications++);
+
+    // Emit 10 progress ticks -> 0 badge/coordinator rebuilds
+    for (var i = 1; i <= 10; i++) {
+      controller.add(
+        DriveUploadEvent(
+          type: 'job_progress',
+          assetId: 'xhs:p1#1:main',
+          state: DriveBackupState.uploading,
+          uploadedBytes: i * 100,
+          totalBytes: 1000,
+        ),
+      );
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinatorNotifications, 0);
+    expect(postBadgeNotifications, 0);
+
+    // Emit cancelled -> badge updates once to none
+    controller.add(
+      DriveUploadEvent(
+        type: 'job_state',
+        assetId: 'xhs:p1#1:main',
+        state: DriveBackupState.cancelled,
+        uploadedBytes: 0,
+        totalBytes: 1000,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(postBadgeNotifications, 1);
+    expect(postListenable.value, DriveBackupState.none);
+
+    await controller.close();
+    coord.dispose();
+  });
 }
 

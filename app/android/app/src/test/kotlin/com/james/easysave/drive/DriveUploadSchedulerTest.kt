@@ -139,6 +139,9 @@ class DriveUploadSchedulerTest {
             scope = scope,
             eventListener = { ev -> eventsOut?.add(ev) },
             backoffSeconds = listOf(0L, 0L),
+            networkEvalDelayMs = 0L,
+            networkGraceWindowMs = 15_000L,
+            networkGraceRetryDelayMs = 0L,
         )
     }
 
@@ -768,5 +771,122 @@ class DriveUploadSchedulerTest {
 
         waitUntil { jobStore.getJob("xhs:preauth#1:main")?.state == DriveJobState.DONE }
         assertEquals(null, sched.queuePausedReason)
+    }
+
+    @Test
+    fun `prep step network error enters waiting_network when unvalidated and resumes on restore`() = runBlocking {
+        val bytes = ByteArray(128) { 7 }
+        val md5 = md5Hex(bytes)
+        val validated = AtomicBoolean(true)
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated() = validated.get()
+            override fun isDefaultNetworkUnmetered() = true
+        }
+
+        // 1. findByAssetId fails with network disconnect -> worker checks validated (false) -> waiting_network
+        server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
+        // 2. After restore: findByAssetId succeeds -> 4 folder checks -> session init -> PUT
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
+        }
+        val sUrl = server.url("/upload/prep/1").toString()
+        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sUrl).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_prep_ok","md5Checksum":"$md5","size":"128"}""")
+                .build(),
+        )
+
+        val sched = makeScheduler(
+            mapOf("60" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "prep.jpg")),
+            networkChecker = checker,
+        )
+        // Flip validated=false right before enqueue? No, we want dispatchNextIfIdle to start worker,
+        // and then fail on findByAssetId while network is down:
+        // Use a custom checker that becomes false on 2nd call!
+        val calls = AtomicInteger(0)
+        val flipChecker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated(): Boolean {
+                val c = calls.incrementAndGet()
+                return if (c <= 2) true else validated.get()
+            }
+            override fun isDefaultNetworkUnmetered() = true
+        }
+        validated.set(false)
+        val sched2 = makeScheduler(
+            mapOf("60" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "prep.jpg")),
+            networkChecker = flipChecker,
+        )
+        sched2.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:pprep#1:main",
+                    mediaId = "60",
+                    platform = "xhs",
+                    postId = "pprep",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "prep.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 128L,
+                ),
+            ),
+        )
+
+        waitUntil { jobStore.getJob("xhs:pprep#1:main")?.state == DriveJobState.WAITING_NETWORK }
+
+        validated.set(true)
+        sched2.send(DriveSchedulerEvent.NetworkChanged(isAvailable = true))
+
+        waitUntil { jobStore.getJob("xhs:pprep#1:main")?.state == DriveJobState.DONE }
+        assertEquals("drv_prep_ok", jobStore.getJob("xhs:pprep#1:main")?.driveFileId)
+    }
+
+    @Test
+    fun `cancel transitions to CANCELLED and excludes from notificationSummary`() = runBlocking {
+        val sched = makeScheduler(emptyMap())
+        sched.pauseQueue("user")
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:pc1#1:main",
+                    mediaId = "70",
+                    platform = "xhs",
+                    postId = "pc1",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "c1.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 100L,
+                ),
+                DriveUploadJob(
+                    assetId = "xhs:pc2#1:main",
+                    mediaId = "71",
+                    platform = "xhs",
+                    postId = "pc2",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "c2.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000001000L,
+                    expectedSize = 100L,
+                ),
+            ),
+        )
+        waitUntil { sched.snapshot().size == 2 }
+        assertEquals(2, sched.notificationSummary().totalCount)
+
+        sched.cancel("xhs:pc1#1:main")
+        waitUntil { jobStore.getJob("xhs:pc1#1:main")?.state == DriveJobState.CANCELLED }
+        assertEquals(1, sched.notificationSummary().totalCount)
+
+        // Illegal state transitions rejected by transition table
+        assertEquals(false, DriveJobState.isValidTransition(DriveJobState.FAILED, DriveJobState.VERIFYING))
+        assertEquals(false, DriveJobState.isValidTransition(DriveJobState.CANCELLED, DriveJobState.DONE))
+        assertEquals(true, DriveJobState.isValidTransition(DriveJobState.CANCELLED, DriveJobState.QUEUED))
     }
 }

@@ -17,10 +17,29 @@ class UnbackedSummary {
   final List<HistoryRecord> records;
 }
 
+class DriveQueueSummary {
+  const DriveQueueSummary({
+    required this.activeCount,
+    required this.doneCount,
+    required this.totalCount,
+    required this.failedCount,
+    this.pausedReason,
+  });
+
+  final int activeCount;
+  final int doneCount;
+  final int totalCount;
+  final int failedCount;
+  final String? pausedReason;
+
+  bool get hasVisibleQueue => activeCount > 0 || failedCount > 0;
+}
+
 /// Manages the in-memory Google Drive backup state cache and queue actions.
 ///
-/// Subscribes to [DriveUploadService.events] and incrementally updates
-/// per-asset and per-post backup states without blocking UI scrolling.
+/// Separates state-change notifications (used by history cards & badges per post)
+/// from throttled byte-progress events (used only by the upload queue page),
+/// preventing scroll jank during batch uploads.
 class DriveBackupCoordinator extends ChangeNotifier {
   DriveBackupCoordinator._()
       : _eventStreamOverride = null,
@@ -48,6 +67,13 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   final Map<String, DriveUploadJobStatus> _jobsByAssetId = {};
   final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
+  final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
+  final ValueNotifier<DriveQueueSummary> queueSummaryNotifier = ValueNotifier(
+    const DriveQueueSummary(activeCount: 0, doneCount: 0, totalCount: 0, failedCount: 0),
+  );
+  final StreamController<DriveUploadEvent> _queueProgressController =
+      StreamController<DriveUploadEvent>.broadcast();
+
   String? _pausedReason;
   bool _wifiOnly = true;
   bool _initialized = false;
@@ -57,6 +83,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   String? get pausedReason => _pausedReason;
   bool get wifiOnly => _wifiOnly;
   bool get isInitialized => _initialized;
+  Stream<DriveUploadEvent> get progressEvents => _queueProgressController.stream;
 
   List<DriveUploadJobStatus> get allJobs => List.unmodifiable(_jobsByAssetId.values);
 
@@ -82,7 +109,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   /// Worst-case state aggregation for a post with multiple files/jobs:
-  /// failed > uploading/verifying > waitingNetwork/waitingWifi > queued > done (only when all non-skipped are done).
+  /// failed > uploading/verifying > waitingNetwork/waitingWifi > queued > done (only when all non-skipped/non-cancelled are done).
   static DriveBackupState aggregateStates(Iterable<DriveBackupState> states) {
     final list = states.toList();
     if (list.isEmpty) return DriveBackupState.none;
@@ -92,11 +119,23 @@ class DriveBackupCoordinator extends ChangeNotifier {
     if (list.any((s) => s == DriveBackupState.waitingNetwork)) return DriveBackupState.waitingNetwork;
     if (list.any((s) => s == DriveBackupState.waitingWifi)) return DriveBackupState.waitingWifi;
     if (list.any((s) => s == DriveBackupState.queued)) return DriveBackupState.queued;
-    final nonSkipped = list.where((s) => s != DriveBackupState.skipped).toList();
-    if (nonSkipped.isNotEmpty && nonSkipped.every((s) => s == DriveBackupState.done)) {
+    final activeOrDone = list
+        .where((s) => s != DriveBackupState.skipped && s != DriveBackupState.cancelled)
+        .toList();
+    if (activeOrDone.isNotEmpty && activeOrDone.every((s) => s == DriveBackupState.done)) {
       return DriveBackupState.done;
     }
     return DriveBackupState.none;
+  }
+
+  /// Returns a per-post [ValueListenable] that only notifies when that post's
+  /// aggregated [DriveBackupState] changes (never on byte-progress ticks).
+  ValueListenable<DriveBackupState> postStateListenable(String platform, String postId) {
+    final key = postKey(platform, postId);
+    return _postStateNotifiers.putIfAbsent(
+      key,
+      () => ValueNotifier<DriveBackupState>(statusForPost(platform, postId)),
+    );
   }
 
   DriveBackupState statusForPost(String platform, String postId) {
@@ -115,7 +154,6 @@ class DriveBackupCoordinator extends ChangeNotifier {
       final job = _jobsByAssetId[assetIdForFile(record, file)];
       fileStates.add(job?.state ?? DriveBackupState.none);
     }
-    // Include any sidecar (:xmp) jobs for this post as well.
     final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
     for (final job in postJobs) {
       if (job.role == 'xmp') {
@@ -125,12 +163,29 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return aggregateStates(fileStates);
   }
 
+  /// True if ANY file or job belonging to [record] currently has a Drive backup
+  /// (so delete confirmation offers "同时删除 Google Drive 上的备份").
+  bool hasAnyDriveBackup(HistoryRecord record) {
+    final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
+    if (postJobs.any((j) => j.state == DriveBackupState.done || (j.driveFileId?.isNotEmpty == true))) {
+      return true;
+    }
+    for (final file in record.files) {
+      final job = _jobsByAssetId[assetIdForFile(record, file)];
+      if (job != null && (job.state == DriveBackupState.done || (job.driveFileId?.isNotEmpty == true))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   double? progressForPost(String platform, String postId) {
     final jobs = _jobsByPostKey[postKey(platform, postId)];
     if (jobs == null || jobs.isEmpty) return null;
     var total = 0;
     var uploaded = 0;
     for (final j in jobs) {
+      if (j.state == DriveBackupState.cancelled) continue;
       if (j.expectedSize > 0) {
         total += j.expectedSize;
         uploaded += j.state == DriveBackupState.done ? j.expectedSize : j.uploadedBytes;
@@ -235,6 +290,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
           ? _queueStatusLoaderOverride()
           : DriveUploadService.getQueueStatus());
       _replaceSnapshot(jobs, status.pausedReason, status.wifiOnly);
+      _syncPostNotifiers();
+      _updateQueueSummary();
       notifyListeners();
       return true;
     } catch (_) {
@@ -257,23 +314,104 @@ class DriveBackupCoordinator extends ChangeNotifier {
     _wifiOnly = wifiOnly;
   }
 
+  void _syncPostNotifiers([String? onlyPostKey]) {
+    if (onlyPostKey != null) {
+      final notifier = _postStateNotifiers[onlyPostKey];
+      if (notifier != null) {
+        final parts = onlyPostKey.split(':');
+        if (parts.length >= 2) {
+          final next = statusForPost(parts[0], parts.sublist(1).join(':'));
+          if (notifier.value != next) notifier.value = next;
+        }
+      }
+      return;
+    }
+    for (final entry in _postStateNotifiers.entries) {
+      final parts = entry.key.split(':');
+      if (parts.length >= 2) {
+        final next = statusForPost(parts[0], parts.sublist(1).join(':'));
+        if (entry.value.value != next) entry.value.value = next;
+      }
+    }
+  }
+
+  void _updateQueueSummary() {
+    final relevant = _jobsByAssetId.values.where(
+      (j) =>
+          j.state != DriveBackupState.cancelled &&
+          j.state != DriveBackupState.skipped &&
+          !(j.state == DriveBackupState.done && j.reason == 'existing'),
+    );
+    var active = 0;
+    var done = 0;
+    var total = 0;
+    var failed = 0;
+    for (final j in relevant) {
+      total++;
+      if (!j.state.isTerminal) active++;
+      if (j.state == DriveBackupState.done) done++;
+      if (j.state == DriveBackupState.failed) failed++;
+    }
+    queueSummaryNotifier.value = DriveQueueSummary(
+      activeCount: active,
+      doneCount: done,
+      totalCount: total,
+      failedCount: failed,
+      pausedReason: _pausedReason,
+    );
+  }
+
   void _onEvent(DriveUploadEvent event) {
-    var changed = false;
+    // Byte-progress events go ONLY to the queue page stream; they never rebuild history badges!
+    if (event.type == 'job_progress') {
+      if (event.assetId.isNotEmpty) {
+        final existing = _jobsByAssetId[event.assetId];
+        if (existing != null) {
+          _jobsByAssetId[event.assetId] = DriveUploadJobStatus(
+            assetId: existing.assetId,
+            mediaId: existing.mediaId,
+            platform: existing.platform,
+            postId: existing.postId,
+            itemIndex: existing.itemIndex,
+            role: existing.role,
+            fileName: existing.fileName,
+            mimeType: existing.mimeType,
+            downloadedAt: existing.downloadedAt,
+            expectedSize: event.totalBytes > 0 ? event.totalBytes : existing.expectedSize,
+            uploadedBytes: event.uploadedBytes,
+            state: existing.state,
+            reason: existing.reason,
+            driveFileId: existing.driveFileId,
+          );
+        }
+      }
+      _queueProgressController.add(event);
+      return;
+    }
+
+    if (event.type == 'queue_cleared') {
+      unawaited(refresh());
+      return;
+    }
+
+    var stateChanged = false;
     if (event.pausedReason != _pausedReason &&
         (event.type == 'queue_paused' ||
             event.type == 'queue_resumed' ||
             event.pausedReason != null)) {
       _pausedReason = event.pausedReason;
-      changed = true;
+      stateChanged = true;
     }
     if (event.type == 'queue_resumed') {
       _pausedReason = null;
-      changed = true;
+      stateChanged = true;
     }
 
+    String? affectedPostKey;
     if (event.assetId.isNotEmpty) {
       final existing = _jobsByAssetId[event.assetId];
       if (existing != null) {
+        final nextState = event.state != DriveBackupState.none ? event.state : existing.state;
         final updated = DriveUploadJobStatus(
           assetId: existing.assetId,
           mediaId: existing.mediaId,
@@ -286,13 +424,13 @@ class DriveBackupCoordinator extends ChangeNotifier {
           downloadedAt: existing.downloadedAt,
           expectedSize: event.totalBytes > 0 ? event.totalBytes : existing.expectedSize,
           uploadedBytes: event.uploadedBytes,
-          state: event.state != DriveBackupState.none ? event.state : existing.state,
+          state: nextState,
           reason: event.reason ?? existing.reason,
           driveFileId: event.driveFileId ?? existing.driveFileId,
         );
         _jobsByAssetId[event.assetId] = updated;
-        final key = postKey(existing.platform, existing.postId);
-        final list = _jobsByPostKey[key];
+        affectedPostKey = postKey(existing.platform, existing.postId);
+        final list = _jobsByPostKey[affectedPostKey];
         if (list != null) {
           final idx = list.indexWhere((j) => j.assetId == event.assetId);
           if (idx >= 0) {
@@ -301,15 +439,17 @@ class DriveBackupCoordinator extends ChangeNotifier {
             list.add(updated);
           }
         }
-        changed = true;
+        stateChanged = true;
       } else {
-        // New job (e.g. discovered sidecar) — refresh snapshot asynchronously.
         unawaited(refresh());
         return;
       }
     }
 
-    if (changed) {
+    if (stateChanged) {
+      _syncPostNotifiers(affectedPostKey);
+      _updateQueueSummary();
+      _queueProgressController.add(event);
       notifyListeners();
     }
   }
@@ -331,7 +471,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
   void dispose() {
     _sub?.cancel();
     _sub = null;
+    _queueProgressController.close();
+    queueSummaryNotifier.dispose();
+    for (final n in _postStateNotifiers.values) {
+      n.dispose();
+    }
+    _postStateNotifiers.clear();
     super.dispose();
   }
 }
-

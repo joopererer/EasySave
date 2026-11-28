@@ -27,14 +27,41 @@ enum class DriveJobState(val value: String) {
     VERIFYING("verifying"),
     DONE("done"),
     FAILED("failed"),
-    SKIPPED("skipped");
+    SKIPPED("skipped"),
+    CANCELLED("cancelled");
 
     val isTerminal: Boolean
-        get() = this == DONE || this == FAILED || this == SKIPPED
+        get() = this == DONE || this == FAILED || this == SKIPPED || this == CANCELLED
 
     companion object {
         fun fromValue(v: String?): DriveJobState =
             entries.firstOrNull { it.value == v } ?: QUEUED
+
+        /**
+         * Legal state transition table for upload jobs.
+         * Terminal states may only transition back to QUEUED via explicit retry/re-enqueue.
+         */
+        fun isValidTransition(from: DriveJobState, to: DriveJobState): Boolean {
+            if (from == to) return true
+            return when (from) {
+                QUEUED -> to in setOf(
+                    UPLOADING, WAITING_NETWORK, WAITING_WIFI, SKIPPED, DONE, FAILED, CANCELLED
+                )
+                UPLOADING -> to in setOf(
+                    VERIFYING, WAITING_NETWORK, WAITING_WIFI, QUEUED, DONE, FAILED, SKIPPED, CANCELLED
+                )
+                VERIFYING -> to in setOf(
+                    DONE, FAILED, WAITING_NETWORK, WAITING_WIFI, QUEUED, CANCELLED
+                )
+                WAITING_NETWORK -> to in setOf(
+                    QUEUED, WAITING_WIFI, UPLOADING, FAILED, CANCELLED
+                )
+                WAITING_WIFI -> to in setOf(
+                    QUEUED, WAITING_NETWORK, UPLOADING, FAILED, CANCELLED
+                )
+                DONE, FAILED, SKIPPED, CANCELLED -> to == QUEUED
+            }
+        }
     }
 }
 

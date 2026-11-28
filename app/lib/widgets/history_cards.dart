@@ -1054,14 +1054,14 @@ class WaterfallPostCard extends StatelessWidget {
                       ),
                     if (!selectionMode &&
                         driveBackupState != null &&
-                        driveBackupState != DriveBackupState.none &&
-                        driveBackupState != DriveBackupState.skipped)
+                        DriveBackupBadge.isVisibleState(driveBackupState!))
                       Positioned(
-                        top: 6,
-                        right: 6,
+                        top: ((cover != null && mediaKindLabel(cover) == '视频') || itemCount > 1)
+                            ? 34
+                            : 8,
+                        right: 8,
                         child: DriveBackupBadge(
                           state: driveBackupState!,
-                          progress: driveBackupProgress,
                           compact: true,
                         ),
                       ),
@@ -1355,13 +1355,9 @@ class ListPostRow extends StatelessWidget {
                           ),
                         ),
                         if (driveBackupState != null &&
-                            driveBackupState != DriveBackupState.none &&
-                            driveBackupState != DriveBackupState.skipped) ...[
+                            DriveBackupBadge.isVisibleState(driveBackupState!)) ...[
                           const SizedBox(width: 6),
-                          DriveBackupBadge(
-                            state: driveBackupState!,
-                            progress: driveBackupProgress,
-                          ),
+                          DriveBackupBadge(state: driveBackupState!),
                         ],
                       ],
                     ),

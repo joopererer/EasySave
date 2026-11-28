@@ -185,9 +185,13 @@ class TransferService : Service() {
         contentTitle: String = "EasySave 传输服务",
         contentText: String = "后台传输服务运行中",
         progressPct: Int? = null,
+        openRoute: String? = null,
     ): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (openRoute != null) {
+                putExtra("open_route", openRoute)
+            }
         }
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, flags)
@@ -217,8 +221,14 @@ class TransferService : Service() {
 
     fun onDriveEvent(event: com.james.easysave.drive.DriveUploadProgressEvent) {
         val now = System.currentTimeMillis()
-        if (event.type == "progress" && now - lastNotifyMs < 800L) return
+        if (event.type == "job_progress" && now - lastNotifyMs < 800L) return
         lastNotifyMs = now
+        mainHandler.post {
+            updateCombinedNotification()
+        }
+    }
+
+    fun updateNotificationNow() {
         mainHandler.post {
             updateCombinedNotification()
         }
@@ -230,10 +240,12 @@ class TransferService : Service() {
 
         val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
         val ulJobs = driveScheduler?.snapshot() ?: emptyList()
-        val ulActive = ulJobs.filter { !it.state.isTerminal }
+        val ulSummary = driveScheduler?.notificationSummary()
+            ?: com.james.easysave.drive.DriveNotificationSummary(0, 0, 0)
+        val ulActive = ulSummary.activeCount > 0
         val pausedReason = driveScheduler?.queuePausedReason
 
-        if (dlActive.isEmpty() && ulActive.isEmpty() && dlAll.isEmpty() && ulJobs.isEmpty()) return
+        if (dlActive.isEmpty() && !ulActive && dlAll.isEmpty() && ulSummary.totalCount == 0) return
 
         val dlTotalCount: Int
         val dlDoneCount: Int
@@ -255,13 +267,15 @@ class TransferService : Service() {
             dlPct = null
         }
 
-        val ulActiveOrRecent = ulJobs.filter {
-            !it.state.isTerminal || it.state == com.james.easysave.drive.DriveJobState.DONE
+        val ulTotalCount = ulSummary.totalCount
+        val ulDoneCount = ulSummary.doneCount
+        val ulRelevant = ulJobs.filter {
+            it.state != com.james.easysave.drive.DriveJobState.CANCELLED &&
+                it.state != com.james.easysave.drive.DriveJobState.SKIPPED &&
+                !(it.state == com.james.easysave.drive.DriveJobState.DONE && it.reason == "existing")
         }
-        val ulTotalCount = ulActiveOrRecent.size
-        val ulDoneCount = ulActiveOrRecent.count { it.state == com.james.easysave.drive.DriveJobState.DONE }
-        val ulTotalBytes = ulActiveOrRecent.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
-        val ulUploadedBytes = ulActiveOrRecent.sumOf {
+        val ulTotalBytes = ulRelevant.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
+        val ulUploadedBytes = ulRelevant.sumOf {
             if (it.state == com.james.easysave.drive.DriveJobState.DONE) it.expectedSize else it.uploadedBytes
         }
         val ulPct = if (ulTotalBytes > 0) ((ulUploadedBytes * 100) / ulTotalBytes).toInt().coerceIn(0, 100) else null
@@ -269,16 +283,20 @@ class TransferService : Service() {
         val title: String
         val text: String
         val pct: Int?
+        val openRoute: String?
 
-        if (dlActive.isNotEmpty() && ulActive.isNotEmpty()) {
+        if (dlActive.isNotEmpty() && ulActive) {
             title = "EasySave 传输中"
             text = "下载 $dlDoneCount/$dlTotalCount · 备份 $ulDoneCount/$ulTotalCount"
             pct = dlPct ?: ulPct
+            openRoute = null
         } else if (dlActive.isNotEmpty()) {
             title = "EasySave 下载中 ($dlDoneCount/$dlTotalCount)"
             text = if (dlPct != null) "当前进度 $dlPct% · 已完成 $dlDoneCount/$dlTotalCount" else "正在传输 ($dlDoneCount/$dlTotalCount)"
             pct = dlPct
-        } else if (ulActive.isNotEmpty()) {
+            openRoute = null
+        } else if (ulActive) {
+            openRoute = "upload_queue"
             if (pausedReason == "needs_reauth") {
                 title = "Google Drive 需要重新授权"
                 text = "云备份已暂停，请打开应用重新授权"
@@ -299,10 +317,11 @@ class TransferService : Service() {
             if (ulTotalCount > 0) parts.add("备份 $ulDoneCount/$ulTotalCount")
             text = if (parts.isEmpty()) "已完成传输" else "已完成 " + parts.joinToString(" · ")
             pct = null
+            openRoute = if (ulTotalCount > 0 && dlTotalCount == 0) "upload_queue" else null
         }
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct))
+        nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct, openRoute))
     }
 
     private fun startForegroundNotification() {

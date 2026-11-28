@@ -9,6 +9,7 @@ import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
 import '../services/settings.dart';
+import 'upload_queue_page.dart';
 
 /// Gateway abstraction for CloudBackupPage (enables widget testing without platform channels).
 abstract class CloudBackupGateway {
@@ -30,6 +31,7 @@ abstract class CloudBackupGateway {
   Future<int> retryAllFailed();
   Future<int> clearCompleted();
   Future<int> clearAllJobs();
+  Future<void> cancelAllQueued();
   Future<void> setUploadPolicy({required bool wifiOnly});
   Future<void> pauseQueue(String reason);
   Future<void> resumeQueue();
@@ -90,6 +92,9 @@ class DefaultCloudBackupGateway implements CloudBackupGateway {
 
   @override
   Future<int> clearAllJobs() => DriveUploadService.clearAllJobs();
+
+  @override
+  Future<void> cancelAllQueued() => DriveUploadService.cancelAllQueued();
 
   @override
   Future<void> setUploadPolicy({required bool wifiOnly}) =>
@@ -515,36 +520,6 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
     return '$bytes B';
   }
 
-  String _jobSubtitle(DriveUploadJobStatus job) {
-    switch (job.state) {
-      case DriveBackupState.uploading:
-        final pct = job.expectedSize > 0
-            ? ' ${(job.uploadedBytes * 100 / job.expectedSize).clamp(0, 100).toStringAsFixed(0)}%'
-            : '';
-        return '上传中$pct · ${_formatBytes(job.uploadedBytes)} / ${_formatBytes(job.expectedSize)}';
-      case DriveBackupState.verifying:
-        return '校验中…';
-      case DriveBackupState.waitingNetwork:
-        return '等待网络';
-      case DriveBackupState.waitingWifi:
-        return '等待 Wi-Fi';
-      case DriveBackupState.queued:
-        if (_pausedReason == 'needs_reauth') return '需要重新授权';
-        if (_pausedReason == 'storage_quota_exceeded') return 'Drive 空间不足';
-        return '排队中';
-      case DriveBackupState.failed:
-        if (job.reason == 'needs_reauth') return '失败：需要重新授权';
-        if (job.reason == 'storage_quota_exceeded') return '失败：Drive 空间不足';
-        return '失败：${job.reason ?? '未知错误'}';
-      case DriveBackupState.done:
-        return '已备份 · ${_formatBytes(job.expectedSize)}';
-      case DriveBackupState.skipped:
-        return '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
-      case DriveBackupState.none:
-        return '';
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -556,16 +531,16 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
     final quotaExceeded = _pausedReason == 'storage_quota_exceeded';
     final canUpload = isSignedIn && !needsReauth;
 
-    final activeAndQueued = _jobs
-        .where((j) => j.state.isInFlight)
-        .toList();
-    final failedJobs = _jobs
-        .where((j) => j.state == DriveBackupState.failed)
-        .toList();
-    final completedJobs = _jobs
-        .where((j) => j.state == DriveBackupState.done || j.state == DriveBackupState.skipped)
-        .take(50)
-        .toList();
+    final relevantJobs = _jobs.where(
+      (j) =>
+          j.state != DriveBackupState.cancelled &&
+          j.state != DriveBackupState.skipped &&
+          !(j.state == DriveBackupState.done && j.reason == 'existing'),
+    );
+    final activeCount = relevantJobs.where((j) => !j.state.isTerminal).length;
+    final doneCount = relevantJobs.where((j) => j.state == DriveBackupState.done).length;
+    final totalCount = relevantJobs.length;
+    final failedCount = _jobs.where((j) => j.state == DriveBackupState.failed).length;
 
     return Scaffold(
       appBar: AppBar(title: const Text('云备份')),
@@ -772,6 +747,45 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                 ),
                 if (canUpload) ...[
                   const SizedBox(height: 12),
+                  if (activeCount > 0)
+                    Card(
+                      key: const Key('cloud_active_progress_card'),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '正在备份 ($doneCount/$totalCount)',
+                                    style: const TextStyle(fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  LinearProgressIndicator(
+                                    value: totalCount > 0 ? doneCount / totalCount : null,
+                                    minHeight: 4,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton(
+                              key: const Key('cloud_cancel_all_button'),
+                              onPressed: _busy
+                                  ? null
+                                  : () async {
+                                      await widget.gateway.cancelAllQueued();
+                                      await _refreshQueueOnly();
+                                    },
+                              child: const Text('取消全部'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  if (activeCount > 0) const SizedBox(height: 8),
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton.tonalIcon(
@@ -788,146 +802,34 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                     ),
                   ),
                 ],
-                const SizedBox(height: 20),
-                Row(
-                  children: [
-                    Text(
-                      '上传队列',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
-                      ),
+                const SizedBox(height: 16),
+                Card(
+                  child: ListTile(
+                    key: const Key('cloud_upload_queue_entry'),
+                    leading: const Icon(Icons.queue_outlined),
+                    title: const Text('上传队列'),
+                    subtitle: Text(
+                      activeCount > 0
+                          ? '进行中 $activeCount 项 · 已完成 $doneCount/$totalCount${failedCount > 0 ? ' · 失败 $failedCount' : ''}'
+                          : (failedCount > 0
+                              ? '$failedCount 项失败，点击查看或重试'
+                              : (_jobs.isEmpty ? '暂无上传任务' : '共 ${_jobs.length} 条记录')),
                     ),
-                    const Spacer(),
-                    if (failedJobs.isNotEmpty)
-                      TextButton(
-                        key: const Key('cloud_retry_all_button'),
-                        onPressed: _busy
-                            ? null
-                            : () async {
-                                await widget.gateway.retryAllFailed();
-                                await _refreshQueueOnly();
-                              },
-                        child: const Text('全部重试'),
-                      ),
-                    if (completedJobs.isNotEmpty)
-                      TextButton(
-                        key: const Key('cloud_clear_completed_button'),
-                        onPressed: _busy
-                            ? null
-                            : () async {
-                                await widget.gateway.clearCompleted();
-                                await _refreshQueueOnly();
-                              },
-                        child: const Text('清除已完成'),
-                      ),
-                  ],
-                ),
-                if (_jobs.isEmpty)
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Center(
-                        child: Text(
-                          '暂无上传任务',
-                          style: TextStyle(color: cs.onSurfaceVariant),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const UploadQueuePage(),
                         ),
-                      ),
-                    ),
-                  )
-                else ...[
-                  if (activeAndQueued.isNotEmpty)
-                    _QueueSectionCard(
-                      title: '进行中与排队 (${activeAndQueued.length})',
-                      jobs: activeAndQueued,
-                      subtitleBuilder: _jobSubtitle,
-                      trailingBuilder: (job) => IconButton(
-                        tooltip: '取消',
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () async {
-                          await widget.gateway.cancelJob(job.assetId);
-                          await _refreshQueueOnly();
-                        },
-                      ),
-                    ),
-                  if (failedJobs.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    _QueueSectionCard(
-                      title: '失败 (${failedJobs.length})',
-                      jobs: failedJobs,
-                      subtitleBuilder: _jobSubtitle,
-                      trailingBuilder: (job) => IconButton(
-                        tooltip: '重试',
-                        icon: const Icon(Icons.refresh, size: 18),
-                        onPressed: () async {
-                          await widget.gateway.retryJob(job.assetId);
-                          await _refreshQueueOnly();
-                        },
-                      ),
-                    ),
-                  ],
-                  if (completedJobs.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    _QueueSectionCard(
-                      title: '最近已完成 (${completedJobs.length})',
-                      jobs: completedJobs,
-                      subtitleBuilder: _jobSubtitle,
-                    ),
-                  ],
-                ],
+                      );
+                      if (mounted) {
+                        unawaited(_refreshQueueOnly());
+                      }
+                    },
+                  ),
+                ),
               ],
             ),
-    );
-  }
-}
-
-class _QueueSectionCard extends StatelessWidget {
-  const _QueueSectionCard({
-    required this.title,
-    required this.jobs,
-    required this.subtitleBuilder,
-    this.trailingBuilder,
-  });
-
-  final String title;
-  final List<DriveUploadJobStatus> jobs;
-  final String Function(DriveUploadJobStatus) subtitleBuilder;
-  final Widget Function(DriveUploadJobStatus)? trailingBuilder;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Card(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Text(
-              title,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurfaceVariant,
-              ),
-            ),
-          ),
-          for (var i = 0; i < jobs.length; i++) ...[
-            if (i > 0) const Divider(height: 1),
-            ListTile(
-              dense: true,
-              title: Text(
-                jobs[i].fileName.isNotEmpty ? jobs[i].fileName : jobs[i].assetId,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Text(subtitleBuilder(jobs[i])),
-              trailing: trailingBuilder?.call(jobs[i]),
-            ),
-          ],
-        ],
-      ),
     );
   }
 }

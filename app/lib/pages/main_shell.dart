@@ -18,6 +18,7 @@ import 'backup_restore_page.dart';
 import 'history_page.dart';
 import 'mine_page.dart';
 import 'parse_page.dart';
+import 'upload_queue_page.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -45,11 +46,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     HostBridge.parseError.addListener(_consumeHostError);
     HostBridge.openRequest.addListener(_consumeHostOpen);
+    HostBridge.openRoute.addListener(_consumeHostRoute);
     DownloadManager.instance.onBatchSuccess.addListener(_checkBackupFolderHint);
     // A cold-start error may already be present before the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _consumeHostError();
       _consumeHostOpen();
+      _consumeHostRoute();
       _checkStartupRestoreGuide();
       // After an update the persisted folder grant may be gone: report it here
       // (banner + log) instead of letting any later save clear the setting.
@@ -62,6 +65,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     HostBridge.parseError.removeListener(_consumeHostError);
     HostBridge.openRequest.removeListener(_consumeHostOpen);
+    HostBridge.openRoute.removeListener(_consumeHostRoute);
     DownloadManager.instance.onBatchSuccess.removeListener(_checkBackupFolderHint);
     super.dispose();
   }
@@ -130,6 +134,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.openRequest.value = null;
     _select(0);
     parsePage.showExternalUrl(url);
+  }
+
+  void _consumeHostRoute() {
+    final route = HostBridge.openRoute.value;
+    if (route == null || route.isEmpty || !mounted) return;
+    HostBridge.openRoute.value = null;
+    if (route == 'upload_queue') {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const UploadQueuePage()),
+      );
+    }
   }
 
   @override
