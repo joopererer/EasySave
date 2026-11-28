@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:async';
 import 'package:flutter/services.dart';
 
 /// 传输任务状态快照

@@ -10,11 +10,9 @@ import 'package:flutter_test/flutter_test.dart';
 class _FakeCloudBackupGateway implements CloudBackupGateway {
   _FakeCloudBackupGateway({
     required this.authState,
-    this.quota,
     AppSettings? settings,
     this.records = const [],
     this.jobs = const [],
-    this.pausedReason,
   }) : settings = settings ?? AppSettings();
 
   DriveAuthState authState;

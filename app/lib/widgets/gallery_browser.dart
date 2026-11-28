@@ -1605,55 +1605,6 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     if (_pageController.hasClients) _pageController.jumpToPage(_currentIndex);
   }
 
-  /// Nothing of the post is left: offer to drop the record as well.
-  Future<void> _askDeletePost() async {
-    var deleteDrive = false;
-    final agreed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('这个帖子已经全部删除'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('帖子里的媒体都已删除，是否同时删除整条历史记录？'),
-              if (widget.hasDriveBackup) ...[
-                const SizedBox(height: 8),
-                CheckboxListTile(
-                  key: const Key('viewer_post_delete_drive_checkbox'),
-                  contentPadding: EdgeInsets.zero,
-                  value: deleteDrive,
-                  onChanged: (v) => setDialogState(() => deleteDrive = v ?? false),
-                  title: const Text('同时删除 Google Drive 上的备份', style: TextStyle(fontSize: 13)),
-                  controlAffinity: ListTileControlAffinity.leading,
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('保留记录'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('删除记录'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (!mounted) return;
-    if (agreed == true) {
-      await widget.onDeletePost?.call();
-      if (deleteDrive) {
-        unawaited(widget.onDeleteDrivePost?.call());
-      }
-    }
-    if (mounted) Navigator.of(context).pop();
-  }
-
   /// Swap the visible pages, keeping the page the user was looking at.
   void _replaceItems(GalleryBrowserRefresh rebuilt) {
     final keep = _currentItemIndex;
@@ -2374,9 +2325,6 @@ class _BrowserActionBar extends StatelessWidget {
     required this.onSave,
     this.driveBackupState,
     this.onBackupPost,
-    this.hasDriveBackup = false,
-    this.onDeleteDriveItems,
-    this.onDeleteDrivePost,
   });
 
   final int selectionCount;
@@ -2391,9 +2339,6 @@ class _BrowserActionBar extends StatelessWidget {
   final VoidCallback? onSave;
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
-  final bool hasDriveBackup;
-  final Future<void> Function(List<GalleryBrowserItem> items)? onDeleteDriveItems;
-  final Future<void> Function()? onDeleteDrivePost;
 
   /// One button slot: 48 dp high, and 48 dp wide keeps four of them side by
   /// side with the hint or the missing-items button on a 320 dp screen.

@@ -2246,7 +2246,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         title: const Text('正在补写来源信息'),
         content: ValueListenableBuilder<String>(
           valueListenable: progressText,
-          builder: (_, value, __) => Text(value),
+          builder: (_, value, _) => Text(value),
         ),
         actions: [
           TextButton(

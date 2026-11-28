@@ -9,7 +9,6 @@ import 'package:flutter_test/flutter_test.dart';
 class _FakeUploadQueueGateway implements UploadQueueGateway {
   _FakeUploadQueueGateway({
     required this.jobs,
-    this.pausedReason,
   });
 
   List<DriveUploadJobStatus> jobs;

@@ -18,3 +18,6 @@ pulled*/
 *.keystore
 key.properties
 
+# Release R8/ProGuard mappings archived per build
+release-mappings/
+
