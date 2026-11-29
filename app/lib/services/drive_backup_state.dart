@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/dev_log.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
 
@@ -87,16 +88,29 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   List<DriveUploadJobStatus> get allJobs => List.unmodifiable(_jobsByAssetId.values);
 
-  static String postKey(String platform, String postId) => '$platform:$postId';
+  static String postKey(String platform, String postId) =>
+      '${canonicalPlatform(platform)}:$postId';
 
   static String roleForFile(HistoryFile file) {
     if (file.pairId != null && !file.isImage) return 'live_video';
     return 'main';
   }
 
+  /// Platforms the Drive queue accepts (must match Kotlin
+  /// `DriveUploadScheduler.ALLOWED_PLATFORMS`).
+  static const Set<String> allowedPlatforms = {'xhs', 'instagram', 'x', 'tiktok'};
+
+  /// One normalization on both ends (Dart + Kotlin): trim + lowercase.
+  static String canonicalPlatform(String platform) => platform.trim().toLowerCase();
+
+  /// The single asset-id / badge-key rule shared by Dart and Kotlin:
+  /// `{platform}:{postId}#{itemIndex}:{role}` (itemIndex is 1-based).
+  static String badgeKey(String platform, String postId, int itemIndex, String role) =>
+      '${canonicalPlatform(platform)}:$postId#$itemIndex:$role';
+
   static String assetIdForFile(HistoryRecord record, HistoryFile file) {
     final role = roleForFile(file);
-    return '${record.platform}:${record.postId}#${file.itemIndex}:$role';
+    return badgeKey(record.platform, record.postId, file.itemIndex, role);
   }
 
   static String mimeTypeForFile(HistoryFile file) {
@@ -144,6 +158,42 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return aggregateStates(jobs.map((j) => j.state));
   }
 
+  /// Looks up the job for a history file, first by the canonical badge key and
+  /// then (audit/migration at startup) by component match, so already-uploaded
+  /// posts whose key was generated inconsistently (platform casing / itemIndex
+  /// base / role) still resolve without a re-upload.
+  DriveUploadJobStatus? _jobForFile(HistoryRecord record, HistoryFile file) {
+    final role = roleForFile(file);
+    final canonical = badgeKey(record.platform, record.postId, file.itemIndex, role);
+    final direct = _jobsByAssetId[canonical];
+    if (direct != null) return direct;
+    final targetPlatform = canonicalPlatform(record.platform);
+    final targetPostId = record.postId;
+    final targetIndex = file.itemIndex;
+    final indexes = <int>{targetIndex, if (targetIndex > 0) targetIndex - 1, targetIndex + 1};
+    for (final job in _jobsByAssetId.values) {
+      if (job.postId != targetPostId || job.role != role || !indexes.contains(job.itemIndex)) {
+        continue;
+      }
+      if (canonicalPlatform(job.platform) != targetPlatform) continue;
+      assert(() {
+        DevLog.write(
+          'DRIVE',
+          '[DRIVE] badge_key post=${_shortHash(record.postId)} history=$canonical db=${job.assetId} match=n role=$role itemIndex=${file.itemIndex}',
+          level: DevLogLevel.debug,
+        );
+        return true;
+      }());
+      return job;
+    }
+    return null;
+  }
+
+  static String _shortHash(String value) {
+    // Privacy-safe short hash for logs (matches Kotlin DriveLog.shortHash shape).
+    return value.length <= 6 ? value : value.substring(0, 6);
+  }
+
   DriveBackupState statusForRecord(HistoryRecord record) {
     final uploadable = uploadableFilesForRecord(record);
     if (uploadable.isEmpty) {
@@ -151,7 +201,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     }
     final fileStates = <DriveBackupState>[];
     for (final file in uploadable) {
-      final job = _jobsByAssetId[assetIdForFile(record, file)];
+      final job = _jobForFile(record, file);
       fileStates.add(job?.state ?? DriveBackupState.none);
     }
     final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
@@ -219,7 +269,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
         mimeType: mimeTypeForFile(file),
         downloadedAt: file.savedAt > 0 ? file.savedAt : record.createdAt.millisecondsSinceEpoch,
         expectedSize: file.size ?? 0,
-        assetId: '${record.platform}:${record.postId}#${file.itemIndex}:$role',
+        assetId: badgeKey(record.platform, record.postId, file.itemIndex, role),
       );
     }).toList();
   }

@@ -182,6 +182,80 @@ void main() {
     coord.dispose();
   });
 
+  test('badge ignores queue_hidden: hidden done job still counts as backed up', () async {
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: const Stream.empty(),
+      snapshotLoader: () async => [
+        DriveUploadJobStatus(
+          assetId: 'xhs:p1#1:main',
+          mediaId: '101',
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 1,
+          role: 'main',
+          fileName: 'a.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1024,
+          uploadedBytes: 1024,
+          state: DriveBackupState.done,
+          queueHidden: true,
+        ),
+      ],
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    await coord.ensureInitialized();
+
+    final rec = _makeRecord(postId: 'p1');
+    // Hidden done jobs must still be treated as backed up.
+    expect(coord.statusForRecord(rec), DriveBackupState.done);
+    expect(coord.hasAnyDriveBackup(rec), isTrue);
+    final summary = coord.computeUnbackedSummary([rec]);
+    expect(summary.postCount, 0);
+    expect(summary.totalBytes, 0);
+
+    coord.dispose();
+  });
+
+  test('canonical badge key is unified (platform/spec parity)', () {
+    expect(DriveBackupCoordinator.canonicalPlatform(' XHS '), 'xhs');
+    expect(DriveBackupCoordinator.badgeKey('XHS', 'p1', 1, 'main'), 'xhs:p1#1:main');
+    expect(DriveBackupCoordinator.badgeKey('instagram', 'ig1', 3, 'main'), 'instagram:ig1#3:main');
+    expect(DriveBackupCoordinator.postKey('Instagram', 'ig1'), 'instagram:ig1');
+    expect(DriveBackupCoordinator.allowedPlatforms, {'xhs', 'instagram', 'x', 'tiktok'});
+  });
+
+  test('statusForRecord re-matches a job stored under a legacy alias key (no re-upload)', () async {
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: const Stream.empty(),
+      snapshotLoader: () async => [
+        // Legacy key: uppercase platform (before unification).
+        DriveUploadJobStatus(
+          assetId: 'XHS:p1#1:main',
+          mediaId: '101',
+          platform: 'XHS',
+          postId: 'p1',
+          itemIndex: 1,
+          role: 'main',
+          fileName: 'a.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1024,
+          uploadedBytes: 1024,
+          state: DriveBackupState.done,
+        ),
+      ],
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    await coord.ensureInitialized();
+
+    final rec = _makeRecord(postId: 'p1');
+    expect(rec.platform, 'xhs');
+    // History key is xhs:p1#1:main, db key is XHS:p1#1:main -> re-matched.
+    expect(coord.statusForRecord(rec), DriveBackupState.done);
+    coord.dispose();
+  });
+
   test('maybeAutoBackupRecord enqueues only when autoBackup is enabled and connected', () async {
     final rec = _makeRecord(postId: 'p_auto');
     final enqueued = <DriveUploadRequestItem>[];

@@ -286,21 +286,36 @@ class TransferService : Service() {
                 pct = null
                 openRoute = "upload_queue"
             } else {
-                val dlWaiting = dlActive && dlSnap.waitingNetworkCount > 0 &&
-                    dlSnap.waitingNetworkCount == dlSnap.activeCount
+                val networkValidated = sharedNetworkChecker?.isDefaultNetworkValidated() ?: true
+                val dlAnyWorking = dlSnap.runningCount > 0 || dlSnap.finishingCount > 0
+                val dlWaiting = dlActive && !networkValidated && !dlAnyWorking
+                val ulAnyWorking = ulSummary.runningCount > 0
+                val ulWaitingNetwork = ulActive && !networkValidated && !ulAnyWorking
+                val ulWaitingWifi = ulActive &&
+                    networkValidated && ulSummary.wifiOnly && !ulSummary.unmetered && !ulAnyWorking
+
                 val activeParts = mutableListOf<String>()
                 if (dlActive) {
                     activeParts.add(
-                        if (dlWaiting) "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
+                        if (dlWaiting)
+                            "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
                         else "正在下载 $dlDoneCount/$dlTotalCount",
                     )
                 }
-                if (ulActive) activeParts.add("正在备份 $ulDoneCount/$ulTotalCount")
+                if (ulActive) {
+                    activeParts.add(when {
+                        ulWaitingNetwork ->
+                            "等待网络 · 备份 $ulDoneCount/$ulTotalCount（联网后自动继续）"
+                        ulWaitingWifi ->
+                            "等待 Wi-Fi · 备份 $ulDoneCount/$ulTotalCount（联网后自动继续）"
+                        else -> "正在备份 $ulDoneCount/$ulTotalCount"
+                    })
+                }
                 title = "EasySave 传输中"
                 text = activeParts.joinToString(" · ")
                 pct = when {
-                    // A device that is offline has no meaningful progress.
-                    dlWaiting -> null
+                    // A device that is offline (or purely waiting for network/Wi-Fi) has no meaningful progress.
+                    dlWaiting || ulWaitingNetwork || ulWaitingWifi -> null
                     dlActive && ulActive -> dlPct ?: ulPct
                     dlActive -> dlPct
                     else -> ulPct

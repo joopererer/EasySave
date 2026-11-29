@@ -42,9 +42,15 @@ class DriveUploadSchedulerTest {
         }
 
         @Synchronized
-        override fun clearCompletedJobs() {
-            val toRemove = map.values.filter { it.state == DriveJobState.DONE || it.state == DriveJobState.SKIPPED }.map { it.assetId }
-            toRemove.forEach { map.remove(it) }
+        override fun clearCompletedJobs(): Int {
+            var count = 0
+            for ((id, job) in map.toList()) {
+                if (job.state == DriveJobState.DONE || job.state == DriveJobState.SKIPPED) {
+                    map[id] = job.copy(queueHidden = true)
+                    count++
+                }
+            }
+            return count
         }
 
         @Synchronized
@@ -87,6 +93,49 @@ class DriveUploadSchedulerTest {
         jobStore = InMemoryJobStore()
         folderCache = InMemoryFolderCache()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
+
+    @Test
+    fun `buildMediaAssetId matches the Dart canonical badge key`() {
+        // Must equal DriveBackupCoordinator.badgeKey(...) on the Dart side
+        // and the examples in spec/transfer_channel_contract.json.
+        assertEquals("xhs:p1#1:main", DriveApiClient.buildMediaAssetId("xhs", "p1", 1, "main"))
+        assertEquals("instagram:ig1#3:main", DriveApiClient.buildMediaAssetId("instagram", "ig1", 3, "main"))
+        assertEquals("xhs:p1#1:live_video", DriveApiClient.buildMediaAssetId("xhs", "p1", 1, "live_video"))
+        assertEquals("xhs:p1#1:xmp", DriveApiClient.buildMediaAssetId("xhs", "p1", 1, "xmp"))
+    }
+
+    @Test
+    fun `clearCompleted hides done jobs but keeps them for badges`() = runBlocking {
+        val sched = makeScheduler(emptyMap())
+        sched.pauseQueue("user")
+        val done = DriveUploadJob(
+            assetId = "xhs:pdone#1:main",
+            mediaId = "900",
+            platform = "xhs",
+            postId = "pdone",
+            itemIndex = 1,
+            role = "main",
+            fileName = "d.jpg",
+            mimeType = "image/jpeg",
+            downloadedAt = 1700000000000L,
+            expectedSize = 100L,
+            state = DriveJobState.DONE,
+            driveFileId = "drv_keep",
+        )
+        jobStore.upsertJob(done)
+        sched.send(DriveSchedulerEvent.Restore)
+        waitUntil { sched.snapshot().size == 1 }
+
+        val hidden = sched.hideCompletedNow()
+        assertEquals(1, hidden)
+        // Still present in snapshot (badges keep working) but flagged hidden (queue page filters it).
+        val after = sched.snapshot().single()
+        assertTrue(after.queueHidden)
+        assertEquals(DriveJobState.DONE, after.state)
+        assertEquals("drv_keep", after.driveFileId) // driveFileId NOT cleared
+        // Persisted with queue_hidden=1 through the store upsert.
+        assertEquals(true, jobStore.getJob("xhs:pdone#1:main")?.queueHidden)
     }
 
     @After
@@ -482,6 +531,67 @@ class DriveUploadSchedulerTest {
 
         waitUntil { jobStore.getJob("tiktok:t1#1:main")?.state == DriveJobState.DONE }
         assertEquals("drv_restored", jobStore.getJob("tiktok:t1#1:main")?.driveFileId)
+    }
+
+    @Test
+    fun `notification snapshot reports waiting network with zero running when offline`() = runBlocking {
+        val validated = AtomicBoolean(false)
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated(): Boolean = validated.get()
+            override fun isDefaultNetworkUnmetered(): Boolean = false
+        }
+        val sched = makeScheduler(emptyMap(), networkChecker = checker)
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:poff#1:main",
+                    mediaId = "80",
+                    platform = "xhs",
+                    postId = "poff",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "off.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 100L,
+                ),
+            ),
+        )
+        waitUntil { jobStore.getJob("xhs:poff#1:main")?.state == DriveJobState.WAITING_NETWORK }
+        val snap = sched.notificationSnapshot
+        // Offline: there are active jobs, all parked for network, none moving bytes.
+        assertEquals(1, snap.activeCount)
+        assertEquals(0, snap.runningCount)
+        assertEquals(false, snap.networkValidated)
+        assertEquals(true, snap.wifiOnly)
+        assertEquals(false, snap.unmetered)
+    }
+
+    @Test
+    fun `notification snapshot reports no running job for a queued-but-idle round`() = runBlocking {
+        // Validated network but queue paused: job stays queued, never runs.
+        val sched = makeScheduler(emptyMap())
+        sched.pauseQueue("user")
+        sched.enqueue(
+            listOf(
+                DriveUploadJob(
+                    assetId = "xhs:pqueued#1:main",
+                    mediaId = "81",
+                    platform = "xhs",
+                    postId = "pqueued",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "q.jpg",
+                    mimeType = "image/jpeg",
+                    downloadedAt = 1700000000000L,
+                    expectedSize = 100L,
+                ),
+            ),
+        )
+        waitUntil { sched.notificationSnapshot.totalCount == 1 }
+        val snap = sched.notificationSnapshot
+        assertEquals(0, snap.runningCount)
+        assertEquals(true, snap.networkValidated)
     }
 
     @Test

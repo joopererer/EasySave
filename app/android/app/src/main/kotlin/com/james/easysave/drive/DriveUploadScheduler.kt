@@ -35,6 +35,14 @@ data class DriveNotificationSummary(
     val pausedReason: String? = null,
     val isIdle: Boolean = activeCount == 0,
     val failedCount: Int = 0,
+    /** Whether the default network is currently NET_CAPABILITY_VALIDATED. */
+    val networkValidated: Boolean = true,
+    /** Jobs currently UPLOADING or VERIFYING (bytes are moving). */
+    val runningCount: Int = 0,
+    /** Current Wi-Fi-only policy. */
+    val wifiOnly: Boolean = true,
+    /** Whether the current network is unmetered (validated && !metered). */
+    val unmetered: Boolean = true,
 )
 
 sealed interface DriveSchedulerEvent {
@@ -201,6 +209,22 @@ class DriveUploadScheduler(
     fun removeAllFailed() = send(DriveSchedulerEvent.RemoveAllFailed)
     fun retry(assetId: String) = send(DriveSchedulerEvent.Retry(assetId))
     fun retryAllFailed() = send(DriveSchedulerEvent.RetryAllFailed)
+    /// "清除已完成": hides done/skipped jobs (queue_hidden=1) in drive_upload.db
+    /// without deleting them, so history badges keep seeing them as backed up.
+    /// Synchronous so the Flutter caller sees the updated snapshot immediately.
+    fun hideCompletedNow(): Int {
+        val targets = jobs.values.filter { it.state == DriveJobState.DONE || it.state == DriveJobState.SKIPPED }
+        var hidden = 0
+        for (cur in targets) {
+            if (!cur.queueHidden) {
+                val next = cur.copy(queueHidden = true)
+                jobs[next.assetId] = next
+                jobStore.upsertJob(next)
+                hidden++
+            }
+        }
+        return hidden
+    }
     fun clearCompleted() = send(DriveSchedulerEvent.ClearCompleted)
     fun clearAll() = send(DriveSchedulerEvent.ClearAll)
     fun setWifiOnly(enabled: Boolean) = send(DriveSchedulerEvent.SetWifiOnly(enabled))
@@ -251,6 +275,9 @@ class DriveUploadScheduler(
         val activeCount = nonTerminal.size
         val doneCount = relevant.count { it.state == DriveJobState.DONE }
         val failedCount = relevant.count { it.state == DriveJobState.FAILED }
+        val runningCount = jobs.values.count {
+            it.state == DriveJobState.UPLOADING || it.state == DriveJobState.VERIFYING
+        }
         val totalBytes = relevant.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
         val uploadedBytes = relevant.sumOf {
             if (it.state == DriveJobState.DONE) it.expectedSize else it.uploadedBytes
@@ -264,6 +291,10 @@ class DriveUploadScheduler(
             pausedReason = queuePausedReason,
             isIdle = activeCount == 0,
             failedCount = failedCount,
+            networkValidated = networkChecker.isDefaultNetworkValidated(),
+            runningCount = runningCount,
+            wifiOnly = wifiOnly,
+            unmetered = networkChecker.isDefaultNetworkUnmetered(),
         )
     }
 
@@ -389,13 +420,7 @@ class DriveUploadScheduler(
                 dispatchNextIfIdle()
             }
             is DriveSchedulerEvent.ClearCompleted -> {
-                jobStore.clearCompletedJobs()
-                val toRemove = jobs.values.filter {
-                    it.state == DriveJobState.DONE ||
-                        it.state == DriveJobState.SKIPPED ||
-                        it.state == DriveJobState.CANCELLED
-                }.map { it.assetId }
-                toRemove.forEach { jobs.remove(it) }
+                hideCompletedNow()
                 eventListener(
                     DriveUploadProgressEvent(
                         type = "queue_cleared",

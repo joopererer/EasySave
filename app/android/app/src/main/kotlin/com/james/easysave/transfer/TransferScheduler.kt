@@ -38,6 +38,10 @@ data class TransferNotificationSnapshot(
     val waitingNetworkCount: Int = 0,
     /** Jobs of this round that ended in a real failure (HTTP 404, sniff, import…). */
     val failedCount: Int = 0,
+    /** Jobs of this round currently RUNNING (bytes are being read). */
+    val runningCount: Int = 0,
+    /** Jobs of this round currently FINISHING (finalizer writing to disk). */
+    val finishingCount: Int = 0,
 )
 
 class CoroutineTransferClock(
@@ -965,6 +969,8 @@ class TransferScheduler(
         val postCount = roundJobs.mapNotNull { it.batchId?.takeIf { b -> b.isNotBlank() } }.distinct().size
         val waitingNetworkCount = roundJobs.count { it.state == JobState.WAITING_NETWORK }
         val failedCount = roundJobs.count { it.state == JobState.FAILED }
+        val runningCount = active.count { it.state == JobState.RUNNING }
+        val finishingCount = active.count { it.state == JobState.FINISHING }
         val totalBytes = roundJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
         val readBytes = roundJobs.sumOf {
             if (it.state == JobState.DONE && it.fileSize > 0) it.fileSize else it.bytesRead
@@ -979,6 +985,8 @@ class TransferScheduler(
             postCount = postCount,
             waitingNetworkCount = waitingNetworkCount,
             failedCount = failedCount,
+            runningCount = runningCount,
+            finishingCount = finishingCount,
         )
         jobsSnapshot = all.map { it.copy() }
     }

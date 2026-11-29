@@ -106,6 +106,7 @@ class DriveUploadJobStatus {
     required this.state,
     this.reason,
     this.driveFileId,
+    this.queueHidden = false,
   });
 
   final String assetId;
@@ -123,6 +124,10 @@ class DriveUploadJobStatus {
   final String? reason;
   final String? driveFileId;
 
+  /// 1 when hidden by "清除已完成": still backed up (badge keeps showing it),
+  /// but not shown in the upload-queue page.
+  final bool queueHidden;
+
   factory DriveUploadJobStatus.fromMap(Map<Object?, Object?> map) {
     return DriveUploadJobStatus(
       assetId: map['assetId'] as String? ?? '',
@@ -139,6 +144,7 @@ class DriveUploadJobStatus {
       state: DriveBackupState.fromValue(map['state'] as String?),
       reason: map['reason'] as String?,
       driveFileId: map['driveFileId'] as String?,
+      queueHidden: map['queueHidden'] as bool? ?? false,
     );
   }
 }

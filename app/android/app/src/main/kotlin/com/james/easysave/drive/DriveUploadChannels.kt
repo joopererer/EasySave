@@ -147,6 +147,12 @@ object DriveUploadChannels {
                     expectedSize = tJob.fileSize,
                 ),
             )
+            DriveLog.badgeKey(
+                postId,
+                "platform=$platform postId=$postId itemIndex=$itemIndex role=$role",
+                assetId,
+                true,
+            )
             if (role == "main") {
                 val sidecar = (sidecarFinder ?: ::findSidecarMedia)(appContext, mediaId)
                 if (sidecar != null) {
@@ -400,9 +406,11 @@ object DriveUploadChannels {
                 result.success(null)
             }
             "clearCompleted" -> {
-                scheduler.clearCompleted()
+                // Hide synchronously so the very next snapshot() already excludes
+                // the cleared jobs (immediate list refresh, no exit/re-enter).
+                val cleared = scheduler.hideCompletedNow()
                 TransferService.instance?.updateNotificationNow()
-                result.success(null)
+                result.success(mapOf("cleared" to cleared))
             }
             "clearAllJobs" -> {
                 scheduler.clearAll()
@@ -481,6 +489,7 @@ object DriveUploadChannels {
         "state" to job.state.value,
         "reason" to job.reason,
         "driveFileId" to job.driveFileId,
+        "queueHidden" to job.queueHidden,
     )
 
     private fun broadcastEvent(event: DriveUploadProgressEvent) {

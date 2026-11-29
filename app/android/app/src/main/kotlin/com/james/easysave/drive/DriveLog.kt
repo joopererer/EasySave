@@ -92,6 +92,13 @@ object DriveLog {
         d("[DRIVE] auto_enqueue_detail post=${shortHash(postId)} jobs=$jobs with_media_id=$withMediaId with_platform=$withPlatform with_ack=$withAck reason=$reason")
     }
 
+    /// Debug line for the badge-key comparison report (build 107 P2).
+    /// history is the canonical key derived on the Dart/history side,
+    /// db is the assetId stored in drive_upload.db.
+    fun badgeKey(postId: String, history: String, db: String, match: Boolean) {
+        d("[DRIVE] badge_key post=${shortHash(postId)} history=$history db=$db match=${if (match) "y" else "n"}")
+    }
+
     fun shortHash(value: String): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         val bytes = md.digest(value.toByteArray(Charsets.UTF_8))

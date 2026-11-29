@@ -50,6 +50,9 @@ int _bucketOrder(DriveBackupState state) {
   final grouped = <String, List<DriveUploadJobStatus>>{};
   for (final job in jobs) {
     if (job.state == DriveBackupState.cancelled) continue;
+    // A job hidden by "清除已完成" is still backed up, but must not appear in
+    // the queue page.
+    if (job.queueHidden) continue;
     grouped.putIfAbsent('${job.platform}:${job.postId}', () => []).add(job);
   }
 

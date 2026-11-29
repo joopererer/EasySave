@@ -1021,7 +1021,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
               children: [
                 ListTile(
                   key: const Key('mine_cloud_backup_entry'),
-                  leading: const Icon(Icons.cloud_outlined),
+                  leading: const Icon(Icons.backup_outlined),
                   title: const Text('云备份'),
                   subtitle: const Text('备份到 Google Drive'),
                   trailing: const Icon(Icons.chevron_right),
@@ -1035,8 +1035,8 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   },
                 ),
                 ListTile(
-                  leading: const Icon(Icons.backup_outlined),
-                  title: const Text('备份与恢复'),
+                  leading: const Icon(Icons.import_export),
+                  title: const Text('本地备份与恢复'),
                   subtitle: Text(
                     _settings.lastBackupTime != null
                         ? '上次备份：${_formatBackupTime(_settings.lastBackupTime!)}'

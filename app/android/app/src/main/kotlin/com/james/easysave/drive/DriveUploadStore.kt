@@ -84,6 +84,9 @@ data class DriveUploadJob(
     val folderId: String? = null,
     val sessionUri: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
+    /// 1 = this terminal job is hidden from the upload-queue page ("清除已完成")
+    /// but kept in drive_upload.db so history badges keep seeing it as backed up.
+    val queueHidden: Boolean = false,
 )
 
 data class DriveUploadSession(
@@ -121,7 +124,7 @@ interface DriveJobStore {
     fun getJob(assetId: String): DriveUploadJob?
     fun getAllJobs(): List<DriveUploadJob>
     fun deleteJob(assetId: String)
-    fun clearCompletedJobs()
+    fun clearCompletedJobs(): Int
     fun clearAllJobs()
     fun cleanupOldRecords(
         nowMs: Long = System.currentTimeMillis(),
@@ -360,7 +363,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("folder_id", job.folderId)
             put("session_uri", job.sessionUri)
             put("updated_at", job.updatedAt)
-            put("queue_hidden", if (job.state == DriveJobState.CANCELLED) 1 else 0)
+            // "清除已完成" only hides terminal done/skipped/cancelled jobs from the queue page;
+            // they stay in drive_upload.db (driveFileId / assetId intact) so history badges
+            // keep seeing them as backed up. A retry re-enqueues the job with queueHidden=false,
+            // which un-hides it again.
+            put("queue_hidden", if (job.queueHidden && job.state.isTerminal) 1 else 0)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -385,7 +392,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         readableDatabase.query(
             TABLE_JOBS,
             null,
-            "queue_hidden = 0 AND state != 'cancelled'",
+            // Include queue_hidden rows: a job hidden by "清除已完成" is still a
+            // backed-up file, so the badge / "是否已备份" check must keep seeing it.
+            "state != 'cancelled'",
             null,
             null,
             null,
@@ -423,8 +432,16 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         writableDatabase.delete(TABLE_JOBS, "asset_id = ?", arrayOf(assetId))
     }
 
-    override fun clearCompletedJobs() {
-        writableDatabase.delete(TABLE_JOBS, "state IN ('done', 'skipped')", null)
+    override fun clearCompletedJobs(): Int {
+        // "清除已完成" only hides done/skipped jobs (queue_hidden=1): never deletes
+        // done records, never clears driveFileId / assetId, so history badges survive.
+        val cv = ContentValues().apply { put("queue_hidden", 1) }
+        return writableDatabase.update(
+            TABLE_JOBS,
+            cv,
+            "state IN ('done', 'skipped') AND queue_hidden = 0",
+            null,
+        )
     }
 
     override fun clearAllJobs() {
@@ -450,6 +467,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             folderId = cursor.getString(cursor.getColumnIndexOrThrow("folder_id")),
             sessionUri = cursor.getString(cursor.getColumnIndexOrThrow("session_uri")),
             updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+            queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,
         )
     }
 }

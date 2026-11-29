@@ -68,8 +68,33 @@ class _FakeUploadQueueGateway implements UploadQueueGateway {
   @override
   Future<int> clearCompleted() async {
     clearCompletedCalls++;
-    jobs = jobs.where((j) => !j.state.isTerminal || j.state == DriveBackupState.failed).toList();
-    return 1;
+    // New semantics: "清除已完成" only hides terminal jobs (queue_hidden=1),
+    // it never removes the done record nor clears driveFileId/assetId.
+    var hidden = 0;
+    jobs = jobs.map((j) {
+      if (j.state == DriveBackupState.done || j.state == DriveBackupState.skipped) {
+        if (!j.queueHidden) hidden++;
+        return DriveUploadJobStatus(
+          assetId: j.assetId,
+          mediaId: j.mediaId,
+          platform: j.platform,
+          postId: j.postId,
+          itemIndex: j.itemIndex,
+          role: j.role,
+          fileName: j.fileName,
+          mimeType: j.mimeType,
+          downloadedAt: j.downloadedAt,
+          expectedSize: j.expectedSize,
+          uploadedBytes: j.uploadedBytes,
+          state: j.state,
+          reason: j.reason,
+          driveFileId: j.driveFileId,
+          queueHidden: true,
+        );
+      }
+      return j;
+    }).toList();
+    return hidden;
   }
 
   @override
@@ -88,6 +113,7 @@ DriveUploadJobStatus _job(
   int index,
   DriveBackupState state, {
   int downloadedAt = 1700000000000,
+  bool queueHidden = false,
 }) =>
     DriveUploadJobStatus(
       assetId: 'xhs:$postId#$index:main',
@@ -102,6 +128,7 @@ DriveUploadJobStatus _job(
       expectedSize: 1000,
       uploadedBytes: state == DriveBackupState.done ? 1000 : 200,
       state: state,
+      queueHidden: queueHidden,
     );
 
 void main() {
@@ -225,6 +252,49 @@ void main() {
     await tester.pumpAndSettle();
     expect(gw.removeAllFailedCalls, 1);
     expect(gw.jobs.map((j) => j.postId).toList(), ['p_wait']);
+  });
+
+  test('groupAndSortUploadJobs hides queue_hidden jobs but keeps them for badges', () {
+    final jobs = [
+      _job('p_done', 1, DriveBackupState.done, queueHidden: true),
+      _job('p_visible', 1, DriveBackupState.done),
+    ];
+
+    final res = groupAndSortUploadJobs(jobs);
+    expect(res.activeGroups.map((g) => g.postId).toList(), isEmpty);
+    expect(res.completedGroups.map((g) => g.postId).toList(), ['p_visible']);
+    // The hidden done job is still there (queue page only filters it);
+    // badge state must be computable from the full snapshot.
+    expect(jobs.where((j) => j.queueHidden).map((j) => j.state).toList(),
+        [DriveBackupState.done]);
+  });
+
+  testWidgets('UploadQueuePage clears completed: list empty immediately, records kept',
+      (tester) async {
+    final gw = _FakeUploadQueueGateway(
+      jobs: [
+        _job('p_done', 1, DriveBackupState.done),
+        _job('p_done2', 1, DriveBackupState.done),
+      ],
+    );
+    addTearDown(gw.dispose);
+
+    await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gw)));
+    await tester.pumpAndSettle();
+    expect(find.text('已完成 (2)'), findsOneWidget);
+
+    await tester.tap(find.byType(PopupMenuButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('清除已完成'));
+    await tester.pumpAndSettle();
+
+    expect(gw.clearCompletedCalls, 1);
+    // Hidden done records are NOT removed from the snapshot source.
+    expect(
+        gw.jobs.where((j) => j.state == DriveBackupState.done && j.queueHidden == true).length, 2);
+    // The queue page is empty immediately (no exit/re-enter).
+    expect(find.text('已完成'), findsNothing);
+    expect(find.text('暂无上传任务'), findsOneWidget);
   });
 }
 

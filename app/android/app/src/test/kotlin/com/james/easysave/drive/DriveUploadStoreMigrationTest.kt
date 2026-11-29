@@ -143,9 +143,17 @@ class DriveUploadStoreMigrationTest {
             val cleaned = store.cleanupOldRecords(nowMs = now)
             assertEquals(2, cleaned)
 
-            // Queue view only shows recent done; old done & cancelled are excluded
-            val visible = store.getAllJobs()
-            assertEquals(listOf("xhs:recent_done#1:main"), visible.map { it.assetId })
+            // build 107 P0: getAllJobs keeps hidden done rows so history badges and
+            // "is backed up" still work; only the queue page filters them by flag.
+            // Ordered by downloaded_at DESC: recent done first, then old (hidden) done.
+            val all = store.getAllJobs()
+            assertEquals(
+                listOf("xhs:recent_done#1:main", "xhs:old_done#1:main"),
+                all.map { it.assetId },
+            )
+            // The recent one is still visible in the queue; the old one is flagged hidden.
+            assertEquals(false, all.first { it.assetId == "xhs:recent_done#1:main" }.queueHidden)
+            assertEquals(true, all.first { it.assetId == "xhs:old_done#1:main" }.queueHidden)
 
             // Cancelled row was deleted, while old done preserves driveFileId mapping
             assertEquals(null, store.getJob("xhs:cancelled_1#1:main"))
