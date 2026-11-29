@@ -5,10 +5,10 @@ import 'package:flutter/material.dart';
 import '../services/badge_style.dart';
 import '../services/drive_upload_service.dart';
 
-/// Visual kind of a backup badge: collapses [DriveBackupState] into the five
+/// Visual kind of a backup badge: collapses [DriveBackupState] into the six
 /// states the three designs share (done / uploading / queued / waiting /
-/// failed).
-enum BackupBadgeKind { done, uploading, queued, waiting, failed }
+/// failed / cloudMissing).
+enum BackupBadgeKind { done, uploading, queued, waiting, failed, cloudMissing }
 
 /// Palette of one badge state for one design. [shape] paints the cloud (A, B)
 /// or the disc (C); [symbol] is the centre glyph; [disc] the dark translucent
@@ -64,6 +64,7 @@ class BackupBadgePainter extends CustomPainter {
   static const Color _bQueuedCloud = Color(0xFF9AA3AD);
   static const Color _bWaitCloud = Color(0xFF78828C);
   static const Color _bFailCloud = Color(0xFFF57C00);
+  static const Color _bMissingCloud = Color(0xFFFFB300); // amber: cloud missing
 
   static const Color _aDoneSym = Color(0xFF2E9E3E);
   static const Color _aUpSym = Color(0xFF1E88E5);
@@ -71,12 +72,14 @@ class BackupBadgePainter extends CustomPainter {
   static const Color _aWaitCloud = Color(0xFFAEB6BF);
   static const Color _aWaitSym = Color(0xFF454F59);
   static const Color _aFailSym = Color(0xFFE8650A);
+  static const Color _aMissingSym = Color(0xFFF59E0B);
 
   static const Color _cDone = Color(0xFF43A047);
   static const Color _cUp = Color(0xFF1E88E5);
   static const Color _cQueued = Color(0xFF8E98A3);
   static const Color _cWait = Color(0xFF6B7580);
   static const Color _cFail = Color(0xFFEF6C00);
+  static const Color _cMissing = Color(0xFFE89C00);
 
   static const Color _disc = Color(0x73000000); // black 45%
 
@@ -98,6 +101,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: _bWaitCloud, symbol: white, disc: _disc);
           case BackupBadgeKind.failed:
             return const _BadgeColors(shape: _bFailCloud, symbol: white, disc: _disc);
+          case BackupBadgeKind.cloudMissing:
+            return const _BadgeColors(shape: _bMissingCloud, symbol: white, disc: _disc);
         }
       case BadgeStyle.a:
         switch (kind) {
@@ -116,6 +121,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: _aWaitCloud, symbol: _aWaitSym, disc: _disc);
           case BackupBadgeKind.failed:
             return const _BadgeColors(shape: Colors.white, symbol: _aFailSym, disc: _disc);
+          case BackupBadgeKind.cloudMissing:
+            return const _BadgeColors(shape: Colors.white, symbol: _aMissingSym, disc: _disc);
         }
       case BadgeStyle.c:
         switch (kind) {
@@ -130,6 +137,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: _cWait, symbol: Colors.white, stroke: Colors.white);
           case BackupBadgeKind.failed:
             return const _BadgeColors(shape: _cFail, symbol: Colors.white, stroke: Colors.white);
+          case BackupBadgeKind.cloudMissing:
+            return const _BadgeColors(shape: _cMissing, symbol: Colors.white, stroke: Colors.white);
         }
     }
   }
@@ -281,6 +290,13 @@ class BackupBadgePainter extends CustomPainter {
           ),
           fill,
         );
+      case BackupBadgeKind.cloudMissing:
+        // Diagonal slash across the cloud centre.
+        canvas.drawLine(
+          Offset(cx - 3.0 * s, cy + 3.0 * s),
+          Offset(cx + 3.0 * s, cy - 3.0 * s),
+          paint..strokeWidth = _symbolStroke * k,
+        );
       case BackupBadgeKind.failed:
         // Exclamation mark: stem + dot.
         final stem = Paint()
@@ -319,6 +335,8 @@ class BackupBadgePainter extends CustomPainter {
         return BackupBadgeKind.waiting;
       case DriveBackupState.failed:
         return BackupBadgeKind.failed;
+      case DriveBackupState.cloudMissing:
+        return BackupBadgeKind.cloudMissing;
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:

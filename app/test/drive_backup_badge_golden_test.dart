@@ -15,6 +15,7 @@ void main() {
     ('排队中', DriveBackupState.queued),
     ('等待网络', DriveBackupState.waitingNetwork),
     ('失败', DriveBackupState.failed),
+    ('云端缺失', DriveBackupState.cloudMissing),
   ];
 
   final backgrounds = <(String, Color, Color, ThemeData)>[
@@ -62,7 +63,7 @@ void main() {
     return Theme(
       data: ThemeData.light(useMaterial3: true),
       child: Container(
-        width: 5 * 84 + 4 * 8 + 28,
+        width: states.length * 84 + (states.length - 1) * 8 + 28,
         padding: const EdgeInsets.all(14),
         color: const Color(0xFFEDEDED),
         child: Column(
@@ -102,7 +103,7 @@ void main() {
 
   testWidgets('DriveBackupBadge golden: 3 designs x 5 states x 3 backgrounds',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(500, 1100));
+    await tester.binding.setSurfaceSize(const Size(680, 1200));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     for (final style in BadgeStyle.values) {

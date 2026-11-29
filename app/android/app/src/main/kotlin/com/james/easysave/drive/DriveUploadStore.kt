@@ -28,10 +28,13 @@ enum class DriveJobState(val value: String) {
     DONE("done"),
     FAILED("failed"),
     SKIPPED("skipped"),
-    CANCELLED("cancelled");
+    CANCELLED("cancelled"),
+    /// 对账后判定本机仍有文件但云端已缺失：保留 assetId、清空 driveFileId，
+    /// 不再被调度上传（需自动补传或用户“重新备份”）。
+    CLOUD_MISSING("cloud_missing");
 
     val isTerminal: Boolean
-        get() = this == DONE || this == FAILED || this == SKIPPED || this == CANCELLED
+        get() = this == DONE || this == FAILED || this == SKIPPED || this == CANCELLED || this == CLOUD_MISSING
 
     companion object {
         fun fromValue(v: String?): DriveJobState =
@@ -59,7 +62,8 @@ enum class DriveJobState(val value: String) {
                 WAITING_WIFI -> to in setOf(
                     QUEUED, WAITING_NETWORK, UPLOADING, FAILED, CANCELLED
                 )
-                DONE, SKIPPED, CANCELLED -> to == QUEUED
+                DONE, SKIPPED, CANCELLED -> to == QUEUED || to == CLOUD_MISSING
+                CLOUD_MISSING -> to == QUEUED
                 FAILED -> to == QUEUED || to == CANCELLED
             }
         }

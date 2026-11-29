@@ -232,6 +232,20 @@ class DriveUploadScheduler(
     fun resumeQueue() = send(DriveSchedulerEvent.ResumeQueue)
     fun restoreFromStore() = send(DriveSchedulerEvent.Restore)
 
+    /** P1-4 reconciliation: mark a job's state (e.g. DONE -> CLOUD_MISSING) and persist it. */
+    fun markJobState(
+        assetId: String,
+        state: DriveJobState,
+        reason: String? = null,
+        driveFileId: String? = null,
+    ): DriveUploadJob? {
+        val cur = jobs[assetId] ?: return null
+        return updateJobState(cur, state, reason = reason, driveFileId = driveFileId)
+    }
+
+    /** P1-4 reconciliation: wake the dispatcher so re-queued jobs start. */
+    fun kick() = dispatchNextIfIdle()
+
     fun snapshot(): List<DriveUploadJob> {
         if (jobs.isNotEmpty()) {
             return jobs.values.sortedByDescending { it.downloadedAt }

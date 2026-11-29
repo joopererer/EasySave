@@ -33,6 +33,8 @@ int _bucketOrder(DriveBackupState state) {
     case DriveBackupState.waitingNetwork:
     case DriveBackupState.waitingWifi:
       return 2; // Waiting
+    case DriveBackupState.cloudMissing:
+      return 2; // 云端缺失：需要用户处理或自动补传
     case DriveBackupState.failed:
       return 3; // Failed
     case DriveBackupState.done:
@@ -267,6 +269,8 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
             : '已备份 · ${_formatBytes(job.expectedSize)}';
       case DriveBackupState.skipped:
         return '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
+      case DriveBackupState.cloudMissing:
+        return '云端缺失 · 点击重新备份';
       case DriveBackupState.cancelled:
       case DriveBackupState.none:
         return '';

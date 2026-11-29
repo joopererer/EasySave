@@ -10,7 +10,13 @@ enum DriveBackupState {
   done,
   failed,
   skipped,
-  cancelled;
+  cancelled,
+
+  /// Reconciliation found the file locally present but missing on Drive
+  /// (deleted, in the trash, or size mismatch). Kept assetId, cleared
+  /// driveFileId. Auto-backup re-queues it; otherwise the badge shows
+  /// "云端缺失" and offers "重新备份".
+  cloudMissing;
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -32,6 +38,8 @@ enum DriveBackupState {
         return DriveBackupState.skipped;
       case 'cancelled':
         return DriveBackupState.cancelled;
+      case 'cloud_missing':
+        return DriveBackupState.cloudMissing;
       default:
         return DriveBackupState.none;
     }
@@ -276,6 +284,29 @@ class DriveUploadService {
         .whereType<Map<Object?, Object?>>()
         .map(DriveUploadJobStatus.fromMap)
         .toList();
+  }
+
+  /// P1-4 reconciliation (Drive Changes API). Pass [force] for the manual
+  /// "立即检查" button (bypasses the 6-hour throttle).
+  static Future<Map<String, dynamic>> reconcile({bool force = false}) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('reconcile', {
+      'force': force,
+    });
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  /// Creates or updates `posts/<platform>_<postId>.json` on Drive (dedup by postKey).
+  static Future<String?> upsertPost({
+    required String platform,
+    required String postId,
+    required String json,
+  }) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('upsertPost', {
+      'platform': platform,
+      'postId': postId,
+      'json': json,
+    });
+    return res?['driveFileId'] as String?;
   }
 }
 

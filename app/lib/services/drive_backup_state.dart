@@ -132,6 +132,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     if (list.any((s) => s == DriveBackupState.verifying)) return DriveBackupState.verifying;
     if (list.any((s) => s == DriveBackupState.waitingNetwork)) return DriveBackupState.waitingNetwork;
     if (list.any((s) => s == DriveBackupState.waitingWifi)) return DriveBackupState.waitingWifi;
+    if (list.any((s) => s == DriveBackupState.cloudMissing)) return DriveBackupState.cloudMissing;
     if (list.any((s) => s == DriveBackupState.queued)) return DriveBackupState.queued;
     final activeOrDone = list
         .where((s) => s != DriveBackupState.skipped && s != DriveBackupState.cancelled)

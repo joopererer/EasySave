@@ -99,8 +99,17 @@ object DriveLog {
         d("[DRIVE] badge_key post=${shortHash(postId)} history=$history db=$db match=${if (match) "y" else "n"}")
     }
 
-    fun shortHash(value: String): String {
-        val md = java.security.MessageDigest.getInstance("SHA-256")
+    /// P1-4 reconciliation result line.
+    fun reconcile(mode: String, checked: Int, missing: Int, requeued: Int, ms: Long) {
+        d("[DRIVE] reconcile mode=$mode checked=$checked missing=$missing requeued=$requeued ms=$ms")
+    }
+
+    /// P1-4 one-time backfill of post JSON for posts that already had ≥1 backed file.
+    fun backfill(posts: Int) {
+        d("[DRIVE] backfill posts=$posts")
+    }
+
+    fun shortHash(value: String): String {        val md = java.security.MessageDigest.getInstance("SHA-256")
         val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
         return bytes.take(4).joinToString("") { "%02x".format(it) }
     }

@@ -456,11 +456,82 @@ object DriveUploadChannels {
                     }
                 }
             }
+            "reconcile" -> {
+                val force = call.argument<Boolean>("force") ?: false
+                scope.launch(Dispatchers.IO) {
+                    val appContext2 = context.applicationContext
+                    val store = DriveUploadStore(appContext2)
+                    val sched = getOrCreateScheduler(appContext2)
+                    val auth = DriveAuthManager.getInstance(appContext2)
+                    val prefs = appContext2.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                    val reconciler = DriveChangesReconciler(
+                        api = DriveApiClient(),
+                        tokenProvider = auth.tokenProvider(appContext2),
+                        jobStore = store,
+                        scheduler = sched,
+                        mediaResolver = { mediaId ->
+                            val info = MediaStoreBridge.resolvePresentMedia(appContext2, mediaId)
+                                ?: return@DriveChangesReconciler null
+                            ResolvedDriveSource(
+                                source = ContentUriUploadSource(
+                                    appContext2.contentResolver,
+                                    info.uri,
+                                    info.size,
+                                ),
+                                size = info.size,
+                                mimeType = info.mimeType,
+                                fileName = info.displayName,
+                            )
+                        },
+                        prefs = prefs,
+                        autoBackup = { prefs.getBoolean("flutter.driveAutoBackup", false) },
+                    )
+                    val res = reconciler.reconcile(force = force)
+                    mainHandler.post {
+                        result.success(mapOf(
+                            "mode" to res.mode,
+                            "checked" to res.checked,
+                            "missing" to res.missing,
+                            "requeued" to res.requeued,
+                        ))
+                    }
+                }
+            }
+            "upsertPost" -> {
+                val platform = call.argument<String>("platform")
+                val postId = call.argument<String>("postId")
+                val json = call.argument<String>("json")
+                if (platform.isNullOrBlank() || postId.isNullOrBlank() || json == null) {
+                    result.error("bad_args", "platform/postId/json required", null)
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val appContext2 = context.applicationContext
+                        val auth = DriveAuthManager.getInstance(appContext2)
+                        val postKey = "${platform.trim().lowercase()}:${postId.trim()}"
+                        val fileName = "${platform.trim().lowercase()}_${postId.trim()}.json"
+                        val res = DriveApiClient().upsertPost(
+                            postKey,
+                            json,
+                            fileName,
+                            auth.tokenProvider(appContext2),
+                            folderCache = DriveUploadStore(appContext2),
+                        )
+                        mainHandler.post {
+                            result.success(mapOf("driveFileId" to res.driveFileId))
+                        }
+                    } catch (e: Throwable) {
+                        mainHandler.post {
+                            result.error("upsert_post_failed", e.message, null)
+                        }
+                    }
+                }
+            }
             "snapshot" -> {
                 val list = scheduler.snapshot().map { jobToMap(it) }
                 result.success(list)
-            }
-            "getQueueStatus" -> {
+            }            "getQueueStatus" -> {
                 val list = scheduler.snapshot().map { jobToMap(it) }
                 result.success(
                     mapOf(

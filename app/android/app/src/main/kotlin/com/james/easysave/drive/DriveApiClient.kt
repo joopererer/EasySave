@@ -15,10 +15,12 @@ import okhttp3.Response
 import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -69,13 +71,21 @@ class ContentUriUploadSource(
     }
 }
 
+class BytesUploadSource(
+    private val bytes: ByteArray,
+) : DriveUploadSource {
+    override val totalSize: Long = bytes.size.toLong()
+    override fun openInputStream(offset: Long): InputStream {
+        val start = offset.coerceIn(0L, bytes.size.toLong()).toInt()
+        return ByteArrayInputStream(bytes, start, bytes.size - start)
+    }
+}
+
 class DriveApiException(
     val code: String,
     override val message: String,
     val statusCode: Int? = null,
-) : Exception(message)
-
-data class DriveUploadResult(
+) : Exception(message)data class DriveUploadResult(
     val driveFileId: String,
     val md5Checksum: String,
     val uploadedBytes: Long,
@@ -261,6 +271,234 @@ class DriveApiClient(
         val existing = findByAssetId(assetId, tokenProvider) ?: return false
         deleteFile(existing.id, tokenProvider)
         return true
+    }
+
+    // ---- P1-4 reconciliation (Drive Changes API) ----
+
+    /** A media/post file as it exists on Drive (subset of fields used for reconciliation). */
+    data class DriveRemoteMedia(
+        val assetId: String,
+        val fileId: String,
+        val size: Long,
+        val md5Checksum: String?,
+        val trashed: Boolean,
+    )
+
+    data class ChangesPage(
+        val files: List<DriveRemoteMedia>,
+        val nextPageToken: String?,
+        val newStartPageToken: String?,
+    )
+
+    /** Returns the Drive changes start page token to seed incremental reconciliation. */
+    suspend fun getStartPageToken(tokenProvider: DriveTokenProvider): String? {
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/changes/startPageToken")
+            .addQueryParameter("fields", "startPageToken")
+            .build()
+        executeWithAuthRetry("changes_start_token", tokenProvider) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }.use { resp ->
+            if (!resp.isSuccessful) {
+                throw DriveApiException("changes_start_token_failed", "HTTP ${resp.code}", resp.code)
+            }
+            return JSONObject(resp.body.string()).optString("startPageToken").takeIf { it.isNotBlank() }
+        }
+    }
+
+    /**
+     * Full baseline: every EasySave-created media file (`appProperties.kind=media`),
+     * paged. Fields limited to id / appProperties / size / md5Checksum / trashed.
+     */
+    suspend fun listMediaFilesBaseline(tokenProvider: DriveTokenProvider): List<DriveRemoteMedia> {
+        val out = mutableListOf<DriveRemoteMedia>()
+        var pageToken: String? = null
+        do {
+            val builder = apiBaseUrl.newBuilder()
+                .addPathSegments("drive/v3/files")
+                .addQueryParameter(
+                    "q",
+                    "appProperties has { key='kind' and value='media' } and trashed=false",
+                )
+                .addQueryParameter("fields", "nextPageToken,files(id,appProperties,size,md5Checksum,trashed)")
+                .addQueryParameter("spaces", "drive")
+                .addQueryParameter("pageSize", "1000")
+            if (pageToken != null) builder.addQueryParameter("pageToken", pageToken)
+            val url = builder.build()
+            executeWithAuthRetry("media_baseline", tokenProvider) { token ->
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+            }.use { resp ->
+                if (!resp.isSuccessful) {
+                    throw DriveApiException("media_baseline_failed", "HTTP ${resp.code}", resp.code)
+                }
+                val root = JSONObject(resp.body.string())
+                parseRemoteFiles(root.optJSONArray("files"), out)
+                pageToken = root.optString("nextPageToken").takeIf { it.isNotBlank() }
+            }
+        } while (pageToken != null)
+        return out
+    }
+
+    /** Incremental changes since [pageToken]. Returns changed media/post files + a new token. */
+    suspend fun listChanges(
+        pageToken: String,
+        tokenProvider: DriveTokenProvider,
+    ): ChangesPage {
+        val out = mutableListOf<DriveRemoteMedia>()
+        var newStartPageToken: String? = null
+        var next: String? = pageToken
+        while (next != null) {
+            val url = apiBaseUrl.newBuilder()
+                .addPathSegments("drive/v3/changes")
+                .addQueryParameter("pageToken", next)
+                .addQueryParameter(
+                    "fields",
+                    "nextPageToken,newStartPageToken,changes(file(id,appProperties,size,md5Checksum,trashed))",
+                )
+                .addQueryParameter("spaces", "drive")
+                .addQueryParameter("pageSize", "1000")
+                .build()
+            executeWithAuthRetry("changes_list", tokenProvider) { token ->
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+            }.use { resp ->
+                if (!resp.isSuccessful) {
+                    throw DriveApiException("changes_list_failed", "HTTP ${resp.code}", resp.code)
+                }
+                val root = JSONObject(resp.body.string())
+                val changes = root.optJSONArray("changes")
+                if (changes != null) {
+                    val files = JSONArray()
+                    for (i in 0 until changes.length()) {
+                        val file = changes.optJSONObject(i)?.optJSONObject("file") ?: continue
+                        files.put(file)
+                    }
+                    parseRemoteFiles(files, out)
+                }
+                newStartPageToken = root.optString("newStartPageToken").takeIf { it.isNotBlank() }
+                next = root.optString("nextPageToken").takeIf { it.isNotBlank() }
+            }
+        }
+        return ChangesPage(out, nextPageToken = null, newStartPageToken = newStartPageToken)
+    }
+
+    private fun parseRemoteFiles(files: JSONArray?, out: MutableList<DriveRemoteMedia>) {
+        if (files == null) return
+        for (i in 0 until files.length()) {
+            val obj = files.optJSONObject(i) ?: continue
+            val props = obj.optJSONObject("appProperties") ?: continue
+            val assetId = props.optString("assetId")
+            val postKey = props.optString("postKey")
+            val kind = props.optString("kind")
+            // Media files carry assetId; post JSON files carry postKey (kind=post).
+            val key = assetId.takeIf { it.isNotBlank() } ?: postKey.takeIf { it.isNotBlank() } ?: continue
+            if (kind.isNotBlank() && kind != "media" && kind != "post") continue
+            val fileId = obj.optString("id")
+            if (fileId.isBlank()) continue
+            val size = obj.optString("size", "0").toLongOrNull() ?: 0L
+            val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
+            out.add(
+                DriveRemoteMedia(
+                    assetId = key,
+                    fileId = fileId,
+                    size = size,
+                    md5Checksum = md5,
+                    trashed = obj.optBoolean("trashed", false),
+                ),
+            )
+        }
+    }
+
+    /** Finds the post JSON for [postKey] (appProperties kind=post), or null. */
+    suspend fun findPostByPostKey(
+        postKey: String,
+        tokenProvider: DriveTokenProvider,
+    ): DriveExistingFile? {
+        val escaped = postKey.replace("'", "\\'")
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addQueryParameter(
+                "q",
+                "appProperties has { key='postKey' and value='$escaped' } and " +
+                    "appProperties has { key='kind' and value='post' } and trashed=false",
+            )
+            .addQueryParameter("fields", "files(id,size,md5Checksum)")
+            .addQueryParameter("spaces", "drive")
+            .addQueryParameter("pageSize", "1")
+            .build()
+        executeWithAuthRetry("post_query", tokenProvider) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }.use { resp ->
+            if (!resp.isSuccessful) {
+                throw DriveApiException("post_query_failed", "HTTP ${resp.code}", resp.code)
+            }
+            val files = JSONObject(resp.body.string()).optJSONArray("files") ?: JSONArray()
+            if (files.length() == 0) return null
+            val obj = files.getJSONObject(0)
+            val id = obj.optString("id")
+            if (id.isBlank()) return null
+            val size = obj.optString("size", "0").toLongOrNull() ?: 0L
+            val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
+            return DriveExistingFile(id = id, size = size, md5Checksum = md5)
+        }
+    }
+
+    /**
+     * Creates or updates `posts/<platform>_<postId>.json` by [postKey] (never a
+     * duplicate): existing -> files.update on the same driveFileId, otherwise a
+     * new file in the posts folder. appProperties = kind=post, postKey, schema=1.
+     */
+    suspend fun upsertPost(
+        postKey: String,
+        json: String,
+        fileName: String,
+        tokenProvider: DriveTokenProvider,
+        folderCache: DriveFolderCache? = null,
+        networkChecker: NetworkCapabilityChecker? = null,
+        waitForNetwork: (suspend () -> Unit)? = null,
+    ): DriveUploadResult {
+        val bytes = json.toByteArray(StandardCharsets.UTF_8)
+        val existing = findPostByPostKey(postKey, tokenProvider)
+        val folderId = if (existing == null) {
+            ensurePostsFolder(tokenProvider, folderCache, verifyCached = true)
+        } else {
+            "" // files.update keeps the original parent
+        }
+        val props = mapOf(
+            "assetId" to "post:$postKey",
+            "kind" to "post",
+            "postKey" to postKey,
+            "schema" to "1",
+        )
+        return uploadSourceResumable(
+            uploadId = "post:$postKey",
+            source = BytesUploadSource(bytes),
+            sourceLabel = "post:$postKey",
+            fileName = fileName,
+            mimeType = "application/json",
+            folderId = folderId,
+            assetId = "post:$postKey",
+            tokenProvider = tokenProvider,
+            appProperties = props,
+            existingFileId = existing?.id,
+            networkChecker = networkChecker,
+            waitForNetwork = waitForNetwork,
+        )
     }
 
     suspend fun isFolderValid(

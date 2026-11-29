@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/dev_log.dart';
 import '../services/drive_backup_state.dart';
+import '../services/drive_post_json.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
@@ -146,6 +148,70 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
           }
         });
       } catch (_) {}
+      // P1-4: reconcile with Drive (baseline / changes) when the page opens;
+      // the 6-hour throttle lives on the native side.
+      unawaited(_reconcileDrive(force: false));
+      // P1-4: one-time backfill of post JSON for posts that already had ≥1 backed file.
+      unawaited(_backfillPostsOnce());
+    }
+  }
+
+  Future<void> _backfillPostsOnce() async {
+    try {
+      final prefs = await SharedPreferences.getInstance().timeout(
+        const Duration(milliseconds: 200),
+      );
+      if (prefs.getBool('drive_post_backfill_done') == true) return;
+      final records = await widget.gateway.loadAllRecords();
+      final jobs = await widget.gateway.getQueueSnapshot();
+      final driveFileIdFor = <String, String>{};
+      for (final j in jobs) {
+        if (j.driveFileId != null && j.driveFileId!.isNotEmpty) {
+          driveFileIdFor[j.assetId] = j.driveFileId!;
+        }
+      }
+      var posted = 0;
+      for (final r in records) {
+        if (r.isDeleted) continue;
+        if (!DriveBackupCoordinator.instance.hasAnyDriveBackup(r)) continue;
+        final json = jsonEncode(
+          PostJson.build(r, driveFileIdFor: (assetId) => driveFileIdFor[assetId]),
+        );
+        await DriveUploadService.upsertPost(
+          platform: r.platform,
+          postId: r.postId,
+          json: json,
+        );
+        posted++;
+      }
+      await prefs.setBool('drive_post_backfill_done', true);
+      DevLog.write('DRIVE', '[DRIVE] backfill posts=$posted', level: DevLogLevel.info);
+      if (!mounted) return;
+      setState(() {
+        _notice = _notice == null || _notice!.isEmpty
+            ? '已补齐 $posted 条帖子元数据'
+            : '$_notice · 已补齐 $posted 条帖子元数据';
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _reconcileDrive({required bool force}) async {
+    try {
+      final result = await DriveUploadService.reconcile(force: force);
+      if (!mounted) return;
+      final mode = result['mode']?.toString();
+      if (mode == 'baseline' || mode == 'changes') {
+        unawaited(_refreshQueueOnly());
+      }
+      if (force && mounted) {
+        setState(() {
+          _notice = '对账完成：检查 ${result['checked']} 项，云端缺失 ${result['missing']} 项';
+        });
+      }
+    } catch (_) {
+      if (force && mounted) {
+        setState(() => _notice = '对账失败，请稍后重试');
+      }
     }
   }
 
@@ -625,7 +691,18 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
     final failedCount = _jobs.where((j) => j.state == DriveBackupState.failed).length;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('云备份')),
+      appBar: AppBar(
+        title: const Text('云备份'),
+        actions: [
+          if (widget.gateway is DefaultCloudBackupGateway)
+            IconButton(
+              key: const Key('cloud_reconcile_now_button'),
+              tooltip: '立即检查云端',
+              icon: const Icon(Icons.sync),
+              onPressed: () => _reconcileDrive(force: true),
+            ),
+        ],
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(

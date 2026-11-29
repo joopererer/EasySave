@@ -71,6 +71,8 @@ class DriveBackupBadge extends StatelessWidget {
         return '等待 Wi-Fi';
       case DriveBackupState.failed:
         return '备份失败';
+      case DriveBackupState.cloudMissing:
+        return '云端缺失';
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:
@@ -92,6 +94,8 @@ class DriveBackupBadge extends StatelessWidget {
         return Colors.grey.shade400;
       case DriveBackupState.failed:
         return kFailedOrange;
+      case DriveBackupState.cloudMissing:
+        return Color(0xFFFFB300);
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:
