@@ -2,6 +2,7 @@
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'badge_style.dart';
 import 'creator_sort.dart';
 import 'image_format_preference.dart';
 
@@ -126,6 +127,12 @@ class AppSettings {
   bool driveAutoBackupPrompted = false;
   String? driveAccountHash;
 
+  /// Developer option (build 105): which of the three cloud-backup badge
+  /// designs the UI draws (A: white cloud + coloured symbol, B: coloured
+  /// cloud + white symbol, C: solid disc). Default B. Changing it takes
+  /// effect immediately through [badgeStyleNotifier].
+  BadgeStyle backupBadgeStyle = BadgeStyle.b;
+
   bool get useNewTransferPipeline => !useLegacyPipeline;
   set useNewTransferPipeline(bool value) => useLegacyPipeline = !value;
 
@@ -139,7 +146,7 @@ class AppSettings {
       prefs.getBool('useNewTransferPipeline');
       await prefs.remove('useNewTransferPipeline');
     }
-    return AppSettings()
+    final result = AppSettings()
       ..albumName = prefs.getString('albumName') ?? defaultAlbumName
       ..namePattern = prefs.getString('namePattern') ?? defaultNamePattern
       ..saveCaptionTxt = prefs.getBool('saveCaptionTxt') ?? false
@@ -194,7 +201,14 @@ class AppSettings {
       ..driveAutoBackup = prefs.getBool('driveAutoBackup') ?? false
       ..driveWifiOnly = prefs.getBool('driveWifiOnly') ?? true
       ..driveAutoBackupPrompted = prefs.getBool('driveAutoBackupPrompted') ?? false
+      ..backupBadgeStyle = _enumFromName(
+        BadgeStyle.values,
+        prefs.getString('backupBadgeStyle'),
+        BadgeStyle.b,
+      )
       ..driveAccountHash = prefs.getString('driveAccountHash');
+    BadgeStyleController.set(result.backupBadgeStyle);
+    return result;
   }
 
   Future<void> save() async {
@@ -249,6 +263,7 @@ class AppSettings {
     await prefs.setBool('driveAutoBackup', driveAutoBackup);
     await prefs.setBool('driveWifiOnly', driveWifiOnly);
     await prefs.setBool('driveAutoBackupPrompted', driveAutoBackupPrompted);
+    await prefs.setString('backupBadgeStyle', backupBadgeStyle.name);
     if (driveAccountHash != null && driveAccountHash!.isNotEmpty) {
       await prefs.setString('driveAccountHash', driveAccountHash!);
     } else {

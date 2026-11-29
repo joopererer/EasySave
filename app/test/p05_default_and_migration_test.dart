@@ -46,6 +46,11 @@ class _FakeTransferClient extends TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     final id = jobId ?? '';
     if (!activeJobIds.add(id)) {
@@ -79,7 +84,10 @@ class _FakeTransferClient extends TransferClient {
   }
 
   @override
-  Future<bool> ackHistoryWritten(List<String> jobIds) async {
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+  }) async {
     ackedHistory.add(List<String>.from(jobIds));
     return true;
   }

@@ -394,7 +394,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           padding: const EdgeInsets.fromLTRB(16, 12, 8, 6),
           child: Row(
             children: [
-              DriveBackupBadge(state: group.worstState, compact: true),
+              DriveBackupBadge(state: group.worstState),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(

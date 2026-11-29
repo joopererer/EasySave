@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
+import '../services/badge_style.dart';
 import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
 import '../services/bubble_service.dart';
@@ -1174,6 +1175,38 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       );
                       await _saveSettings();
                     },
+                  ),
+                  // build 105: three cloud-backup badge designs, switched live.
+                  ListTile(
+                    key: const Key('backup_badge_style_tile'),
+                    title: const Text('备份角标样式'),
+                    subtitle: Text(
+                      switch (_settings.backupBadgeStyle) {
+                        BadgeStyle.a => 'A · 白云 + 彩色符号',
+                        BadgeStyle.b => 'B · 整朵云着色（默认）',
+                        BadgeStyle.c => 'C · 实心圆标',
+                      },
+                    ),
+                    trailing: SegmentedButton<BadgeStyle>(
+                      segments: const [
+                        ButtonSegment(value: BadgeStyle.a, label: Text('A')),
+                        ButtonSegment(value: BadgeStyle.b, label: Text('B')),
+                        ButtonSegment(value: BadgeStyle.c, label: Text('C')),
+                      ],
+                      selected: {_settings.backupBadgeStyle},
+                      showSelectedIcon: false,
+                      style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onSelectionChanged: (selection) async {
+                        final style = selection.first;
+                        setState(() => _settings.backupBadgeStyle = style);
+                        // Takes effect immediately, no restart.
+                        BadgeStyleController.set(style);
+                        await _saveSettings();
+                      },
+                    ),
                   ),
                   ListTile(
                     key: const Key('transfer_service_self_check'),

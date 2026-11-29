@@ -81,8 +81,15 @@ object DriveLog {
         d("[DRIVE] auto_enqueue post=${shortHash(postId)} engine=$engine files=$files skipped=$skipped")
     }
 
-    fun autoEnqueueDetail(postId: String, jobs: Int, withMediaId: Int, withPlatform: Int, reason: String) {
-        d("[DRIVE] auto_enqueue_detail post=${shortHash(postId)} jobs=$jobs with_media_id=$withMediaId with_platform=$withPlatform reason=$reason")
+    fun autoEnqueueDetail(
+        postId: String,
+        jobs: Int,
+        withMediaId: Int,
+        withPlatform: Int,
+        reason: String,
+        withAck: Int = 0,
+    ) {
+        d("[DRIVE] auto_enqueue_detail post=${shortHash(postId)} jobs=$jobs with_media_id=$withMediaId with_platform=$withPlatform with_ack=$withAck reason=$reason")
     }
 
     fun shortHash(value: String): String {

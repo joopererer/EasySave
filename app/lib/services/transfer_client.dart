@@ -149,9 +149,13 @@ class TransferClient {
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
     Duration enqueueTimeout = const Duration(seconds: 10),
-  })  : _methodChannel = methodChannel ?? const MethodChannel('easysave/transfer'),
+  })  : _methodChannel = methodChannel ?? const MethodChannel(channelName),
         _eventChannel = eventChannel ?? const EventChannel('easysave/transfer/events'),
         _enqueueTimeout = enqueueTimeout;
+
+  /// Method channel shared with `TransferChannels.METHOD_CHANNEL_NAME`;
+  /// pinned by spec/transfer_channel_contract.json on both sides.
+  static const String channelName = 'easysave/transfer';
 
   final MethodChannel _methodChannel;
   final EventChannel _eventChannel;
@@ -213,6 +217,11 @@ class TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     final result = await _methodChannel.invokeMethod<String>('enqueue', {
       if (jobId != null) 'jobId': jobId,
@@ -231,6 +240,13 @@ class TransferClient {
       if (provenance != null) 'provenance': provenance,
       if (batchTotalCount != null && batchTotalCount > 0)
         'batchTotalCount': batchTotalCount,
+      if (platform != null && platform.trim().isNotEmpty)
+        'platform': platform.trim(),
+      if (postId != null && postId.trim().isNotEmpty) 'postId': postId.trim(),
+      if (itemIndex != null && itemIndex > 0) 'itemIndex': itemIndex,
+      if (role != null && role.trim().isNotEmpty) 'role': role.trim(),
+      if (mediaId != null && mediaId.trim().isNotEmpty)
+        'mediaId': mediaId.trim(),
     }).timeout(_enqueueTimeout);
     if (result == null || result.trim().isEmpty) {
       throw StateError('TransferService enqueue returned empty jobId');
@@ -357,11 +373,34 @@ class TransferClient {
     }
   }
 
-  Future<bool> ackHistoryWritten(List<String> jobIds) async {
+  /// Per-file facts the native auto-backup needs. At ack time everything is
+  /// known on the Dart side (it just wrote the history row), so the values
+  /// travel with the ack; transfer.db stays only as a fallback.
+  static Map<String, Object?> historyFileAckPayload({
+    required String jobId,
+    required String mediaId,
+    required String platform,
+    required String postId,
+    required int itemIndex,
+    required String role,
+  }) => {
+    'jobId': jobId,
+    'mediaId': mediaId,
+    'platform': platform,
+    'postId': postId,
+    'itemIndex': itemIndex,
+    'role': role,
+  };
+
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+  }) async {
     if (jobIds.isEmpty) return true;
     try {
       final res = await _methodChannel.invokeMethod<bool>('ackHistoryWritten', {
         'jobIds': jobIds,
+        if (files != null && files.isNotEmpty) 'files': files,
       });
       return res ?? false;
     } catch (_) {

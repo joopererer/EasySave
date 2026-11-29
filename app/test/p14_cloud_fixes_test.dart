@@ -5,7 +5,6 @@ import 'package:easysave/services/drive_prototype_service.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/settings.dart';
-import 'package:easysave/widgets/delete_records_sheet.dart';
 import 'package:easysave/widgets/drive_backup_badge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -147,13 +146,21 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('DriveBackupBadge done state uses check_rounded without circle', (tester) async {
+  testWidgets('DriveBackupBadge is a 22dp vector badge with no Material icon', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(
-        home: Scaffold(body: DriveBackupBadge(state: DriveBackupState.done, compact: true)),
+        home: Scaffold(body: DriveBackupBadge(state: DriveBackupState.done)),
       ),
     );
-    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.check_circle), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(DriveBackupBadge),
+        matching: find.byType(CustomPaint),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.check_rounded), findsNothing);
+    expect(find.byIcon(Icons.cloud_outlined), findsNothing);
+    expect(tester.getSize(find.byType(DriveBackupBadge)), const Size(22, 22));
   });
 }

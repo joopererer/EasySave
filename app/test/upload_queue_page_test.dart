@@ -150,7 +150,7 @@ void main() {
     expect(gw.pauseCalls, 1);
   });
 
-  testWidgets('DriveBackupBadge renders 4 visual states and hides none/cancelled', (tester) async {
+  testWidgets('DriveBackupBadge renders every state and hides none/cancelled', (tester) async {
     for (final state in [
       DriveBackupState.done,
       DriveBackupState.uploading,
@@ -159,20 +159,26 @@ void main() {
     ]) {
       await tester.pumpWidget(
         MaterialApp(
-          home: Scaffold(body: DriveBackupBadge(state: state, compact: true)),
+          home: Scaffold(body: DriveBackupBadge(state: state)),
         ),
       );
-      expect(find.byType(Container), findsWidgets);
+      expect(
+        find.descendant(
+          of: find.byType(DriveBackupBadge),
+          matching: find.byType(CustomPaint),
+        ),
+        findsOneWidget,
+      );
     }
 
     await tester.pumpWidget(
       const MaterialApp(
         home: Scaffold(
-          body: DriveBackupBadge(state: DriveBackupState.cancelled, compact: true),
+          body: DriveBackupBadge(state: DriveBackupState.cancelled),
         ),
       ),
     );
-    expect(find.byType(Container), findsNothing);
+    expect(tester.getSize(find.byType(DriveBackupBadge)), Size.zero);
   });
 
   testWidgets('UploadQueuePage supports removing failed item, failed group, and all failed',

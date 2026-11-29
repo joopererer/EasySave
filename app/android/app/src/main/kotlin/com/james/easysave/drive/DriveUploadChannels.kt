@@ -35,6 +35,14 @@ object DriveUploadChannels {
     private val eventSinks = CopyOnWriteArrayList<EventChannel.EventSink>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    /**
+     * Channel-contract test hook: when set, the auto-enqueue started from the
+     * real `ackHistoryWritten` handler dispatches through these instead of
+     * the production scheduler / TransferService. Never set in production.
+     */
+    @Volatile
+    var autoEnqueueHooksForTesting: Pair<(Context) -> Unit, (List<DriveUploadJob>) -> Int>? = null
+
     @Volatile
     private var sharedScheduler: DriveUploadScheduler? = null
 
@@ -48,6 +56,7 @@ object DriveUploadChannels {
         context: Context,
         jobIds: List<String>,
         store: com.james.easysave.transfer.TransferStore,
+        ackFiles: List<com.james.easysave.transfer.TransferChannels.AckHistoryFile> = emptyList(),
         schedulerOverride: DriveUploadScheduler? = null,
         sidecarFinder: ((Context, String) -> Triple<String, String, Long>?)? = null,
         startServiceFn: ((Context) -> Unit)? = null,
@@ -70,6 +79,7 @@ object DriveUploadChannels {
         }
 
         val transfersDir = java.io.File(appContext.filesDir, "transfers")
+        val ackById = ackFiles.associateBy { it.jobId }
         val driveJobs = mutableListOf<DriveUploadJob>()
         val postIds = mutableSetOf<String>()
         var withMediaId = 0
@@ -77,14 +87,19 @@ object DriveUploadChannels {
 
         for (jobId in jobIds) {
             val tJob = store.getJob(jobId) ?: continue
-            val mediaId = tJob.mediaId?.trim().orEmpty()
+            val ack = ackById[jobId]
+
+            // Prefer the facts carried by the ack itself (the Dart history
+            // writer knows platform / postId / itemIndex / role / mediaId for
+            // every file it just wrote). transfer.db and <jobId>.meta are only
+            // fallbacks for the paths that never produce an ack payload.
+            val mediaId = (ack?.mediaId?.takeIf { it.isNotBlank() } ?: tJob.mediaId)?.trim().orEmpty()
             if (mediaId.isEmpty()) continue
             withMediaId++
 
-            // Prefer fields persisted in transfer.db because TransferFinalizer deletes <jobId>.meta on finish.
-            var platform = tJob.platform?.trim()?.lowercase().orEmpty()
-            var postId = tJob.postId?.trim().orEmpty()
-            var itemIndex = tJob.itemIndex
+            var platform = (ack?.platform?.takeIf { it.isNotBlank() } ?: tJob.platform)?.trim()?.lowercase().orEmpty()
+            var postId = (ack?.postId?.takeIf { it.isNotBlank() } ?: tJob.postId)?.trim().orEmpty()
+            var itemIndex = ack?.itemIndex ?: tJob.itemIndex
             var metaMime = tJob.mime?.takeIf { it.isNotBlank() }
 
             if (platform.isEmpty() || postId.isEmpty()) {
@@ -93,9 +108,11 @@ object DriveUploadChannels {
                 val prov = meta?.provenance
                 if (platform.isEmpty()) {
                     platform = (prov?.get("platform") as? String)?.trim()?.lowercase().orEmpty()
+                        .ifEmpty { ((prov?.get("source") as? Map<*, *>)?.get("platform") as? String)?.trim()?.lowercase().orEmpty() }
                 }
                 if (postId.isEmpty()) {
                     postId = (prov?.get("sourceId") as? String)?.trim().orEmpty()
+                        .ifEmpty { ((prov?.get("source") as? Map<*, *>)?.get("id") as? String)?.trim().orEmpty() }
                 }
                 if (itemIndex == 1) {
                     itemIndex = (prov?.get("itemIndex") as? Number)?.toInt() ?: 1
@@ -112,7 +129,8 @@ object DriveUploadChannels {
             postIds.add(postId)
             val mimeType = metaMime
                 ?: if (tJob.category == com.james.easysave.transfer.JobCategory.IMAGE) "image/jpeg" else "video/mp4"
-            val role = if (!tJob.pairId.isNullOrBlank() && mimeType.startsWith("video/")) "live_video" else "main"
+            val role = ack?.role?.takeIf { it.isNotBlank() }
+                ?: if (!tJob.pairId.isNullOrBlank() && mimeType.startsWith("video/")) "live_video" else "main"
             val assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, role)
             val fileName = tJob.title?.takeIf { it.isNotBlank() } ?: "${postId}_$itemIndex"
             driveJobs.add(
@@ -152,24 +170,28 @@ object DriveUploadChannels {
         }
 
         val postLabel = postIds.firstOrNull() ?: jobIds.first()
+        val ackCount = jobIds.count { ackById[it] != null }
         if (driveJobs.isEmpty()) {
             val detailReason = when {
                 withMediaId == 0 -> "missing_media_id"
                 withPlatform == 0 -> "missing_platform_or_post_id"
                 else -> "no_eligible_media"
             }
-            DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, detailReason)
+            DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, detailReason, ackCount)
             DriveLog.autoEnqueue(postLabel, "native", 0, "no_eligible_media")
             return
         }
-        (startServiceFn ?: { ctx -> TransferService.startService(ctx) })(appContext)
-        val enqueued = if (enqueueFn != null) {
-            enqueueFn(driveJobs)
-        } else {
-            val sched = schedulerOverride ?: getOrCreateScheduler(appContext)
-            sched.enqueue(driveJobs)
+        val testHooks = autoEnqueueHooksForTesting
+        (testHooks?.first ?: (startServiceFn ?: { ctx -> TransferService.startService(ctx) }))(appContext)
+        val enqueued = when {
+            testHooks != null -> testHooks.second(driveJobs)
+            enqueueFn != null -> enqueueFn(driveJobs)
+            else -> {
+                val sched = schedulerOverride ?: getOrCreateScheduler(appContext)
+                sched.enqueue(driveJobs)
+            }
         }
-        DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, "enqueued")
+        DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, "enqueued", ackCount)
         DriveLog.autoEnqueue(postLabel, "native", enqueued, "none")
     }
 

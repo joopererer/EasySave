@@ -41,6 +41,11 @@ class _FakeTransferClient extends TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     enqueued.add({
       'jobId': jobId,
@@ -55,7 +60,10 @@ class _FakeTransferClient extends TransferClient {
       pendingHistoryToReturn;
 
   @override
-  Future<bool> ackHistoryWritten(List<String> jobIds) async {
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+  }) async {
     ackedHistory.add(List<String>.from(jobIds));
     pendingHistoryToReturn = pendingHistoryToReturn
         .where((s) => !jobIds.contains(s.jobId))

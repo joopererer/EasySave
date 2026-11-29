@@ -286,12 +286,21 @@ class TransferService : Service() {
                 pct = null
                 openRoute = "upload_queue"
             } else {
+                val dlWaiting = dlActive && dlSnap.waitingNetworkCount > 0 &&
+                    dlSnap.waitingNetworkCount == dlSnap.activeCount
                 val activeParts = mutableListOf<String>()
-                if (dlActive) activeParts.add("正在下载 $dlDoneCount/$dlTotalCount")
+                if (dlActive) {
+                    activeParts.add(
+                        if (dlWaiting) "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
+                        else "正在下载 $dlDoneCount/$dlTotalCount",
+                    )
+                }
                 if (ulActive) activeParts.add("正在备份 $ulDoneCount/$ulTotalCount")
                 title = "EasySave 传输中"
                 text = activeParts.joinToString(" · ")
                 pct = when {
+                    // A device that is offline has no meaningful progress.
+                    dlWaiting -> null
                     dlActive && ulActive -> dlPct ?: ulPct
                     dlActive -> dlPct
                     else -> ulPct
@@ -313,12 +322,20 @@ class TransferService : Service() {
             }
             val title = "EasySave 传输完成"
             val summaryLine = if (doneParts.isEmpty()) "已完成传输" else doneParts.joinToString(" · ")
-            val text = if (ulFailedCount > 0) {
-                "$summaryLine\n$ulFailedCount 项备份失败，点击查看"
-            } else {
-                summaryLine
+            // A real failure (404, sniff mismatch, import error…) is reported on
+            // the summary and tapping it opens the download queue. A
+            // waiting-for-network job is not a failure and never lands here.
+            val dlFailedCount = dlSnap.failedCount
+            val lines = mutableListOf(summaryLine)
+            if (dlFailedCount > 0) lines.add("$dlFailedCount 个帖子下载失败，点击查看")
+            if (ulFailedCount > 0) lines.add("$ulFailedCount 项备份失败，点击查看")
+            val text = lines.joinToString("\n")
+            val openRoute = when {
+                dlFailedCount > 0 -> "download_queue"
+                ulFailedCount > 0 -> "upload_queue"
+                ulTotalCount > 0 && dlTotalCount == 0 -> "upload_queue"
+                else -> null
             }
-            val openRoute = if (ulFailedCount > 0 || (ulTotalCount > 0 && dlTotalCount == 0)) "upload_queue" else null
             nm.notify(NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = true))
             nm.notify(SUMMARY_NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = false))
         }
@@ -349,6 +366,10 @@ class TransferService : Service() {
             val combinedIdle = dlIdle && ulIdle
             if (combinedIdle) {
                 MainThreadLagMonitor.stop()
+                // Refresh right away so the "传输中 x/y" line is replaced by
+                // the summary within the same second the round ended, instead
+                // of waiting for the next (never coming) progress event.
+                updateCombinedNotification()
                 if (idleRunnable == null) {
                     TransferLog.i("No active transfer tasks, 60s idle countdown started")
                     val runnable = Runnable {

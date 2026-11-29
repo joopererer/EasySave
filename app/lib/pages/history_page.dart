@@ -1831,87 +1831,112 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
-  /// Entry to the download queue (right end of the view-switcher row); the
-  /// badge counts unfinished batches. Same 34px round look as the other
-  /// toolbar buttons.
+  /// The two queue entries on the toolbar: one shape, one size, one neutral
+  /// background (build 105). Measured on the previous build: upload was
+  /// `Padding(right:8)` + 40x40 circle + 24dp icon (0 padding) + custom
+  /// count/failed overlays; download was 40x40 circle + 24dp icon inside a
+  /// Material `Badge` and no outer padding. Now both go through this.
+  Widget _queueCircleButton({
+    required Key key,
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onTap,
+    int count = 0,
+    bool failed = false,
+    Color? iconColor,
+  }) {
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Tooltip(
+        message: tooltip,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  alignment: Alignment.center,
+                  padding: EdgeInsets.zero,
+                  decoration: BoxDecoration(
+                    // Neutral surface for both; activity is shown by badges.
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(icon, size: 24, color: iconColor),
+                ),
+                if (count > 0)
+                  Positioned(
+                    top: -2,
+                    right: -2,
+                    child: _queueCountChip(count),
+                  ),
+                if (failed)
+                  Positioned(
+                    bottom: -2,
+                    right: -2,
+                    child: DriveBackupBadge(
+                      state: DriveBackupState.failed,
+                      size: 14,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _queueCountChip(int count) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: cs.primary,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        '$count',
+        style: TextStyle(
+          color: cs.onPrimary,
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+
   Widget _uploadQueueButton() {
     return ValueListenableBuilder<DriveQueueSummary>(
       valueListenable: DriveBackupCoordinator.instance.queueSummaryNotifier,
       builder: (context, summary, _) {
         final activeCount = summary.activeCount;
         final hasFailed = summary.failedCount > 0;
-        final cs = Theme.of(context).colorScheme;
-        return Padding(
-          padding: const EdgeInsets.only(right: 8),
-          child: Tooltip(
-            message: activeCount > 0
-                ? '云备份队列（$activeCount 项进行中/排队）'
-                : (hasFailed ? '云备份队列（有失败任务）' : '云备份队列'),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(999),
-              onTap: () async {
-                await Navigator.of(context).push(
-                  MaterialPageRoute<void>(builder: (_) => const UploadQueuePage()),
-                );
-                if (!mounted) return;
-                unawaited(DriveBackupCoordinator.instance.refresh());
-              },
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: activeCount > 0
-                          ? SecondaryBg.pink(context)
-                          : cs.surfaceContainerHighest,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.cloud_upload_outlined, size: 24),
-                  ),
-                  if (activeCount > 0)
-                    Positioned(
-                      top: -4,
-                      right: -4,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: cs.primary,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '$activeCount',
-                          style: TextStyle(
-                            color: cs.onPrimary,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ),
-                  if (hasFailed)
-                    Positioned(
-                      bottom: 0,
-                      right: 0,
-                      child: Container(
-                        width: 9,
-                        height: 9,
-                        decoration: BoxDecoration(
-                          color: DriveBackupBadge.kFailedOrange,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: Theme.of(context).scaffoldBackgroundColor,
-                            width: 1.5,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        return _queueCircleButton(
+          key: const Key('upload_queue_button'),
+          icon: Icons.cloud_upload_outlined,
+          // Blue upload glyph: #1E88E5 light / #64B5F6 dark (build 105).
+          iconColor: isDark ? const Color(0xFF64B5F6) : const Color(0xFF1E88E5),
+          tooltip: activeCount > 0
+              ? '云备份队列（$activeCount 项进行中/排队）'
+              : (hasFailed ? '云备份队列（有失败任务）' : '云备份队列'),
+          onTap: () async {
+            await Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const UploadQueuePage()),
+            );
+            if (!mounted) return;
+            unawaited(DriveBackupCoordinator.instance.refresh());
+          },
+          count: activeCount,
+          failed: hasFailed,
         );
       },
     );
@@ -1919,36 +1944,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _queueButton() {
     final count = _unfinished.length;
-    return Tooltip(
-      message: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: () async {
-          await Navigator.of(context).push(
-            MaterialPageRoute<void>(builder: (_) => const DownloadQueuePage()),
-          );
-          if (!mounted) return;
-          unawaited(_refreshDownloads());
-          unawaited(_reload());
-        },
-        child: Container(
-          width: 40,
-          height: 40,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            // Always filled so the entry reads as a button, tinted while busy.
-            color: count > 0
-                ? SecondaryBg.pink(context)
-                : Theme.of(context).colorScheme.surfaceContainerHighest,
-            shape: BoxShape.circle,
-          ),
-          child: Badge(
-            isLabelVisible: count > 0,
-            label: Text('$count'),
-            child: const Icon(Icons.download_for_offline_outlined, size: 24),
-          ),
-        ),
-      ),
+    return _queueCircleButton(
+      key: const Key('download_queue_button'),
+      icon: Icons.download_for_offline_outlined,
+      tooltip: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
+      onTap: () async {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const DownloadQueuePage()),
+        );
+        if (!mounted) return;
+        unawaited(_refreshDownloads());
+        unawaited(_reload());
+      },
+      count: count,
     );
   }
 

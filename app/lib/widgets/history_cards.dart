@@ -1060,10 +1060,7 @@ class WaterfallPostCard extends StatelessWidget {
                             ? 34
                             : 8,
                         right: 8,
-                        child: DriveBackupBadge(
-                          state: driveBackupState!,
-                          compact: true,
-                        ),
+                        child: DriveBackupBadge(state: driveBackupState!),
                       ),
                     if (selectionMode)
                       Positioned(
@@ -1272,10 +1269,27 @@ class ListPostRow extends StatelessWidget {
                           left: 4,
                           child: WhiteBadge(label: badge),
                         ),
-                      if (itemCount > 1)
+                      // Cloud-backup badge sits under the count label,
+                      // right-aligned (build 105 spec).
+                      if (!selectionMode &&
+                          driveBackupState != null &&
+                          DriveBackupBadge.isVisibleState(driveBackupState!))
                         Positioned(
                           right: 4,
                           bottom: 4,
+                          child: DriveBackupBadge(state: driveBackupState!),
+                        ),
+                      if (itemCount > 1)
+                        Positioned(
+                          right: 4,
+                          bottom: 4 +
+                              ((!selectionMode &&
+                                          driveBackupState != null &&
+                                          DriveBackupBadge.isVisibleState(
+                                            driveBackupState!,
+                                          ))
+                                      ? DriveBackupBadge.kSize + 4
+                                      : 0),
                           child: Container(
                             padding: const EdgeInsets.all(4),
                             decoration: BoxDecoration(
@@ -1341,25 +1355,14 @@ class ListPostRow extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: AppTokens.textSecondary,
-                            ),
-                          ),
-                        ),
-                        if (driveBackupState != null &&
-                            DriveBackupBadge.isVisibleState(driveBackupState!)) ...[
-                          const SizedBox(width: 6),
-                          DriveBackupBadge(state: driveBackupState!),
-                        ],
-                      ],
+                    Text(
+                      '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppTokens.textSecondary,
+                      ),
                     ),
                   ],
                 ),

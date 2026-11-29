@@ -15,6 +15,7 @@ import '../services/host_bridge.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
+import 'download_queue_page.dart';
 import 'history_page.dart';
 import 'mine_page.dart';
 import 'parse_page.dart';
@@ -143,6 +144,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     if (route == 'upload_queue') {
       Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => const UploadQueuePage()),
+      );
+    } else if (route == 'download_queue') {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const DownloadQueuePage()),
       );
     }
   }

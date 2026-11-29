@@ -28,6 +28,20 @@ object TransferChannels {
     private val eventSinks = CopyOnWriteArrayList<EventChannel.EventSink>()
     private val channelScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    /**
+     * One entry of the `files` list of `ackHistoryWritten`: the facts the Dart
+     * history writer knew when it wrote the row. The native auto-backup
+     * prefers these; transfer.db and <jobId>.meta are only fallbacks.
+     */
+    data class AckHistoryFile(
+        val jobId: String,
+        val mediaId: String,
+        val platform: String,
+        val postId: String,
+        val itemIndex: Int,
+        val role: String,
+    )
+
     fun register(context: Context, messenger: BinaryMessenger) {
         val appContext = context.applicationContext
 
@@ -87,10 +101,17 @@ object TransferChannels {
                     }
                     convert(raw)
                 }
-                val provPlatform = (provenance?.get("platform") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                val provPlatform = (args["platform"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: (provenance?.get("platform") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: ((provenance?.get("source") as? Map<*, *>)?.get("platform") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
                     ?: policyKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-                val provPostId = (provenance?.get("sourceId") as? String)?.trim()?.takeIf { it.isNotEmpty() }
-                val provItemIndex = (provenance?.get("itemIndex") as? Number)?.toInt() ?: 1
+                val provPostId = (args["postId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: (provenance?.get("sourceId") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: ((provenance?.get("source") as? Map<*, *>)?.get("id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val provItemIndex = (args["itemIndex"] as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: (provenance?.get("itemIndex") as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: ((provenance?.get("source") as? Map<*, *>)?.get("itemIndex") as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: 1
 
                 val job = TransferJob(
                     jobId = jobId,
@@ -288,12 +309,28 @@ object TransferChannels {
             "ackHistoryWritten" -> {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
                 val jobIds = (args["jobIds"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                // Per-file facts sent by the Dart history writer. Preferred
+                // over transfer.db: everything is known at ack time there.
+                val filesRaw = args["files"] as? List<*>
+                val ackFiles = filesRaw?.mapNotNull { raw ->
+                    val map = raw as? Map<*, *> ?: return@mapNotNull null
+                    val ackJobId = (map["jobId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    AckHistoryFile(
+                        jobId = ackJobId,
+                        mediaId = (map["mediaId"] as? String)?.trim().orEmpty(),
+                        platform = (map["platform"] as? String)?.trim()?.lowercase().orEmpty(),
+                        postId = (map["postId"] as? String)?.trim().orEmpty(),
+                        itemIndex = (map["itemIndex"] as? Number)?.toInt() ?: 1,
+                        role = (map["role"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: "main",
+                    )
+                } ?: emptyList()
                 channelScope.launch(Dispatchers.IO) {
                     scheduler.store.clearHistoryPending(jobIds)
                     com.james.easysave.drive.DriveUploadChannels.maybeAutoEnqueueFromAck(
                         context,
                         jobIds,
                         scheduler.store,
+                        ackFiles = ackFiles,
                     )
                     mainHandler.post { result.success(true) }
                 }

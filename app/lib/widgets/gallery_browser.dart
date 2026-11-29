@@ -2034,7 +2034,6 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                           const SizedBox(width: 6),
                                           DriveBackupBadge(
                                             state: widget.driveBackupState!,
-                                            compact: true,
                                           ),
                                         ],
                                       ],

@@ -39,13 +39,21 @@ class _FakeTransferClient extends TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     enqueued.add({'jobId': jobId, 'provenance': provenance});
     return jobId ?? '';
   }
 
   @override
-  Future<bool> ackHistoryWritten(List<String> jobIds) async => true;
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+  }) async => true;
 
   void dispose() {
     unawaited(controller.close());

@@ -2256,10 +2256,22 @@ class DownloadManager extends ChangeNotifier {
       batch.batchId.hashCode & 0x7fffffff;
 
   /// Single merged notification per batch with byte-level percent.
+  ///
+  /// Only the legacy pipeline posts a Flutter notification here. A batch on
+  /// the transfer pipeline is reported by the native TransferService
+  /// foreground notification (9200), which also owns the "等待网络 · 下载
+  /// x/y（联网后自动继续）" line (build 105): a second Flutter notification
+  /// on top of it is what showed two notifications while offline.
   Future<void> _refreshNotification(
     DownloadBatch batch, {
     bool forceCancel = false,
   }) async {
+    if (batch.usesNewTransferPipeline) {
+      // Never shown by this engine: nothing to cancel unless an older build
+      // left one behind (force).
+      if (forceCancel) await _cancelNotification(batch, force: true);
+      return;
+    }
     final active = [
       for (final j in batch.jobs)
         if (j.state != JobState.canceled) j,
@@ -4786,6 +4798,11 @@ class DownloadManager extends ChangeNotifier {
       ? (job.isImage ? 'live_still' : 'live_clip')
       : (job.isImage ? 'image' : 'video');
 
+  /// The role token the Drive asset-id uses: a Live photo's still is the
+  /// `main` asset and its clip is `live_video`; everything else is `main`.
+  static String driveRoleOf(DownloadJob job) =>
+      job.isLivePhoto && !job.isImage ? 'live_video' : 'main';
+
   /// Marks a still whose file came from a preview-size candidate "非原图": the
   /// quality ladder only reaches a preview once every original-resolution
   /// candidate of the item failed.
@@ -6460,12 +6477,32 @@ class DownloadManager extends ChangeNotifier {
         return;
       }
       if (batch.usesNewTransferPipeline) {
-        final ackIds = batch.jobs
-            .where((j) => j.transferJobId != null && j.state == JobState.done)
-            .map((j) => j.transferJobId!)
-            .toList();
-        if (ackIds.isNotEmpty) {
-          await _transferClient.ackHistoryWritten(ackIds);
+        final ackFiles = <Map<String, Object?>>[];
+        for (final j in batch.jobs) {
+          final transferJobId = j.transferJobId;
+          final mediaId = j.mediaId;
+          if (transferJobId == null ||
+              transferJobId.isEmpty ||
+              j.state != JobState.done) {
+            continue;
+          }
+          if (mediaId == null || mediaId.trim().isEmpty) continue;
+          ackFiles.add(
+            TransferClient.historyFileAckPayload(
+              jobId: transferJobId,
+              mediaId: mediaId,
+              platform: batch.platform,
+              postId: batch.postId,
+              itemIndex: j.itemIndex,
+              role: driveRoleOf(j),
+            ),
+          );
+        }
+        if (ackFiles.isNotEmpty) {
+          await _transferClient.ackHistoryWritten(
+            ackFiles.map((f) => f['jobId']! as String).toList(),
+            files: ackFiles,
+          );
         }
       }
       for (final j in batch.jobs.where((j) => j.saved)) {
@@ -8369,6 +8406,12 @@ class DownloadManager extends ChangeNotifier {
         policyKey: batch.platform,
         provenance: provenance.toJson(),
         batchTotalCount: batch.jobs.length,
+        // Explicit identity columns: the auto-backup reads them from
+        // transfer.db, so they must not depend on the provenance JSON shape.
+        platform: batch.platform,
+        postId: batch.postId,
+        itemIndex: job.itemIndex,
+        role: driveRoleOf(job),
       );
     } catch (e) {
       await DevLog.write(
@@ -8926,6 +8969,33 @@ class DownloadManager extends ChangeNotifier {
       if (pending.isEmpty) return;
       final byBatch = <String, List<TransferJobSnapshot>>{};
       final ackIds = <String>[];
+      final ackFiles = <Map<String, Object?>>[];
+
+      void addAckEntry({
+        required String jobId,
+        DownloadBatch? batch,
+        DownloadJob? job,
+      }) {
+        ackIds.add(jobId);
+        final mediaId = job?.mediaId;
+        if (batch == null ||
+            job == null ||
+            mediaId == null ||
+            mediaId.trim().isEmpty) {
+          // transfer.db stays the fallback for entries without a known file.
+          return;
+        }
+        ackFiles.add(
+          TransferClient.historyFileAckPayload(
+            jobId: jobId,
+            mediaId: mediaId,
+            platform: batch.platform,
+            postId: batch.postId,
+            itemIndex: job.itemIndex,
+            role: driveRoleOf(job),
+          ),
+        );
+      }
 
       for (final snap in pending) {
         final bId = snap.batchId;
@@ -8953,7 +9023,9 @@ class DownloadManager extends ChangeNotifier {
         }
         if (batch == null) {
           // 批次快照已不在本地，直接回执避免无限重试
-          ackIds.addAll(entry.value.map((s) => s.jobId));
+          for (final s in entry.value) {
+            addAckEntry(jobId: s.jobId);
+          }
           continue;
         }
         for (final snap in entry.value) {
@@ -8973,12 +9045,21 @@ class DownloadManager extends ChangeNotifier {
             transferTrigger: 'startup_pending',
           );
         } else if (batch.historyWritten) {
-          ackIds.addAll(entry.value.map((s) => s.jobId));
+          for (final s in entry.value) {
+            final job = batch.jobs.cast<DownloadJob?>().firstWhere(
+              (j) => j?.transferJobId == s.jobId,
+              orElse: () => null,
+            );
+            addAckEntry(jobId: s.jobId, batch: batch, job: job);
+          }
         }
       }
 
       if (ackIds.isNotEmpty) {
-        await _transferClient.ackHistoryWritten(ackIds);
+        await _transferClient.ackHistoryWritten(
+          ackIds,
+          files: ackFiles.isNotEmpty ? ackFiles : null,
+        );
       }
       await (db ?? await HistoryDb.instance()).repairIncompleteTransferRows();
       HostBridge.historyRevision.value = HostBridge.historyRevision.value + 1;

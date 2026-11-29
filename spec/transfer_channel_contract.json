@@ -1,0 +1,66 @@
+{
+  "$comment": "Channel contract of the Dart -> native transfer method channel (build 105). Both sides validate against this file: the Dart test drives the real TransferClient against a mock messenger and asserts the payload it emits; the Kotlin test feeds the same `args` into the real TransferChannels handler through a StandardMethodCodec envelope and asserts what the handler persisted / derived. Keep in sync with TransferClient.enqueue / ackHistoryWritten and TransferChannels.handleMethodCall.",
+  "channel": "easysave/transfer",
+  "enqueue": {
+    "$comment": "Explicit identity keys win over the provenance JSON. `expect.platform/postId/itemIndex` are what transfer.db must end up with; `expect.assetId` is the Drive asset id the auto-backup derives.",
+    "args": {
+      "jobId": "contract_job_enqueue",
+      "direction": "download",
+      "category": "image",
+      "batchId": "contract_batch_enqueue",
+      "fakePlan": "success",
+      "platform": "xhs",
+      "postId": "post_contract",
+      "itemIndex": 2,
+      "role": "main",
+      "mediaId": "4242",
+      "provenance": {
+        "schema": "0.1",
+        "source": {
+          "platform": "instagram",
+          "id": "post_wrong",
+          "itemIndex": 9
+        }
+      }
+    },
+    "requiredKeys": ["jobId", "platform", "postId", "itemIndex", "role", "mediaId"],
+    "expect": {
+      "platform": "xhs",
+      "postId": "post_contract",
+      "itemIndex": 2,
+      "assetId": "xhs:post_contract#2:main"
+    }
+  },
+  "ackHistoryWritten": {
+    "$comment": "Per-file facts the Dart history writer knows when it acks. The native auto-backup prefers these over transfer.db; transfer.db (seeded WITHOUT platform/post_id, the build-104 regression) stays the fallback.",
+    "args": {
+      "jobIds": ["contract_job_ack"],
+      "files": [
+        {
+          "jobId": "contract_job_ack",
+          "mediaId": "5353",
+          "platform": "xhs",
+          "postId": "post_ack",
+          "itemIndex": 3,
+          "role": "live_video"
+        }
+      ]
+    },
+    "requiredFileKeys": ["jobId", "mediaId", "platform", "postId", "itemIndex", "role"],
+    "dbSeed": {
+      "jobId": "contract_job_ack",
+      "mediaId": "5353",
+      "platform": null,
+      "postId": null,
+      "fileSize": 1234
+    },
+    "expect": {
+      "assetId": "xhs:post_ack#3:live_video",
+      "platform": "xhs",
+      "postId": "post_ack",
+      "itemIndex": 3,
+      "role": "live_video",
+      "mediaId": "5353"
+    }
+  }
+}
