@@ -225,15 +225,15 @@ void main() {
     expect(DriveBackupCoordinator.allowedPlatforms, {'xhs', 'instagram', 'x', 'tiktok'});
   });
 
-  test('statusForRecord re-matches a job stored under a legacy alias key (no re-upload)', () async {
+  test('statusForRecord matches only the canonical badge key (legacy alias does not match)', () async {
     final coord = DriveBackupCoordinator.forTest(
       eventStream: const Stream.empty(),
       snapshotLoader: () async => [
-        // Legacy key: uppercase platform (before unification).
+        // Canonical key (lowercase platform) -> matches.
         DriveUploadJobStatus(
-          assetId: 'XHS:p1#1:main',
+          assetId: 'xhs:p1#1:main',
           mediaId: '101',
-          platform: 'XHS',
+          platform: 'xhs',
           postId: 'p1',
           itemIndex: 1,
           role: 'main',
@@ -244,15 +244,112 @@ void main() {
           uploadedBytes: 1024,
           state: DriveBackupState.done,
         ),
+        // Legacy alias: uppercase platform is NOT re-matched (canonical exact match only).
+        DriveUploadJobStatus(
+          assetId: 'XHS:p2#2:main',
+          mediaId: '102',
+          platform: 'XHS',
+          postId: 'p2',
+          itemIndex: 2,
+          role: 'main',
+          fileName: 'b.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 2048,
+          uploadedBytes: 2048,
+          state: DriveBackupState.done,
+        ),
       ],
       queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
     );
     await coord.ensureInitialized();
 
-    final rec = _makeRecord(postId: 'p1');
-    expect(rec.platform, 'xhs');
-    // History key is xhs:p1#1:main, db key is XHS:p1#1:main -> re-matched.
-    expect(coord.statusForRecord(rec), DriveBackupState.done);
+    final rec1 = _makeRecord(postId: 'p1');
+    expect(rec1.platform, 'xhs');
+    expect(coord.statusForRecord(rec1), DriveBackupState.done);
+
+    final rec2 = _makeRecord(postId: 'p2');
+    // History key is xhs:p2#2:main; db key is XHS:p2#2:main -> no canonical match -> unbacked.
+    expect(coord.statusForRecord(rec2), DriveBackupState.none);
+    coord.dispose();
+  });
+
+  test('adjacent unbacked file is not mistaken for backed up (itemIndex +/- match removed)', () async {
+    // Files 1 and 3 backed up, file 2 not backed up: file 2's badge must not
+    // show backed up. Previously the +/- 1 itemIndex fallback would match file
+    // 1's job and wrongly mark file 2 as backed up.
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: const Stream.empty(),
+      snapshotLoader: () async => [
+        DriveUploadJobStatus(
+          assetId: 'xhs:p1#1:main',
+          mediaId: '101',
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 1,
+          role: 'main',
+          fileName: 'a.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1024,
+          uploadedBytes: 1024,
+          state: DriveBackupState.done,
+        ),
+        DriveUploadJobStatus(
+          assetId: 'xhs:p1#3:main',
+          mediaId: '103',
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 3,
+          role: 'main',
+          fileName: 'c.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 2048,
+          uploadedBytes: 2048,
+          state: DriveBackupState.done,
+        ),
+      ],
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    await coord.ensureInitialized();
+
+    // File 2 (the only file in this record) is not backed up. Files 1 and 3
+    // of the same post are backed up. The old +/-1 itemIndex fallback would
+    // have matched file 1's or file 3's job and wrongly shown this as backed
+    // up; canonical-only matching must report it as not backed up.
+    final onlySecond = _makeRecord(
+      postId: 'p1',
+      files: [
+        HistoryFile(
+          filename: 'b.jpg',
+          savedAt: 1700000001000,
+          mediaId: '102',
+          status: FileStatus.found,
+          itemIndex: 2,
+          isImage: true,
+          size: 2048,
+        ),
+      ],
+    );
+    expect(coord.statusForRecord(onlySecond), DriveBackupState.none);
+
+    // Sanity: the backed-up neighbours still resolve as done on their own.
+    final onlyFirst = _makeRecord(
+      postId: 'p1',
+      files: [
+        HistoryFile(
+          filename: 'a.jpg',
+          savedAt: 1700000000000,
+          mediaId: '101',
+          status: FileStatus.found,
+          itemIndex: 1,
+          isImage: true,
+          size: 1024,
+        ),
+      ],
+    );
+    expect(coord.statusForRecord(onlyFirst), DriveBackupState.done);
     coord.dispose();
   });
 

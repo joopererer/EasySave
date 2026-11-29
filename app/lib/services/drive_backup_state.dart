@@ -158,34 +158,23 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return aggregateStates(jobs.map((j) => j.state));
   }
 
-  /// Looks up the job for a history file, first by the canonical badge key and
-  /// then (audit/migration at startup) by component match, so already-uploaded
-  /// posts whose key was generated inconsistently (platform casing / itemIndex
-  /// base / role) still resolve without a re-upload.
+  /// Looks up the job for a history file by the canonical badge key only.
+  /// A miss is treated as "not backed up": the old component-match fallback
+  /// (itemIndex +/- 0/1) could mistake a neighbouring file for a backed-up one
+  /// and later cause a wrong file to be deleted during space release.
   DriveUploadJobStatus? _jobForFile(HistoryRecord record, HistoryFile file) {
     final role = roleForFile(file);
     final canonical = badgeKey(record.platform, record.postId, file.itemIndex, role);
     final direct = _jobsByAssetId[canonical];
     if (direct != null) return direct;
-    final targetPlatform = canonicalPlatform(record.platform);
-    final targetPostId = record.postId;
-    final targetIndex = file.itemIndex;
-    final indexes = <int>{targetIndex, if (targetIndex > 0) targetIndex - 1, targetIndex + 1};
-    for (final job in _jobsByAssetId.values) {
-      if (job.postId != targetPostId || job.role != role || !indexes.contains(job.itemIndex)) {
-        continue;
-      }
-      if (canonicalPlatform(job.platform) != targetPlatform) continue;
-      assert(() {
-        DevLog.write(
-          'DRIVE',
-          '[DRIVE] badge_key post=${_shortHash(record.postId)} history=$canonical db=${job.assetId} match=n role=$role itemIndex=${file.itemIndex}',
-          level: DevLogLevel.debug,
-        );
-        return true;
-      }());
-      return job;
-    }
+    assert(() {
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] badge_key post=${_shortHash(record.postId)} history=$canonical match=n',
+        level: DevLogLevel.warn,
+      );
+      return true;
+    }());
     return null;
   }
 

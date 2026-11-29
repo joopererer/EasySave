@@ -41,6 +41,9 @@ class TransferService : Service() {
         const val NOTIFICATION_ID = 9200
         const val SUMMARY_NOTIFICATION_ID = 9201
         const val IDLE_STOP_DELAY_MS = 60_000L
+        /// 下一轮汇总（"传输完成 …"）延迟发出的时间，避免下载结束到上传开始
+        /// 之间闪一下上一轮的汇总。
+        const val SUMMARY_DELAY_MS = 3_000L
 
         const val ACTION_START = "com.james.easysave.transfer.action.START"
         const val ACTION_STOP = "com.james.easysave.transfer.action.STOP"
@@ -132,6 +135,11 @@ class TransferService : Service() {
     private var idleRunnable: Runnable? = null
     private var isForegroundStarted = false
     private var lastNotifyMs = 0L
+
+    /// Debounces the "传输完成" summary so a new round (auto-enqueue / new task)
+    /// cancels it instead of flashing the previous round's summary first.
+    private val summaryDebouncer = SummaryDebouncer(SUMMARY_DELAY_MS) { System.currentTimeMillis() }
+    private var summaryRecheckRunnable: Runnable? = null
 
     lateinit var scheduler: TransferScheduler
     private var networkMonitor: TransferNetworkMonitor? = null
@@ -240,16 +248,80 @@ class TransferService : Service() {
 
     private fun updateCombinedNotification() {
         val dlSnap = scheduler.notificationSnapshot
-        val dlActive = dlSnap.activeCount > 0
-
         val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
         val ulSummary = driveScheduler?.notificationSnapshot
             ?: com.james.easysave.drive.DriveNotificationSummary(0, 0, 0)
+        val dlActive = dlSnap.activeCount > 0
         val ulActive = ulSummary.activeCount > 0
-        val pausedReason = ulSummary.pausedReason
+        val hasWork = dlSnap.totalCount > 0 || ulSummary.totalCount > 0
 
-        if (!dlActive && !ulActive && dlSnap.totalCount == 0 && ulSummary.totalCount == 0) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        if (dlActive || ulActive) {
+            // A round is running (or a new task was just enqueued): drop any
+            // not-yet-shown summary and show live progress instead, so the
+            // previous round's summary never flashes between rounds.
+            summaryDebouncer.onActivity()
+            cancelSummaryRecheck()
+            nm.cancel(SUMMARY_NOTIFICATION_ID)
+            showProgressNotification(nm, dlSnap, ulSummary)
+            return
+        }
+
+        if (!hasWork) {
+            summaryDebouncer.onIdle(hasWork = false)
+            cancelSummaryRecheck()
+            return
+        }
+
+        // Both directions idle but there is finished work to report. Delay the
+        // summary roughly SUMMARY_DELAY_MS so a new round starting within that
+        // window replaces it with progress instead of flashing the summary first.
+        summaryDebouncer.onIdle(hasWork = true)
+        val fireAtMs = summaryDebouncer.fireTimeMs ?: return
+        val now = System.currentTimeMillis()
+        if (now >= fireAtMs) {
+            summaryDebouncer.fireAt(now)
+            showSummaryIfStillIdle(nm)
+            return
+        }
+        if (summaryRecheckRunnable == null) {
+            val runnable = Runnable {
+                summaryRecheckRunnable = null
+                updateCombinedNotification()
+            }
+            summaryRecheckRunnable = runnable
+            mainHandler.postDelayed(runnable, (fireAtMs - now).coerceAtLeast(1L))
+        }
+    }
+
+    private fun cancelSummaryRecheck() {
+        summaryRecheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        summaryRecheckRunnable = null
+    }
+
+    private fun showSummaryIfStillIdle(nm: NotificationManager) {
+        val dlSnap = scheduler.notificationSnapshot
+        val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
+        val ulSummary = driveScheduler?.notificationSnapshot
+            ?: com.james.easysave.drive.DriveNotificationSummary(0, 0, 0)
+        if (dlSnap.activeCount > 0 || ulSummary.activeCount > 0) {
+            // A new round slipped in while we were waiting: cancel the summary
+            // and show live progress instead.
+            nm.cancel(SUMMARY_NOTIFICATION_ID)
+            summaryDebouncer.onActivity()
+            showProgressNotification(nm, dlSnap, ulSummary)
+            return
+        }
+        if (dlSnap.totalCount == 0 && ulSummary.totalCount == 0) return
+        showSummaryNotification(nm, dlSnap, ulSummary)
+    }
+
+    private fun showProgressNotification(
+        nm: NotificationManager,
+        dlSnap: TransferNotificationSnapshot,
+        ulSummary: com.james.easysave.drive.DriveNotificationSummary,
+    ) {
         val dlTotalCount = dlSnap.totalCount
         val dlDoneCount = dlSnap.doneCount
         val dlPct = if (dlSnap.totalBytes > 0) {
@@ -266,94 +338,100 @@ class TransferService : Service() {
         } else {
             null
         }
+        val pausedReason = ulSummary.pausedReason
 
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        if (dlActive || ulActive) {
-            nm.cancel(SUMMARY_NOTIFICATION_ID)
-            val title: String
-            val text: String
-            val pct: Int?
-            val openRoute: String?
-            if (!dlActive && pausedReason == "needs_reauth") {
-                title = "Google Drive 需要重新授权"
-                text = "云备份已暂停，请打开应用重新授权"
-                pct = null
-                openRoute = "upload_queue"
-            } else if (!dlActive && pausedReason == "storage_quota_exceeded") {
-                title = "Google Drive 空间不足"
-                text = "云备份已暂停，请清理空间后重试"
-                pct = null
-                openRoute = "upload_queue"
-            } else {
-                val networkValidated = sharedNetworkChecker?.isDefaultNetworkValidated() ?: true
-                val dlAnyWorking = dlSnap.runningCount > 0 || dlSnap.finishingCount > 0
-                val dlWaiting = dlActive && !networkValidated && !dlAnyWorking
-                val ulAnyWorking = ulSummary.runningCount > 0
-                val ulWaitingNetwork = ulActive && !networkValidated && !ulAnyWorking
-                val ulWaitingWifi = ulActive &&
-                    networkValidated && ulSummary.wifiOnly && !ulSummary.unmetered && !ulAnyWorking
-
-                val activeParts = mutableListOf<String>()
-                if (dlActive) {
-                    activeParts.add(
-                        if (dlWaiting)
-                            "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
-                        else "正在下载 $dlDoneCount/$dlTotalCount",
-                    )
-                }
-                if (ulActive) {
-                    activeParts.add(when {
-                        ulWaitingNetwork ->
-                            "等待网络 · 备份 $ulDoneCount/$ulTotalCount（联网后自动继续）"
-                        ulWaitingWifi ->
-                            "等待 Wi-Fi · 备份 $ulDoneCount/$ulTotalCount（联网后自动继续）"
-                        else -> "正在备份 $ulDoneCount/$ulTotalCount"
-                    })
-                }
-                title = "EasySave 传输中"
-                text = activeParts.joinToString(" · ")
-                pct = when {
-                    // A device that is offline (or purely waiting for network/Wi-Fi) has no meaningful progress.
-                    dlWaiting || ulWaitingNetwork || ulWaitingWifi -> null
-                    dlActive && ulActive -> dlPct ?: ulPct
-                    dlActive -> dlPct
-                    else -> ulPct
-                }
-                openRoute = if (ulActive && !dlActive) "upload_queue" else null
-            }
-            nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct, openRoute, ongoing = true))
+        val title: String
+        val text: String
+        val pct: Int?
+        val openRoute: String?
+        if (dlSnap.activeCount == 0 && pausedReason == "needs_reauth") {
+            title = "Google Drive 需要重新授权"
+            text = "云备份已暂停，请打开应用重新授权"
+            pct = null
+            openRoute = "upload_queue"
+        } else if (dlSnap.activeCount == 0 && pausedReason == "storage_quota_exceeded") {
+            title = "Google Drive 空间不足"
+            text = "云备份已暂停，请清理空间后重试"
+            pct = null
+            openRoute = "upload_queue"
         } else {
-            val doneParts = mutableListOf<String>()
-            if (dlTotalCount > 0) {
-                if (dlSnap.postCount > 0) {
-                    doneParts.add("已下载 ${dlSnap.postCount} 个帖子（$dlDoneCount 项）")
-                } else {
-                    doneParts.add("已下载 $dlDoneCount 项")
-                }
+            val networkValidated = sharedNetworkChecker?.isDefaultNetworkValidated() ?: true
+            val dlAnyWorking = dlSnap.runningCount > 0 || dlSnap.finishingCount > 0
+            val dlWaiting = dlSnap.activeCount > 0 && !networkValidated && !dlAnyWorking
+            val ulAnyWorking = ulSummary.runningCount > 0
+            val ulWaitingNetwork = ulSummary.activeCount > 0 && !networkValidated && !ulAnyWorking
+            val ulWaitingWifi = ulSummary.activeCount > 0 &&
+                networkValidated && ulSummary.wifiOnly && !ulSummary.unmetered && !ulAnyWorking
+
+            val activeParts = mutableListOf<String>()
+            if (dlSnap.activeCount > 0) {
+                activeParts.add(
+                    if (dlWaiting)
+                        "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
+                    else "正在下载 $dlDoneCount/$dlTotalCount",
+                )
             }
-            if (ulDoneCount > 0) {
-                doneParts.add("已备份 $ulDoneCount 项")
+            if (ulSummary.activeCount > 0) {
+                activeParts.add(when {
+                    ulWaitingNetwork ->
+                        "等待网络 · 备份 $ulDoneCount/$ulTotalCount（联网后自动继续）"
+                    ulWaitingWifi ->
+                        "等待 Wi-Fi · 备份 $ulDoneCount/$ulTotalCount（联网后自动继续）"
+                    else -> "正在备份 $ulDoneCount/$ulTotalCount"
+                })
             }
-            val title = "EasySave 传输完成"
-            val summaryLine = if (doneParts.isEmpty()) "已完成传输" else doneParts.joinToString(" · ")
-            // A real failure (404, sniff mismatch, import error…) is reported on
-            // the summary and tapping it opens the download queue. A
-            // waiting-for-network job is not a failure and never lands here.
-            val dlFailedCount = dlSnap.failedCount
-            val lines = mutableListOf(summaryLine)
-            if (dlFailedCount > 0) lines.add("$dlFailedCount 个帖子下载失败，点击查看")
-            if (ulFailedCount > 0) lines.add("$ulFailedCount 项备份失败，点击查看")
-            val text = lines.joinToString("\n")
-            val openRoute = when {
-                dlFailedCount > 0 -> "download_queue"
-                ulFailedCount > 0 -> "upload_queue"
-                ulTotalCount > 0 && dlTotalCount == 0 -> "upload_queue"
-                else -> null
+            title = "EasySave 传输中"
+            text = activeParts.joinToString(" · ")
+            pct = when {
+                dlWaiting || ulWaitingNetwork || ulWaitingWifi -> null
+                dlSnap.activeCount > 0 && ulSummary.activeCount > 0 -> dlPct ?: ulPct
+                dlSnap.activeCount > 0 -> dlPct
+                else -> ulPct
             }
-            nm.notify(NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = true))
-            nm.notify(SUMMARY_NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = false))
+            openRoute = if (ulSummary.activeCount > 0 && dlSnap.activeCount == 0) "upload_queue" else null
         }
+        nm.notify(NOTIFICATION_ID, buildNotification(title, text, pct, openRoute, ongoing = true))
+    }
+
+    private fun showSummaryNotification(
+        nm: NotificationManager,
+        dlSnap: TransferNotificationSnapshot,
+        ulSummary: com.james.easysave.drive.DriveNotificationSummary,
+    ) {
+        val dlTotalCount = dlSnap.totalCount
+        val dlDoneCount = dlSnap.doneCount
+        val ulDoneCount = ulSummary.doneCount
+        val ulFailedCount = ulSummary.failedCount
+
+        val doneParts = mutableListOf<String>()
+        if (dlTotalCount > 0) {
+            if (dlSnap.postCount > 0) {
+                doneParts.add("已下载 ${dlSnap.postCount} 个帖子（$dlDoneCount 项）")
+            } else {
+                doneParts.add("已下载 $dlDoneCount 项")
+            }
+        }
+        if (ulDoneCount > 0) {
+            doneParts.add("已备份 $ulDoneCount 项")
+        }
+        val title = "EasySave 传输完成"
+        val summaryLine = if (doneParts.isEmpty()) "已完成传输" else doneParts.joinToString(" · ")
+        // A real failure (404, sniff mismatch, import error…) is reported on
+        // the summary and tapping it opens the download queue. A
+        // waiting-for-network job is not a failure and never lands here.
+        val dlFailedCount = dlSnap.failedCount
+        val lines = mutableListOf(summaryLine)
+        if (dlFailedCount > 0) lines.add("$dlFailedCount 个帖子下载失败，点击查看")
+        if (ulFailedCount > 0) lines.add("$ulFailedCount 项备份失败，点击查看")
+        val text = lines.joinToString("\n")
+        val openRoute = when {
+            dlFailedCount > 0 -> "download_queue"
+            ulFailedCount > 0 -> "upload_queue"
+            ulDoneCount > 0 && dlTotalCount == 0 -> "upload_queue"
+            else -> null
+        }
+        nm.notify(NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = true))
+        nm.notify(SUMMARY_NOTIFICATION_ID, buildNotification(title, text, null, openRoute, ongoing = false))
     }
 
     private fun startForegroundNotification() {
