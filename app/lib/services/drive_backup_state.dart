@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
 import '../core/dev_log.dart';
+import 'drive_post_json.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
 
@@ -90,6 +92,42 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   static String postKey(String platform, String postId) =>
       '${canonicalPlatform(platform)}:$postId';
+
+  /// The Drive `appProperties.assetId` used for the post JSON
+  /// (`posts/<platform>_<postId>.json`), matching the native `upsertPost`
+  /// (`assetId = "post:" + postKey`). Used to delete the JSON together with the
+  /// media when the user asks to remove the Drive backup.
+  static String postAssetId(String platform, String postId) =>
+      'post:${canonicalPlatform(platform)}:${postId.trim()}';
+
+  /// Last posts-JSON written per postKey: lets a re-completion after a content
+  /// change re-write the JSON exactly once, and never spam identical upserts.
+  final Map<String, String> _lastPostJson = {};
+
+  String? driveFileIdForAsset(String assetId) => _jobsByAssetId[assetId]?.driveFileId;
+
+  /// Builds this post's `posts/<platform>_<postId>.json` from the local catalog
+  /// and upserts it on Drive. Driven by the native `post_complete` event (all
+  /// files of the post reached DONE) and by content changes (item deleted,
+  /// missing file restored, re-download). De-duplicated by postKey + content.
+  Future<void> upsertPostJsonFor(String platform, String postId) async {
+    try {
+      final db = await HistoryDb.instance();
+      final record = await db.getByPostId(postId, platform: canonicalPlatform(platform));
+      if (record == null || record.isDeleted) return;
+      final json = jsonEncode(PostJson.build(record, driveFileIdFor: driveFileIdForAsset));
+      final dedupKey = postKey(platform, postId);
+      if (_lastPostJson[dedupKey] == json) return;
+      _lastPostJson[dedupKey] = json;
+      await DriveUploadService.upsertPost(
+        platform: canonicalPlatform(platform),
+        postId: postId,
+        json: json,
+      );
+    } catch (_) {
+      // Best-effort: a later reconcile / backfill will retry.
+    }
+  }
 
   static String roleForFile(HistoryFile file) {
     if (file.pairId != null && !file.isImage) return 'live_video';
@@ -268,6 +306,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final ids = <String>{
       for (final file in record.files) assetIdForFile(record, file),
       for (final file in record.files) '${record.platform}:${record.postId}#${file.itemIndex}:xmp',
+      // P1-4: deleting a whole post's Drive backup also removes its posts JSON.
+      postAssetId(record.platform, record.postId),
     };
     final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
     for (final j in postJobs) {
@@ -402,6 +442,15 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   void _onEvent(DriveUploadEvent event) {
+    // P1-4: native scheduler finished every file of a post -> write its JSON.
+    if (event.type == 'post_complete') {
+      final key = event.assetId;
+      final idx = key.indexOf(':');
+      if (idx > 0) {
+        unawaited(upsertPostJsonFor(key.substring(0, idx), key.substring(idx + 1)));
+      }
+      return;
+    }
     // Byte-progress events go ONLY to the queue page stream; they never rebuild history badges!
     if (event.type == 'job_progress') {
       if (event.assetId.isNotEmpty) {

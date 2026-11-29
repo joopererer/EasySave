@@ -1330,6 +1330,25 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             },
             driveBackupState: DriveBackupCoordinator.instance.statusForRecord(record0),
             onBackupPost: () => _backupRecords([record0]),
+            onRebackupMissing: () async {
+              Map<String, dynamic> res;
+              try {
+                res = await DriveUploadService.rebackupMissing(
+                  platform: record0.platform,
+                  postId: record0.postId,
+                );
+              } catch (_) {
+                res = const <String, dynamic>{};
+              }
+              await DriveBackupCoordinator.instance.refresh();
+              if (!mounted) return;
+              final enqueued = (res['enqueued'] as num?)?.toInt() ?? 0;
+              final targets = (res['targets'] as num?)?.toInt() ?? 0;
+              final message = enqueued > 0
+                  ? '已重新加入备份队列（$enqueued 个文件）'
+                  : (targets == 0 ? '没有需要补传的文件' : '本机和云端都没有这个文件');
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+            },
             hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
             onDeleteDriveItems: (deletedItems) async {
               final assetIds = <String>[];
@@ -1344,11 +1363,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               if (assetIds.isNotEmpty) {
                 try {
                   await DriveUploadService.deleteDriveBackups(assetIds);
+                  // Deleting a single item keeps the posts JSON but rewrites it
+                  // so its `files` array no longer lists the removed item.
+                  await DriveBackupCoordinator.instance
+                      .upsertPostJsonFor(record0.platform, record0.postId);
                   await DriveBackupCoordinator.instance.refresh();
                 } catch (_) {}
               }
             },
             onDeleteDrivePost: () async {
+              // Whole-post deletion: assetIdsForRecord includes the posts JSON
+              // asset id, so the JSON is removed together with the media.
               final assetIds = DriveBackupCoordinator.instance.assetIdsForRecord(record0);
               if (assetIds.isNotEmpty) {
                 try {

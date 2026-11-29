@@ -10,6 +10,7 @@ import '../services/backup/backup_service.dart';
 import '../services/backup/startup_backup_coordinator.dart';
 import '../services/bubble_service.dart';
 import '../services/download_manager.dart';
+import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
 import '../services/settings.dart';
@@ -157,11 +158,23 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     // Pick up downloads that completed while the app was suspended.
     if (state == AppLifecycleState.resumed) {
       DownloadManager.instance.reconcile();
+      // P1-4: reconcile with Drive when the app returns to the foreground
+      // (native 6h throttle keeps this cheap).
+      unawaited(_reconcileDriveOnResume());
       // Also re-check the parser channel: updates are only fetched in the
       // foreground, and "returned to the app" is the moment a new release can
       // be picked up without waiting for the next cold start. The check itself
       // keeps a minimum interval.
       unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
+    }
+  }
+
+  Future<void> _reconcileDriveOnResume() async {
+    try {
+      await DriveUploadService.reconcile(force: false);
+    } catch (_) {
+      // Platform channel absent / not signed in: next foreground or the
+      // cloud-backup page will retry.
     }
   }
 

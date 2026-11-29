@@ -11,6 +11,47 @@ data class ReconcileResult(
 )
 
 /**
+ * Thin sink the reconciler drives when it flips a job's state. Implemented by
+ * [DriveUploadScheduler] in production; a fake in unit tests.
+ */
+interface ReconcileJobSink {
+    fun markJobState(
+        assetId: String,
+        state: DriveJobState,
+        reason: String? = null,
+        driveFileId: String? = null,
+    ): DriveUploadJob?
+
+    fun kick()
+}
+
+/**
+ * Minimal persistence surface used for the throttle timestamp and the Drive
+ * Changes page token. Adapter over [SharedPreferences] in production; a simple
+ * in-memory map in unit tests.
+ */
+interface ReconcilePrefs {
+    fun getString(key: String): String?
+    fun getLong(key: String, defValue: Long): Long
+    fun putString(key: String, value: String?)
+    fun putLong(key: String, value: Long)
+}
+
+class SharedPreferencesReconcilePrefs(
+    private val prefs: SharedPreferences,
+) : ReconcilePrefs {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+    override fun getLong(key: String, defValue: Long): Long = prefs.getLong(key, defValue)
+    override fun putString(key: String, value: String?) {
+        prefs.edit().putString(key, value).apply()
+    }
+
+    override fun putLong(key: String, value: Long) {
+        prefs.edit().putLong(key, value).apply()
+    }
+}
+
+/**
  * P1-4 cloud/Drive reconciliation (Drive Changes API).
  *
  * Principles (see docs/tasks/v2.0-design.md 云备份章节):
@@ -32,9 +73,9 @@ class DriveChangesReconciler(
     private val api: DriveApiClient,
     private val tokenProvider: DriveTokenProvider,
     private val jobStore: DriveJobStore,
-    private val scheduler: DriveUploadScheduler,
+    private val scheduler: ReconcileJobSink,
     private val mediaResolver: (mediaId: String) -> ResolvedDriveSource?,
-    private val prefs: SharedPreferences,
+    private val prefs: ReconcilePrefs,
     private val autoBackup: () -> Boolean,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
@@ -54,7 +95,7 @@ class DriveChangesReconciler(
         if (!force && last > 0L && start - last < MIN_INTERVAL_MS) {
             return ReconcileResult(mode = "skipped", checked = 0, missing = 0, requeued = 0)
         }
-        val token = prefs.getString(PREF_START_PAGE_TOKEN, null)
+        val token = prefs.getString(PREF_START_PAGE_TOKEN)
         val result = if (token.isNullOrBlank()) {
             runBaseline(start)
         } else {
@@ -65,7 +106,7 @@ class DriveChangesReconciler(
                 runBaseline(start)
             }
         }
-        prefs.edit().putLong(PREF_LAST_MS, nowMs()).apply()
+        prefs.putLong(PREF_LAST_MS, nowMs())
         return result
     }
 
@@ -82,7 +123,7 @@ class DriveChangesReconciler(
         val requeued = processMissing(missing)
         val newToken = api.getStartPageToken(tokenProvider)
         if (!newToken.isNullOrBlank()) {
-            prefs.edit().putString(PREF_START_PAGE_TOKEN, newToken).apply()
+            prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
         val ms = nowMs() - start
         DriveLog.reconcile("baseline", jobs.size, missing.size, requeued, ms)
@@ -103,7 +144,7 @@ class DriveChangesReconciler(
         val requeued = processMissing(missing)
         val newToken = page.newStartPageToken
         if (!newToken.isNullOrBlank()) {
-            prefs.edit().putString(PREF_START_PAGE_TOKEN, newToken).apply()
+            prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
         val ms = nowMs() - start
         DriveLog.reconcile("changes", jobs.size, missing.size, requeued, ms)

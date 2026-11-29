@@ -99,7 +99,7 @@ class DriveUploadScheduler(
     private val networkEvalDelayMs: Long = 2_000L,
     private val networkGraceWindowMs: Long = 15_000L,
     private val networkGraceRetryDelayMs: Long = 5_000L,
-) {
+) : ReconcileJobSink {
     companion object {
         val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
 
@@ -233,18 +233,52 @@ class DriveUploadScheduler(
     fun restoreFromStore() = send(DriveSchedulerEvent.Restore)
 
     /** P1-4 reconciliation: mark a job's state (e.g. DONE -> CLOUD_MISSING) and persist it. */
-    fun markJobState(
+    override fun markJobState(
         assetId: String,
         state: DriveJobState,
-        reason: String? = null,
-        driveFileId: String? = null,
+        reason: String?,
+        driveFileId: String?,
     ): DriveUploadJob? {
         val cur = jobs[assetId] ?: return null
         return updateJobState(cur, state, reason = reason, driveFileId = driveFileId)
     }
 
     /** P1-4 reconciliation: wake the dispatcher so re-queued jobs start. */
-    fun kick() = dispatchNextIfIdle()
+    override fun kick() = dispatchNextIfIdle()
+
+    /**
+     * P1-4 "云端缺失" 重新备份: re-queue the CLOUD_MISSING jobs of a post (or a
+     * single asset) that still have a local file. Returns the number re-queued;
+     * caller distinguishes "both missing" from "enqueued" by targets count.
+     */
+    fun rebackupMissing(platform: String, postId: String?): Int {
+        val targets = jobs.values.filter {
+            it.state == DriveJobState.CLOUD_MISSING &&
+                it.platform == platform &&
+                (postId == null || it.postId == postId)
+        }
+        var enqueued = 0
+        for (job in targets) {
+            val present = try {
+                mediaResolver(job.mediaId) != null
+            } catch (_: Throwable) {
+                false
+            }
+            if (present) {
+                updateJobState(job, DriveJobState.QUEUED, reason = null, driveFileId = null, updatedAt = nextOrderTs())
+                enqueued++
+            }
+        }
+        if (enqueued > 0) dispatchNextIfIdle()
+        return enqueued
+    }
+
+    /** Number of CLOUD_MISSING jobs currently held (for re-backup target detection). */
+    fun countCloudMissing(platform: String, postId: String?): Int = jobs.values.count {
+        it.state == DriveJobState.CLOUD_MISSING &&
+            it.platform == platform &&
+            (postId == null || it.postId == postId)
+    }
 
     fun snapshot(): List<DriveUploadJob> {
         if (jobs.isNotEmpty()) {
@@ -412,14 +446,21 @@ class DriveUploadScheduler(
                 val cur = jobs[event.assetId] ?: jobStore.getJob(event.assetId) ?: return
                 if (cur.state != DriveJobState.FAILED &&
                     cur.state != DriveJobState.SKIPPED &&
-                    cur.state != DriveJobState.CANCELLED
+                    cur.state != DriveJobState.CANCELLED &&
+                    cur.state != DriveJobState.CLOUD_MISSING
                 ) {
                     return
                 }
                 if (queuePausedReason == "storage_quota_exceeded" || queuePausedReason == "needs_reauth") {
                     queuePausedReason = null
                 }
-                updateJobState(cur, DriveJobState.QUEUED, reason = null, updatedAt = nextOrderTs())
+                updateJobState(
+                    cur,
+                    DriveJobState.QUEUED,
+                    reason = null,
+                    driveFileId = null,
+                    updatedAt = nextOrderTs(),
+                )
                 dispatchNextIfIdle()
             }
             is DriveSchedulerEvent.RetryAllFailed -> {
@@ -530,13 +571,16 @@ class DriveUploadScheduler(
                 }
                 val cur = jobs[event.assetId]
                 if (cur != null && cur.reason != "cancelled") {
-                    updateJobState(
+                    val updated = updateJobState(
                         cur = cur,
                         newState = event.state,
                         reason = event.reason,
                         driveFileId = event.driveFileId ?: cur.driveFileId,
                         uploadedBytes = if (event.uploadedBytes > 0) event.uploadedBytes else cur.uploadedBytes,
                     )
+                    if (updated.state == DriveJobState.DONE) {
+                        maybeEmitPostComplete(updated)
+                    }
                 }
                 dispatchNextIfIdle()
             }
@@ -891,6 +935,30 @@ class DriveUploadScheduler(
                 reason = job.reason,
                 driveFileId = job.driveFileId,
                 pausedReason = queuePausedReason,
+            ),
+        )
+    }
+
+    /**
+     * P1-4 post JSON completion trigger: when every file of a post has reached
+     * DONE, emit a `post_complete` event. It is broadcast from the native
+     * scheduler's completion callback, so whichever Flutter engine is alive
+     * (main UI or background bubble) builds and upserts the posts JSON. Dart
+     * de-duplicates by postKey, so a re-completion after a content change
+     * re-writes the JSON once.
+     */
+    private fun maybeEmitPostComplete(doneJob: DriveUploadJob) {
+        if (doneJob.role == "post") return
+        val postJobs = jobs.values.filter { it.postId == doneJob.postId && it.platform == doneJob.platform }
+        if (postJobs.isEmpty()) return
+        if (postJobs.any { it.state != DriveJobState.DONE }) return
+        eventListener(
+            DriveUploadProgressEvent(
+                type = "post_complete",
+                assetId = "${doneJob.platform}:${doneJob.postId}",
+                state = DriveJobState.DONE,
+                uploadedBytes = 0L,
+                totalBytes = 0L,
             ),
         )
     }

@@ -188,6 +188,16 @@ object DriveUploadChannels {
             return
         }
         val testHooks = autoEnqueueHooksForTesting
+        // P1-4: reconcile with Drive before auto-backup starts (6h throttle lives
+        // in the native reconciler). Fire-and-forget; never blocks the enqueue.
+        if (testHooks == null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    runReconcile(appContext, force = false)
+                } catch (_: Throwable) {
+                }
+            }
+        }
         (testHooks?.first ?: (startServiceFn ?: { ctx -> TransferService.startService(ctx) }))(appContext)
         val enqueued = when {
             testHooks != null -> testHooks.second(driveJobs)
@@ -199,6 +209,39 @@ object DriveUploadChannels {
         }
         DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, "enqueued", ackCount)
         DriveLog.autoEnqueue(postLabel, "native", enqueued, "none")
+    }
+
+    private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult {
+        val appContext = context.applicationContext
+        val store = DriveUploadStore(appContext)
+        val sched = getOrCreateScheduler(appContext)
+        val auth = DriveAuthManager.getInstance(appContext)
+        val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val reconciler = DriveChangesReconciler(
+            api = DriveApiClient(),
+            tokenProvider = auth.tokenProvider(appContext),
+            jobStore = store,
+            scheduler = sched,
+            mediaResolver = { mediaId ->
+                val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
+                    ?: return@DriveChangesReconciler null
+                ResolvedDriveSource(
+                    source = ContentUriUploadSource(
+                        appContext.contentResolver,
+                        info.uri,
+                        info.size,
+                    ),
+                    size = info.size,
+                    mimeType = info.mimeType,
+                    fileName = info.displayName,
+                )
+            },
+            prefs = SharedPreferencesReconcilePrefs(
+                appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE),
+            ),
+            autoBackup = { prefs.getBoolean("flutter.driveAutoBackup", false) },
+        )
+        return reconciler.reconcile(force = force)
     }
 
     @Synchronized
@@ -459,34 +502,7 @@ object DriveUploadChannels {
             "reconcile" -> {
                 val force = call.argument<Boolean>("force") ?: false
                 scope.launch(Dispatchers.IO) {
-                    val appContext2 = context.applicationContext
-                    val store = DriveUploadStore(appContext2)
-                    val sched = getOrCreateScheduler(appContext2)
-                    val auth = DriveAuthManager.getInstance(appContext2)
-                    val prefs = appContext2.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                    val reconciler = DriveChangesReconciler(
-                        api = DriveApiClient(),
-                        tokenProvider = auth.tokenProvider(appContext2),
-                        jobStore = store,
-                        scheduler = sched,
-                        mediaResolver = { mediaId ->
-                            val info = MediaStoreBridge.resolvePresentMedia(appContext2, mediaId)
-                                ?: return@DriveChangesReconciler null
-                            ResolvedDriveSource(
-                                source = ContentUriUploadSource(
-                                    appContext2.contentResolver,
-                                    info.uri,
-                                    info.size,
-                                ),
-                                size = info.size,
-                                mimeType = info.mimeType,
-                                fileName = info.displayName,
-                            )
-                        },
-                        prefs = prefs,
-                        autoBackup = { prefs.getBoolean("flutter.driveAutoBackup", false) },
-                    )
-                    val res = reconciler.reconcile(force = force)
+                    val res = runReconcile(context.applicationContext, force = force)
                     mainHandler.post {
                         result.success(mapOf(
                             "mode" to res.mode,
@@ -494,6 +510,28 @@ object DriveUploadChannels {
                             "missing" to res.missing,
                             "requeued" to res.requeued,
                         ))
+                    }
+                }
+            }
+            "rebackupMissing" -> {
+                val platform = call.argument<String>("platform")?.trim()?.lowercase()
+                val postId = call.argument<String>("postId")?.trim()?.takeIf { it.isNotEmpty() }
+                if (platform.isNullOrBlank()) {
+                    result.error("bad_args", "platform required", null)
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val appContext2 = context.applicationContext
+                    val sched = getOrCreateScheduler(appContext2)
+                    val targets = sched.countCloudMissing(platform, postId)
+                    if (targets == 0) {
+                        mainHandler.post { result.success(mapOf("enqueued" to 0, "targets" to 0)) }
+                        return@launch
+                    }
+                    TransferService.startService(appContext2)
+                    val enqueued = sched.rebackupMissing(platform, postId)
+                    mainHandler.post {
+                        result.success(mapOf("enqueued" to enqueued, "targets" to targets))
                     }
                 }
             }

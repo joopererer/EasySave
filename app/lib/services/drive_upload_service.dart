@@ -308,5 +308,19 @@ class DriveUploadService {
     });
     return res?['driveFileId'] as String?;
   }
+
+  /// P1-4 "云端缺失 / 重新备份": re-queue a post's cloud-missing files that are
+  /// still present locally. Returns `{enqueued, targets}`; when `targets > 0`
+  /// and `enqueued == 0` the local file is also gone ("本机和云端都没有这个文件").
+  static Future<Map<String, dynamic>> rebackupMissing({
+    required String platform,
+    String? postId,
+  }) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('rebackupMissing', {
+      'platform': platform,
+      if (postId != null) 'postId': postId,
+    });
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
 }
 

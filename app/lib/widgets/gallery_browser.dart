@@ -986,6 +986,7 @@ class GalleryBrowserPage extends StatefulWidget {
     this.aiLabelSource,
     this.driveBackupState,
     this.onBackupPost,
+    this.onRebackupMissing,
     this.hasDriveBackup = false,
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
@@ -1001,6 +1002,7 @@ class GalleryBrowserPage extends StatefulWidget {
   final String? aiLabelSource;
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
+  final Future<void> Function()? onRebackupMissing;
   final bool hasDriveBackup;
   final Future<void> Function(List<GalleryBrowserItem> items)? onDeleteDriveItems;
   final Future<void> Function()? onDeleteDrivePost;
@@ -2283,6 +2285,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                               : null,
                           driveBackupState: widget.driveBackupState,
                           onBackupPost: widget.onBackupPost,
+                          onRebackupMissing: widget.onRebackupMissing,
                         ),
                       ],
                     ),
@@ -2298,7 +2301,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 }
 
 /// What the 「更多」 menu keeps once the bar cannot fit them all.
-enum _BrowserMoreAction { openOriginal, redownloadMissing, backupPost }
+enum _BrowserMoreAction { openOriginal, redownloadMissing, backupPost, rebackupMissing }
 
 /// Bottom action bar of the fullscreen viewer.
 ///
@@ -2324,6 +2327,7 @@ class _BrowserActionBar extends StatelessWidget {
     required this.onSave,
     this.driveBackupState,
     this.onBackupPost,
+    this.onRebackupMissing,
   });
 
   final int selectionCount;
@@ -2338,6 +2342,7 @@ class _BrowserActionBar extends StatelessWidget {
   final VoidCallback? onSave;
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
+  final Future<void> Function()? onRebackupMissing;
 
   /// One button slot: 48 dp high, and 48 dp wide keeps four of them side by
   /// side with the hint or the missing-items button on a 320 dp screen.
@@ -2601,6 +2606,8 @@ class _BrowserActionBar extends StatelessWidget {
           onRedownloadMissing?.call();
         case _BrowserMoreAction.backupPost:
           onBackupPost?.call();
+        case _BrowserMoreAction.rebackupMissing:
+          onRebackupMissing?.call();
       }
     },
     itemBuilder: (context) => [
@@ -2644,6 +2651,12 @@ class _BrowserActionBar extends StatelessWidget {
           _BrowserMoreAction.backupPost,
           Icons.cloud_upload_outlined,
           driveBackupState == DriveBackupState.failed ? '重试备份' : '备份此帖',
+        ),
+      if (onRebackupMissing != null && driveBackupState == DriveBackupState.cloudMissing)
+        _menuItem(
+          _BrowserMoreAction.rebackupMissing,
+          Icons.cloud_sync_outlined,
+          '重新备份',
         ),
       if (missingInMenu && missingCount > 0 && onRedownloadMissing != null)
         _menuItem(

@@ -116,6 +116,7 @@ abstract class UploadQueueGateway {
   Future<int> retryAllFailed();
   Future<void> removeAllFailed();
   Future<int> clearCompleted();
+  Future<Map<String, dynamic>> rebackupMissing({required String platform, String? postId});
 }
 
 class DefaultUploadQueueGateway implements UploadQueueGateway {
@@ -153,6 +154,10 @@ class DefaultUploadQueueGateway implements UploadQueueGateway {
 
   @override
   Future<int> clearCompleted() => DriveUploadService.clearCompleted();
+
+  @override
+  Future<Map<String, dynamic>> rebackupMissing({required String platform, String? postId}) =>
+      DriveUploadService.rebackupMissing(platform: platform, postId: postId);
 }
 
 class UploadQueuePage extends StatefulWidget {
@@ -231,6 +236,23 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
       return;
     }
     unawaited(_load());
+  }
+
+  Future<void> _rebackupGroup(UploadPostGroup group) async {
+    Map<String, dynamic> res;
+    try {
+      res = await widget.gateway.rebackupMissing(platform: group.platform, postId: group.postId);
+    } catch (_) {
+      res = const <String, dynamic>{};
+    }
+    await _load();
+    if (!mounted) return;
+    final enqueued = (res['enqueued'] as num?)?.toInt() ?? 0;
+    final targets = (res['targets'] as num?)?.toInt() ?? 0;
+    final message = enqueued > 0
+        ? '已重新加入备份队列（$enqueued 个文件）'
+        : (targets == 0 ? '没有需要补传的文件' : '本机和云端都没有这个文件');
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   static String _formatBytes(int bytes) {
@@ -415,6 +437,12 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
                 style: TextStyle(fontSize: 12, color: stateColor, fontWeight: FontWeight.w500),
               ),
+              if (group.worstState == DriveBackupState.cloudMissing && !hasGroupActive)
+                IconButton(
+                  tooltip: '重新备份',
+                  icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                  onPressed: () => _rebackupGroup(group),
+                ),
               if (hasGroupFailed) ...[
                 IconButton(
                   tooltip: '重试整组',

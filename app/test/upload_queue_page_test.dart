@@ -105,6 +105,15 @@ class _FakeUploadQueueGateway implements UploadQueueGateway {
     return count;
   }
 
+  final List<String> rebackupCalls = [];
+
+  @override
+  Future<Map<String, dynamic>> rebackupMissing({required String platform, String? postId}) async {
+    rebackupCalls.add('$platform:${postId ?? ''}');
+    final missing = jobs.where((j) => j.state == DriveBackupState.cloudMissing).length;
+    return {'enqueued': missing, 'targets': missing};
+  }
+
   void dispose() => _controller.close();
 }
 
