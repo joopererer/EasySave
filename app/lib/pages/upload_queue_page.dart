@@ -266,6 +266,10 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
   }
 
   String _subtitleFor(DriveUploadJobStatus job) {
+    if (job.isPostJson) {
+      // build 110: the posts JSON task is shown as one "帖子信息" row.
+      return '帖子信息 · ${DriveBackupBadge.labelFor(job.state, pausedReason: _pausedReason)}';
+    }
     switch (job.state) {
       case DriveBackupState.uploading:
         final pct = job.expectedSize > 0
@@ -490,16 +494,20 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           ListTile(
             dense: true,
             leading: Icon(
-              job.role == 'xmp'
+              job.isPostJson
                   ? Icons.description_outlined
-                  : (job.mimeType.startsWith('video/')
-                      ? Icons.videocam_outlined
-                      : Icons.image_outlined),
+                  : (job.role == 'xmp'
+                      ? Icons.description_outlined
+                      : (job.mimeType.startsWith('video/')
+                          ? Icons.videocam_outlined
+                          : Icons.image_outlined)),
               size: 20,
               color: DriveBackupBadge.colorFor(job.state, context, onDark: false),
             ),
             title: Text(
-              job.fileName.isNotEmpty ? job.fileName : job.assetId,
+              job.isPostJson
+                  ? '帖子信息'
+                  : (job.fileName.isNotEmpty ? job.fileName : job.assetId),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),

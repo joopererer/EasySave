@@ -76,7 +76,7 @@ data class DriveUploadJob(
     val platform: String,
     val postId: String,
     val itemIndex: Int,
-    val role: String, // main | live_video | xmp
+    val role: String, // main | live_video | xmp | post
     val fileName: String,
     val mimeType: String,
     val downloadedAt: Long,
@@ -91,7 +91,43 @@ data class DriveUploadJob(
     /// 1 = this terminal job is hidden from the upload-queue page ("清除已完成")
     /// but kept in drive_upload.db so history badges keep seeing it as backed up.
     val queueHidden: Boolean = false,
+    /// `media` (a real file) or `post` (the `posts/<platform>_<postId>.json`
+    /// generated natively once every file of the post is backed up).
+    val kind: String = KIND_MEDIA,
+    /// MD5 of the uploaded bytes as reported by Drive; kept so a rebuilt post
+    /// JSON and an adopted baseline record carry the same value.
+    val md5: String? = null,
+) {
+    companion object {
+        const val KIND_MEDIA = "media"
+        const val KIND_POST = "post"
+    }
+}
+
+/**
+ * Post-level metadata used to regenerate `posts/<platform>_<postId>.json`
+ * (P1-4 build 110). Written from the `ackHistoryWritten` payload — the Dart
+ * history writer knows title / author / source URL / AI label at that moment —
+ * and read back later by [NativePostJsonBuilder] even when no Flutter engine
+ * is alive. Never stores cookies, tokens or query strings.
+ */
+data class DrivePostMeta(
+    val postKey: String,
+    val platform: String,
+    val postId: String,
+    val sourceUrl: String? = null,
+    val title: String? = null,
+    val author: String? = null,
+    val aiLabel: String? = null,
+    val aiLabelSource: String? = null,
+    val downloadedAt: Long = 0L,
+    val updatedAt: Long = System.currentTimeMillis(),
 )
+
+interface DrivePostMetaStore {
+    fun upsertPostMeta(meta: DrivePostMeta)
+    fun getPostMeta(postKey: String): DrivePostMeta?
+}
 
 data class DriveUploadSession(
     val uploadId: String,
@@ -145,14 +181,16 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
     SQLiteOpenHelper(context, dbName, null, DB_VERSION),
     DriveSessionStore,
     DriveFolderCache,
-    DriveJobStore {
+    DriveJobStore,
+    DrivePostMetaStore {
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 4
+        const val DB_VERSION = 5
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
+        const val TABLE_POSTS = "drive_posts"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -178,6 +216,26 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         )
         createFoldersTable(db)
         createJobsTable(db)
+        createPostsTable(db)
+    }
+
+    private fun createPostsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_POSTS (
+                post_key TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                post_id TEXT NOT NULL,
+                source_url TEXT,
+                title TEXT,
+                author TEXT,
+                ai_label TEXT,
+                ai_label_source TEXT,
+                downloaded_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     private fun createFoldersTable(db: SQLiteDatabase) {
@@ -215,7 +273,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 folder_id TEXT,
                 session_uri TEXT,
                 updated_at INTEGER NOT NULL,
-                queue_hidden INTEGER NOT NULL DEFAULT 0
+                queue_hidden INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL DEFAULT 'media',
+                md5 TEXT
             )
             """.trimIndent(),
         )
@@ -231,6 +291,31 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion == 3) {
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN queue_hidden INTEGER NOT NULL DEFAULT 0")
         }
+        if (oldVersion < 5) {
+            // build 110: post JSON jobs + the MD5 needed to rebuild a post file's
+            // entry after "清除已完成" dropped the local record.
+            val columns = jobColumns(db)
+            if ("kind" !in columns) {
+                db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN kind TEXT NOT NULL DEFAULT 'media'")
+            }
+            if ("md5" !in columns) {
+                db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN md5 TEXT")
+            }
+            createPostsTable(db)
+        }
+    }
+
+    private fun jobColumns(db: SQLiteDatabase): Set<String> {
+        val out = mutableSetOf<String>()
+        try {
+            db.rawQuery("PRAGMA table_info($TABLE_JOBS)", null).use { c ->
+                while (c.moveToNext()) {
+                    out.add(c.getString(c.getColumnIndexOrThrow("name")))
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
     }
 
     override fun upsert(session: DriveUploadSession) {
@@ -372,8 +457,52 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             // keep seeing them as backed up. A retry re-enqueues the job with queueHidden=false,
             // which un-hides it again.
             put("queue_hidden", if (job.queueHidden && job.state.isTerminal) 1 else 0)
+            put("kind", job.kind.ifBlank { DriveUploadJob.KIND_MEDIA })
+            put("md5", job.md5)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun upsertPostMeta(meta: DrivePostMeta) {
+        val cv = ContentValues().apply {
+            put("post_key", meta.postKey)
+            put("platform", meta.platform)
+            put("post_id", meta.postId)
+            put("source_url", meta.sourceUrl)
+            put("title", meta.title)
+            put("author", meta.author)
+            put("ai_label", meta.aiLabel)
+            put("ai_label_source", meta.aiLabelSource)
+            put("downloaded_at", meta.downloadedAt)
+            put("updated_at", meta.updatedAt)
+        }
+        writableDatabase.insertWithOnConflict(TABLE_POSTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun getPostMeta(postKey: String): DrivePostMeta? {
+        readableDatabase.query(
+            TABLE_POSTS,
+            null,
+            "post_key = ?",
+            arrayOf(postKey),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return DrivePostMeta(
+                postKey = cursor.getString(cursor.getColumnIndexOrThrow("post_key")),
+                platform = cursor.getString(cursor.getColumnIndexOrThrow("platform")),
+                postId = cursor.getString(cursor.getColumnIndexOrThrow("post_id")),
+                sourceUrl = cursor.getString(cursor.getColumnIndexOrThrow("source_url")),
+                title = cursor.getString(cursor.getColumnIndexOrThrow("title")),
+                author = cursor.getString(cursor.getColumnIndexOrThrow("author")),
+                aiLabel = cursor.getString(cursor.getColumnIndexOrThrow("ai_label")),
+                aiLabelSource = cursor.getString(cursor.getColumnIndexOrThrow("ai_label_source")),
+                downloadedAt = cursor.getLong(cursor.getColumnIndexOrThrow("downloaded_at")),
+                updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+            )
+        }
     }
 
     override fun getJob(assetId: String): DriveUploadJob? {
@@ -472,6 +601,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             sessionUri = cursor.getString(cursor.getColumnIndexOrThrow("session_uri")),
             updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,
+            kind = cursor.getString(cursor.getColumnIndexOrThrow("kind"))
+                ?: DriveUploadJob.KIND_MEDIA,
+            md5 = cursor.getString(cursor.getColumnIndexOrThrow("md5")),
         )
     }
 }

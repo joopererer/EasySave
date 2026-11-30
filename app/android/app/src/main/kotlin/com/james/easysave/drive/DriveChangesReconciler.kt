@@ -8,6 +8,26 @@ data class ReconcileResult(
     val checked: Int,
     val missing: Int,
     val requeued: Int,
+    /** Media files the Drive baseline listed (build 110). */
+    val driveListed: Int = 0,
+    /** Drive-only files re-registered locally as done (build 110, Drive -> local). */
+    val adopted: Int = 0,
+    /** Drive-only files with no matching post/file in history (counted, not registered). */
+    val orphan: Int = 0,
+)
+
+/**
+ * Facts about one locally known media file, resolved from the native history
+ * (transfer.db). Used by the Drive -> local half of the baseline: a Drive file
+ * whose local record was lost is re-registered as done with these values.
+ */
+data class LocalMediaFacts(
+    val mediaId: String,
+    val size: Long,
+    val md5: String?,
+    val fileName: String,
+    val mimeType: String,
+    val downloadedAt: Long,
 )
 
 /**
@@ -23,6 +43,13 @@ interface ReconcileJobSink {
     ): DriveUploadJob?
 
     fun kick()
+
+    /**
+     * Registers a Drive-only file as a locally done job (baseline adoption).
+     * Returns true when the job was actually written. Hidden from the queue
+     * page like any "清除已完成" record, so badges see it as backed up again.
+     */
+    fun registerAdopted(job: DriveUploadJob): Boolean = false
 }
 
 /**
@@ -65,9 +92,18 @@ class SharedPreferencesReconcilePrefs(
  *   when the local file is still present; otherwise it is only marked so the
  *   UI shows "云端缺失" and offers "重新备份".
  *
+ * build 110 fixes:
+ * - The full baseline is now two-way. Drive -> local: a media file that the
+ *   Drive listing returns but drive_upload.db has no `done` record for is
+ *   re-registered from history (assetId -> mediaId/size/md5) instead of being
+ *   re-uploaded. Files with no history row at all are only counted.
+ * - Incremental changes honour `removed` (emptied trash sends no `file`), and
+ *   a trashed file that is restored flips back to done.
+ * - The first pass after an upgrade always runs a full baseline (epoch bump),
+ *   ignoring the 6-hour throttle, and then re-queues the posts JSON backfill.
+ *
  * Runs on the native side next to [DriveUploadScheduler] and obeys the same
- * network policy. First pass (or when the page token is invalid) is a full
- * baseline (files.list). Afterwards only changes.list is used.
+ * network policy.
  */
 class DriveChangesReconciler(
     private val api: DriveApiClient,
@@ -78,25 +114,48 @@ class DriveChangesReconciler(
     private val prefs: ReconcilePrefs,
     private val autoBackup: () -> Boolean,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    /**
+     * Native history lookup for the Drive -> local direction. Returns null when
+     * the post or the file is not in history (counted as `orphan`).
+     */
+    private val localFacts: ((platform: String, postId: String, itemIndex: Int, role: String) -> LocalMediaFacts?)? = null,
+    /** Queues the native post JSON task for the given `platform to postId` pairs. */
+    private val postJsonEnqueue: ((List<Pair<String, String>>, String) -> Int)? = null,
 ) {
     companion object {
         const val PREF_START_PAGE_TOKEN = "drive_reconcile_start_page_token"
         const val PREF_LAST_MS = "drive_reconcile_last_ms"
+        const val PREF_EPOCH = "drive_reconcile_epoch"
         const val MIN_INTERVAL_MS = 6L * 3600L * 1000L
+
+        /**
+         * Bump when reconciliation semantics change so the first pass after an
+         * upgrade runs one full baseline regardless of the 6-hour throttle.
+         * 2 = build 110 (two-way baseline + `removed` handling).
+         */
+        const val RECONCILE_EPOCH = 2L
+
+        private val DONE_STATES = setOf(DriveJobState.DONE, DriveJobState.SKIPPED)
     }
 
     /**
      * Runs one reconciliation pass. [force] bypasses the 6-hour throttle
-     * (manual "立即检查" on the cloud-backup page).
+     * (manual "立即检查" on the cloud-backup page). An upgrade always forces a
+     * full baseline once.
      */
     suspend fun reconcile(force: Boolean = false): ReconcileResult {
         val start = nowMs()
         val last = prefs.getLong(PREF_LAST_MS, 0L)
-        if (!force && last > 0L && start - last < MIN_INTERVAL_MS) {
+        val token = prefs.getString(PREF_START_PAGE_TOKEN)
+        // An upgrade must run one full baseline even inside the 6-hour window.
+        // A never-reconciled install (no timestamp) is not an upgrade: its first
+        // pass is a baseline anyway, and a stale token there should still take
+        // the changes.list -> 410 -> baseline path.
+        val upgradeBaseline = last > 0L && prefs.getLong(PREF_EPOCH, 0L) < RECONCILE_EPOCH
+        if (!force && !upgradeBaseline && last > 0L && start - last < MIN_INTERVAL_MS) {
             return ReconcileResult(mode = "skipped", checked = 0, missing = 0, requeued = 0)
         }
-        val token = prefs.getString(PREF_START_PAGE_TOKEN)
-        val result = if (token.isNullOrBlank()) {
+        val result = if (upgradeBaseline || token.isNullOrBlank()) {
             runBaseline(start)
         } else {
             try {
@@ -106,49 +165,185 @@ class DriveChangesReconciler(
                 runBaseline(start)
             }
         }
+        if (result.mode == "baseline") {
+            prefs.putLong(PREF_EPOCH, RECONCILE_EPOCH)
+        }
         prefs.putLong(PREF_LAST_MS, nowMs())
         return result
     }
 
     private suspend fun runBaseline(start: Long): ReconcileResult {
         val remote = api.listMediaFilesBaseline(tokenProvider)
-        val remoteByKey = remote.associateBy { it.assetId }
-        val jobs = jobStore.getAllJobs().filter {
-            it.state == DriveJobState.DONE || it.state == DriveJobState.SKIPPED
+        val media = remote.filter { it.kind == DriveUploadJob.KIND_MEDIA && !it.trashed }
+        val remoteByKey = media.associateBy { it.assetId }
+        val jobs = jobStore.getAllJobs()
+        val byAsset = jobs.associateBy { it.assetId }
+
+        // ---- Drive -> local: adopt files whose local done record was lost ----
+        var adopted = 0
+        var orphan = 0
+        for (file in media) {
+            if (byAsset.containsKey(file.assetId)) continue
+            val facts = resolveFacts(file)
+            if (facts == null) {
+                orphan++
+                continue
+            }
+            val registered = scheduler.registerAdopted(
+                DriveUploadJob(
+                    assetId = file.assetId,
+                    mediaId = facts.mediaId,
+                    platform = file.props["platform"].orEmpty().ifBlank { platformOf(file.assetId) },
+                    postId = file.props["postId"].orEmpty().ifBlank { postIdOf(file.assetId) },
+                    itemIndex = file.props["itemIndex"]?.toIntOrNull() ?: 1,
+                    role = file.props["role"].orEmpty().ifBlank { "main" },
+                    fileName = facts.fileName,
+                    mimeType = facts.mimeType,
+                    downloadedAt = facts.downloadedAt,
+                    expectedSize = if (file.size > 0) file.size else facts.size,
+                    state = DriveJobState.DONE,
+                    reason = "adopted",
+                    driveFileId = file.fileId,
+                    queueHidden = true,
+                    kind = DriveUploadJob.KIND_MEDIA,
+                    md5 = file.md5Checksum ?: facts.md5,
+                ),
+            )
+            if (registered) adopted++
         }
-        val missing = jobs.filter { job ->
+
+        // ---- local -> Drive: unchanged behaviour (mark or re-upload) ----
+        val tracked = jobs.filter { it.kind == DriveUploadJob.KIND_MEDIA && it.state in DONE_STATES }
+        val missing = tracked.filter { job ->
             val r = remoteByKey[job.assetId]
             r == null || r.trashed || (job.expectedSize > 0 && r.size > 0 && r.size != job.expectedSize)
         }
         val requeued = processMissing(missing)
+
+        // A cloud-missing file that is back in the Drive listing (restored from
+        // the trash) counts as backed up again.
+        for (job in jobs.filter { it.kind == DriveUploadJob.KIND_MEDIA && it.state == DriveJobState.CLOUD_MISSING }) {
+            val r = remoteByKey[job.assetId] ?: continue
+            if (r.trashed) continue
+            scheduler.markJobState(job.assetId, DriveJobState.DONE, reason = "restored", driveFileId = r.fileId)
+        }
+
         val newToken = api.getStartPageToken(tokenProvider)
         if (!newToken.isNullOrBlank()) {
             prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
         val ms = nowMs() - start
-        DriveLog.reconcile("baseline", jobs.size, missing.size, requeued, ms)
-        return ReconcileResult("baseline", jobs.size, missing.size, requeued)
+        DriveLog.reconcileBaseline(
+            localChecked = tracked.size,
+            driveListed = media.size,
+            adopted = adopted,
+            orphan = orphan,
+            missing = missing.size,
+            requeued = requeued,
+            ms = ms,
+        )
+        // Every baseline re-runs the posts JSON backfill (idempotent: post jobs
+        // de-duplicate by postKey and are the lowest priority in the queue).
+        enqueuePostJsonForBackedUpPosts("backfill")
+        return ReconcileResult(
+            mode = "baseline",
+            checked = tracked.size,
+            missing = missing.size,
+            requeued = requeued,
+            driveListed = media.size,
+            adopted = adopted,
+            orphan = orphan,
+        )
     }
 
     private suspend fun runChanges(pageToken: String, start: Long): ReconcileResult {
         val page = api.listChanges(pageToken, tokenProvider)
-        val changedByKey = page.files.associateBy { it.assetId }
-        val jobs = jobStore.getAllJobs().filter {
-            it.state == DriveJobState.DONE || it.state == DriveJobState.SKIPPED ||
-                it.state == DriveJobState.CLOUD_MISSING
+        val jobs = jobStore.getAllJobs().filter { it.kind == DriveUploadJob.KIND_MEDIA }
+        val byAsset = jobs.associateBy { it.assetId }
+        // A permanently deleted file arrives as `{fileId, removed:true}` with no
+        // `file` object, so the only way back to the job is the stored Drive id.
+        val byFileId = jobs.filter { !it.driveFileId.isNullOrBlank() }
+            .associateBy { it.driveFileId!! }
+        val toMissing = mutableListOf<DriveUploadJob>()
+        val affectedPosts = LinkedHashSet<Pair<String, String>>()
+
+        for (change in page.changes) {
+            // Post JSON files only matter for the post task queue, never for badges.
+            val job = change.assetId?.let { byAsset[it] } ?: byFileId[change.fileId]
+            if (job == null) {
+                DriveLog.change(change.logKey, change.removed, change.trashed, false, "ignored")
+                continue
+            }
+            val sizeMismatch = job.expectedSize > 0 && change.size > 0 && change.size != job.expectedSize
+            val nowMissing = change.removed || change.trashed || sizeMismatch
+            if (nowMissing) {
+                if (job.state in DONE_STATES) {
+                    toMissing.add(job)
+                    affectedPosts.add(job.platform to job.postId)
+                }
+                // Already cloud-missing: nothing to flip, but it is known.
+                DriveLog.change(job.assetId, change.removed, change.trashed, true, "missing")
+                continue
+            }
+            // Present again (restored from the trash, or re-uploaded elsewhere).
+            if (job.state == DriveJobState.CLOUD_MISSING) {
+                scheduler.markJobState(
+                    job.assetId,
+                    DriveJobState.DONE,
+                    reason = "restored",
+                    driveFileId = change.file?.fileId ?: job.driveFileId,
+                )
+                affectedPosts.add(job.platform to job.postId)
+            }
+            DriveLog.change(job.assetId, change.removed, change.trashed, true, "ok")
         }
-        val missing = jobs.filter { job ->
-            val r = changedByKey[job.assetId] ?: return@filter false // unchanged -> keep state
-            r.trashed || (job.expectedSize > 0 && r.size != job.expectedSize)
+
+        val requeued = processMissing(toMissing)
+        if (affectedPosts.isNotEmpty()) {
+            postJsonEnqueue?.invoke(affectedPosts.toList(), "content_changed")
         }
-        val requeued = processMissing(missing)
+
         val newToken = page.newStartPageToken
         if (!newToken.isNullOrBlank()) {
             prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
         val ms = nowMs() - start
-        DriveLog.reconcile("changes", jobs.size, missing.size, requeued, ms)
-        return ReconcileResult("changes", jobs.size, missing.size, requeued)
+        DriveLog.reconcile("changes", jobs.size, toMissing.size, requeued, ms)
+        return ReconcileResult(
+            mode = "changes",
+            checked = jobs.size,
+            missing = toMissing.size,
+            requeued = requeued,
+            driveListed = page.changes.size,
+        )
+    }
+
+    private fun resolveFacts(file: DriveApiClient.DriveRemoteMedia): LocalMediaFacts? {
+        val resolver = localFacts ?: return null
+        val platform = file.props["platform"].orEmpty().ifBlank { platformOf(file.assetId) }
+        val postId = file.props["postId"].orEmpty().ifBlank { postIdOf(file.assetId) }
+        val itemIndex = file.props["itemIndex"]?.toIntOrNull() ?: 1
+        val role = file.props["role"].orEmpty().ifBlank { "main" }
+        if (platform.isBlank() || postId.isBlank()) return null
+        return try {
+            resolver(platform.trim().lowercase(), postId.trim(), itemIndex, role)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Queues the native post JSON task for every post that has at least one backed-up file. */
+    private fun enqueuePostJsonForBackedUpPosts(reason: String) {
+        val enqueue = postJsonEnqueue ?: return
+        val posts = jobStore.getAllJobs()
+            .filter { it.kind == DriveUploadJob.KIND_MEDIA && it.state == DriveJobState.DONE && !it.driveFileId.isNullOrBlank() }
+            .map { it.platform to it.postId }
+            .distinct()
+        if (posts.isEmpty()) return
+        try {
+            enqueue(posts, reason)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun processMissing(missing: List<DriveUploadJob>): Int {
@@ -182,5 +377,12 @@ class DriveChangesReconciler(
         }
         if (requeued > 0) scheduler.kick()
         return requeued
+    }
+
+    private fun platformOf(assetId: String): String = assetId.substringBefore(':', "")
+
+    private fun postIdOf(assetId: String): String {
+        val afterPlatform = assetId.substringAfter(':', "")
+        return afterPlatform.substringBefore('#', "")
     }
 }

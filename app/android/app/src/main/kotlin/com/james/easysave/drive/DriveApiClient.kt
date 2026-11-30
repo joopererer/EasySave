@@ -282,10 +282,31 @@ class DriveApiClient(
         val size: Long,
         val md5Checksum: String?,
         val trashed: Boolean,
+        val kind: String = "media",
+        val props: Map<String, String> = emptyMap(),
     )
 
+    /**
+     * One `changes.list` entry. `removed = true` means the file is gone for
+     * good (emptied trash) and Drive sends no `file` object at all, so it must
+     * be carried separately from [file].
+     */
+    data class DriveChange(
+        val fileId: String,
+        val removed: Boolean,
+        val file: DriveRemoteMedia?,
+    ) {
+        val assetId: String? get() = file?.assetId
+        val trashed: Boolean get() = removed || (file?.trashed == true)
+        val size: Long get() = file?.size ?: 0L
+        val md5Checksum: String? get() = file?.md5Checksum
+
+        /** Asset id when the change names one, otherwise the raw Drive file id. */
+        val logKey: String get() = assetId?.takeIf { it.isNotBlank() } ?: fileId
+    }
+
     data class ChangesPage(
-        val files: List<DriveRemoteMedia>,
+        val changes: List<DriveChange>,
         val nextPageToken: String?,
         val newStartPageToken: String?,
     )
@@ -352,16 +373,21 @@ class DriveApiClient(
         pageToken: String,
         tokenProvider: DriveTokenProvider,
     ): ChangesPage {
-        val out = mutableListOf<DriveRemoteMedia>()
+        val out = mutableListOf<DriveChange>()
         var newStartPageToken: String? = null
         var next: String? = pageToken
         while (next != null) {
             val url = apiBaseUrl.newBuilder()
                 .addPathSegments("drive/v3/changes")
                 .addQueryParameter("pageToken", next)
+                // build 110: `removed` must be requested explicitly — Drive sends
+                // no `file` object for a permanently deleted file, so without it
+                // the deletion is silently dropped and "立即检查" reports
+                // missing=0.
                 .addQueryParameter(
                     "fields",
-                    "nextPageToken,newStartPageToken,changes(file(id,appProperties,size,md5Checksum,trashed))",
+                    "nextPageToken,newStartPageToken," +
+                        "changes(removed,fileId,file(id,trashed,size,md5Checksum,appProperties))",
                 )
                 .addQueryParameter("spaces", "drive")
                 .addQueryParameter("pageSize", "1000")
@@ -379,12 +405,17 @@ class DriveApiClient(
                 val root = JSONObject(resp.body.string())
                 val changes = root.optJSONArray("changes")
                 if (changes != null) {
-                    val files = JSONArray()
                     for (i in 0 until changes.length()) {
-                        val file = changes.optJSONObject(i)?.optJSONObject("file") ?: continue
-                        files.put(file)
+                        val change = changes.optJSONObject(i) ?: continue
+                        val removed = change.optBoolean("removed", false)
+                        val file = change.optJSONObject("file")
+                        val fileId = change.optString("fileId")
+                            .takeIf { it.isNotBlank() }
+                            ?: file?.optString("id").orEmpty()
+                        if (fileId.isBlank()) continue
+                        val parsed = if (file != null) parseRemoteFile(file) else null
+                        out.add(DriveChange(fileId = fileId, removed = removed, file = parsed))
                     }
-                    parseRemoteFiles(files, out)
                 }
                 newStartPageToken = root.optString("newStartPageToken").takeIf { it.isNotBlank() }
                 next = root.optString("nextPageToken").takeIf { it.isNotBlank() }
@@ -397,27 +428,38 @@ class DriveApiClient(
         if (files == null) return
         for (i in 0 until files.length()) {
             val obj = files.optJSONObject(i) ?: continue
-            val props = obj.optJSONObject("appProperties") ?: continue
-            val assetId = props.optString("assetId")
-            val postKey = props.optString("postKey")
-            val kind = props.optString("kind")
-            // Media files carry assetId; post JSON files carry postKey (kind=post).
-            val key = assetId.takeIf { it.isNotBlank() } ?: postKey.takeIf { it.isNotBlank() } ?: continue
-            if (kind.isNotBlank() && kind != "media" && kind != "post") continue
-            val fileId = obj.optString("id")
-            if (fileId.isBlank()) continue
-            val size = obj.optString("size", "0").toLongOrNull() ?: 0L
-            val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
-            out.add(
-                DriveRemoteMedia(
-                    assetId = key,
-                    fileId = fileId,
-                    size = size,
-                    md5Checksum = md5,
-                    trashed = obj.optBoolean("trashed", false),
-                ),
-            )
+            val parsed = parseRemoteFile(obj) ?: continue
+            out.add(parsed)
         }
+    }
+
+    private fun parseRemoteFile(obj: JSONObject): DriveRemoteMedia? {
+        val props = obj.optJSONObject("appProperties") ?: return null
+        val assetId = props.optString("assetId")
+        val postKey = props.optString("postKey")
+        val kind = props.optString("kind")
+        // Media files carry assetId; post JSON files carry postKey (kind=post).
+        val key = assetId.takeIf { it.isNotBlank() } ?: postKey.takeIf { it.isNotBlank() } ?: return null
+        if (kind.isNotBlank() && kind != "media" && kind != "post") return null
+        val fileId = obj.optString("id")
+        if (fileId.isBlank()) return null
+        val size = obj.optString("size", "0").toLongOrNull() ?: 0L
+        val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
+        val propMap = LinkedHashMap<String, String>()
+        val names = props.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            propMap[name] = props.optString(name)
+        }
+        return DriveRemoteMedia(
+            assetId = key,
+            fileId = fileId,
+            size = size,
+            md5Checksum = md5,
+            trashed = obj.optBoolean("trashed", false),
+            kind = kind.ifBlank { if (assetId.isNotBlank()) "media" else "post" },
+            props = propMap,
+        )
     }
 
     /** Finds the post JSON for [postKey] (appProperties kind=post), or null. */

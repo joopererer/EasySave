@@ -392,15 +392,42 @@ class TransferClient {
     'role': role,
   };
 
+  /// Post-level metadata for the native posts JSON task (build 110). The body
+  /// of `posts/<platform>_<postId>.json` is generated natively, so the fields
+  /// the native side cannot know must ride along with the same ack.
+  /// Never include cookies, tokens or URL queries.
+  static Map<String, Object?> historyPostAckPayload({
+    required String platform,
+    required String postId,
+    String? sourceUrl,
+    String? title,
+    String? author,
+    String? aiLabel,
+    String? aiLabelSource,
+    int? downloadedAt,
+  }) => {
+    'platform': platform,
+    'postId': postId,
+    if (sourceUrl != null && sourceUrl.isNotEmpty) 'sourceUrl': sourceUrl,
+    if (title != null && title.isNotEmpty) 'title': title,
+    if (author != null && author.isNotEmpty) 'author': author,
+    if (aiLabel != null && aiLabel.isNotEmpty) 'aiLabel': aiLabel,
+    if (aiLabelSource != null && aiLabelSource.isNotEmpty)
+      'aiLabelSource': aiLabelSource,
+    if (downloadedAt != null) 'downloadedAt': downloadedAt,
+  };
+
   Future<bool> ackHistoryWritten(
     List<String> jobIds, {
     List<Map<String, Object?>>? files,
+    List<Map<String, Object?>>? posts,
   }) async {
     if (jobIds.isEmpty) return true;
     try {
       final res = await _methodChannel.invokeMethod<bool>('ackHistoryWritten', {
         'jobIds': jobIds,
         if (files != null && files.isNotEmpty) 'files': files,
+        if (posts != null && posts.isNotEmpty) 'posts': posts,
       });
       return res ?? false;
     } catch (_) {

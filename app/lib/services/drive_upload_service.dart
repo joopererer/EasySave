@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 enum DriveBackupState {
@@ -115,6 +116,8 @@ class DriveUploadJobStatus {
     this.reason,
     this.driveFileId,
     this.queueHidden = false,
+    this.kind = 'media',
+    this.md5,
   });
 
   final String assetId;
@@ -136,6 +139,14 @@ class DriveUploadJobStatus {
   /// but not shown in the upload-queue page.
   final bool queueHidden;
 
+  /// `media` or `post` (the `posts/<platform>_<postId>.json` task, build 110).
+  final String kind;
+
+  /// Drive-reported MD5 of the uploaded bytes (null for the post JSON task).
+  final String? md5;
+
+  bool get isPostJson => kind == 'post';
+
   factory DriveUploadJobStatus.fromMap(Map<Object?, Object?> map) {
     return DriveUploadJobStatus(
       assetId: map['assetId'] as String? ?? '',
@@ -153,6 +164,36 @@ class DriveUploadJobStatus {
       reason: map['reason'] as String?,
       driveFileId: map['driveFileId'] as String?,
       queueHidden: map['queueHidden'] as bool? ?? false,
+      kind: map['kind'] as String? ?? 'media',
+      md5: map['md5'] as String?,
+    );
+  }
+
+  DriveUploadJobStatus copyWith({
+    int? expectedSize,
+    int? uploadedBytes,
+    DriveBackupState? state,
+    String? reason,
+    String? driveFileId,
+  }) {
+    return DriveUploadJobStatus(
+      assetId: assetId,
+      mediaId: mediaId,
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
+      role: role,
+      fileName: fileName,
+      mimeType: mimeType,
+      downloadedAt: downloadedAt,
+      expectedSize: expectedSize ?? this.expectedSize,
+      uploadedBytes: uploadedBytes ?? this.uploadedBytes,
+      state: state ?? this.state,
+      reason: reason ?? this.reason,
+      driveFileId: driveFileId ?? this.driveFileId,
+      queueHidden: queueHidden,
+      kind: kind,
+      md5: md5,
     );
   }
 }
@@ -167,6 +208,8 @@ class DriveUploadEvent {
     this.reason,
     this.driveFileId,
     this.pausedReason,
+    this.nativeMs = 0,
+    this.kind = 'media',
   });
 
   final String type;
@@ -178,6 +221,16 @@ class DriveUploadEvent {
   final String? driveFileId;
   final String? pausedReason;
 
+  /// Milliseconds on the native clock when the event left Kotlin. Pairs with
+  /// [receivedAtMs] for the `[DRIVE] badge_event` latency line (build 110).
+  final int nativeMs;
+
+  /// `media` or `post` (the posts JSON task).
+  final String kind;
+
+  /// Milliseconds on the Dart clock when the coordinator handled the event.
+  final int receivedAtMs = DateTime.now().millisecondsSinceEpoch;
+
   factory DriveUploadEvent.fromMap(Map<Object?, Object?> map) {
     return DriveUploadEvent(
       type: map['type'] as String? ?? '',
@@ -188,6 +241,8 @@ class DriveUploadEvent {
       reason: map['reason'] as String?,
       driveFileId: map['driveFileId'] as String?,
       pausedReason: map['pausedReason'] as String?,
+      nativeMs: (map['nativeMs'] as num?)?.toInt() ?? 0,
+      kind: map['kind'] as String? ?? 'media',
     );
   }
 }
@@ -206,10 +261,35 @@ class DriveUploadService {
   static const MethodChannel _channel = MethodChannel('easysave/drive');
   static const EventChannel _events = EventChannel('easysave/drive/events');
 
-  static Stream<DriveUploadEvent> get events => _events
-      .receiveBroadcastStream()
-      .where((e) => e is Map)
-      .map((e) => DriveUploadEvent.fromMap(e as Map<Object?, Object?>));
+  /// Whether a native side is listening on the Drive channel. Without it
+  /// `receiveBroadcastStream()` reports a MissingPluginException through
+  /// FlutterError instead of the stream, which would fail every widget test
+  /// that mounts the history page. Cached after the first probe.
+  static bool? _nativeAvailable;
+
+  @visibleForTesting
+  static void resetNativeAvailableForTesting() => _nativeAvailable = null;
+
+  static Future<bool> nativeAvailable() async {
+    final cached = _nativeAvailable;
+    if (cached != null) return cached;
+    var ok = false;
+    try {
+      ok = await _channel.invokeMethod<bool>('ping') ?? false;
+    } catch (_) {
+      ok = false;
+    }
+    _nativeAvailable = ok;
+    return ok;
+  }
+
+  static Stream<DriveUploadEvent> get events {
+    if (_nativeAvailable == false) return const Stream<DriveUploadEvent>.empty();
+    return _events
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => DriveUploadEvent.fromMap(e as Map<Object?, Object?>));
+  }
 
   static Future<int> enqueueUpload(List<DriveUploadRequestItem> files) async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('enqueueUpload', {
@@ -307,6 +387,28 @@ class DriveUploadService {
       'json': json,
     });
     return res?['driveFileId'] as String?;
+  }
+
+  /// build 110: the ONE way to (re)write a post's JSON. The native scheduler
+  /// builds the body from drive_upload.db + transfer.db and uploads it as a
+  /// low-priority `kind=post` queue task, so it completes even when only the
+  /// background engine is alive. Returns whether a new task was queued
+  /// (false = already pending, or nothing of the post is backed up).
+  static Future<bool> enqueuePostJson({
+    required String platform,
+    required String postId,
+    String reason = 'content_changed',
+  }) async {
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>('enqueuePostJson', {
+        'platform': platform,
+        'postId': postId,
+        'reason': reason,
+      });
+      return res?['queued'] as bool? ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// P1-4 "云端缺失 / 重新备份": re-queue a post's cloud-missing files that are

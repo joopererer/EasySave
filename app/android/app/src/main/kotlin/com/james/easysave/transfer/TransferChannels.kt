@@ -324,8 +324,30 @@ object TransferChannels {
                         role = (map["role"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: "main",
                     )
                 } ?: emptyList()
+                // build 110: post-level metadata (sourceUrl / title / author / AI
+                // label) travels with the same ack so the native posts JSON task
+                // can be built with no Flutter engine alive.
+                val postsRaw = args["posts"] as? List<*>
+                val postMetas = postsRaw?.mapNotNull { raw ->
+                    val map = raw as? Map<*, *> ?: return@mapNotNull null
+                    val platform = (map["platform"] as? String)?.trim()?.lowercase().orEmpty()
+                    val postId = (map["postId"] as? String)?.trim().orEmpty()
+                    if (platform.isBlank() || postId.isBlank()) return@mapNotNull null
+                    com.james.easysave.drive.DrivePostMeta(
+                        postKey = "$platform:$postId",
+                        platform = platform,
+                        postId = postId,
+                        sourceUrl = (map["sourceUrl"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        title = (map["title"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        author = (map["author"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        aiLabel = (map["aiLabel"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        aiLabelSource = (map["aiLabelSource"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        downloadedAt = (map["downloadedAt"] as? Number)?.toLong() ?: 0L,
+                    )
+                } ?: emptyList()
                 channelScope.launch(Dispatchers.IO) {
                     scheduler.store.clearHistoryPending(jobIds)
+                    com.james.easysave.drive.DriveUploadChannels.recordPostMeta(context, postMetas)
                     com.james.easysave.drive.DriveUploadChannels.maybeAutoEnqueueFromAck(
                         context,
                         jobIds,

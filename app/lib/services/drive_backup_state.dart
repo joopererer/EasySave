@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/dev_log.dart';
-import 'drive_post_json.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
 
@@ -81,6 +81,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
   bool _wifiOnly = true;
   bool _initialized = false;
   bool _initializing = false;
+  int _initAttempts = 0;
+  Timer? _initRetry;
   StreamSubscription<DriveUploadEvent>? _sub;
 
   String? get pausedReason => _pausedReason;
@@ -100,29 +102,21 @@ class DriveBackupCoordinator extends ChangeNotifier {
   static String postAssetId(String platform, String postId) =>
       'post:${canonicalPlatform(platform)}:${postId.trim()}';
 
-  /// Last posts-JSON written per postKey: lets a re-completion after a content
-  /// change re-write the JSON exactly once, and never spam identical upserts.
-  final Map<String, String> _lastPostJson = {};
-
   String? driveFileIdForAsset(String assetId) => _jobsByAssetId[assetId]?.driveFileId;
 
-  /// Builds this post's `posts/<platform>_<postId>.json` from the local catalog
-  /// and upserts it on Drive. Driven by the native `post_complete` event (all
-  /// files of the post reached DONE) and by content changes (item deleted,
-  /// missing file restored, re-download). De-duplicated by postKey + content.
+  /// Builds this post's `posts/<platform>_<postId>.json` from the native queue.
+  ///
+  /// build 110: the body is generated on the Kotlin side (transfer.db +
+  /// drive_upload.db + the acked post metadata) and uploaded as a low-priority
+  /// `kind=post` task, so it works with no Flutter engine alive. The Dart side
+  /// only asks for a rewrite — used by UI-triggered cases such as "deleted one
+  /// item", where the local catalog changed after the upload finished.
   Future<void> upsertPostJsonFor(String platform, String postId) async {
     try {
-      final db = await HistoryDb.instance();
-      final record = await db.getByPostId(postId, platform: canonicalPlatform(platform));
-      if (record == null || record.isDeleted) return;
-      final json = jsonEncode(PostJson.build(record, driveFileIdFor: driveFileIdForAsset));
-      final dedupKey = postKey(platform, postId);
-      if (_lastPostJson[dedupKey] == json) return;
-      _lastPostJson[dedupKey] = json;
-      await DriveUploadService.upsertPost(
+      await DriveUploadService.enqueuePostJson(
         platform: canonicalPlatform(platform),
         postId: postId,
-        json: json,
+        reason: 'content_changed',
       );
     } catch (_) {
       // Best-effort: a later reconcile / backfill will retry.
@@ -194,7 +188,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
   DriveBackupState statusForPost(String platform, String postId) {
     final jobs = _jobsByPostKey[postKey(platform, postId)];
     if (jobs == null || jobs.isEmpty) return DriveBackupState.none;
-    return aggregateStates(jobs.map((j) => j.state));
+    // The `posts/….json` task mirrors the media it describes; it must never be
+    // the reason a post looks backed up.
+    final mediaJobs = jobs.where((j) => !j.isPostJson).toList();
+    if (mediaJobs.isEmpty) return DriveBackupState.none;
+    return aggregateStates(mediaJobs.map((j) => j.state));
   }
 
   /// Looks up the job for a history file by the canonical badge key only.
@@ -218,8 +216,46 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   static String _shortHash(String value) {
-    // Privacy-safe short hash for logs (matches Kotlin DriveLog.shortHash shape).
-    return value.length <= 6 ? value : value.substring(0, 6);
+    // Privacy-safe short hash for logs. Must match Kotlin DriveLog.shortHash
+    // (first 4 bytes of SHA-256, hex) so a badge_event line can be matched with
+    // the native [DRIVE] lines for the same asset.
+    final digest = sha256.convert(utf8.encode(value));
+    return digest.bytes.take(4).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// Kick the reconciler from the badge log when a post's aggregated state
+  /// changes. Written once per state transition so a burst of progress events
+  /// never floods the log.
+  final Map<String, DriveBackupState> _lastLoggedRebuild = {};
+
+  void _logPostStateRebuilt(String postKeyValue, DriveBackupState state) {
+    final previous = _lastLoggedRebuild[postKeyValue];
+    if (previous == state) return;
+    _lastLoggedRebuild[postKeyValue] = state;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    DevLog.write(
+      'DRIVE',
+      '[DRIVE] badge_card post=${_shortHash(postKeyValue)} state=${state.name} rebuild_ms=$now',
+    );
+  }
+
+  final Map<String, int> _lastCardBuildLogMs = {};
+
+  /// Records when a history card actually rebuilt its badge (throttled to one
+  /// line per post per second). Together with `badge_event` this shows whether
+  /// the delay sat in the channel hop or in the widget rebuild (build 110).
+  void noteCardBuild(String platform, String postId) {
+    final key = postKey(platform, postId);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final last = _lastCardBuildLogMs[key] ?? 0;
+    if (now - last < 1000) return;
+    _lastCardBuildLogMs[key] = now;
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] badge_rebuild post=${_shortHash(key)} rebuild_ms=$now',
+      ),
+    );
   }
 
   DriveBackupState statusForRecord(HistoryRecord record) {
@@ -244,7 +280,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
   /// True if ANY file or job belonging to [record] currently has a Drive backup
   /// (so delete confirmation offers "同时删除 Google Drive 上的备份").
   bool hasAnyDriveBackup(HistoryRecord record) {
-    final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
+    final postJobs = (_jobsByPostKey[postKey(record.platform, record.postId)] ?? const [])
+        .where((j) => !j.isPostJson);
     if (postJobs.any((j) => j.state == DriveBackupState.done || (j.driveFileId?.isNotEmpty == true))) {
       return true;
     }
@@ -347,13 +384,30 @@ class DriveBackupCoordinator extends ChangeNotifier {
     if (_initialized || _initializing) return;
     _initializing = true;
     try {
-      final ok = await refresh();
-      if (!ok) return;
+      final hasNative =
+          _eventStreamOverride != null || await DriveUploadService.nativeAvailable();
+      if (!hasNative) return; // unit tests / unsupported platform
+      // Subscribe BEFORE the first snapshot. build 109 only subscribed after a
+      // successful refresh, so when the snapshot call failed at cold start (or
+      // the app was opened while the bubble engine was downloading) no
+      // subscription existed and the badge waited for an unrelated refresh.
       _sub ??= (_eventStreamOverride ?? DriveUploadService.events).listen(
         _onEvent,
         onError: (_) {},
       );
-      _initialized = true;
+      final ok = await refresh();
+      if (ok) {
+        _initialized = true;
+        return;
+      }
+      if (_initAttempts < 5) {
+        _initAttempts++;
+        _initRetry?.cancel();
+        _initRetry = Timer(const Duration(milliseconds: 600), () {
+          _initRetry = null;
+          unawaited(ensureInitialized());
+        });
+      }
     } catch (_) {
       // Non-fatal in environments without platform channel (e.g. unit tests).
     } finally {
@@ -402,6 +456,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
         if (parts.length >= 2) {
           final next = statusForPost(parts[0], parts.sublist(1).join(':'));
           if (notifier.value != next) notifier.value = next;
+          _logPostStateRebuilt(onlyPostKey, next);
         }
       }
       return;
@@ -411,6 +466,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
       if (parts.length >= 2) {
         final next = statusForPost(parts[0], parts.sublist(1).join(':'));
         if (entry.value.value != next) entry.value.value = next;
+        _logPostStateRebuilt(entry.key, next);
       }
     }
   }
@@ -442,7 +498,22 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   void _onEvent(DriveUploadEvent event) {
-    // P1-4: native scheduler finished every file of a post -> write its JSON.
+    // Badge latency probe (build 110): one line per native event carrying both
+    // clocks, so a slow badge shows whether the hop or the card rebuild lost
+    // the time.
+    if (event.assetId.isNotEmpty && event.type != 'job_progress') {
+      unawaited(
+        DevLog.write(
+          'DRIVE',
+          '[DRIVE] badge_event asset=${_shortHash(event.assetId)} '
+              'state=${event.state.name} native_ms=${event.nativeMs} '
+              'dart_recv_ms=${event.receivedAtMs}',
+        ),
+      );
+    }
+    // Legacy path: build 109 emitted `post_complete` and expected a live Flutter
+    // engine to write the JSON. build 110 queues a native `kind=post` task, so
+    // this only remains as a harmless fallback for an older native side.
     if (event.type == 'post_complete') {
       final key = event.assetId;
       final idx = key.indexOf(':');
@@ -456,21 +527,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
       if (event.assetId.isNotEmpty) {
         final existing = _jobsByAssetId[event.assetId];
         if (existing != null) {
-          _jobsByAssetId[event.assetId] = DriveUploadJobStatus(
-            assetId: existing.assetId,
-            mediaId: existing.mediaId,
-            platform: existing.platform,
-            postId: existing.postId,
-            itemIndex: existing.itemIndex,
-            role: existing.role,
-            fileName: existing.fileName,
-            mimeType: existing.mimeType,
-            downloadedAt: existing.downloadedAt,
+          _jobsByAssetId[event.assetId] = existing.copyWith(
             expectedSize: event.totalBytes > 0 ? event.totalBytes : existing.expectedSize,
             uploadedBytes: event.uploadedBytes,
-            state: existing.state,
-            reason: existing.reason,
-            driveFileId: existing.driveFileId,
           );
         }
       }
@@ -478,7 +537,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
       return;
     }
 
-    if (event.type == 'queue_cleared') {
+    if (event.type == 'queue_cleared' || event.type == 'snapshot_changed') {
       unawaited(refresh());
       return;
     }
@@ -501,21 +560,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
       final existing = _jobsByAssetId[event.assetId];
       if (existing != null) {
         final nextState = event.state != DriveBackupState.none ? event.state : existing.state;
-        final updated = DriveUploadJobStatus(
-          assetId: existing.assetId,
-          mediaId: existing.mediaId,
-          platform: existing.platform,
-          postId: existing.postId,
-          itemIndex: existing.itemIndex,
-          role: existing.role,
-          fileName: existing.fileName,
-          mimeType: existing.mimeType,
-          downloadedAt: existing.downloadedAt,
+        final updated = existing.copyWith(
           expectedSize: event.totalBytes > 0 ? event.totalBytes : existing.expectedSize,
           uploadedBytes: event.uploadedBytes,
           state: nextState,
-          reason: event.reason ?? existing.reason,
-          driveFileId: event.driveFileId ?? existing.driveFileId,
+          reason: event.reason,
+          driveFileId: event.driveFileId,
         );
         _jobsByAssetId[event.assetId] = updated;
         affectedPostKey = postKey(existing.platform, existing.postId);
@@ -529,6 +579,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
           }
         }
         stateChanged = true;
+      } else if (event.kind == 'post') {
+        // The posts JSON task is not part of any badge; pull a fresh snapshot so
+        // the queue page shows it.
+        unawaited(refresh());
+        return;
       } else {
         unawaited(refresh());
         return;
@@ -558,6 +613,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   @override
   void dispose() {
+    _initRetry?.cancel();
+    _initRetry = null;
     _sub?.cancel();
     _sub = null;
     _queueProgressController.close();

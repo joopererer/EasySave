@@ -304,6 +304,10 @@ class MainActivity : FlutterActivity() {
 
         com.james.easysave.drive.DrivePrototypeBridge.register(this, flutterEngine.dartExecutor.binaryMessenger)
         com.james.easysave.drive.DriveUploadChannels.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        // build 110: the first pass after an upgrade runs a full two-way Drive
+        // baseline once (ignoring the 6h throttle) so records lost by the old
+        // "清除已完成" are adopted back from Drive.
+        com.james.easysave.drive.DriveUploadChannels.maybeRunStartupReconcile(this)
     }
 
     /// Ask the system to add the Quick Settings tile (Android 13+ shows a

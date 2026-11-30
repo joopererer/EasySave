@@ -2870,7 +2870,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     gi == 0 && index == 0,
                     _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
-                  builder: (context, driveState, _) => WaterfallPostCard(
+                  builder: (context, driveState, _) {
+                    DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId);
+                    return WaterfallPostCard(
                   key: ValueKey('wf-${record.id}'),
                   record: record,
                   selectionMode: _selectionMode,
@@ -2896,7 +2898,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   onTap: () => _openRecord(record),
                   onLongPress: () => _handleCardLongPress(record, key),
                   onToggleSelect: () => _toggleSelection(key),
-                )))));
+                    );
+                  },
+                ))));
               },
               ),
             ),
@@ -2967,7 +2971,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       },
                       child: ValueListenableBuilder<DriveBackupState>(
                         valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
-                        builder: (context, driveState, _) => ListPostRow(
+                        builder: (context, driveState, _) {
+                          DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId);
+                          return ListPostRow(
                         record: record,
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
@@ -2991,8 +2997,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         onToggleSelect: () => _toggleSelection(key),
                         onReparse: () => _reparse(record),
                         onOpenOriginal: () => _openOriginal(record.postUrl),
+                          );
+                        },
                       ),
-                    ),
                     ),
                   ))));
                 }, childCount: groups[gi].posts.length),

@@ -12,6 +12,7 @@ import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -96,8 +97,7 @@ class DriveUploadSchedulerTest {
     }
 
     @Test
-    fun `buildMediaAssetId matches the Dart canonical badge key`() {
-        // Must equal DriveBackupCoordinator.badgeKey(...) on the Dart side
+    fun `buildMediaAssetId matches the Dart canonical badge key`() {        // Must equal DriveBackupCoordinator.badgeKey(...) on the Dart side
         // and the examples in spec/transfer_channel_contract.json.
         assertEquals("xhs:p1#1:main", DriveApiClient.buildMediaAssetId("xhs", "p1", 1, "main"))
         assertEquals("instagram:ig1#3:main", DriveApiClient.buildMediaAssetId("instagram", "ig1", 3, "main"))
@@ -172,6 +172,7 @@ class DriveUploadSchedulerTest {
             override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         },
         eventsOut: MutableList<DriveUploadProgressEvent>? = null,
+        postJsonBuilder: ((String, String) -> String?)? = null,
     ): DriveUploadScheduler {
         val apiClient = DriveApiClient(
             apiBaseUrl = server.url("/"),
@@ -191,6 +192,7 @@ class DriveUploadSchedulerTest {
             networkEvalDelayMs = 0L,
             networkGraceWindowMs = 15_000L,
             networkGraceRetryDelayMs = 0L,
+            postJsonBuilder = postJsonBuilder,
         )
     }
 
@@ -1128,5 +1130,94 @@ class DriveUploadSchedulerTest {
         assertEquals(1, sched.snapshot().size)
         assertEquals(1, sched.notificationSummary().totalCount)
         assertEquals(1, sched.notificationSummary().doneCount)
+    }
+
+    // ---- build 110: native posts JSON task ----
+
+    private fun mediaJob(assetId: String, postId: String = "p2"): DriveUploadJob = DriveUploadJob(
+        assetId = assetId,
+        mediaId = "9${assetId.hashCode()}",
+        platform = "xhs",
+        postId = postId,
+        itemIndex = assetId.substringAfter('#').substringBefore(':').toInt(),
+        role = "main",
+        fileName = "a.jpg",
+        mimeType = "image/jpeg",
+        downloadedAt = 1700000000000L,
+        expectedSize = 100L,
+    )
+
+    @Test
+    fun `post json task is queued natively once every file of the post is done`() = runBlocking {
+        val sched = makeScheduler(emptyMap(), postJsonBuilder = { _, _ -> """{"schema":1}""" })
+        sched.pauseQueue("user")
+        val j1 = mediaJob("xhs:p2#1:main")
+        val j2 = mediaJob("xhs:p2#2:main")
+        jobStore.upsertJob(j1)
+        jobStore.upsertJob(j2)
+        sched.send(DriveSchedulerEvent.Restore)
+        waitUntil { sched.snapshot().size == 2 }
+
+        sched.send(DriveSchedulerEvent.WorkerFinished(j1.assetId, DriveJobState.DONE, driveFileId = "d1"))
+        waitUntil { jobStore.getJob(j1.assetId)?.state == DriveJobState.DONE }
+        // One of two files done: no post task yet.
+        assertNull(jobStore.getJob("post:xhs:p2"))
+
+        sched.send(DriveSchedulerEvent.WorkerFinished(j2.assetId, DriveJobState.DONE, driveFileId = "d2"))
+        waitUntil { jobStore.getJob("post:xhs:p2") != null }
+        val postJob = jobStore.getJob("post:xhs:p2")!!
+        assertEquals("post", postJob.kind)
+        assertEquals("post", postJob.role)
+        // De-duplicated by postKey even when the completion fires again.
+        sched.send(DriveSchedulerEvent.WorkerFinished(j2.assetId, DriveJobState.DONE, driveFileId = "d2"))
+        delay(120L)
+        assertEquals(1, sched.snapshot().count { it.kind == "post" })
+    }
+
+    @Test
+    fun `post json task uploads the natively built body without any media`() = runBlocking {
+        val json = """{"schema":1,"platform":"xhs","postId":"p3"}"""
+        val bodyMd5 = md5Hex(json.toByteArray())
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/posts", "f_posts", "f_root", "posts")
+        // 1. findPostByPostKey -> not on Drive yet
+        server.enqueue(MockResponse(code = 200, body = """{"files":[]}"""))
+        // 2/3. verifyCached on the two cached folders
+        server.enqueue(MockResponse(code = 200, body = """{"id":"f_root","trashed":false}"""))
+        server.enqueue(MockResponse(code = 200, body = """{"id":"f_posts","trashed":false}"""))
+        // 4. resumable session init
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("Location", server.url("/upload/post1").toString())
+                .build(),
+        )
+        // 5. chunk upload
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                body = """{"id":"drv_post","md5Checksum":"$bodyMd5","size":"${json.toByteArray().size}"}""",
+            ),
+        )
+
+        val sched = makeScheduler(emptyMap(), postJsonBuilder = { _, _ -> json })
+        jobStore.upsertJob(mediaJob("xhs:p3#1:main", postId = "p3").copy(state = DriveJobState.DONE, driveFileId = "d1"))
+        sched.send(DriveSchedulerEvent.Restore)
+        waitUntil { sched.snapshot().size == 1 }
+
+        val queued = sched.enqueuePostJson("xhs", "p3", "content_changed")
+        assertTrue(queued)
+        waitUntil { jobStore.getJob("post:xhs:p3")?.state == DriveJobState.DONE }
+        val postJob = jobStore.getJob("post:xhs:p3")!!
+        assertEquals("drv_post", postJob.driveFileId)
+        assertEquals(bodyMd5, postJob.md5)
+    }
+
+    @Test
+    fun `enqueuePostJson is refused when nothing of the post is backed up`() = runBlocking {
+        val sched = makeScheduler(emptyMap(), postJsonBuilder = { _, _ -> """{"schema":1}""" })
+        sched.pauseQueue("user")
+        assertTrue(!sched.enqueuePostJson("xhs", "p404", "complete"))
+        assertNull(jobStore.getJob("post:xhs:p404"))
     }
 }

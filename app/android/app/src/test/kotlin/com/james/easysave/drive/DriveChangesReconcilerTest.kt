@@ -47,6 +47,7 @@ class DriveChangesReconcilerTest {
     private class RecordingSink(private val store: InMemoryJobStore) : ReconcileJobSink {
         var kicks = 0
         val marks = mutableListOf<Pair<String, DriveJobState>>()
+        val adopted = mutableListOf<DriveUploadJob>()
 
         override fun markJobState(
             assetId: String,
@@ -59,6 +60,13 @@ class DriveChangesReconcilerTest {
             val next = cur.copy(state = state, reason = reason, driveFileId = driveFileId)
             store.upsertJob(next)
             return next
+        }
+
+        override fun registerAdopted(job: DriveUploadJob): Boolean {
+            if (store.getJob(job.assetId) != null) return false
+            adopted.add(job)
+            store.upsertJob(job)
+            return true
         }
 
         override fun kick() {
@@ -91,6 +99,8 @@ class DriveChangesReconcilerTest {
     private var clock = 1_000_000L
     private var autoBackup = true
     private val localPresent = mutableSetOf<String>()
+    private val historyFiles = LinkedHashMap<String, LocalMediaFacts>()
+    private val postJsonQueued = mutableListOf<Pair<List<Pair<String, String>>, String>>()
 
     private val tokenProvider = object : DriveTokenProvider {
         override suspend fun getAccessToken() = "tok_1"
@@ -107,6 +117,8 @@ class DriveChangesReconcilerTest {
         clock = 1_000_000L
         autoBackup = true
         localPresent.clear()
+        historyFiles.clear()
+        postJsonQueued.clear()
     }
 
     @After
@@ -138,6 +150,13 @@ class DriveChangesReconcilerTest {
         prefs = prefs,
         autoBackup = { autoBackup },
         nowMs = { clock },
+        localFacts = { platform, postId, itemIndex, role ->
+            historyFiles["$platform|$postId|$itemIndex|$role"]
+        },
+        postJsonEnqueue = { posts, reason ->
+            postJsonQueued.add(posts to reason)
+            posts.size
+        },
     )
 
     private fun seedJob(
@@ -335,5 +354,206 @@ class DriveChangesReconcilerTest {
         assertEquals(0, res.checked)
         assertEquals(0, res.missing)
         assertEquals("tok_new", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+    }
+
+    // ---- build 110: Drive -> local baseline adoption ----
+
+    private fun mediaJson(
+        assetId: String,
+        fileId: String = "drv_$assetId",
+        size: Long = 100L,
+        md5: String = "md5_drive",
+        trashed: Boolean = false,
+        kind: String = "media",
+    ): String {
+        val platform = assetId.substringBefore(':')
+        val postId = assetId.substringAfter(':').substringBefore('#')
+        val itemIndex = assetId.substringAfter('#').substringBefore(':')
+        val role = assetId.substringAfterLast(':')
+        return """{"id":"$fileId","appProperties":{"assetId":"$assetId","kind":"$kind",""" +
+            """"platform":"$platform","postId":"$postId","itemIndex":"$itemIndex","role":"$role"},""" +
+            """"size":"$size","md5Checksum":"$md5","trashed":$trashed}"""
+    }
+
+    private fun rememberHistory(
+        assetId: String,
+        mediaId: String = "101",
+        size: Long = 100L,
+        md5: String = "md5_local",
+    ) {
+        val platform = assetId.substringBefore(':')
+        val postId = assetId.substringAfter(':').substringBefore('#')
+        val itemIndex = assetId.substringAfter('#').substringBefore(':')
+        val role = assetId.substringAfterLast(':')
+        historyFiles["$platform|$postId|$itemIndex|$role"] = LocalMediaFacts(
+            mediaId = mediaId,
+            size = size,
+            md5 = md5,
+            fileName = "${postId}_$itemIndex.jpg",
+            mimeType = if (role == "xmp") "application/rdf+xml" else "image/jpeg",
+            downloadedAt = 1_700_000_000_000L,
+        )
+    }
+
+    @Test
+    fun `baseline adopts drive only files back to done when local records were lost`() = runBlocking {
+        // build 106 "清除已完成" deleted the local done rows: drive_upload.db is empty.
+        rememberHistory("xhs:p1#1:main", mediaId = "101")
+        rememberHistory("xhs:p1#2:main", mediaId = "102")
+        localPresent.add("101")
+        localPresent.add("102")
+        enqueueBaseline(
+            filesJson = mediaJson("xhs:p1#1:main", fileId = "drv_1", md5 = "md5_one") + "," +
+                mediaJson("xhs:p1#2:main", fileId = "drv_2", md5 = "md5_two"),
+        )
+
+        val res = reconciler().reconcile(force = true)
+
+        assertEquals("baseline", res.mode)
+        assertEquals(0, res.checked) // nothing tracked locally before adoption
+        assertEquals(2, res.driveListed)
+        assertEquals(2, res.adopted)
+        assertEquals(0, res.orphan)
+        assertEquals(0, res.missing)
+        assertEquals(0, res.requeued)
+
+        val adopted = jobStore.getJob("xhs:p1#1:main")
+        assertEquals(DriveJobState.DONE, adopted?.state)
+        assertEquals("drv_1", adopted?.driveFileId)
+        assertEquals("md5_one", adopted?.md5)
+        assertEquals(100L, adopted?.expectedSize)
+        assertEquals("adopted", adopted?.reason)
+        assertTrue(adopted?.queueHidden == true)
+        assertEquals("101", adopted?.mediaId)
+        assertEquals("media", adopted?.kind)
+
+        // Nothing is re-uploaded; only the posts JSON is re-queued once.
+        assertEquals(1, postJsonQueued.size)
+        assertEquals("backfill", postJsonQueued.single().second)
+        assertEquals(listOf("xhs" to "p1"), postJsonQueued.single().first)
+        assertEquals(0, sink.marks.size)
+    }
+
+    @Test
+    fun `baseline counts drive files with no history as orphan and registers nothing`() = runBlocking {
+        enqueueBaseline(filesJson = mediaJson("xhs:p9#1:main", fileId = "drv_orphan"))
+
+        val res = reconciler().reconcile(force = true)
+
+        assertEquals(1, res.driveListed)
+        assertEquals(0, res.adopted)
+        assertEquals(1, res.orphan)
+        assertNull(jobStore.getJob("xhs:p9#1:main"))
+        assertEquals(0, sink.adopted.size)
+        assertTrue(postJsonQueued.isEmpty())
+    }
+
+    @Test
+    fun `baseline skips adoption when a done record already exists`() = runBlocking {
+        seedJob("xhs:p1#1:main", "101")
+        localPresent.add("101")
+        rememberHistory("xhs:p1#1:main")
+        enqueueBaseline(filesJson = mediaJson("xhs:p1#1:main", fileId = "drv_1"))
+
+        val res = reconciler().reconcile(force = true)
+
+        assertEquals(0, res.adopted)
+        assertEquals(0, res.orphan)
+        assertEquals(1, res.driveListed)
+        assertEquals(0, sink.adopted.size)
+        assertEquals(DriveJobState.DONE, jobStore.getJob("xhs:p1#1:main")?.state)
+    }
+
+    @Test
+    fun `upgrade epoch forces one full baseline regardless of the 6h throttle then reuses changes`() =
+        runBlocking {
+            seedJob("xhs:p1#1:main", "101")
+            localPresent.add("101")
+            rememberHistory("xhs:p1#1:main")
+            // Pretend a recent reconcile already ran (throttle would skip).
+            prefs.putLong(DriveChangesReconciler.PREF_LAST_MS, clock)
+            prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_old")
+            prefs.putLong(DriveChangesReconciler.PREF_EPOCH, 1L)
+            enqueueBaseline(filesJson = mediaJson("xhs:p1#1:main", fileId = "drv_1"))
+
+            val first = reconciler().reconcile(force = false)
+
+            assertEquals("baseline", first.mode)
+            assertEquals(1, first.driveListed)
+            assertEquals(DriveChangesReconciler.RECONCILE_EPOCH, prefs.getLong(DriveChangesReconciler.PREF_EPOCH, 0L))
+            assertEquals("tok_new", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+
+            // Second pass later in the same window is throttled again.
+            clock += 1_000L
+            val second = reconciler().reconcile(force = false)
+            assertEquals("skipped", second.mode)
+        }
+
+    @Test
+    fun `changes removed without a file object marks the job missing via stored drive file id`() =
+        runBlocking {
+            seedJob("xhs:p1#1:main", "101")
+            localPresent.add("101")
+            prefs.putLong(DriveChangesReconciler.PREF_EPOCH, DriveChangesReconciler.RECONCILE_EPOCH)
+            prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
+            // Emptying the trash sends only {fileId, removed:true} — no `file`.
+            server.enqueue(
+                MockResponse.Builder()
+                    .code(200)
+                    .body(
+                        """{"changes":[{"removed":true,"fileId":"drv_xhs:p1#1:main"}],"newStartPageToken":"tok_1"}""",
+                    )
+                    .build(),
+            )
+
+            val res = reconciler().reconcile(force = false)
+
+            assertEquals("changes", res.mode)
+            assertEquals(1, res.missing)
+            assertEquals(1, res.requeued)
+            assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:p1#1:main")?.state)
+        }
+
+    @Test
+    fun `changes restore from trash flips cloud_missing back to done`() = runBlocking {
+        seedJob("xhs:p1#1:main", "101", state = DriveJobState.CLOUD_MISSING)
+        prefs.putLong(DriveChangesReconciler.PREF_EPOCH, DriveChangesReconciler.RECONCILE_EPOCH)
+        prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """{"changes":[{"file":""" + mediaJson("xhs:p1#1:main", fileId = "drv_1", trashed = false) +
+                        """}],"newStartPageToken":"tok_1"}""",
+                )
+                .build(),
+        )
+
+        val res = reconciler().reconcile(force = false)
+
+        assertEquals(0, res.missing)
+        assertEquals(DriveJobState.DONE, jobStore.getJob("xhs:p1#1:main")?.state)
+        assertEquals("drv_1", jobStore.getJob("xhs:p1#1:main")?.driveFileId)
+    }
+
+    @Test
+    fun `changes trashed file with no local job is ignored and counted`() = runBlocking {
+        prefs.putLong(DriveChangesReconciler.PREF_EPOCH, DriveChangesReconciler.RECONCILE_EPOCH)
+        prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """{"changes":[{"file":""" + mediaJson("xhs:p7#1:main", fileId = "drv_unknown", trashed = true) +
+                        """}],"newStartPageToken":"tok_1"}""",
+                )
+                .build(),
+        )
+
+        val res = reconciler().reconcile(force = false)
+
+        assertEquals(0, res.missing)
+        assertEquals(0, res.requeued)
+        assertEquals("tok_1", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
     }
 }

@@ -796,6 +796,54 @@ class DriveApiClientTest {
     }
 
     @Test
+    fun `changes list requests removed fileId and file fields and follows page tokens`() = runBlocking {
+        // Page 1: a file change with an appProperties payload + nextPageToken.
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """{"changes":[{"file":{"id":"d1","appProperties":{"assetId":"xhs:p1#1:main","kind":"media"},""" +
+                        """"size":"10","trashed":false}}],"nextPageToken":"p2"}""",
+                )
+                .build(),
+        )
+        // Page 2: a permanently deleted file — only `fileId` + `removed`, no `file`.
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"changes":[{"removed":true,"fileId":"d2"}],"newStartPageToken":"tok_final"}""")
+                .build(),
+        )
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        val page = createClient().listChanges("p1", tokenProvider)
+
+        assertEquals(2, page.changes.size)
+        assertEquals("xhs:p1#1:main", page.changes[0].assetId)
+        assertEquals(false, page.changes[0].removed)
+        assertEquals(false, page.changes[0].trashed)
+        assertEquals("d2", page.changes[1].fileId)
+        assertEquals(true, page.changes[1].removed)
+        assertEquals(true, page.changes[1].trashed) // removed counts as trashed/missing
+        assertNull(page.changes[1].file)
+        assertEquals("tok_final", page.newStartPageToken)
+
+        val first = server.takeRequest()
+        val second = server.takeRequest()
+        val fields = first.url.queryParameter("fields") ?: ""
+        assertTrue(fields.contains("removed"))
+        assertTrue(fields.contains("fileId"))
+        assertTrue(fields.contains("file(id,trashed,size,md5Checksum,appProperties)"))
+        assertTrue(fields.contains("nextPageToken"))
+        assertTrue(fields.contains("newStartPageToken"))
+        assertEquals("p1", first.url.queryParameter("pageToken"))
+        assertEquals("p2", second.url.queryParameter("pageToken"))
+    }
+
+    @Test
     fun `deleteByAssetId deletes matching non-trashed Drive file`() = runBlocking {
         server.enqueue(
             MockResponse.Builder()

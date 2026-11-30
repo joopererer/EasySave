@@ -278,6 +278,43 @@ void main() {
         [DriveBackupState.done]);
   });
 
+  testWidgets('UploadQueuePage shows the native posts JSON task as 帖子信息',
+      (tester) async {
+    final gw = _FakeUploadQueueGateway(
+      jobs: [
+        _job('p_done', 1, DriveBackupState.done),
+        DriveUploadJobStatus(
+          assetId: 'post:xhs:p_done',
+          mediaId: '',
+          platform: 'xhs',
+          postId: 'p_done',
+          itemIndex: 0,
+          role: 'post',
+          fileName: 'posts/xhs_p_done.json',
+          mimeType: 'application/json',
+          downloadedAt: 1700000000000,
+          expectedSize: 0,
+          uploadedBytes: 0,
+          state: DriveBackupState.done,
+          driveFileId: 'drv_post',
+          kind: 'post',
+        ),
+      ],
+    );
+    addTearDown(gw.dispose);
+
+    await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gw)));
+    await tester.pumpAndSettle();
+
+    // The post JSON task is inside the collapsed "已完成" section.
+    await tester.tap(find.text('已完成 (1)'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('帖子信息'), findsOneWidget);
+    expect(find.textContaining('帖子信息 · 已备份'), findsOneWidget);
+    expect(find.text('posts/xhs_p_done.json'), findsNothing);
+  });
+
   testWidgets('UploadQueuePage clears completed: list empty immediately, records kept',
       (tester) async {
     final gw = _FakeUploadQueueGateway(

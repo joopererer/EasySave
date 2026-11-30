@@ -6502,6 +6502,18 @@ class DownloadManager extends ChangeNotifier {
           await _transferClient.ackHistoryWritten(
             ackFiles.map((f) => f['jobId']! as String).toList(),
             files: ackFiles,
+            posts: [
+              TransferClient.historyPostAckPayload(
+                platform: batch.platform,
+                postId: batch.postId,
+                sourceUrl: batch.postUrl,
+                title: batch.title,
+                author: batch.authorName,
+                aiLabel: batch.aiLabel,
+                aiLabelSource: batch.aiLabelSource,
+                downloadedAt: batch.startedAt,
+              ),
+            ],
           );
         }
       }
@@ -8970,6 +8982,7 @@ class DownloadManager extends ChangeNotifier {
       final byBatch = <String, List<TransferJobSnapshot>>{};
       final ackIds = <String>[];
       final ackFiles = <Map<String, Object?>>[];
+      final postMetaAcks = <Map<String, Object?>>[];
 
       void addAckEntry({
         required String jobId,
@@ -8977,6 +8990,20 @@ class DownloadManager extends ChangeNotifier {
         DownloadJob? job,
       }) {
         ackIds.add(jobId);
+        if (batch != null) {
+          postMetaAcks.add(
+            TransferClient.historyPostAckPayload(
+              platform: batch.platform,
+              postId: batch.postId,
+              sourceUrl: batch.postUrl,
+              title: batch.title,
+              author: batch.authorName,
+              aiLabel: batch.aiLabel,
+              aiLabelSource: batch.aiLabelSource,
+              downloadedAt: batch.startedAt,
+            ),
+          );
+        }
         final mediaId = job?.mediaId;
         if (batch == null ||
             job == null ||
@@ -9059,6 +9086,7 @@ class DownloadManager extends ChangeNotifier {
         await _transferClient.ackHistoryWritten(
           ackIds,
           files: ackFiles.isNotEmpty ? ackFiles : null,
+          posts: postMetaAcks.isNotEmpty ? postMetaAcks : null,
         );
       }
       await (db ?? await HistoryDb.instance()).repairIncompleteTransferRows();

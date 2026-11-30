@@ -48,6 +48,44 @@ object DriveUploadChannels {
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
+    @Volatile
+    private var startupReconcileStarted = false
+
+    /**
+     * build 110: after an upgrade the first pass must be a full baseline even
+     * when the 6-hour throttle says otherwise — the local `done` records of
+     * build 106 "清除已完成" are gone and only Drive knows which files are
+     * backed up. [DriveChangesReconciler.RECONCILE_EPOCH] makes the reconciler
+     * run that baseline exactly once; this entry point just kicks it off in the
+     * background without needing a Flutter engine.
+     */
+    fun maybeRunStartupReconcile(context: Context) {
+        if (startupReconcileStarted) return
+        startupReconcileStarted = true
+        val appContext = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            try {
+                val auth = DriveAuthManager.getInstance(appContext)
+                if (!auth.isSignedIn() || !auth.hasDriveScopeCached() || auth.needsReauth()) return@launch
+                runReconcile(appContext, force = false)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Persists post-level metadata carried by `ackHistoryWritten` (build 110). */
+    fun recordPostMeta(context: Context, posts: List<DrivePostMeta>) {
+        if (posts.isEmpty()) return
+        try {
+            val store = DriveUploadStore(context.applicationContext)
+            for (meta in posts) {
+                if (meta.platform.isBlank() || meta.postId.isBlank()) continue
+                store.upsertPostMeta(meta)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /**
      * Native auto-backup trigger called when TransferService history write is acknowledged
      * (works for both main UI and background bubble engines without depending on Dart channels).
@@ -214,11 +252,11 @@ object DriveUploadChannels {
     private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult {
         val appContext = context.applicationContext
         val store = DriveUploadStore(appContext)
+        val transferStore = com.james.easysave.transfer.TransferStore(appContext)
         val sched = getOrCreateScheduler(appContext)
         val auth = DriveAuthManager.getInstance(appContext)
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val reconciler = DriveChangesReconciler(
-            api = DriveApiClient(),
+        val reconciler = DriveChangesReconciler(            api = DriveApiClient(),
             tokenProvider = auth.tokenProvider(appContext),
             jobStore = store,
             scheduler = sched,
@@ -240,9 +278,99 @@ object DriveUploadChannels {
                 appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE),
             ),
             autoBackup = { prefs.getBoolean("flutter.driveAutoBackup", false) },
+            // Drive -> local: the native history (transfer.db) is what decides
+            // whether a Drive-only file may be re-registered as done.
+            localFacts = { platform, postId, itemIndex, role ->
+                resolveLocalMediaFacts(appContext, transferStore, platform, postId, itemIndex, role)
+            },
+            postJsonEnqueue = { posts, reason ->
+                var queued = 0
+                for ((platform, postId) in posts) {
+                    if (sched.enqueuePostJson(platform, postId, reason)) queued++
+                }
+                if (queued > 0) TransferService.startService(appContext)
+                queued
+            },
         )
-        return reconciler.reconcile(force = force)
+        val res = reconciler.reconcile(force = force)
+        if (res.adopted > 0 || res.mode == "baseline") {
+            // Adopted / restored records change what every badge should show.
+            // Tell any live engine to pull a fresh snapshot right away instead of
+            // waiting for the next unrelated refresh.
+            broadcastEvent(
+                DriveUploadProgressEvent(
+                    type = "snapshot_changed",
+                    assetId = "",
+                    state = DriveJobState.DONE,
+                    uploadedBytes = 0L,
+                    totalBytes = 0L,
+                ),
+            )
+        }
+        return res
     }
+
+    /**
+     * Resolves the local file behind a Drive asset id from the native history.
+     * Returns null when the post / file is unknown, so the baseline only counts
+     * it as an orphan instead of inventing a record.
+     */
+    private fun resolveLocalMediaFacts(
+        context: Context,
+        transferStore: com.james.easysave.transfer.TransferStore,
+        platform: String,
+        postId: String,
+        itemIndex: Int,
+        role: String,
+    ): LocalMediaFacts? {
+        val candidates = try {
+            transferStore.getAllJobs().filter {
+                it.platform?.trim()?.lowercase() == platform &&
+                    it.postId?.trim() == postId &&
+                    it.itemIndex == itemIndex &&
+                    !it.mediaId.isNullOrBlank()
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        if (candidates.isEmpty()) return null
+
+        fun factsOf(job: com.james.easysave.transfer.TransferJob): LocalMediaFacts = LocalMediaFacts(
+            mediaId = job.mediaId!!,
+            size = job.fileSize,
+            md5 = job.md5?.takeIf { it.isNotBlank() },
+            fileName = job.title?.takeIf { it.isNotBlank() } ?: "${postId}_$itemIndex",
+            mimeType = job.mime?.takeIf { it.isNotBlank() }
+                ?: if (job.category == com.james.easysave.transfer.JobCategory.IMAGE) "image/jpeg" else "video/mp4",
+            downloadedAt = job.createdAt,
+        )
+
+        val main = candidates.firstOrNull { it.pairId.isNullOrBlank() }
+            ?: candidates.firstOrNull { it.mime?.startsWith("image/") == true }
+            ?: candidates.first()
+
+        if (role == "xmp") {
+            // The sidecar has no transfer row of its own: it is found next to
+            // its main file in Download/EasySave/.
+            val sidecar = findSidecarMedia(context, main.mediaId!!) ?: return null
+            return LocalMediaFacts(
+                mediaId = sidecar.first,
+                size = sidecar.third,
+                md5 = null,
+                fileName = sidecar.second,
+                mimeType = "application/rdf+xml",
+                downloadedAt = main.createdAt,
+            )
+        }
+        if (role == "live_video") {
+            val video = candidates.firstOrNull {
+                !it.pairId.isNullOrBlank() && it.mime?.startsWith("video/") == true
+            } ?: candidates.firstOrNull { it.mime?.startsWith("video/") == true }
+            if (video != null) return factsOf(video)
+        }
+        return factsOf(main)
+    }
+
 
     @Synchronized
     fun getOrCreateScheduler(context: Context): DriveUploadScheduler {
@@ -255,6 +383,12 @@ object DriveUploadChannels {
         }
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
+        val transferStore = com.james.easysave.transfer.TransferStore(appContext)
+        val postJsonBuilder = NativePostJsonBuilder(
+            jobStore = store,
+            postMetaStore = store,
+            transferJobsProvider = { transferStore.getAllJobs() },
+        )
         val scheduler = DriveUploadScheduler(
             jobStore = store,
             folderCache = store,
@@ -279,6 +413,7 @@ object DriveUploadChannels {
                 TransferService.instance?.checkCombinedIdle()
             },
             initialWifiOnly = initialWifiOnly,
+            postJsonBuilder = { platform, postId -> postJsonBuilder.build(platform, postId) },
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
@@ -343,6 +478,10 @@ object DriveUploadChannels {
     private fun handleMethodCall(context: Context, call: MethodCall, result: MethodChannel.Result) {
         val scheduler = getOrCreateScheduler(context)
         when (call.method) {
+            // build 110: a cheap readiness probe so Dart only subscribes to the
+            // Drive event channel when a native side actually exists (widget
+            // tests have no plugin and would get a MissingPluginException).
+            "ping" -> result.success(true)
             "enqueueUpload" -> {
                 val filesRaw = (call.arguments as? Map<*, *>)?.get("files") as? List<*> ?: emptyList<Any?>()
                 scope.launch(Dispatchers.IO) {
@@ -509,6 +648,9 @@ object DriveUploadChannels {
                             "checked" to res.checked,
                             "missing" to res.missing,
                             "requeued" to res.requeued,
+                            "driveListed" to res.driveListed,
+                            "adopted" to res.adopted,
+                            "orphan" to res.orphan,
                         ))
                     }
                 }
@@ -566,6 +708,25 @@ object DriveUploadChannels {
                     }
                 }
             }
+            "enqueuePostJson", "enqueuePost" -> {
+                // Single native path for every posts JSON write: the scheduler
+                // builds the body from drive_upload.db + transfer.db, so the UI
+                // only ever asks for a post to be rewritten.
+                val platform = call.argument<String>("platform")?.trim()?.lowercase()
+                val postId = call.argument<String>("postId")?.trim()
+                val reason = call.argument<String>("reason")?.trim()?.ifBlank { null } ?: "content_changed"
+                if (platform.isNullOrBlank() || postId.isNullOrBlank()) {
+                    result.error("bad_args", "platform/postId required", null)
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val queued = scheduler.enqueuePostJson(platform, postId, reason)
+                    if (queued) TransferService.startService(context.applicationContext)
+                    mainHandler.post {
+                        result.success(mapOf("queued" to queued))
+                    }
+                }
+            }
             "snapshot" -> {
                 val list = scheduler.snapshot().map { jobToMap(it) }
                 result.success(list)
@@ -599,6 +760,8 @@ object DriveUploadChannels {
         "reason" to job.reason,
         "driveFileId" to job.driveFileId,
         "queueHidden" to job.queueHidden,
+        "kind" to job.kind,
+        "md5" to job.md5,
     )
 
     private fun broadcastEvent(event: DriveUploadProgressEvent) {
@@ -611,6 +774,8 @@ object DriveUploadChannels {
             "reason" to event.reason,
             "driveFileId" to event.driveFileId,
             "pausedReason" to event.pausedReason,
+            "nativeMs" to event.nativeMs,
+            "kind" to event.kind,
         )
         mainHandler.post {
             eventSinks.forEach { sink ->

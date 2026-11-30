@@ -104,6 +104,48 @@ object DriveLog {
         d("[DRIVE] reconcile mode=$mode checked=$checked missing=$missing requeued=$requeued ms=$ms")
     }
 
+    /// build 110: full two-way baseline result line. `drive_listed` is what the
+    /// Drive listing returned, `adopted` are Drive-only files re-registered as
+    /// done locally, `orphan` are Drive files with no local history row.
+    fun reconcileBaseline(
+        localChecked: Int,
+        driveListed: Int,
+        adopted: Int,
+        orphan: Int,
+        missing: Int,
+        requeued: Int,
+        ms: Long,
+    ) {
+        d(
+            "[DRIVE] reconcile mode=baseline local_checked=$localChecked " +
+                "drive_listed=$driveListed adopted=$adopted orphan=$orphan " +
+                "missing=$missing requeued=$requeued ms=$ms",
+        )
+    }
+
+    /// One line per changed Drive file so a stuck reconcile shows exactly which
+    /// change was dropped. [fileKey] is the assetId when known (so the line can
+    /// be matched with `[DRIVE] job asset=…`), otherwise the raw Drive file id.
+    fun change(fileKey: String, removed: Boolean, trashed: Boolean, known: Boolean, action: String) {
+        d(
+            "[DRIVE] change file=${shortHash(fileKey)} " +
+                "removed=${if (removed) "y" else "n"} " +
+                "trashed=${if (trashed) "y" else "n"} " +
+                "known=${if (known) "y" else "n"} action=$action",
+        )
+    }
+
+    /// build 110: a `posts/<platform>_<postId>.json` task was queued natively.
+    fun postEnqueue(postKey: String, files: Int, reason: String) {
+        d("[DRIVE] post_enqueue post=${shortHash(postKey)} files=$files reason=$reason")
+    }
+
+    /// Badge latency probe (build 110): the coordinator logs native emit time and
+    /// its own receive time in one line so a slow badge shows which hop lost time.
+    fun badgeEvent(assetId: String, state: String, nativeMs: Long, dartRecvMs: Long) {
+        d("[DRIVE] badge_event asset=${shortHash(assetId)} state=$state native_ms=$nativeMs dart_recv_ms=$dartRecvMs")
+    }
+
     /// P1-4 one-time backfill of post JSON for posts that already had ≥1 backed file.
     fun backfill(posts: Int) {
         d("[DRIVE] backfill posts=$posts")

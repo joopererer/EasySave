@@ -53,6 +53,7 @@ class _FakeTransferClient extends TransferClient {
   Future<bool> ackHistoryWritten(
     List<String> jobIds, {
     List<Map<String, Object?>>? files,
+    List<Map<String, Object?>>? posts,
   }) async => true;
 
   void dispose() {
