@@ -249,9 +249,10 @@ class DriveUploadScheduler(
         state: DriveJobState,
         reason: String?,
         driveFileId: String?,
+        sessionUri: String?,
     ): DriveUploadJob? {
         val cur = jobs[assetId] ?: jobStore.getJob(assetId) ?: return null
-        return updateJobState(cur, state, reason = reason, driveFileId = driveFileId)
+        return updateJobState(cur, state, reason = reason, driveFileId = driveFileId, sessionUri = sessionUri)
     }
 
     /**
@@ -349,7 +350,16 @@ class DriveUploadScheduler(
                 false
             }
             if (present) {
-                updateJobState(job, DriveJobState.QUEUED, reason = null, driveFileId = null, updatedAt = nextOrderTs())
+                // build 111: drop the stale session/drive file so the re-backup
+                // cannot "resume" a session whose file already landed in trash.
+                updateJobState(
+                    job,
+                    DriveJobState.QUEUED,
+                    reason = null,
+                    driveFileId = null,
+                    sessionUri = null,
+                    updatedAt = nextOrderTs(),
+                )
                 enqueued++
             }
         }
@@ -438,6 +448,7 @@ class DriveUploadScheduler(
         uploadedBytes: Long = cur.uploadedBytes,
         updatedAt: Long = System.currentTimeMillis(),
         md5: String? = cur.md5,
+        sessionUri: String? = cur.sessionUri,
     ): DriveUploadJob {
         if (!DriveJobState.isValidTransition(cur.state, newState)) {
             DriveLog.w("illegal_transition asset=${cur.assetId.take(12)} ${cur.state.value}->${newState.value} reason=${reason ?: "none"}")
@@ -453,6 +464,7 @@ class DriveUploadScheduler(
             uploadedBytes = uploadedBytes,
             updatedAt = updatedAt,
             md5 = md5,
+            sessionUri = sessionUri,
         )
         jobs[next.assetId] = next
         jobStore.upsertJob(next)
@@ -545,6 +557,7 @@ class DriveUploadScheduler(
                     DriveJobState.QUEUED,
                     reason = null,
                     driveFileId = null,
+                    sessionUri = null,
                     updatedAt = nextOrderTs(),
                 )
                 dispatchNextIfIdle()
@@ -555,7 +568,14 @@ class DriveUploadScheduler(
                 }
                 for (cur in jobs.values.toList()) {
                     if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED) {
-                        updateJobState(cur, DriveJobState.QUEUED, reason = null, updatedAt = nextOrderTs())
+                        updateJobState(
+                            cur,
+                            DriveJobState.QUEUED,
+                            reason = null,
+                            driveFileId = null,
+                            sessionUri = null,
+                            updatedAt = nextOrderTs(),
+                        )
                     }
                 }
                 dispatchNextIfIdle()

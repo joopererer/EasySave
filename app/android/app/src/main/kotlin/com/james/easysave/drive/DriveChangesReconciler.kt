@@ -14,6 +14,12 @@ data class ReconcileResult(
     val adopted: Int = 0,
     /** Drive-only files with no matching post/file in history (counted, not registered). */
     val orphan: Int = 0,
+    /** build 111 orphan split: no history record for the post at all. */
+    val orphanNoPost: Int = 0,
+    /** build 111 orphan split: the post is known but has no such item/role file. */
+    val orphanNoItem: Int = 0,
+    /** build 111 orphan split: assetId / props too broken to resolve. */
+    val orphanBadAssetId: Int = 0,
 )
 
 /**
@@ -31,6 +37,16 @@ data class LocalMediaFacts(
 )
 
 /**
+ * Outcome of one local-catalog lookup (build 111). [facts] is null when the
+ * file could not be matched; [postKnown] then separates `no_post` (the whole
+ * post is unknown) from `no_item` (the post exists, this item/role does not).
+ */
+data class LocalMediaLookup(
+    val facts: LocalMediaFacts? = null,
+    val postKnown: Boolean = false,
+)
+
+/**
  * Thin sink the reconciler drives when it flips a job's state. Implemented by
  * [DriveUploadScheduler] in production; a fake in unit tests.
  */
@@ -40,6 +56,8 @@ interface ReconcileJobSink {
         state: DriveJobState,
         reason: String? = null,
         driveFileId: String? = null,
+        /** build 111: cloud_missing / re-queue also drops the stale resumable session. */
+        sessionUri: String? = null,
     ): DriveUploadJob?
 
     fun kick()
@@ -115,10 +133,13 @@ class DriveChangesReconciler(
     private val autoBackup: () -> Boolean,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     /**
-     * Native history lookup for the Drive -> local direction. Returns null when
-     * the post or the file is not in history (counted as `orphan`).
+     * Native history lookup for the Drive -> local direction. build 111: this
+     * resolves against the Flutter history catalog (easysave_history.db, the
+     * source of truth for every post ever downloaded) with transfer.db as a
+     * fallback. Returns null [LocalMediaLookup.facts] when the file is not
+     * matched (counted as `orphan`, split by [LocalMediaLookup.postKnown]).
      */
-    private val localFacts: ((platform: String, postId: String, itemIndex: Int, role: String) -> LocalMediaFacts?)? = null,
+    private val localFacts: ((platform: String, postId: String, itemIndex: Int, role: String) -> LocalMediaLookup)? = null,
     /** Queues the native post JSON task for the given `platform to postId` pairs. */
     private val postJsonEnqueue: ((List<Pair<String, String>>, String) -> Int)? = null,
 ) {
@@ -132,8 +153,9 @@ class DriveChangesReconciler(
          * Bump when reconciliation semantics change so the first pass after an
          * upgrade runs one full baseline regardless of the 6-hour throttle.
          * 2 = build 110 (two-way baseline + `removed` handling).
+         * 3 = build 111 (history_db-first matching + orphan reason split).
          */
-        const val RECONCILE_EPOCH = 2L
+        const val RECONCILE_EPOCH = 3L
 
         private val DONE_STATES = setOf(DriveJobState.DONE, DriveJobState.SKIPPED)
     }
@@ -181,12 +203,23 @@ class DriveChangesReconciler(
 
         // ---- Drive -> local: adopt files whose local done record was lost ----
         var adopted = 0
-        var orphan = 0
+        var orphanNoPost = 0
+        var orphanNoItem = 0
+        var orphanBadAssetId = 0
         for (file in media) {
             if (byAsset.containsKey(file.assetId)) continue
-            val facts = resolveFacts(file)
+            val lookup = resolveFacts(file)
+            val facts = lookup?.facts
             if (facts == null) {
-                orphan++
+                // build 111: every orphan also records why — no record for the
+                // post, a known post without this item, or an unusable assetId.
+                if (lookup == null) {
+                    orphanBadAssetId++
+                } else if (!lookup.postKnown) {
+                    orphanNoPost++
+                } else {
+                    orphanNoItem++
+                }
                 continue
             }
             val registered = scheduler.registerAdopted(
@@ -237,10 +270,13 @@ class DriveChangesReconciler(
             localChecked = tracked.size,
             driveListed = media.size,
             adopted = adopted,
-            orphan = orphan,
+            orphan = orphanNoPost + orphanNoItem + orphanBadAssetId,
             missing = missing.size,
             requeued = requeued,
             ms = ms,
+            orphanNoPost = orphanNoPost,
+            orphanNoItem = orphanNoItem,
+            orphanBadAssetId = orphanBadAssetId,
         )
         // Every baseline re-runs the posts JSON backfill (idempotent: post jobs
         // de-duplicate by postKey and are the lowest priority in the queue).
@@ -252,7 +288,10 @@ class DriveChangesReconciler(
             requeued = requeued,
             driveListed = media.size,
             adopted = adopted,
-            orphan = orphan,
+            orphan = orphanNoPost + orphanNoItem + orphanBadAssetId,
+            orphanNoPost = orphanNoPost,
+            orphanNoItem = orphanNoItem,
+            orphanBadAssetId = orphanBadAssetId,
         )
     }
 
@@ -318,7 +357,12 @@ class DriveChangesReconciler(
         )
     }
 
-    private fun resolveFacts(file: DriveApiClient.DriveRemoteMedia): LocalMediaFacts? {
+    /**
+     * Resolves the local facts for one Drive file, or null when the asset is
+     * too broken to even ask (no platform/postId in props or assetId) — that
+     * case is counted as `bad_asset_id`.
+     */
+    private fun resolveFacts(file: DriveApiClient.DriveRemoteMedia): LocalMediaLookup? {
         val resolver = localFacts ?: return null
         val platform = file.props["platform"].orEmpty().ifBlank { platformOf(file.assetId) }
         val postId = file.props["postId"].orEmpty().ifBlank { postIdOf(file.assetId) }

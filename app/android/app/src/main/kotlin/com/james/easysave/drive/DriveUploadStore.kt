@@ -97,6 +97,13 @@ data class DriveUploadJob(
     /// MD5 of the uploaded bytes as reported by Drive; kept so a rebuilt post
     /// JSON and an adopted baseline record carry the same value.
     val md5: String? = null,
+    /// build 111 fix 4: the item was deleted locally while its Drive copy was
+    /// kept — epoch ms of that deletion (null = still present locally). The
+    /// row stays `done` with its `driveFileId`, so the rebuilt posts JSON
+    /// still lists the file with `localDeleted: true` (restore stays the
+    /// user's decision). A fresh upload of the same assetId replaces the row
+    /// and clears the marker.
+    val localDeletedAt: Long? = null,
 ) {
     companion object {
         const val KIND_MEDIA = "media"
@@ -170,6 +177,12 @@ interface DriveJobStore {
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long = 30L * 24L * 3600L * 1000L,
     ): Int = 0
+
+    /// build 111 fix 4: marks jobs whose Drive copy was kept while the local
+    /// record was deleted. Targeted UPDATE (not upsertJob) so concurrent
+    /// scheduler state migrations never lose the marker. Returns the number of
+    /// rows actually marked.
+    fun markLocalDeleted(assetIds: Collection<String>, deletedAt: Long): Int = 0
 }
 
 /**
@@ -186,7 +199,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 5
+        const val DB_VERSION = 6
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -275,7 +288,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 updated_at INTEGER NOT NULL,
                 queue_hidden INTEGER NOT NULL DEFAULT 0,
                 kind TEXT NOT NULL DEFAULT 'media',
-                md5 TEXT
+                md5 TEXT,
+                local_deleted_at INTEGER
             )
             """.trimIndent(),
         )
@@ -302,6 +316,14 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN md5 TEXT")
             }
             createPostsTable(db)
+        }
+        if (oldVersion < 6) {
+            // build 111 fix 4: local-deleted marker for items whose Drive copy
+            // was kept while the local record was removed (NULL = present).
+            val columns = jobColumns(db)
+            if ("local_deleted_at" !in columns) {
+                db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN local_deleted_at INTEGER")
+            }
         }
     }
 
@@ -459,6 +481,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("queue_hidden", if (job.queueHidden && job.state.isTerminal) 1 else 0)
             put("kind", job.kind.ifBlank { DriveUploadJob.KIND_MEDIA })
             put("md5", job.md5)
+            put("local_deleted_at", job.localDeletedAt)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -581,6 +604,21 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         writableDatabase.delete(TABLE_JOBS, null, null)
     }
 
+    override fun markLocalDeleted(assetIds: Collection<String>, deletedAt: Long): Int {
+        if (assetIds.isEmpty()) return 0
+        val cv = ContentValues().apply {
+            put("local_deleted_at", deletedAt)
+            put("updated_at", System.currentTimeMillis())
+        }
+        val placeholders = assetIds.joinToString(",") { "?" }
+        return writableDatabase.update(
+            TABLE_JOBS,
+            cv,
+            "asset_id IN ($placeholders)",
+            assetIds.toTypedArray(),
+        )
+    }
+
     private fun cursorToJob(cursor: android.database.Cursor): DriveUploadJob {
         return DriveUploadJob(
             assetId = cursor.getString(cursor.getColumnIndexOrThrow("asset_id")),
@@ -604,6 +642,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             kind = cursor.getString(cursor.getColumnIndexOrThrow("kind"))
                 ?: DriveUploadJob.KIND_MEDIA,
             md5 = cursor.getString(cursor.getColumnIndexOrThrow("md5")),
+            localDeletedAt = if (cursor.isNull(cursor.getColumnIndexOrThrow("local_deleted_at"))) {
+                null
+            } else {
+                cursor.getLong(cursor.getColumnIndexOrThrow("local_deleted_at"))
+            },
         )
     }
 }

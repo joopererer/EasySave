@@ -223,6 +223,25 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return digest.bytes.take(4).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
+  /// Splits a media asset id `{platform}:{postId}#{itemIndex}:{role}` back into
+  /// its parts. The platform never contains ':' or '#'; the postId may contain
+  /// ':' (handled like [postKey]). Returns null for anything else, in which
+  /// case the caller falls back to a snapshot refresh.
+  static ({String platform, String postId, int itemIndex, String role})?
+      _parseAssetId(String assetId) {
+    final hashIdx = assetId.indexOf('#');
+    if (hashIdx <= 0) return null;
+    final colonIdx = assetId.indexOf(':');
+    if (colonIdx <= 0 || colonIdx > hashIdx) return null;
+    final platform = assetId.substring(0, colonIdx);
+    final postId = assetId.substring(colonIdx + 1, hashIdx);
+    final tail = assetId.substring(hashIdx + 1).split(':');
+    if (platform.isEmpty || postId.isEmpty || tail.length != 2) return null;
+    final itemIndex = int.tryParse(tail[0]);
+    if (itemIndex == null) return null;
+    return (platform: platform, postId: postId, itemIndex: itemIndex, role: tail[1]);
+  }
+
   /// Kick the reconciler from the badge log when a post's aggregated state
   /// changes. Written once per state transition so a burst of progress events
   /// never floods the log.
@@ -239,21 +258,25 @@ class DriveBackupCoordinator extends ChangeNotifier {
     );
   }
 
-  final Map<String, int> _lastCardBuildLogMs = {};
+  final Map<String, DriveBackupState> _lastCardBuildState = {};
 
-  /// Records when a history card actually rebuilt its badge (throttled to one
-  /// line per post per second). Together with `badge_event` this shows whether
-  /// the delay sat in the channel hop or in the widget rebuild (build 110).
-  void noteCardBuild(String platform, String postId) {
+  /// Records when a history card rebuilt its badge. build 110 logged every
+  /// rebuild of every card (scroll alone produced 2691 `badge_rebuild` lines);
+  /// a line is now written only when the card actually renders a different
+  /// state, so the log answers "did the rebuild that followed this
+  /// `badge_event` change the badge?" without flooding. Together with
+  /// `badge_event` this shows whether the delay sat in the channel hop or in
+  /// the widget rebuild.
+  void noteCardBuild(String platform, String postId, DriveBackupState state) {
     final key = postKey(platform, postId);
+    final previous = _lastCardBuildState[key];
+    if (previous == state) return;
+    _lastCardBuildState[key] = state;
     final now = DateTime.now().millisecondsSinceEpoch;
-    final last = _lastCardBuildLogMs[key] ?? 0;
-    if (now - last < 1000) return;
-    _lastCardBuildLogMs[key] = now;
     unawaited(
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_rebuild post=${_shortHash(key)} rebuild_ms=$now',
+        '[DRIVE] badge_rebuild post=${_shortHash(key)} state=${state.name} rebuild_ms=$now',
       ),
     );
   }
@@ -585,8 +608,41 @@ class DriveBackupCoordinator extends ChangeNotifier {
         unawaited(refresh());
         return;
       } else {
-        unawaited(refresh());
-        return;
+        // build 110: a media job_state event for an asset we have never seen —
+        // the bubble engine enqueued the post after our last snapshot, so the
+        // card was bound to its listenable before the job existed. Build the
+        // job from the event itself and update that post's notifier
+        // synchronously: the badge appears in the same event-loop turn instead
+        // of waiting for a snapshot round-trip (which is what froze the badge
+        // in the field). The event only carries badge-relevant fields; the
+        // next refresh() replaces the placeholder ones (mediaId, fileName…).
+        final parsed = _parseAssetId(event.assetId);
+        if (parsed == null) {
+          unawaited(refresh());
+          return;
+        }
+        final job = DriveUploadJobStatus(
+          assetId: event.assetId,
+          mediaId: '',
+          platform: parsed.platform,
+          postId: parsed.postId,
+          itemIndex: parsed.itemIndex,
+          role: parsed.role,
+          fileName: '',
+          mimeType: 'application/octet-stream',
+          downloadedAt: 0,
+          expectedSize: event.totalBytes,
+          uploadedBytes: event.uploadedBytes,
+          state: event.state != DriveBackupState.none
+              ? event.state
+              : DriveBackupState.queued,
+          reason: event.reason,
+          driveFileId: event.driveFileId,
+        );
+        _jobsByAssetId[event.assetId] = job;
+        affectedPostKey = postKey(parsed.platform, parsed.postId);
+        _jobsByPostKey.putIfAbsent(affectedPostKey, () => []).add(job);
+        stateChanged = true;
       }
     }
 

@@ -197,4 +197,47 @@ void main() {
     expect(args['reason'], 'content_changed');
     coord.dispose();
   });
+
+  test('build 111 fix 4: markLocalDeleted sends assetIds and parses marked', () async {
+    const channel = MethodChannel('easysave/drive');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <Object?, Object?>{'marked': 2};
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final marked = await DriveUploadService.markLocalDeleted([
+      'xhs:p1#1:main',
+      'xhs:p1#2:main',
+    ]);
+
+    expect(marked, 2);
+    expect(calls, hasLength(1));
+    expect(calls.single.method, 'markLocalDeleted');
+    final args = calls.single.arguments as Map<Object?, Object?>;
+    expect(args['assetIds'], ['xhs:p1#1:main', 'xhs:p1#2:main']);
+  });
+
+  test('build 111 fix 4: markLocalDeleted with no ids never calls the channel',
+      () async {
+    const channel = MethodChannel('easysave/drive');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <Object?, Object?>{'marked': 0};
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    expect(await DriveUploadService.markLocalDeleted(const []), 0);
+    expect(calls, isEmpty);
+  });
 }

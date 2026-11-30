@@ -1,0 +1,224 @@
+package com.james.easysave.drive
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * build 111, Drive -> local recovery source.
+ *
+ * Why native: the reconciler runs as a plain Kotlin background job (native
+ * auto-enqueue, the transfer service, the app start hook) — moments where the
+ * Flutter engine may not be running at all, so a Dart-side matcher could not
+ * be relied on. The catalog is a plain sqflite SQLite file inside the app
+ * sandbox that Kotlin can open read-only, and resolving each of the ~300
+ * baseline files through a MethodChannel round-trip would multiply latency
+ * and failure modes for no benefit.
+ *
+ * The history catalog (easysave_history.db, `history_records.files_json`) is
+ * the source of truth for "which post was ever downloaded and which files it
+ * left here": it covers every record the app ever wrote, while transfer.db
+ * only holds the still-uncleaned downloads of the current install. A Drive
+ * file whose transfer row is long gone is therefore matched here first;
+ * transfer.db remains a fallback (it knows the live-photo pairing and the
+ * sidecar facts for fresh downloads more precisely).
+ */
+class DriveHistoryCatalog(
+    private val sourceFactory: () -> HistoryCatalogSource,
+    /**
+     * Resolves the C2PA sidecar for an xmp role from the main file's media id
+     * (MediaStore lookup, injected by the channel layer; a pure fake in tests).
+     */
+    private val sidecarResolver: ((mainMediaId: String, savedAt: Long) -> LocalMediaFacts?)? = null,
+) {
+    /**
+     * One lookup for a Drive asset. [facts] is null when nothing matched;
+     * [postKnown] stays true when the post itself is in the catalog, so the
+     * reconciler can tell `no_item` from `no_post`.
+     */
+    fun lookup(platform: String, postId: String, itemIndex: Int, role: String): LocalMediaLookup {
+        val source = try {
+            sourceFactory()
+        } catch (_: Throwable) {
+            return LocalMediaLookup()
+        }
+        try {
+            val records = try {
+                source.recordsFor(postId.trim())
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (records.isEmpty()) return LocalMediaLookup()
+            // Platform match first; a single record for the post id is accepted
+            // as-is (post ids are unique), ambiguous multi-platform records
+            // without a match stay known-but-unmatched rather than guessing.
+            val chosen = records.filter {
+                it.platform.trim().lowercase() == platform.trim().lowercase()
+            }.ifEmpty {
+                if (records.size == 1) records else return LocalMediaLookup(postKnown = true)
+            }
+            for (record in chosen) {
+                val row = HistoryCatalogMatcher.matchRow(record.filesJson, itemIndex, role)
+                    ?: continue
+                if (role == "xmp") {
+                    val sidecar = sidecarResolver?.invoke(row.mediaId, row.savedAt) ?: continue
+                    return LocalMediaLookup(facts = sidecar, postKnown = true)
+                }
+                return LocalMediaLookup(facts = row.toFacts(postId, itemIndex, role), postKnown = true)
+            }
+            return LocalMediaLookup(postKnown = true)
+        } finally {
+            try {
+                source.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}
+
+/** One non-deleted `history_records` row, reduced to what the matcher needs. */
+data class HistoryCatalogRecord(
+    val platform: String,
+    val filesJson: String?,
+)
+
+/**
+ * Read surface over the history catalog so the matcher can be unit-tested
+ * against an in-memory source; production reads the sqflite file read-only.
+ */
+interface HistoryCatalogSource : AutoCloseable {
+    /** Every non-deleted record stored for [postId] (any platform). */
+    fun recordsFor(postId: String): List<HistoryCatalogRecord>
+}
+
+/** Production source: opens `easysave_history.db` read-only on each lookup. */
+class SqliteHistoryCatalogSource(
+    context: Context,
+    private val db: SQLiteDatabase? = openReadOnly(context),
+) : HistoryCatalogSource {
+
+    override fun recordsFor(postId: String): List<HistoryCatalogRecord> {
+        val database = db ?: return emptyList()
+        return try {
+            database.rawQuery(
+                "SELECT platform, files_json FROM history_records " +
+                    "WHERE LOWER(post_id) = LOWER(?) AND is_deleted = 0",
+                arrayOf(postId),
+            ).use { cursor ->
+                val out = ArrayList<HistoryCatalogRecord>(cursor.count)
+                while (cursor.moveToNext()) {
+                    out.add(
+                        HistoryCatalogRecord(
+                            platform = cursor.getString(0) ?: "",
+                            filesJson = cursor.getString(1),
+                        ),
+                    )
+                }
+                out
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    override fun close() {
+        try {
+            db?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        private fun openReadOnly(context: Context): SQLiteDatabase? {
+            return try {
+                val path = context.getDatabasePath("easysave_history.db")
+                if (!path.exists()) null
+                else SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READONLY)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Pure matcher over a `files_json` value (the `files` list of a history
+ * record). Mirrors the Dart rules:
+ * - only rows the album confirmed (`status = "found"`) with a `media_id`;
+ * - `main` prefers the still (`is_image = 1`) and falls back to the video row
+ *   (a video-only post uploads its single file with role `main`);
+ * - `live_video` takes the motion row (`is_image = 0`);
+ * - `xmp` returns the main row so the caller can locate the sidecar by the
+ *   main file's media id.
+ */
+object HistoryCatalogMatcher {
+
+    data class Row(
+        val mediaId: String,
+        val size: Long,
+        val md5: String?,
+        val fileName: String?,
+        val isImage: Boolean,
+        val savedAt: Long,
+    )
+
+    fun matchRow(filesJson: String?, itemIndex: Int, role: String): Row? {
+        if (filesJson.isNullOrBlank()) return null
+        val files: JSONArray = try {
+            JSONArray(filesJson)
+        } catch (_: Throwable) {
+            return null
+        }
+        var still: JSONObject? = null
+        var motion: JSONObject? = null
+        for (i in 0 until files.length()) {
+            val row = files.optJSONObject(i) ?: continue
+            if (row.optInt("item_index", 0) != itemIndex) continue
+            if (row.optString("status", "unknown") != "found") continue
+            val mediaId = row.optString("media_id", "").trim()
+            if (mediaId.isEmpty()) continue
+            if (row.optInt("is_image", 1) == 0) {
+                if (motion == null) motion = row
+            } else if (still == null) {
+                still = row
+            }
+        }
+        val chosen = when (role) {
+            "live_video" -> motion
+            else -> still ?: motion
+        } ?: return null
+        return Row(
+            mediaId = chosen.optString("media_id").trim(),
+            size = chosen.optLong("size", 0L),
+            md5 = chosen.optString("md5").takeIf { it.isNotBlank() && it != "null" },
+            fileName = chosen.optString("filename").takeIf { it.isNotBlank() },
+            isImage = chosen.optInt("is_image", 1) != 0,
+            savedAt = chosen.optLong("saved_at", 0L),
+        )
+    }
+}
+
+/**
+ * Turns a matched catalog row into the facts the reconciler adopts.
+ * File-level (not a member of [HistoryCatalogMatcher]) so callers outside the
+ * matcher can use it directly without bringing the object into scope as a
+ * dispatch receiver.
+ */
+internal fun HistoryCatalogMatcher.Row.toFacts(
+    postId: String,
+    itemIndex: Int,
+    role: String,
+): LocalMediaFacts =
+    LocalMediaFacts(
+        mediaId = mediaId,
+        size = size,
+        md5 = md5,
+        fileName = fileName ?: "${postId}_$itemIndex",
+        mimeType = when {
+            role == "xmp" -> "application/rdf+xml"
+            isImage -> "image/jpeg"
+            else -> "video/mp4"
+        },
+        downloadedAt = savedAt,
+    )

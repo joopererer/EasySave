@@ -107,6 +107,9 @@ object DriveLog {
     /// build 110: full two-way baseline result line. `drive_listed` is what the
     /// Drive listing returned, `adopted` are Drive-only files re-registered as
     /// done locally, `orphan` are Drive files with no local history row.
+    /// build 111 appends the orphan split: no_post (the post is not in the
+    /// history catalog), no_item (known post, missing item/role) and
+    /// bad_asset_id (asset could not be resolved at all).
     fun reconcileBaseline(
         localChecked: Int,
         driveListed: Int,
@@ -115,11 +118,16 @@ object DriveLog {
         missing: Int,
         requeued: Int,
         ms: Long,
+        orphanNoPost: Int = 0,
+        orphanNoItem: Int = 0,
+        orphanBadAssetId: Int = 0,
     ) {
         d(
             "[DRIVE] reconcile mode=baseline local_checked=$localChecked " +
                 "drive_listed=$driveListed adopted=$adopted orphan=$orphan " +
-                "missing=$missing requeued=$requeued ms=$ms",
+                "missing=$missing requeued=$requeued ms=$ms " +
+                "orphan_no_post=$orphanNoPost orphan_no_item=$orphanNoItem " +
+                "orphan_bad_asset_id=$orphanBadAssetId",
         )
     }
 

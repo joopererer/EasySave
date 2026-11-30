@@ -785,11 +785,17 @@ class DriveApiClient(
 
         var targetFolderId = folderId
         var folderRecoveredOnce = false
+        // build 111: a COMPLETED session resolves to the file it produced; if
+        // that file was trashed afterwards, reusing the session would "verify"
+        // against the trashed file. Never resume a completed session.
         var sessionUri = initialSessionUri?.takeIf { it.isNotBlank() }
-            ?: existing?.sessionUri?.takeIf { it.isNotBlank() }
+            ?: existing?.sessionUri?.takeIf { it.isNotBlank() && existing.state != DriveUploadState.COMPLETED }
         var offset = 0L
         var retryCount = 0
         var needsOffsetProbe = sessionUri != null
+        // build 111: verify() rejecting a trashed result (see verifyAndBuildResult)
+        // drops the session and re-creates it once, uploading from zero.
+        var discardedTrashedSession = false
 
         // Single-pass incremental MD5 state
         val md5Digest = MessageDigest.getInstance("MD5")
@@ -874,15 +880,31 @@ class DriveApiClient(
             throw DriveApiException("upload_failed", "上传失败，请重试")
         }
 
+        // Declared after `persist`: Kotlin local functions cannot be referenced
+        // before their declaration point.
+        suspend fun discardTrashedSession(): Boolean {
+            if (discardedTrashedSession) return false
+            discardedTrashedSession = true
+            DriveLog.retry("verify", "trashed_result", "discard_session", 0L, totalSize)
+            sessionUri = null
+            offset = 0L
+            needsOffsetProbe = false
+            persist(DriveUploadState.RUNNING, null, 0L)
+            return true
+        }
+
         persist(DriveUploadState.RUNNING)
         onStateChanged?.invoke(DriveUploadState.RUNNING, offset, totalSize)
 
         try {
             var recreatedOnExpiry = false
             while (true) {
-                if (sessionUri != null && needsOffsetProbe) {
+                // Snapshot into a val: `sessionUri` is mutated by
+                // discardTrashedSession, so it can no longer be smart-cast.
+                val probeUri = sessionUri
+                if (probeUri != null && needsOffsetProbe) {
                     val probe = try {
-                        queryUploadOffset(sessionUri, totalSize, tokenProvider)
+                        queryUploadOffset(probeUri, totalSize, tokenProvider)
                     } catch (e: IOException) {
                         handleTransientFailure("offset_probe", e.javaClass.simpleName)
                         continue
@@ -899,14 +921,19 @@ class DriveApiClient(
                         is OffsetProbeResult.Completed -> {
                             onVerifying?.invoke()
                             val localMd5 = finalizeLocalMd5()
-                            val result = verifyAndBuildResult(
-                                json = probe.json,
-                                localMd5 = localMd5,
-                                totalSize = totalSize,
-                                assetId = assetId ?: mergedProps["assetId"],
-                                allowDeleteOnMismatch = existingFileId == null,
-                                tokenProvider = tokenProvider,
-                            )
+                            val result = try {
+                                verifyAndBuildResult(
+                                    json = probe.json,
+                                    localMd5 = localMd5,
+                                    totalSize = totalSize,
+                                    assetId = assetId ?: mergedProps["assetId"],
+                                    allowDeleteOnMismatch = existingFileId == null,
+                                    tokenProvider = tokenProvider,
+                                )
+                            } catch (e: DriveApiException) {
+                                if (e.code == "trashed_result" && discardTrashedSession()) continue
+                                throw e
+                            }
                             persist(DriveUploadState.COMPLETED, sessionUri, totalSize, result.driveFileId, null)
                             onProgress?.invoke(totalSize, totalSize, totalChunks, totalChunks)
                             return result
@@ -925,7 +952,7 @@ class DriveApiClient(
                 }
 
                 if (sessionUri == null) {
-                    sessionUri = try {
+                    val createdUri = try {
                         createResumableSession(
                             fileName = fileName,
                             mimeType = mimeType,
@@ -950,15 +977,20 @@ class DriveApiClient(
                         }
                         throw e
                     }
+                    sessionUri = createdUri
                     offset = 0L
                     needsOffsetProbe = false
-                    onSessionCreated?.invoke(sessionUri)
-                    persist(DriveUploadState.RUNNING, sessionUri, 0L)
+                    onSessionCreated?.invoke(createdUri)
+                    persist(DriveUploadState.RUNNING, createdUri, 0L)
                 }
 
                 if (totalSize == 0L) {
+                    // Snapshot: `sessionUri` is mutated by discardTrashedSession,
+                    // so the compiler cannot smart-cast it to non-null here.
+                    val emptySessionUri = sessionUri
+                        ?: throw DriveApiException("no_session", "Resumable session missing before empty upload")
                     val completedJson = try {
-                        uploadEmptyFile(sessionUri, tokenProvider)
+                        uploadEmptyFile(emptySessionUri, tokenProvider)
                     } catch (e: IOException) {
                         handleTransientFailure("chunk_empty", e.javaClass.simpleName)
                         continue
@@ -971,14 +1003,19 @@ class DriveApiClient(
                     }
                     onVerifying?.invoke()
                     val localMd5 = finalizeLocalMd5()
-                    val result = verifyAndBuildResult(
-                        json = completedJson,
-                        localMd5 = localMd5,
-                        totalSize = 0L,
-                        assetId = assetId ?: mergedProps["assetId"],
-                        allowDeleteOnMismatch = existingFileId == null,
-                        tokenProvider = tokenProvider,
-                    )
+                    val result = try {
+                        verifyAndBuildResult(
+                            json = completedJson,
+                            localMd5 = localMd5,
+                            totalSize = 0L,
+                            assetId = assetId ?: mergedProps["assetId"],
+                            allowDeleteOnMismatch = existingFileId == null,
+                            tokenProvider = tokenProvider,
+                        )
+                    } catch (e: DriveApiException) {
+                        if (e.code == "trashed_result" && discardTrashedSession()) continue
+                        throw e
+                    }
                     persist(DriveUploadState.COMPLETED, sessionUri, 0L, result.driveFileId, null)
                     onProgress?.invoke(0L, 0L, 1, 1)
                     return result
@@ -1042,14 +1079,19 @@ class DriveApiClient(
                     is ChunkUploadResult.Completed -> {
                         onVerifying?.invoke()
                         val localMd5 = finalizeLocalMd5()
-                        val result = verifyAndBuildResult(
-                            json = chunkResult.json,
-                            localMd5 = localMd5,
-                            totalSize = totalSize,
-                            assetId = assetId ?: mergedProps["assetId"],
-                            allowDeleteOnMismatch = existingFileId == null,
-                            tokenProvider = tokenProvider,
-                        )
+                        val result = try {
+                            verifyAndBuildResult(
+                                json = chunkResult.json,
+                                localMd5 = localMd5,
+                                totalSize = totalSize,
+                                assetId = assetId ?: mergedProps["assetId"],
+                                allowDeleteOnMismatch = existingFileId == null,
+                                tokenProvider = tokenProvider,
+                            )
+                        } catch (e: DriveApiException) {
+                            if (e.code == "trashed_result" && discardTrashedSession()) continue
+                            throw e
+                        }
                         persist(DriveUploadState.COMPLETED, currentSessionUri, totalSize, result.driveFileId, null)
                         onProgress?.invoke(totalSize, totalSize, totalChunks, totalChunks)
                         return result
@@ -1104,7 +1146,7 @@ class DriveApiClient(
         }
         val url = urlBuilder
             .addQueryParameter("uploadType", "resumable")
-            .addQueryParameter("fields", "id,name,md5Checksum,size")
+            .addQueryParameter("fields", "id,name,md5Checksum,size,trashed")
             .build()
 
         val metadata = JSONObject().apply {
@@ -1257,6 +1299,16 @@ class DriveApiClient(
         val remoteMd5 = json.optString("md5Checksum")
         if (driveFileId.isBlank()) {
             throw DriveApiException("missing_file_id", "服务端未返回文件 ID")
+        }
+        // build 111: a completed session that resolves to a trashed file (the
+        // file was moved to trash after the original upload finished) must not
+        // count as success even when the md5 matches. The caller discards the
+        // session and re-uploads into a fresh file.
+        if (json.optBoolean("trashed", false)) {
+            if (!assetId.isNullOrBlank()) {
+                DriveLog.verify(assetId, false, totalSize)
+            }
+            throw DriveApiException("trashed_result", "云端文件已在回收站")
         }
         val match = remoteMd5.isNotBlank() && remoteMd5.equals(localMd5, ignoreCase = true)
         if (!assetId.isNullOrBlank()) {

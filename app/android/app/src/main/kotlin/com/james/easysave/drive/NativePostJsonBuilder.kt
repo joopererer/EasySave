@@ -102,6 +102,13 @@ class NativePostJsonBuilder(
             file.put("mime", job.mimeType)
             file.put("size", job.expectedSize)
             job.md5?.takeIf { it.isNotBlank() }?.let { file.put("md5", it) }
+            // build 111 fix 4: the local record was deleted but the Drive copy
+            // kept — the JSON must still list the file (every Drive file is
+            // findable here) and flag it so a future restore is the user's call.
+            job.localDeletedAt?.let { deletedAt ->
+                file.put("localDeleted", true)
+                file.put("localDeletedAt", deletedAt)
+            }
             files.put(file)
         }
         root.put("files", files)

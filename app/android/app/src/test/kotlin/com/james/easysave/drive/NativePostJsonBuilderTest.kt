@@ -48,6 +48,7 @@ class NativePostJsonBuilderTest {
         state: DriveJobState = DriveJobState.DONE,
         driveFileId: String? = "drv_$assetId",
         md5: String? = "md5_$assetId",
+        localDeletedAt: Long? = null,
     ): DriveUploadJob = DriveUploadJob(
         assetId = assetId,
         mediaId = "7$itemIndex",
@@ -62,6 +63,7 @@ class NativePostJsonBuilderTest {
         state = state,
         driveFileId = driveFileId,
         md5 = md5,
+        localDeletedAt = localDeletedAt,
     )
 
     @Test
@@ -158,5 +160,59 @@ class NativePostJsonBuilderTest {
         val builder = NativePostJsonBuilder(FakeJobStore(jobs), FakePostMetaStore())
         assertNull(builder.build("xhs", "p1"))
         assertNull(builder.build("xhs", "unknown"))
+    }
+
+    /**
+     * build 111 fix 4, unchecked path: the Drive copy was kept while the local
+     * record was deleted. The JSON must still list the file — every Drive file
+     * has to be findable — flagged `localDeleted: true` with the deletion time.
+     * Untouched entries must not grow the flag.
+     */
+    @Test
+    fun `kept drive copy of a locally deleted item is still listed with localDeleted`() {
+        val deletedAt = 1_700_100_000_000L
+        val jobs = mutableListOf<DriveUploadJob>(
+            mediaJob("xhs:p1#1:main", 1, "main", localDeletedAt = deletedAt),
+            mediaJob("xhs:p1#2:main", 2, "main"),
+        )
+        val builder = NativePostJsonBuilder(FakeJobStore(jobs), FakePostMetaStore())
+
+        val json = JSONObject(builder.build("xhs", "p1")!!)
+        val files = json.getJSONArray("files")
+        assertEquals(2, files.length())
+
+        val marked = files.getJSONObject(0)
+        assertEquals("drv_xhs:p1#1:main", marked.getString("driveFileId"))
+        assertEquals(true, marked.getBoolean("localDeleted"))
+        assertEquals(deletedAt, marked.getLong("localDeletedAt"))
+
+        val untouched = files.getJSONObject(1)
+        assertEquals("drv_xhs:p1#2:main", untouched.getString("driveFileId"))
+        assertEquals(false, untouched.has("localDeleted"))
+        assertEquals(false, untouched.has("localDeletedAt"))
+    }
+
+    /**
+     * build 111 fix 4, checked path: deleting the Drive backup removes the
+     * job row, and the rebuilt JSON no longer lists the item.
+     */
+    @Test
+    fun `item whose job row was deleted disappears from the rebuilt json`() {
+        val jobs = mutableListOf<DriveUploadJob>(
+            mediaJob("xhs:p1#1:main", 1, "main"),
+            mediaJob("xhs:p1#2:main", 2, "main"),
+        )
+        val store = FakeJobStore(jobs)
+        val builder = NativePostJsonBuilder(store, FakePostMetaStore())
+
+        assertEquals(2, JSONObject(builder.build("xhs", "p1")!!).getJSONArray("files").length())
+
+        // What "同时删除 Google Drive 上的备份" does: the Drive copy is deleted
+        // and the job row goes away.
+        store.deleteJob("xhs:p1#2:main")
+
+        val files = JSONObject(builder.build("xhs", "p1")!!).getJSONArray("files")
+        assertEquals(1, files.length())
+        assertEquals("xhs:p1#1:main", files.getJSONObject(0).getString("assetId"))
     }
 }

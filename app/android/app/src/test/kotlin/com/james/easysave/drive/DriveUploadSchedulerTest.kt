@@ -1220,4 +1220,107 @@ class DriveUploadSchedulerTest {
         assertTrue(!sched.enqueuePostJson("xhs", "p404", "complete"))
         assertNull(jobStore.getJob("post:xhs:p404"))
     }
+
+    // ---- build 111: cloud-missing re-backup must not reuse the stale session ----
+
+    @Test
+    fun `cloud missing re-backup drops stale session and uploads a fresh file`() = runBlocking {
+        val bytes = ByteArray(300) { 9 }
+        val md5 = md5Hex(bytes)
+        val staleSession = server.url("/upload/session/stale").toString()
+        folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
+        folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
+        folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
+        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
+
+        val sched = makeScheduler(
+            mapOf("13" to ResolvedDriveSource(ByteArraySource(bytes), 300L, "image/jpeg", "c.jpg")),
+        )
+        // A previously completed upload whose Drive file got trashed later: the
+        // job still carries the finished sessionUri + driveFileId.
+        jobStore.upsertJob(
+            mediaJob("xhs:pm#1:main", postId = "pm").copy(
+                mediaId = "13",
+                expectedSize = 300L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_trashed",
+                sessionUri = staleSession,
+            ),
+        )
+        sched.send(DriveSchedulerEvent.Restore)
+        waitUntil { sched.snapshot().size == 1 }
+
+        // Reconciler flips DONE -> CLOUD_MISSING: the stale session and Drive id
+        // must both be cleared.
+        sched.markJobState("xhs:pm#1:main", DriveJobState.CLOUD_MISSING, "cloud_missing", null)
+        val marked = jobStore.getJob("xhs:pm#1:main")!!
+        assertEquals(DriveJobState.CLOUD_MISSING, marked.state)
+        assertNull(marked.sessionUri)
+        assertNull(marked.driveFileId)
+
+        // All responses the re-backup worker needs, queued BEFORE the re-queue.
+        // 1. findByAssetId -> the trashed file is not returned
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
+        // 2-5. verifyCached on the 4 cached folder levels
+        repeat(4) {
+            server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
+        }
+        // 6. fresh session init (new file, POST)
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("Location", server.url("/upload/session/fresh2").toString())
+                .build(),
+        )
+        // 7. single chunk completes into a brand-new file
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_new","md5Checksum":"$md5","size":"300"}""")
+                .build(),
+        )
+
+        assertEquals(1, sched.rebackupMissing("xhs", "pm"))
+        waitUntil { jobStore.getJob("xhs:pm#1:main")?.state == DriveJobState.DONE }
+        val saved = jobStore.getJob("xhs:pm#1:main")!!
+        assertEquals("drv_new", saved.driveFileId)
+        assertEquals(DriveJobState.DONE, saved.state)
+
+        // The stale session must never be probed: no request hits its URL.
+        var sawStaleProbe = false
+        repeat(server.requestCount) {
+            val req = server.takeRequest()
+            if (req.url.encodedPath.endsWith("session/stale")) sawStaleProbe = true
+        }
+        assertTrue(!sawStaleProbe)
+    }
+
+    @Test
+    fun `retry and rebackupMissing keep the job queued without any session`() = runBlocking {
+        val bytes = ByteArray(64) { 5 }
+        val sched = makeScheduler(
+            mapOf("14" to ResolvedDriveSource(ByteArraySource(bytes), 64L, "image/jpeg", "d.jpg")),
+        )
+        sched.pauseQueue("user")
+        jobStore.upsertJob(
+            mediaJob("xhs:pr#1:main", postId = "pr").copy(
+                mediaId = "14",
+                expectedSize = 64L,
+                state = DriveJobState.FAILED,
+                reason = "md5_mismatch",
+                sessionUri = server.url("/upload/session/fail1").toString(),
+            ),
+        )
+        sched.send(DriveSchedulerEvent.Restore)
+        waitUntil { sched.snapshot().size == 1 }
+
+        sched.retry("xhs:pr#1:main")
+        waitUntil { jobStore.getJob("xhs:pr#1:main")?.state == DriveJobState.QUEUED }
+        val queued = jobStore.getJob("xhs:pr#1:main")!!
+        assertEquals(DriveJobState.QUEUED, queued.state)
+        assertNull(queued.sessionUri)
+        assertNull(queued.driveFileId)
+        // Queue is paused: no request went out.
+        assertEquals(0, server.requestCount)
+    }
 }

@@ -866,4 +866,145 @@ class DriveApiClientTest {
         assertEquals("DELETE", delReq.method)
         assertTrue(delReq.url.encodedPath.contains("drv_del_1"))
     }
+
+    @Test
+    fun `completed stale session resolving to trashed file is discarded and re-uploaded`() = runBlocking {
+        // build 111 real-device log: trashed=y -> re-queue -> NO session_init, a
+        // direct offset_probe 200 -> md5 match -> (wrongly) done. The old session
+        // had already completed, and its file sat in the trash.
+        val file = writeTempFile("stale.bin", 300)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val staleSession = server.url("/upload/session/stale").toString()
+        val freshSession = server.url("/upload/session/fresh").toString()
+
+        // 1. offset probe on the stale session: 200 + the trashed file, md5 matches
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_trashed","md5Checksum":"$localMd5","size":"300","trashed":true}""")
+                .build(),
+        )
+        // 2. fresh session init (POST, no existing file)
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("Location", freshSession)
+                .build(),
+        )
+        // 3. full upload of the single chunk completes into a non-trashed file
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_fresh","md5Checksum":"$localMd5","size":"300","trashed":false}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        val result = createClient(chunkSizeBytes = 1024L).uploadSourceResumable(
+            uploadId = "up_stale",
+            source = FileUploadSource(file),
+            sourceLabel = file.absolutePath,
+            fileName = "stale.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = "xhs:p9#1:main",
+            tokenProvider = tokenProvider,
+            store = store,
+            initialSessionUri = staleSession,
+        )
+
+        // Success must point at the freshly created file, never the trashed one.
+        assertEquals("drv_fresh", result.driveFileId)
+        assertEquals(localMd5, result.md5Checksum)
+
+        val probeReq = server.takeRequest()
+        assertEquals("PUT", probeReq.method)
+        assertEquals("bytes */300", probeReq.headers["Content-Range"])
+        assertTrue(probeReq.url.encodedPath.endsWith("session/stale"))
+
+        val initReq = server.takeRequest()
+        assertEquals("POST", initReq.method)
+        // session_init creates a brand-new file (no PATCH of an existing id)
+        assertEquals("/upload/drive/v3/files", initReq.url.encodedPath)
+        assertTrue(initReq.body?.utf8()?.contains("xhs:p9#1:main") == true)
+
+        val chunkReq = server.takeRequest()
+        assertEquals("bytes 0-299/300", chunkReq.headers["Content-Range"])
+        assertEquals(300L, chunkReq.bodySize)
+
+        val saved = store.get("up_stale")
+        assertNotNull(saved)
+        assertEquals(DriveUploadState.COMPLETED, saved!!.state)
+        assertEquals("drv_fresh", saved.driveFileId)
+    }
+
+    @Test
+    fun `session store never resumes a completed session even without initialSessionUri`() = runBlocking {
+        val file = writeTempFile("done.bin", 100)
+        val localMd5 = DriveApiClient.computeFileMd5(file)
+        val doneSession = server.url("/upload/session/done").toString()
+        val freshSession = server.url("/upload/session/done_fresh").toString()
+
+        store.upsert(
+            DriveUploadSession(
+                uploadId = "up_done",
+                localPath = file.absolutePath,
+                fileName = "done.bin",
+                mimeType = "application/octet-stream",
+                folderId = "fld_1",
+                assetId = "xhs:p9#2:main",
+                fileSize = 100L,
+                localMd5 = localMd5,
+                sessionUri = doneSession,
+                uploadedBytes = 100L,
+                state = DriveUploadState.COMPLETED,
+                driveFileId = "drv_done",
+            ),
+        )
+
+        // Only the fresh session init + chunk happen: no probe against the
+        // completed session URL.
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("Location", freshSession)
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_done_2","md5Checksum":"$localMd5","size":"100"}""")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        val result = createClient(chunkSizeBytes = 1024L).uploadFileResumable(
+            uploadId = "up_done",
+            file = file,
+            fileName = "done.bin",
+            mimeType = "application/octet-stream",
+            folderId = "fld_1",
+            assetId = "xhs:p9#2:main",
+            tokenProvider = tokenProvider,
+            store = store,
+        )
+
+        assertEquals("drv_done_2", result.driveFileId)
+        // Request 1: fresh session init (POST /upload/drive/v3/files) — proves the
+        // completed session URL was never probed.
+        val initReq = server.takeRequest()
+        assertEquals("POST", initReq.method)
+        assertEquals("/upload/drive/v3/files", initReq.url.encodedPath)
+        // Request 2: the single chunk goes to the fresh session URI.
+        val chunkReq = server.takeRequest()
+        assertTrue(chunkReq.url.encodedPath.endsWith("session/done_fresh"))
+    }
 }

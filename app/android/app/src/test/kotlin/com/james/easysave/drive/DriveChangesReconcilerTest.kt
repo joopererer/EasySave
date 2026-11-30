@@ -54,10 +54,11 @@ class DriveChangesReconcilerTest {
             state: DriveJobState,
             reason: String?,
             driveFileId: String?,
+            sessionUri: String?,
         ): DriveUploadJob? {
             marks.add(assetId to state)
             val cur = store.getJob(assetId) ?: return null
-            val next = cur.copy(state = state, reason = reason, driveFileId = driveFileId)
+            val next = cur.copy(state = state, reason = reason, driveFileId = driveFileId, sessionUri = sessionUri)
             store.upsertJob(next)
             return next
         }
@@ -100,6 +101,8 @@ class DriveChangesReconcilerTest {
     private var autoBackup = true
     private val localPresent = mutableSetOf<String>()
     private val historyFiles = LinkedHashMap<String, LocalMediaFacts>()
+    /** Posts known to the (history) catalog, used for the orphan reason split. */
+    private val knownPosts = mutableSetOf<String>()
     private val postJsonQueued = mutableListOf<Pair<List<Pair<String, String>>, String>>()
 
     private val tokenProvider = object : DriveTokenProvider {
@@ -118,6 +121,7 @@ class DriveChangesReconcilerTest {
         autoBackup = true
         localPresent.clear()
         historyFiles.clear()
+        knownPosts.clear()
         postJsonQueued.clear()
     }
 
@@ -151,7 +155,10 @@ class DriveChangesReconcilerTest {
         autoBackup = { autoBackup },
         nowMs = { clock },
         localFacts = { platform, postId, itemIndex, role ->
-            historyFiles["$platform|$postId|$itemIndex|$role"]
+            LocalMediaLookup(
+                facts = historyFiles["$platform|$postId|$itemIndex|$role"],
+                postKnown = knownPosts.contains("$platform|$postId"),
+            )
         },
         postJsonEnqueue = { posts, reason ->
             postJsonQueued.add(posts to reason)
@@ -385,6 +392,7 @@ class DriveChangesReconcilerTest {
         val postId = assetId.substringAfter(':').substringBefore('#')
         val itemIndex = assetId.substringAfter('#').substringBefore(':')
         val role = assetId.substringAfterLast(':')
+        knownPosts.add("$platform|$postId")
         historyFiles["$platform|$postId|$itemIndex|$role"] = LocalMediaFacts(
             mediaId = mediaId,
             size = size,
@@ -446,6 +454,54 @@ class DriveChangesReconcilerTest {
         assertNull(jobStore.getJob("xhs:p9#1:main"))
         assertEquals(0, sink.adopted.size)
         assertTrue(postJsonQueued.isEmpty())
+    }
+
+    @Test
+    fun `baseline splits orphan reasons into no_post no_item and bad_asset_id`() = runBlocking {
+        // p8 exists in the catalog with item 1; the Drive file claims item 2.
+        rememberHistory("xhs:p8#1:main", mediaId = "801")
+        enqueueBaseline(
+            filesJson = mediaJson("xhs:p9#1:main", fileId = "drv_no_post") + "," +
+                mediaJson("xhs:p8#2:main", fileId = "drv_no_item") + "," +
+                // No platform/postId props and an assetId without ':' -> unusable.
+                """{"id":"drv_bad","appProperties":{"assetId":"unparseable","kind":"media"},"size":"100","trashed":false}""",
+        )
+
+        val res = reconciler().reconcile(force = true)
+
+        assertEquals(3, res.orphan)
+        assertEquals(1, res.orphanNoPost)
+        assertEquals(1, res.orphanNoItem)
+        assertEquals(1, res.orphanBadAssetId)
+        assertEquals(0, res.adopted)
+        assertTrue(jobStore.getAllJobs().isEmpty())
+        assertTrue(sink.adopted.isEmpty())
+        assertTrue(postJsonQueued.isEmpty())
+    }
+
+    @Test
+    fun `baseline adopts an old post whose transfer rows are long gone via the history catalog`() = runBlocking {
+        // The build 110 miss: p2 was downloaded before transfer.db covered it
+        // (or its rows were cleaned); only the history catalog still knows it.
+        // No localPresent entry — the album copy may be gone too; adoption must
+        // not depend on the file still being on the device.
+        rememberHistory("xhs:p2#1:main", mediaId = "201", size = 100L, md5 = "md5_local")
+        enqueueBaseline(filesJson = mediaJson("xhs:p2#1:main", fileId = "drv_old", md5 = "md5_old"))
+
+        val res = reconciler().reconcile(force = true)
+
+        assertEquals(1, res.driveListed)
+        assertEquals(1, res.adopted)
+        assertEquals(0, res.orphan)
+        val adopted = jobStore.getJob("xhs:p2#1:main")
+        assertEquals(DriveJobState.DONE, adopted?.state)
+        assertEquals("drv_old", adopted?.driveFileId)
+        assertEquals("md5_old", adopted?.md5)
+        assertEquals("201", adopted?.mediaId)
+        assertTrue(adopted?.queueHidden == true)
+        // The posts JSON backfill covers the recovered post.
+        assertEquals(1, postJsonQueued.size)
+        assertEquals(listOf("xhs" to "p2"), postJsonQueued.single().first)
     }
 
     @Test

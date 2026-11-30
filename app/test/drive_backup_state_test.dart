@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/services/download_manager.dart';
 import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/drive_prototype_service.dart';
@@ -451,6 +452,106 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(postBadgeNotifications, 1);
     expect(postListenable.value, DriveBackupState.none);
+
+    await controller.close();
+    coord.dispose();
+  });
+
+  test('badge_rebuild is logged only when the card state actually changes', () {
+    DevLog.resetRecentForTesting();
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: const Stream.empty(),
+      snapshotLoader: () async => const [],
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+
+    int badgeRebuildLines() => DevLog.recentLines(4096)
+        .where((l) => l.contains('badge_rebuild'))
+        .length;
+
+    // Rebuild with the same state (scroll, unrelated setState): one line for
+    // the first appearance, none afterwards.
+    coord.noteCardBuild('xhs', 'p1', DriveBackupState.none);
+    coord.noteCardBuild('xhs', 'p1', DriveBackupState.none);
+    coord.noteCardBuild('xhs', 'p1', DriveBackupState.none);
+    expect(badgeRebuildLines(), 1);
+
+    // State change -> one more line.
+    coord.noteCardBuild('xhs', 'p1', DriveBackupState.queued);
+    expect(badgeRebuildLines(), 2);
+
+    // Same state again -> nothing new.
+    coord.noteCardBuild('xhs', 'p1', DriveBackupState.queued);
+    expect(badgeRebuildLines(), 2);
+
+    coord.dispose();
+    DevLog.resetRecentForTesting();
+  });
+
+  test('card created before the job is enqueued updates its badge on each event (no refresh needed)', () async {
+    // The build 110 field failure: the bubble engine enqueues a download
+    // while the history page is open. The card's listenable was created while
+    // the coordinator had no job for the post (snapshot returned nothing), so
+    // the job_state event hits the "unknown asset" path. The badge must still
+    // update — synchronously from the event, without waiting for refresh().
+    var snapshotCalls = 0;
+    final controller = StreamController<DriveUploadEvent>.broadcast();
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: controller.stream,
+      snapshotLoader: () async {
+        snapshotCalls++;
+        return const <DriveUploadJobStatus>[];
+      },
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    await coord.ensureInitialized();
+
+    // Card for the post is built first; badge starts at none.
+    final p1Listenable = coord.postStateListenable('xhs', 'p1');
+    expect(p1Listenable.value, DriveBackupState.none);
+    // A second, unrelated post: its listenable must never fire.
+    final p2Listenable = coord.postStateListenable('xhs', 'p2');
+    var p1Notifications = 0;
+    var p2Notifications = 0;
+    p1Listenable.addListener(() => p1Notifications++);
+    p2Listenable.addListener(() => p2Notifications++);
+
+    void emit(String type, DriveBackupState state) {
+      controller.add(
+        DriveUploadEvent(
+          type: type,
+          assetId: 'xhs:p1#1:main',
+          state: state,
+          uploadedBytes: 0,
+          totalBytes: 1024,
+        ),
+      );
+    }
+
+    // Enqueue happens (unknown asset path) -> queued, no snapshot round-trip.
+    emit('job_state', DriveBackupState.queued);
+    await Future<void>.delayed(Duration.zero);
+    expect(p1Listenable.value, DriveBackupState.queued);
+    expect(p1Notifications, 1);
+    expect(p2Notifications, 0);
+    expect(snapshotCalls, 1); // only the initial one
+
+    // Upload progresses -> uploading.
+    emit('job_state', DriveBackupState.uploading);
+    await Future<void>.delayed(Duration.zero);
+    expect(p1Listenable.value, DriveBackupState.uploading);
+    expect(p1Notifications, 2);
+
+    // Upload finishes -> done.
+    emit('job_state', DriveBackupState.done);
+    await Future<void>.delayed(Duration.zero);
+    expect(p1Listenable.value, DriveBackupState.done);
+    expect(p1Notifications, 3);
+
+    // The unrelated post was never touched.
+    expect(p2Listenable.value, DriveBackupState.none);
+    expect(p2Notifications, 0);
+    expect(snapshotCalls, 1);
 
     await controller.close();
     coord.dispose();

@@ -43,6 +43,60 @@ class DriveUploadStoreMigrationTest {
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
     }
 
+    /** The v5 schema: like v6 but without `local_deleted_at` on the jobs table. */
+    private class LegacyV5Helper(context: Context, name: String) :
+        SQLiteOpenHelper(context, name, null, 5) {
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE drive_upload_jobs (
+                    asset_id TEXT PRIMARY KEY,
+                    media_id TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    post_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    downloaded_at INTEGER NOT NULL,
+                    expected_size INTEGER NOT NULL,
+                    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL,
+                    reason TEXT,
+                    drive_file_id TEXT,
+                    folder_id TEXT,
+                    session_uri TEXT,
+                    updated_at INTEGER NOT NULL,
+                    queue_hidden INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL DEFAULT 'media',
+                    md5 TEXT
+                )
+                """.trimIndent(),
+            )
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    }
+
+    private fun doneJob(
+        assetId: String,
+        driveFileId: String = "drv_$assetId",
+    ): DriveUploadJob = DriveUploadJob(
+        assetId = assetId,
+        mediaId = "10",
+        platform = "xhs",
+        postId = "p1",
+        itemIndex = 1,
+        role = "main",
+        fileName = "f.jpg",
+        mimeType = "image/jpeg",
+        downloadedAt = 1_700_000_000_000L,
+        expectedSize = 100L,
+        state = DriveJobState.DONE,
+        driveFileId = driveFileId,
+        md5 = "md5_$assetId",
+    )
+
     @Test
     fun `migrates v1 to v3`() {
         val context = RuntimeEnvironment.getApplication()
@@ -161,6 +215,84 @@ class DriveUploadStoreMigrationTest {
             assertNotNull(preserved)
             assertEquals("drv_old_1", preserved?.driveFileId)
             assertEquals(DriveJobState.DONE, preserved?.state)
+        }
+    }
+
+    /**
+     * build 111 fix 4: v5 -> v6 adds `local_deleted_at` to the jobs table
+     * without losing existing rows. The marker must also be writable right
+     * after the migration (the column exists and is read back correctly).
+     */
+    @Test
+    fun `migrates v5 to v6 adding local_deleted_at while preserving rows`() {
+        val context = RuntimeEnvironment.getApplication()
+        val dbName = "drive_mig_v5_${System.nanoTime()}.db"
+        LegacyV5Helper(context, dbName).use { v5 ->
+            v5.writableDatabase.execSQL(
+                """
+                INSERT INTO drive_upload_jobs (
+                    asset_id, media_id, platform, post_id, item_index, role,
+                    file_name, mime_type, downloaded_at, expected_size,
+                    uploaded_bytes, state, drive_file_id, updated_at,
+                    queue_hidden, kind, md5
+                ) VALUES (
+                    'xhs:p1#1:main', '10', 'xhs', 'p1', 1, 'main',
+                    'f.jpg', 'image/jpeg', 1700000000000, 100,
+                    100, 'done', 'drv_v5_1', 1700000000001,
+                    1, 'media', 'md5_v5_1'
+                )
+                """.trimIndent(),
+            )
+        }
+
+        DriveUploadStore(context, dbName).use { store ->
+            val migrated = store.getJob("xhs:p1#1:main")
+            assertNotNull(migrated)
+            assertEquals("drv_v5_1", migrated?.driveFileId)
+            assertEquals(DriveJobState.DONE, migrated?.state)
+            assertEquals(true, migrated?.queueHidden)
+            // Freshly migrated rows have no marker.
+            assertEquals(null, migrated?.localDeletedAt)
+
+            // The new column is writable and readable through the store API.
+            val deletedAt = 1_700_100_000_000L
+            assertEquals(1, store.markLocalDeleted(listOf("xhs:p1#1:main"), deletedAt))
+            val marked = store.getJob("xhs:p1#1:main")
+            assertEquals(deletedAt, marked?.localDeletedAt)
+            assertEquals("drv_v5_1", marked?.driveFileId)
+        }
+    }
+
+    /**
+     * build 111 fix 4 semantics: markLocalDeleted only touches the listed rows
+     * (unknown ids report nothing), keeps the row `done` with its
+     * driveFileId, and a fresh upload of the same assetId (CONFLICT_REPLACE)
+     * wipes the marker.
+     */
+    @Test
+    fun `markLocalDeleted marks only listed rows and a fresh upload clears the marker`() {
+        val context = RuntimeEnvironment.getApplication()
+        DriveUploadStore(context, "drive_mark_test_${System.nanoTime()}.db").use { store ->
+            store.upsertJob(doneJob("xhs:p1#1:main"))
+            store.upsertJob(doneJob("xhs:p1#2:main"))
+
+            val deletedAt = 1_700_100_000_000L
+            // One known id + one that has no row.
+            assertEquals(1, store.markLocalDeleted(listOf("xhs:p1#1:main", "xhs:gone#1:main"), deletedAt))
+            assertEquals(0, store.markLocalDeleted(emptyList(), deletedAt))
+
+            val marked = store.getJob("xhs:p1#1:main")
+            assertEquals(deletedAt, marked?.localDeletedAt)
+            assertEquals(DriveJobState.DONE, marked?.state)
+            assertEquals("drv_xhs:p1#1:main", marked?.driveFileId)
+
+            val untouched = store.getJob("xhs:p1#2:main")
+            assertEquals(null, untouched?.localDeletedAt)
+
+            // Re-uploading the same assetId replaces the whole row — the
+            // marker must not survive into the new upload.
+            store.upsertJob(doneJob("xhs:p1#1:main").copy(state = DriveJobState.QUEUED, driveFileId = null, localDeletedAt = null))
+            assertEquals(null, store.getJob("xhs:p1#1:main")?.localDeletedAt)
         }
     }
 }

@@ -1004,7 +1004,15 @@ class GalleryBrowserPage extends StatefulWidget {
   final Future<void> Function()? onBackupPost;
   final Future<void> Function()? onRebackupMissing;
   final bool hasDriveBackup;
-  final Future<void> Function(List<GalleryBrowserItem> items)? onDeleteDriveItems;
+
+  /// build 111 fix 4: called after a single-item delete when the post has a
+  /// Drive backup. [deleteDriveBackup] reflects the user's checkbox — checked
+  /// removes the Drive copies, unchecked keeps them but asks the host to mark
+  /// them `localDeleted` in the rebuilt post JSON.
+  final Future<void> Function(
+    List<GalleryBrowserItem> items, {
+    required bool deleteDriveBackup,
+  })? onDeleteDriveItems;
   final Future<void> Function()? onDeleteDrivePost;
 
   /// How many media items the post had when it was parsed. The counter reads
@@ -1456,13 +1464,21 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
           }
           return;
         }
-        if (choice.deleteDriveBackup) {
+        // build 111 fix 4: with a checkbox shown the user decided for every
+        // item (delete from Drive vs keep + mark localDeleted). Without a
+        // Drive backup there is nothing to do — checked or not.
+        if (widget.hasDriveBackup) {
           final succeededItems = items
               .map((e) => e.item)
               .where((it) => result.succeededIndices.contains(it.index))
               .toList();
           if (succeededItems.isNotEmpty) {
-            unawaited(widget.onDeleteDriveItems?.call(succeededItems));
+            unawaited(
+              widget.onDeleteDriveItems?.call(
+                succeededItems,
+                deleteDriveBackup: choice.deleteDriveBackup,
+              ),
+            );
           }
         }
 

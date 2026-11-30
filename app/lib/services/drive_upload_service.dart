@@ -349,6 +349,19 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
+  /// build 111 fix 4: single-item delete where the user kept the Drive copy.
+  /// Marks the job rows (no Drive call, no deletion); the rebuilt post JSON
+  /// then lists those files with `localDeleted: true` so a future restore is
+  /// the user's decision. Returns how many rows were actually marked.
+  static Future<int> markLocalDeleted(List<String> assetIds) async {
+    if (assetIds.isEmpty) return 0;
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'markLocalDeleted',
+      {'assetIds': assetIds},
+    );
+    return (res?['marked'] as num?)?.toInt() ?? 0;
+  }
+
   static Future<DriveQueueStatus> getQueueStatus() async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('getQueueStatus');
     return DriveQueueStatus(

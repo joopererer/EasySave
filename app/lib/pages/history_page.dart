@@ -1350,7 +1350,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
             },
             hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
-            onDeleteDriveItems: (deletedItems) async {
+            onDeleteDriveItems: (deletedItems, {required bool deleteDriveBackup}) async {
               final assetIds = <String>[];
               for (final item in deletedItems) {
                 final matchingFiles = record0.files.where(
@@ -1360,16 +1360,25 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   assetIds.addAll(DriveBackupCoordinator.instance.assetIdsForFile(record0, f));
                 }
               }
-              if (assetIds.isNotEmpty) {
-                try {
+              if (assetIds.isEmpty) return;
+              try {
+                if (deleteDriveBackup) {
+                  // Checked: remove the Drive copies too, then rebuild the post
+                  // JSON without the removed entries.
                   await DriveUploadService.deleteDriveBackups(assetIds);
-                  // Deleting a single item keeps the posts JSON but rewrites it
-                  // so its `files` array no longer lists the removed item.
-                  await DriveBackupCoordinator.instance
-                      .upsertPostJsonFor(record0.platform, record0.postId);
-                  await DriveBackupCoordinator.instance.refresh();
-                } catch (_) {}
-              }
+                } else {
+                  // build 111 fix 4: unchecked: the Drive copies stay; the job
+                  // rows get a localDeleted marker so the rebuilt post JSON
+                  // lists those files with `localDeleted: true` (and the time)
+                  // — a future restore stays the user's decision.
+                  await DriveUploadService.markLocalDeleted(assetIds);
+                }
+                // Deleting a single item keeps the posts JSON but rewrites it
+                // so its `files` array reflects the choice above.
+                await DriveBackupCoordinator.instance
+                    .upsertPostJsonFor(record0.platform, record0.postId);
+                await DriveBackupCoordinator.instance.refresh();
+              } catch (_) {}
             },
             onDeleteDrivePost: () async {
               // Whole-post deletion: assetIdsForRecord includes the posts JSON
@@ -2871,7 +2880,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                   builder: (context, driveState, _) {
-                    DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId);
+                    DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId, driveState);
                     return WaterfallPostCard(
                   key: ValueKey('wf-${record.id}'),
                   record: record,
@@ -2972,7 +2981,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       child: ValueListenableBuilder<DriveBackupState>(
                         valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                         builder: (context, driveState, _) {
-                          DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId);
+                          DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId, driveState);
                           return ListPostRow(
                         record: record,
                         selectionMode: _selectionMode,

@@ -256,7 +256,28 @@ object DriveUploadChannels {
         val sched = getOrCreateScheduler(appContext)
         val auth = DriveAuthManager.getInstance(appContext)
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val reconciler = DriveChangesReconciler(            api = DriveApiClient(),
+        // build 111: the Flutter history catalog (easysave_history.db) is the
+        // source of truth for Drive -> local matching — it covers every post
+        // ever downloaded, including the pre-transfer.db ones whose rows are
+        // long gone. transfer.db stays the fallback for fresh downloads where
+        // the live-photo pairing / sidecar facts are more precise.
+        val historyCatalog = DriveHistoryCatalog(
+            sourceFactory = { SqliteHistoryCatalogSource(appContext) },
+            sidecarResolver = { mainMediaId, savedAt ->
+                findSidecarMedia(appContext, mainMediaId)?.let { (mediaId, name, size) ->
+                    LocalMediaFacts(
+                        mediaId = mediaId,
+                        size = size,
+                        md5 = null,
+                        fileName = name,
+                        mimeType = "application/rdf+xml",
+                        downloadedAt = savedAt,
+                    )
+                }
+            },
+        )
+        val reconciler = DriveChangesReconciler(
+            api = DriveApiClient(),
             tokenProvider = auth.tokenProvider(appContext),
             jobStore = store,
             scheduler = sched,
@@ -278,10 +299,24 @@ object DriveUploadChannels {
                 appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE),
             ),
             autoBackup = { prefs.getBoolean("flutter.driveAutoBackup", false) },
-            // Drive -> local: the native history (transfer.db) is what decides
-            // whether a Drive-only file may be re-registered as done.
+            // Drive -> local: history catalog first, transfer.db fallback. The
+            // lookup result keeps postKnown so the baseline log can split the
+            // orphan reasons (no_post / no_item).
             localFacts = { platform, postId, itemIndex, role ->
-                resolveLocalMediaFacts(appContext, transferStore, platform, postId, itemIndex, role)
+                val viaCatalog = historyCatalog.lookup(platform, postId, itemIndex, role)
+                if (viaCatalog.facts != null) {
+                    viaCatalog
+                } else {
+                    val viaTransfer = resolveLocalMediaFacts(
+                        appContext,
+                        transferStore,
+                        platform,
+                        postId,
+                        itemIndex,
+                        role,
+                    )
+                    if (viaTransfer != null) LocalMediaLookup(facts = viaTransfer, postKnown = true) else viaCatalog
+                }
             },
             postJsonEnqueue = { posts, reason ->
                 var queued = 0
@@ -635,6 +670,30 @@ object DriveUploadChannels {
                     }
                     mainHandler.post {
                         result.success(mapOf("deleted" to deleted, "failed" to failed))
+                    }
+                }
+            }
+            "markLocalDeleted" -> {
+                // build 111 fix 4: "keep the Drive copy" branch of single-item
+                // delete. DB-only marker (no Drive call, no JSON rebuild here —
+                // the Dart caller rebuilds the post JSON right after, same as
+                // deleteDriveBackups). The in-memory scheduler copy must be
+                // synced too: it is the source of later full-row persists.
+                val assetIds = call.argument<List<*>>("assetIds")?.mapNotNull { it as? String } ?: emptyList()
+                if (assetIds.isEmpty()) {
+                    result.success(mapOf("marked" to 0))
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val now = System.currentTimeMillis()
+                    val marked = DriveUploadStore(context).markLocalDeleted(assetIds, now)
+                    for (assetId in assetIds.distinct()) {
+                        scheduler.jobs[assetId]?.let { cur ->
+                            scheduler.jobs[assetId] = cur.copy(localDeletedAt = now)
+                        }
+                    }
+                    mainHandler.post {
+                        result.success(mapOf("marked" to marked))
                     }
                 }
             }
