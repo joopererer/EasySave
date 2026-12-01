@@ -70,12 +70,35 @@ void main() {
       ]),
       DriveBackupState.done,
     );
+    // build 112: `none` means "no task record for this file yet" and never
+    // votes — it must not drag an otherwise-done post back to none.
     expect(
       DriveBackupCoordinator.aggregateStates([
         DriveBackupState.done,
         DriveBackupState.none,
       ]),
+      DriveBackupState.done,
+    );
+    // A post with no task at all is still none.
+    expect(
+      DriveBackupCoordinator.aggregateStates([DriveBackupState.none]),
       DriveBackupState.none,
+    );
+    // none never vetoes an in-flight state.
+    expect(
+      DriveBackupCoordinator.aggregateStates([
+        DriveBackupState.none,
+        DriveBackupState.queued,
+        DriveBackupState.none,
+      ]),
+      DriveBackupState.queued,
+    );
+    expect(
+      DriveBackupCoordinator.aggregateStates([
+        DriveBackupState.none,
+        DriveBackupState.failed,
+      ]),
+      DriveBackupState.failed,
     );
   });
 
@@ -552,6 +575,143 @@ void main() {
     expect(p2Listenable.value, DriveBackupState.none);
     expect(p2Notifications, 0);
     expect(snapshotCalls, 1);
+
+    await controller.close();
+    coord.dispose();
+  });
+
+  test('badge replay (build112 device log): field-order events drive the badge queued -> uploading -> done', () async {
+    // Replay of the two posts from the build 112 field report: a bubble
+    // download auto-backed up while the history page was open. The
+    // `badge_event` lines (queued/uploading) reached Dart within ~40ms, yet
+    // the card badge went straight from none to done. Events below are
+    // replayed in field order for two posts of two files each; a mid-replay
+    // `snapshot_changed` refresh injects task records whose state has not
+    // been reported yet (the "部分文件尚无任务记录" case). The badge must walk
+    // queued -> uploading -> done and never fall back to none.
+    final controller = StreamController<DriveUploadEvent>.broadcast();
+    final store = <DriveUploadJobStatus>[];
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: controller.stream,
+      snapshotLoader: () async => List.of(store),
+      queueStatusLoader: () async => DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    await coord.ensureInitialized();
+
+    // Cards are bound before any job exists.
+    final badgeA = coord.postStateListenable('xhs', 'postA');
+    final badgeB = coord.postStateListenable('xhs', 'postB');
+    expect(badgeA.value, DriveBackupState.none);
+    expect(badgeB.value, DriveBackupState.none);
+    final seqA = <DriveBackupState>[];
+    final seqB = <DriveBackupState>[];
+    badgeA.addListener(() => seqA.add(badgeA.value));
+    badgeB.addListener(() => seqB.add(badgeB.value));
+
+    DriveUploadJobStatus job(String postId, int index, DriveBackupState state) =>
+        DriveUploadJobStatus(
+          assetId: 'xhs:$postId#$index:main',
+          mediaId: 'm$index',
+          platform: 'xhs',
+          postId: postId,
+          itemIndex: index,
+          role: 'main',
+          fileName: 'f$index.jpg',
+          mimeType: 'image/jpeg',
+          downloadedAt: 1700000000000,
+          expectedSize: 1024,
+          uploadedBytes: 0,
+          state: state,
+        );
+
+    void emit(String type, String assetId, DriveBackupState state, {String kind = 'media'}) {
+      controller.add(
+        DriveUploadEvent(
+          type: type,
+          assetId: assetId,
+          state: state,
+          uploadedBytes: 0,
+          totalBytes: 1024,
+          kind: kind,
+        ),
+      );
+    }
+
+    Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+    // 1. Bubble enqueue: every file reports queued before any upload starts.
+    emit('job_state', 'xhs:postA#1:main', DriveBackupState.queued);
+    emit('job_state', 'xhs:postA#2:main', DriveBackupState.queued);
+    emit('job_state', 'xhs:postB#1:main', DriveBackupState.queued);
+    emit('job_state', 'xhs:postB#2:main', DriveBackupState.queued);
+    await settle();
+    expect(badgeA.value, DriveBackupState.queued);
+    expect(badgeB.value, DriveBackupState.queued);
+
+    // 2. Native reconcile broadcasts snapshot_changed. The refreshed store
+    //    carries the #1 records as queued, but the #2 records have no state
+    //    yet (none). none must not veto the in-flight badge.
+    store
+      ..clear()
+      ..addAll([
+        job('postA', 1, DriveBackupState.queued),
+        job('postA', 2, DriveBackupState.none),
+        job('postB', 1, DriveBackupState.queued),
+        job('postB', 2, DriveBackupState.none),
+      ]);
+    emit('snapshot_changed', '', DriveBackupState.none);
+    await settle();
+    expect(badgeA.value, DriveBackupState.queued);
+    expect(badgeB.value, DriveBackupState.queued);
+
+    // 3. Uploads run concurrently (the ~40ms event burst in the device log);
+    //    job_progress ticks in between must not touch the badge.
+    emit('job_state', 'xhs:postA#1:main', DriveBackupState.uploading);
+    emit('job_state', 'xhs:postA#2:main', DriveBackupState.uploading);
+    emit('job_progress', 'xhs:postA#1:main', DriveBackupState.uploading);
+    emit('job_state', 'xhs:postB#1:main', DriveBackupState.uploading);
+    emit('job_state', 'xhs:postB#2:main', DriveBackupState.uploading);
+    emit('job_progress', 'xhs:postB#2:main', DriveBackupState.uploading);
+    await settle();
+    expect(badgeA.value, DriveBackupState.uploading);
+    expect(badgeB.value, DriveBackupState.uploading);
+
+    // 4. All files finish; the posts JSON tasks ride along as kind=post.
+    emit('job_state', 'xhs:postA#1:main', DriveBackupState.done);
+    emit('job_state', 'xhs:postA#2:main', DriveBackupState.done);
+    emit('job_state', 'xhs:postB#1:main', DriveBackupState.done);
+    emit('job_state', 'xhs:postB#2:main', DriveBackupState.done);
+    await settle();
+    expect(badgeA.value, DriveBackupState.done);
+    expect(badgeB.value, DriveBackupState.done);
+
+    // 5. Final store refresh (queue_cleared) with everything done must keep
+    //    the badge at done — no late flip back to none.
+    store
+      ..clear()
+      ..addAll([
+        job('postA', 1, DriveBackupState.done),
+        job('postA', 2, DriveBackupState.done),
+        job('postB', 1, DriveBackupState.done),
+        job('postB', 2, DriveBackupState.done),
+      ]);
+    emit('job_state', 'post:xhs:postA', DriveBackupState.done, kind: 'post');
+    emit('queue_cleared', '', DriveBackupState.none);
+    await settle();
+    expect(badgeA.value, DriveBackupState.done);
+    expect(badgeB.value, DriveBackupState.done);
+
+    // The exact badge walk the device log should have shown.
+    expect(seqA, [
+      DriveBackupState.queued,
+      DriveBackupState.uploading,
+      DriveBackupState.done,
+    ]);
+    expect(seqB, [
+      DriveBackupState.queued,
+      DriveBackupState.uploading,
+      DriveBackupState.done,
+    ]);
 
     await controller.close();
     coord.dispose();

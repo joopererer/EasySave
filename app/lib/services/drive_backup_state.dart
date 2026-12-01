@@ -156,8 +156,14 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   /// Worst-case state aggregation for a post with multiple files/jobs:
   /// failed > uploading/verifying > waitingNetwork/waitingWifi > queued > done (only when all non-skipped/non-cancelled are done).
+  ///
+  /// build 112: `none` means "this file has no task record yet" and never
+  /// takes part in the vote. It must not veto an in-flight state, and it must
+  /// not drag a post whose every other file is already done back to none —
+  /// that is what erased the "排队/上传中" badge while a bubble download was
+  /// auto-backing up. The post shows none only when it has no task at all.
   static DriveBackupState aggregateStates(Iterable<DriveBackupState> states) {
-    final list = states.toList();
+    final list = states.where((s) => s != DriveBackupState.none).toList();
     if (list.isEmpty) return DriveBackupState.none;
     if (list.any((s) => s == DriveBackupState.failed)) return DriveBackupState.failed;
     if (list.any((s) => s == DriveBackupState.uploading)) return DriveBackupState.uploading;
