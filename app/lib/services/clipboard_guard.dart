@@ -80,6 +80,63 @@ String? clipboardKeyOf(String text) {
   return links.single;
 }
 
+/// Platform + post id of a link, i.e. the identity the queue dedupe needs.
+/// [resolvedUrl] is the redirect target of a short link (optional).
+({String platform, String postId})? postIdentityOfUrl(
+  String link, {
+  String? resolvedUrl,
+}) {
+  String? extract(String url) {
+    final site = SiteRegistry.current.match(url.trim());
+    final uri = Uri.tryParse(url.trim());
+    if (site == null || uri == null) return null;
+    final id = site.sourceId(uri);
+    if (id == null || id.isEmpty) return null;
+    return '${site.id}\u0000$id';
+  }
+  final raw = extract(link) ??
+      (resolvedUrl == null ? null : extract(resolvedUrl));
+  if (raw == null) return null;
+  final parts = raw.split('\u0000');
+  return (platform: parts[0], postId: parts[1]);
+}
+
+/// Why the clipboard download prompt is suppressed (build 114). The reason is
+/// the value of the `[CLIP] skip reason=` log line.
+enum ClipPromptSkipReason {
+  /// The post is in the history (any engine wrote it), matched by canonical
+  /// url or post id.
+  inHistory,
+
+  /// A non-terminal batch for this post exists (main or background engine).
+  inQueue,
+
+  /// This exact clipboard content was already prompted (or resolved) before;
+  /// the prompt shows at most once per content.
+  alreadyPrompted,
+}
+
+/// Pure clipboard-prompt decision (build 114). Everything the caller needs to
+/// know — in order of priority: already prompted (no IO), in history, in
+/// queue — then whether to show the prompt. Kept free of Flutter and database
+/// imports so it is unit-tested like the rest of this file.
+({bool showPrompt, ClipPromptSkipReason? reason}) clipPromptDecision({
+  required String? promptedKey,
+  required bool inHistory,
+  required bool inQueue,
+}) {
+  if (promptedKey != null) {
+    return (showPrompt: false, reason: ClipPromptSkipReason.alreadyPrompted);
+  }
+  if (inHistory) {
+    return (showPrompt: false, reason: ClipPromptSkipReason.inHistory);
+  }
+  if (inQueue) {
+    return (showPrompt: false, reason: ClipPromptSkipReason.inQueue);
+  }
+  return (showPrompt: true, reason: null);
+}
+
 /// Floating-bubble deduplication decision (Issue 2).
 ///
 /// Returns the action to take when a link is opened (e.g. from the floating
