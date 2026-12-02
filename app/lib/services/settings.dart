@@ -2,6 +2,7 @@
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'badge_style.dart';
 import 'creator_sort.dart';
 import 'image_format_preference.dart';
 
@@ -120,6 +121,18 @@ class AppSettings {
   /// Developer option (v1.13 P0-5b): fallback to legacy download pipeline (default false).
   bool useLegacyPipeline = false;
 
+  /// Google Drive 云备份设置 (P1-3).
+  bool driveAutoBackup = false;
+  bool driveWifiOnly = true;
+  bool driveAutoBackupPrompted = false;
+  String? driveAccountHash;
+
+  /// Developer option (build 105): which of the three cloud-backup badge
+  /// designs the UI draws (A: white cloud + coloured symbol, B: coloured
+  /// cloud + white symbol, C: solid disc). Default B. Changing it takes
+  /// effect immediately through [badgeStyleNotifier].
+  BadgeStyle backupBadgeStyle = BadgeStyle.b;
+
   bool get useNewTransferPipeline => !useLegacyPipeline;
   set useNewTransferPipeline(bool value) => useLegacyPipeline = !value;
 
@@ -133,7 +146,7 @@ class AppSettings {
       prefs.getBool('useNewTransferPipeline');
       await prefs.remove('useNewTransferPipeline');
     }
-    return AppSettings()
+    final result = AppSettings()
       ..albumName = prefs.getString('albumName') ?? defaultAlbumName
       ..namePattern = prefs.getString('namePattern') ?? defaultNamePattern
       ..saveCaptionTxt = prefs.getBool('saveCaptionTxt') ?? false
@@ -184,7 +197,18 @@ class AppSettings {
       ..developerOptionsVisible = prefs.getBool('developerOptionsVisible') ?? false
       ..manualResumeOnlyOnDisconnect = prefs.getBool('manualResumeOnlyOnDisconnect') ?? kDefaultManualResumeOnlyOnDisconnect
       ..useLegacyPipeline = prefs.getBool('useLegacyPipeline') ?? false
-      ..videoBackfillHintDismissed = prefs.getBool('videoBackfillHintDismissed') ?? false;
+      ..videoBackfillHintDismissed = prefs.getBool('videoBackfillHintDismissed') ?? false
+      ..driveAutoBackup = prefs.getBool('driveAutoBackup') ?? false
+      ..driveWifiOnly = prefs.getBool('driveWifiOnly') ?? true
+      ..driveAutoBackupPrompted = prefs.getBool('driveAutoBackupPrompted') ?? false
+      ..backupBadgeStyle = _enumFromName(
+        BadgeStyle.values,
+        prefs.getString('backupBadgeStyle'),
+        BadgeStyle.b,
+      )
+      ..driveAccountHash = prefs.getString('driveAccountHash');
+    BadgeStyleController.set(result.backupBadgeStyle);
+    return result;
   }
 
   Future<void> save() async {
@@ -236,6 +260,15 @@ class AppSettings {
     await prefs.setBool('useLegacyPipeline', useLegacyPipeline);
     await prefs.remove('useNewTransferPipeline');
     await prefs.setBool('videoBackfillHintDismissed', videoBackfillHintDismissed);
+    await prefs.setBool('driveAutoBackup', driveAutoBackup);
+    await prefs.setBool('driveWifiOnly', driveWifiOnly);
+    await prefs.setBool('driveAutoBackupPrompted', driveAutoBackupPrompted);
+    await prefs.setString('backupBadgeStyle', backupBadgeStyle.name);
+    if (driveAccountHash != null && driveAccountHash!.isNotEmpty) {
+      await prefs.setString('driveAccountHash', driveAccountHash!);
+    } else {
+      await prefs.remove('driveAccountHash');
+    }
   }
 
   /// Remember [albumName] as an album the app has used.

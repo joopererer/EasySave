@@ -12,14 +12,16 @@ import '../core/models.dart';
 import '../pages/download_queue_page.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
+import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../theme/app_theme.dart';
+import 'ai_label_badge.dart';
+import 'drive_backup_badge.dart';
 import 'shared.dart';
 import 'verified_asset_image.dart';
-import 'ai_label_badge.dart';
 
 /// Short saved-time label, e.g. "今天 18:24", "昨天 09:10", "10-12 09:10".
 String formatSavedAt(DateTime time) {
@@ -726,6 +728,65 @@ class DarkBadge extends StatelessWidget {
   }
 }
 
+/// Multi-image count badge (build 114). One fixed geometry everywhere it is
+/// used (list-row thumbnail top-right, waterfall card top-right):
+///
+/// * fixed height [kHeight] (18dp), never taller for longer numbers;
+/// * minimum width equals the height, so a single digit is a perfect circle
+///   and two digits grow into a capsule without changing the height;
+/// * one fixed [kFontSize] with tabular figures, so "6" and "10" carry the
+///   same font size, height and visual weight.
+class CountBadge extends StatelessWidget {
+  const CountBadge({super.key, required this.count, this.icon = true});
+
+  /// Number to display. Callers skip single-item posts by convention.
+  final int count;
+
+  /// Whether the collections glyph sits before the number (waterfall style).
+  final bool icon;
+
+  /// Fixed badge height (and minimum width), spec build 114.
+  static const double kHeight = 18;
+
+  /// Fixed digit size, spec build 114.
+  static const double kFontSize = 11;
+
+  static const TextStyle _text = TextStyle(
+    color: Colors.white,
+    fontSize: kFontSize,
+    fontWeight: FontWeight.w600,
+    // Tabular figures: every digit occupies the same advance width, so the
+    // badge grows by exactly one digit width from "6" to "10" and the digits
+    // keep the same visual weight.
+    fontFeatures: [FontFeature.tabularFigures()],
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final content = icon
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.collections, color: Colors.white, size: 11),
+              const SizedBox(width: 3),
+              Text('$count', style: _text),
+            ],
+          )
+        : Text('$count', style: _text);
+    return Container(
+      height: kHeight,
+      constraints: const BoxConstraints(minWidth: kHeight),
+      padding: EdgeInsets.symmetric(horizontal: icon ? 6 : 4),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(kHeight / 2),
+      ),
+      child: content,
+    );
+  }
+}
+
 /// White capsule badge (LIVE / GIF / 视频 type markers).
 class WhiteBadge extends StatelessWidget {
   const WhiteBadge({super.key, required this.label});
@@ -830,24 +891,10 @@ List<Widget> coverBadges(
                 ),
               ),
             if (hasDuration && hasCount) const SizedBox(width: 4),
-            if (hasCount)
-              DarkBadge(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.collections, color: Colors.white, size: 11),
-                    const SizedBox(width: 3),
-                    Text(
-                      '$itemCount',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+            // build 114: count goes through [CountBadge] so the waterfall
+            // label and the list thumbnail badge share one fixed height,
+            // font size and tabular-figure digit width.
+            if (hasCount) CountBadge(count: itemCount),
           ],
         ),
       ),
@@ -896,6 +943,8 @@ class WaterfallPostCard extends StatelessWidget {
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
+    this.driveBackupState,
+    this.driveBackupProgress,
   });
 
   final HistoryRecord record;
@@ -927,6 +976,8 @@ class WaterfallPostCard extends StatelessWidget {
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
+  final DriveBackupState? driveBackupState;
+  final double? driveBackupProgress;
 
   @override
   Widget build(BuildContext context) {
@@ -1046,6 +1097,16 @@ class WaterfallPostCard extends StatelessWidget {
                           onCancel: selectionMode ? null : onCancelDownload,
                         ),
                       ),
+                    if (!selectionMode &&
+                        driveBackupState != null &&
+                        DriveBackupBadge.isVisibleState(driveBackupState!))
+                      Positioned(
+                        top: ((cover != null && mediaKindLabel(cover) == '视频') || itemCount > 1)
+                            ? 34
+                            : 8,
+                        right: 8,
+                        child: DriveBackupBadge(state: driveBackupState!),
+                      ),
                     if (selectionMode)
                       Positioned(
                         top: 6,
@@ -1160,6 +1221,8 @@ class ListPostRow extends StatelessWidget {
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
+    this.driveBackupState,
+    this.driveBackupProgress,
   });
 
   final HistoryRecord record;
@@ -1185,6 +1248,8 @@ class ListPostRow extends StatelessWidget {
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
+  final DriveBackupState? driveBackupState;
+  final double? driveBackupProgress;
 
   @override
   Widget build(BuildContext context) {
@@ -1249,25 +1314,27 @@ class ListPostRow extends StatelessWidget {
                           left: 4,
                           child: WhiteBadge(label: badge),
                         ),
-                      if (itemCount > 1)
+                      // Cloud-backup badge sits at the bottom-right corner
+                      // (build 105 spec).
+                      if (!selectionMode &&
+                          driveBackupState != null &&
+                          DriveBackupBadge.isVisibleState(driveBackupState!))
                         Positioned(
                           right: 4,
                           bottom: 4,
-                          child: Container(
-                            padding: const EdgeInsets.all(4),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.6),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Text(
-                              '$itemCount',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
+                          child: DriveBackupBadge(state: driveBackupState!),
+                        ),
+                      // build 114: item count moved from the bottom-right
+                      // (where it stacked over the cloud badge) to the
+                      // top-right, one fixed geometry via [CountBadge]. On the
+                      // 76dp list thumbnail the corners never meet: top row
+                      // (type pill vs count) and bottom row (cloud) are at
+                      // least 22dp apart vertically.
+                      if (itemCount > 1)
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: CountBadge(count: itemCount, icon: false),
                         ),
                     ],
                   ),
@@ -1320,6 +1387,8 @@ class ListPostRow extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppTokens.textSecondary,

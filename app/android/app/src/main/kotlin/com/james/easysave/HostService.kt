@@ -39,6 +39,22 @@ class HostService : Service() {
         const val CHANNEL_ID = "easysave_host"
         const val ERROR_CHANNEL_ID = "easysave_errors"
         const val NOTIF_ID = 9010
+
+        @Volatile
+        var instance: HostService? = null
+            private set
+
+        fun dismissParsingNotification(context: Context) {
+            try {
+                instance?.let { svc ->
+                    svc.disarmParseStallWatchdog()
+                    svc.stopForegroundCompat()
+                }
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                nm.cancel(NOTIF_ID)
+            } catch (_: Throwable) {
+            }
+        }
         const val ACTION_SUBMIT = "com.james.easysave.action.SUBMIT"
         const val ACTION_HISTORY_CHANGED = "com.james.easysave.action.HISTORY_CHANGED"
         const val EXTRA_URLS = "urls"
@@ -145,6 +161,7 @@ class HostService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        instance = this
         if (intent == null || intent.action != ACTION_SUBMIT) {
             NativeLog.i(
                 TAG,
@@ -675,6 +692,7 @@ class HostService : Service() {
     }
 
     override fun onDestroy() {
+        instance = null
         releaseEngine(reason = "on_destroy", stopService = false)
         super.onDestroy()
     }

@@ -44,6 +44,11 @@ class _ConfigurableTransferClient extends TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     if (enqueueDelay != null) {
       await Future<void>.delayed(enqueueDelay!);
@@ -67,7 +72,11 @@ class _ConfigurableTransferClient extends TransferClient {
   Future<bool> claimHistoryWrite(String batchId) async => true;
 
   @override
-  Future<bool> ackHistoryWritten(List<String> jobIds) async => true;
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+    List<Map<String, Object?>>? posts,
+  }) async => true;
 
   @override
   Future<bool> claimMigration(String batchId) async => true;
@@ -554,6 +563,11 @@ class _GatedEnqueueTransferClient extends _ConfigurableTransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     await onEnqueue();
     return super.enqueue(
@@ -572,6 +586,11 @@ class _GatedEnqueueTransferClient extends _ConfigurableTransferClient {
       policyKey: policyKey,
       provenance: provenance,
       batchTotalCount: batchTotalCount,
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
+      role: role,
+      mediaId: mediaId,
     );
   }
 }

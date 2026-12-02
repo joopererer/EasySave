@@ -10,12 +10,14 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/error_copy.dart';
 import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../services/auth.dart';
+import '../services/download_manager.dart';
 import '../services/site_registry.dart';
 import '../services/clipboard_guard.dart';
 import '../services/gallery_locator_service.dart';
@@ -101,6 +103,14 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// Wider window used only for the "already downloaded" clipboard dedupe.
   List<HistoryRecord> _recentAll = [];
 
+  /// build 114: clipboard texts this process already prompted for (or
+  /// resolved without a prompt, e.g. because they were already downloaded).
+  /// Mirrors [_persistPromptedClipKey] so the process list never disagrees
+  /// with the persisted ring.
+  static const String _promptedClipsKey = 'clipboard_prompted_keys';
+  static const int _promptedClipsKeep = 8;
+  final List<String> _promptedClips = [];
+
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
   bool _handlingShare = false;
 
@@ -158,9 +168,13 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   }
 
   Future<void> _loadVersion() async {
-    final info = await PackageInfo.fromPlatform();
-    if (!mounted) return;
-    setState(() => _appVersion = '${info.version}+${info.buildNumber}');
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (!mounted) return;
+      setState(() => _appVersion = '${info.version}+${info.buildNumber}');
+    } catch (_) {
+      // PackageInfo plugin may be absent in widget tests.
+    }
   }
 
   @override
@@ -168,7 +182,9 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       // Reload history first so the clipboard dedupe sees records that were
       // downloaded in the background (tile / bubble) while we were away.
-      _reloadRecent().then((_) => _checkClipboard());
+      _reloadRecent().whenComplete(() {
+        if (mounted) unawaited(_checkClipboard());
+      });
     }
   }
 
@@ -401,15 +417,19 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// True when this link was already downloaded (e.g. through the floating
   /// bubble). Matching is done by post id, so a short link (xhslink) still
   /// matches the record stored under its canonical url.
-  Future<bool> _alreadyDownloaded(String link) async {
-    if (isLinkKnown(link, _knownPosts)) return true;
+  Future<bool> _alreadyDownloaded(String link, {String? resolvedUrl}) async {
+    if (isLinkKnown(link, _knownPosts, resolvedUrl: resolvedUrl)) return true;
     try {
       final db = await HistoryDb.instance();
-      if (await db.findRecordByLink(link) != null) return true;
+      if (await db.findRecordByLink(link, resolvedUrl: resolvedUrl) != null) {
+        return true;
+      }
     } catch (_) {}
+    if (resolvedUrl != null) return false;
     String? resolved;
     try {
-      resolved = await resolveShortLink(link, forHistoryLookup: true);
+      resolved = await _resolveShortLinkQuiet(link);
+      if (resolved == null) return false;
       if (isLinkKnown(link, _knownPosts, resolvedUrl: resolved)) return true;
     } catch (_) {}
     try {
@@ -418,6 +438,82 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
       return record != null;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Redirect target of a short link, or null when [link] is not one / could
+  /// not be resolved in time. A fresh resolve is only tried when the link is
+  /// declared as a short link (resolveShortLink passes non-short links
+  /// through untouched, which would waste the budget).
+  Future<String?> _resolveShortLinkQuiet(String link) async {
+    final uri = Uri.tryParse(link);
+    final site = uri == null ? null : SiteRegistry.current.match(link);
+    if (uri == null || site?.shortLink(uri) == null) return null;
+    try {
+      return await resolveShortLink(link, forHistoryLookup: true);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// build 114: whether a non-terminal download batch for this post exists
+  /// in either engine. Reuses the queue's own lookup ([liveBatches] merges
+  /// the in-memory batches with the other engine's snapshots;
+  /// [previewBatchForPost] matches by platform + post id).
+  Future<bool> _isPostInQueue(String link, {String? resolvedUrl}) async {
+    final identity = postIdentityOfUrl(link, resolvedUrl: resolvedUrl);
+    if (identity == null) return false;
+    try {
+      final batches =
+          await DownloadManager.instance.liveBatches().timeout(
+                const Duration(seconds: 2),
+              );
+      final batch = previewBatchForPost(
+        batches,
+        identity.platform,
+        identity.postId,
+      );
+      return batch != null && !batch.isTerminal;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// build 114: loads the persisted ring of clipboard texts that were already
+  /// prompted (or resolved), so the same content never prompts twice across
+  /// restarts.
+  Future<void> _loadPromptedClips() async {
+    if (_promptedClips.isNotEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _promptedClips
+        ..clear()
+        ..addAll(
+          prefs.getStringList(_promptedClipsKey) ?? const <String>[],
+        );
+    } catch (_) {
+      // Unreadable prefs: behave as "nothing prompted yet".
+    }
+  }
+
+  /// build 114: remembers [key] as prompted (ring of
+  /// [_promptedClipsKeep]) and persists the ring. Null keys (text without a
+  /// usable link) are ignored.
+  Future<void> _rememberPromptedClip(String? key) async {
+    if (key == null) return;
+    _promptedClips.remove(key);
+    _promptedClips.add(key);
+    if (_promptedClips.length > _promptedClipsKeep) {
+      _promptedClips.removeRange(
+        0,
+        _promptedClips.length - _promptedClipsKeep,
+      );
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_promptedClipsKey, List.of(_promptedClips));
+    } catch (_) {
+      // Unreadable prefs: keep in-memory ring only.
     }
   }
 
@@ -441,12 +537,25 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
     if (text == null || !mounted) return;
+    await _loadPromptedClips();
+    if (!mounted) return;
     // YouTube detours to Seal before the supported-link check — otherwise
     // extractLink filters it out and no prompt ever appears.
     final yt = extractYouTubeLink(text);
     if (yt != null) {
       if (yt == _lastLink || yt == _linkController.text.trim()) return;
       _lastLink = yt;
+      if (_promptedClips.contains(yt)) {
+        unawaited(
+          DevLog.write(
+            'CLIP',
+            '[CLIP] skip reason=${ClipPromptSkipReason.alreadyPrompted.name} key=$yt',
+          ),
+        ); // i18n:ignore 日志
+        return;
+      }
+      await _rememberPromptedClip(yt);
+      if (!mounted) return;
       final go = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -473,6 +582,17 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
       final key = 'batch:${links.join('|')}';
       if (key == _lastLink) return;
       _lastLink = key;
+      if (_promptedClips.contains(key)) {
+        unawaited(
+          DevLog.write(
+            'CLIP',
+            '[CLIP] skip reason=${ClipPromptSkipReason.alreadyPrompted.name} key=$key',
+          ),
+        ); // i18n:ignore 日志
+        return;
+      }
+      await _rememberPromptedClip(key);
+      if (!mounted) return;
       final go = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -500,14 +620,47 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     final link = links.single;
     if (link == _lastLink) return;
     _lastLink = link;
-    // Same URL as the input box or any recent history entry: already
-    // parsed (including via the floating bubble) or one tap away, don't
-    // nag again.
+    // Same URL as the input box: one tap away, don't nag again.
     if (link == _linkController.text.trim()) return;
-    if (await _alreadyDownloaded(link)) return;
+    // build 114: the prompt must not nag for a post that is already known
+    // (in history, any engine) or already downloading (queued by the main or
+    // the background engine), and the same clipboard content must only ever
+    // prompt once — even after an app restart. All three checks reuse the
+    // existing dedupe/query logic; nothing new is invented here.
+    final clipKey = clipboardKeyOf(text);
+    final alreadyPrompted =
+        clipKey != null && _promptedClips.contains(clipKey);
+    final resolved =
+        alreadyPrompted ? null : await _resolveShortLinkQuiet(link);
+    final inHistory = alreadyPrompted
+        ? false
+        : (await _alreadyDownloaded(link, resolvedUrl: resolved) ||
+            isLinkKnown(link, _knownPosts, resolvedUrl: resolved));
+    final inQueue = alreadyPrompted
+        ? false
+        : await _isPostInQueue(link, resolvedUrl: resolved);
+    final decision = clipPromptDecision(
+      promptedKey: alreadyPrompted ? clipKey : null,
+      inHistory: inHistory,
+      inQueue: inQueue,
+    );
+    if (!decision.showPrompt) {
+      unawaited(
+        DevLog.write(
+          'CLIP',
+          '[CLIP] skip reason=${decision.reason!.name} key=$clipKey',
+        ),
+      ); // i18n:ignore 日志
+      if (decision.reason != ClipPromptSkipReason.alreadyPrompted) {
+        await _rememberPromptedClip(clipKey);
+      }
+      return;
+    }
     // An external entry (bubble) may have claimed this link, or started a
     // parse, while the history lookup was awaiting.
     if (!mounted || _busy || _externalLink == link) return;
+    await _rememberPromptedClip(clipKey);
+    if (!mounted) return;
     final go = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -532,14 +685,21 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   }
 
   Future<void> _initShareIntent() async {
-    final instance = ReceiveSharingIntent.instance;
-    final initial = await instance.getInitialMedia();
-    await _handleSharedFiles(initial);
-    instance.reset();
-    _shareSub = instance.getMediaStream().listen((files) async {
-      await _handleSharedFiles(files);
+    try {
+      final instance = ReceiveSharingIntent.instance;
+      final initial = await instance.getInitialMedia();
+      await _handleSharedFiles(initial);
       instance.reset();
-    });
+      _shareSub = instance.getMediaStream().listen(
+        (files) async {
+          await _handleSharedFiles(files);
+          instance.reset();
+        },
+        onError: (Object _) {},
+      );
+    } catch (_) {
+      // Share intent channel may be absent in widget tests.
+    }
   }
 
   Future<void> _handleSharedFiles(List<SharedMediaFile> files) async {

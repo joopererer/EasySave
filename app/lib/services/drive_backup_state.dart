@@ -1,0 +1,802 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+
+import '../core/dev_log.dart';
+import 'drive_upload_service.dart';
+import 'history_db.dart';
+
+class UnbackedSummary {
+  const UnbackedSummary({
+    required this.postCount,
+    required this.totalBytes,
+    required this.records,
+  });
+
+  final int postCount;
+  final int totalBytes;
+  final List<HistoryRecord> records;
+}
+
+class DriveQueueSummary {
+  const DriveQueueSummary({
+    required this.activeCount,
+    required this.doneCount,
+    required this.totalCount,
+    required this.failedCount,
+    this.pausedReason,
+  });
+
+  final int activeCount;
+  final int doneCount;
+  final int totalCount;
+  final int failedCount;
+  final String? pausedReason;
+
+  bool get hasVisibleQueue => activeCount > 0 || failedCount > 0;
+}
+
+/// Manages the in-memory Google Drive backup state cache and queue actions.
+///
+/// Separates state-change notifications (used by history cards & badges per post)
+/// from throttled byte-progress events (used only by the upload queue page),
+/// preventing scroll jank during batch uploads.
+class DriveBackupCoordinator extends ChangeNotifier {
+  DriveBackupCoordinator._()
+      : _eventStreamOverride = null,
+        _snapshotLoaderOverride = null,
+        _queueStatusLoaderOverride = null,
+        _enqueueOverride = null;
+
+  @visibleForTesting
+  DriveBackupCoordinator.forTest({
+    Stream<DriveUploadEvent>? eventStream,
+    Future<List<DriveUploadJobStatus>> Function()? snapshotLoader,
+    Future<DriveQueueStatus> Function()? queueStatusLoader,
+    Future<int> Function(List<DriveUploadRequestItem>)? enqueueFn,
+  })  : _eventStreamOverride = eventStream,
+        _snapshotLoaderOverride = snapshotLoader,
+        _queueStatusLoaderOverride = queueStatusLoader,
+        _enqueueOverride = enqueueFn;
+
+  static final DriveBackupCoordinator instance = DriveBackupCoordinator._();
+
+  final Stream<DriveUploadEvent>? _eventStreamOverride;
+  final Future<List<DriveUploadJobStatus>> Function()? _snapshotLoaderOverride;
+  final Future<DriveQueueStatus> Function()? _queueStatusLoaderOverride;
+  final Future<int> Function(List<DriveUploadRequestItem>)? _enqueueOverride;
+
+  final Map<String, DriveUploadJobStatus> _jobsByAssetId = {};
+  final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
+  final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
+  final ValueNotifier<DriveQueueSummary> queueSummaryNotifier = ValueNotifier(
+    const DriveQueueSummary(activeCount: 0, doneCount: 0, totalCount: 0, failedCount: 0),
+  );
+  final StreamController<DriveUploadEvent> _queueProgressController =
+      StreamController<DriveUploadEvent>.broadcast();
+
+  String? _pausedReason;
+  bool _wifiOnly = true;
+  bool _initialized = false;
+  bool _initializing = false;
+  int _initAttempts = 0;
+  Timer? _initRetry;
+  StreamSubscription<DriveUploadEvent>? _sub;
+
+  // build 113: event-bridge resilience. The build 111 field report showed 66
+  // native state transitions with 0 Dart deliveries — the subscription died
+  // silently and nothing rebuilt it. A dead subscription is now cleared, logged
+  // and re-established with backoff; every resubscribe is followed by a
+  // snapshot pull so events missed while the bridge was down are backfilled.
+  bool _disposed = false;
+  int _resubAttempts = 0;
+  Timer? _resubRetry;
+
+  /// Backoff base for event-bridge re-subscription. Production uses 600ms
+  /// (doubling up to 30s); tests set it to zero so the retry timer fires on
+  /// the next event-loop turn.
+  @visibleForTesting
+  Duration resubBackoffBase = const Duration(milliseconds: 600);
+
+  String? get pausedReason => _pausedReason;
+  bool get wifiOnly => _wifiOnly;
+  bool get isInitialized => _initialized;
+  Stream<DriveUploadEvent> get progressEvents => _queueProgressController.stream;
+
+  List<DriveUploadJobStatus> get allJobs => List.unmodifiable(_jobsByAssetId.values);
+
+  static String postKey(String platform, String postId) =>
+      '${canonicalPlatform(platform)}:$postId';
+
+  /// The Drive `appProperties.assetId` used for the post JSON
+  /// (`posts/<platform>_<postId>.json`), matching the native `upsertPost`
+  /// (`assetId = "post:" + postKey`). Used to delete the JSON together with the
+  /// media when the user asks to remove the Drive backup.
+  static String postAssetId(String platform, String postId) =>
+      'post:${canonicalPlatform(platform)}:${postId.trim()}';
+
+  String? driveFileIdForAsset(String assetId) => _jobsByAssetId[assetId]?.driveFileId;
+
+  /// Builds this post's `posts/<platform>_<postId>.json` from the native queue.
+  ///
+  /// build 110: the body is generated on the Kotlin side (transfer.db +
+  /// drive_upload.db + the acked post metadata) and uploaded as a low-priority
+  /// `kind=post` task, so it works with no Flutter engine alive. The Dart side
+  /// only asks for a rewrite — used by UI-triggered cases such as "deleted one
+  /// item", where the local catalog changed after the upload finished.
+  Future<void> upsertPostJsonFor(String platform, String postId) async {
+    try {
+      await DriveUploadService.enqueuePostJson(
+        platform: canonicalPlatform(platform),
+        postId: postId,
+        reason: 'content_changed',
+      );
+    } catch (_) {
+      // Best-effort: a later reconcile / backfill will retry.
+    }
+  }
+
+  static String roleForFile(HistoryFile file) {
+    if (file.pairId != null && !file.isImage) return 'live_video';
+    return 'main';
+  }
+
+  /// Platforms the Drive queue accepts (must match Kotlin
+  /// `DriveUploadScheduler.ALLOWED_PLATFORMS`).
+  static const Set<String> allowedPlatforms = {'xhs', 'instagram', 'x', 'tiktok'};
+
+  /// One normalization on both ends (Dart + Kotlin): trim + lowercase.
+  static String canonicalPlatform(String platform) => platform.trim().toLowerCase();
+
+  /// The single asset-id / badge-key rule shared by Dart and Kotlin:
+  /// `{platform}:{postId}#{itemIndex}:{role}` (itemIndex is 1-based).
+  static String badgeKey(String platform, String postId, int itemIndex, String role) =>
+      '${canonicalPlatform(platform)}:$postId#$itemIndex:$role';
+
+  static String assetIdForFile(HistoryRecord record, HistoryFile file) {
+    final role = roleForFile(file);
+    return badgeKey(record.platform, record.postId, file.itemIndex, role);
+  }
+
+  static String mimeTypeForFile(HistoryFile file) {
+    if (!file.isImage) return 'video/mp4';
+    final lower = file.filename.toLowerCase();
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    return 'image/jpeg';
+  }
+
+  /// Worst-case state aggregation for a post with multiple files/jobs:
+  /// failed > uploading/verifying > waitingNetwork/waitingWifi > queued > done (only when all non-skipped/non-cancelled are done).
+  ///
+  /// build 112: `none` means "this file has no task record yet" and never
+  /// takes part in the vote. It must not veto an in-flight state, and it must
+  /// not drag a post whose every other file is already done back to none —
+  /// that is what erased the "排队/上传中" badge while a bubble download was
+  /// auto-backing up. The post shows none only when it has no task at all.
+  static DriveBackupState aggregateStates(Iterable<DriveBackupState> states) {
+    final list = states.where((s) => s != DriveBackupState.none).toList();
+    if (list.isEmpty) return DriveBackupState.none;
+    if (list.any((s) => s == DriveBackupState.failed)) return DriveBackupState.failed;
+    if (list.any((s) => s == DriveBackupState.uploading)) return DriveBackupState.uploading;
+    if (list.any((s) => s == DriveBackupState.verifying)) return DriveBackupState.verifying;
+    if (list.any((s) => s == DriveBackupState.waitingNetwork)) return DriveBackupState.waitingNetwork;
+    if (list.any((s) => s == DriveBackupState.waitingWifi)) return DriveBackupState.waitingWifi;
+    if (list.any((s) => s == DriveBackupState.cloudMissing)) return DriveBackupState.cloudMissing;
+    if (list.any((s) => s == DriveBackupState.queued)) return DriveBackupState.queued;
+    final activeOrDone = list
+        .where((s) => s != DriveBackupState.skipped && s != DriveBackupState.cancelled)
+        .toList();
+    if (activeOrDone.isNotEmpty && activeOrDone.every((s) => s == DriveBackupState.done)) {
+      return DriveBackupState.done;
+    }
+    return DriveBackupState.none;
+  }
+
+  /// Returns a per-post [ValueListenable] that only notifies when that post's
+  /// aggregated [DriveBackupState] changes (never on byte-progress ticks).
+  ValueListenable<DriveBackupState> postStateListenable(String platform, String postId) {
+    final key = postKey(platform, postId);
+    return _postStateNotifiers.putIfAbsent(
+      key,
+      () => ValueNotifier<DriveBackupState>(statusForPost(platform, postId)),
+    );
+  }
+
+  DriveBackupState statusForPost(String platform, String postId) {
+    final jobs = _jobsByPostKey[postKey(platform, postId)];
+    if (jobs == null || jobs.isEmpty) return DriveBackupState.none;
+    // The `posts/….json` task mirrors the media it describes; it must never be
+    // the reason a post looks backed up.
+    final mediaJobs = jobs.where((j) => !j.isPostJson).toList();
+    if (mediaJobs.isEmpty) return DriveBackupState.none;
+    return aggregateStates(mediaJobs.map((j) => j.state));
+  }
+
+  /// Looks up the job for a history file by the canonical badge key only.
+  /// A miss is treated as "not backed up": the old component-match fallback
+  /// (itemIndex +/- 0/1) could mistake a neighbouring file for a backed-up one
+  /// and later cause a wrong file to be deleted during space release.
+  DriveUploadJobStatus? _jobForFile(HistoryRecord record, HistoryFile file) {
+    final role = roleForFile(file);
+    final canonical = badgeKey(record.platform, record.postId, file.itemIndex, role);
+    final direct = _jobsByAssetId[canonical];
+    if (direct != null) return direct;
+    assert(() {
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] badge_key post=${_shortHash(record.postId)} history=$canonical match=n',
+        level: DevLogLevel.warn,
+      );
+      return true;
+    }());
+    return null;
+  }
+
+  static String _shortHash(String value) {
+    // Privacy-safe short hash for logs. Must match Kotlin DriveLog.shortHash
+    // (first 4 bytes of SHA-256, hex) so a badge_event line can be matched with
+    // the native [DRIVE] lines for the same asset.
+    final digest = sha256.convert(utf8.encode(value));
+    return digest.bytes.take(4).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// Splits a media asset id `{platform}:{postId}#{itemIndex}:{role}` back into
+  /// its parts. The platform never contains ':' or '#'; the postId may contain
+  /// ':' (handled like [postKey]). Returns null for anything else, in which
+  /// case the caller falls back to a snapshot refresh.
+  static ({String platform, String postId, int itemIndex, String role})?
+      _parseAssetId(String assetId) {
+    final hashIdx = assetId.indexOf('#');
+    if (hashIdx <= 0) return null;
+    final colonIdx = assetId.indexOf(':');
+    if (colonIdx <= 0 || colonIdx > hashIdx) return null;
+    final platform = assetId.substring(0, colonIdx);
+    final postId = assetId.substring(colonIdx + 1, hashIdx);
+    final tail = assetId.substring(hashIdx + 1).split(':');
+    if (platform.isEmpty || postId.isEmpty || tail.length != 2) return null;
+    final itemIndex = int.tryParse(tail[0]);
+    if (itemIndex == null) return null;
+    return (platform: platform, postId: postId, itemIndex: itemIndex, role: tail[1]);
+  }
+
+  /// Kick the reconciler from the badge log when a post's aggregated state
+  /// changes. Written once per state transition so a burst of progress events
+  /// never floods the log.
+  final Map<String, DriveBackupState> _lastLoggedRebuild = {};
+
+  void _logPostStateRebuilt(String postKeyValue, DriveBackupState state) {
+    final previous = _lastLoggedRebuild[postKeyValue];
+    if (previous == state) return;
+    _lastLoggedRebuild[postKeyValue] = state;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    DevLog.write(
+      'DRIVE',
+      '[DRIVE] badge_card post=${_shortHash(postKeyValue)} state=${state.name} rebuild_ms=$now',
+    );
+  }
+
+  final Map<String, DriveBackupState> _lastCardBuildState = {};
+
+  /// Records when a history card rebuilt its badge. build 110 logged every
+  /// rebuild of every card (scroll alone produced 2691 `badge_rebuild` lines);
+  /// a line is now written only when the card actually renders a different
+  /// state, so the log answers "did the rebuild that followed this
+  /// `badge_event` change the badge?" without flooding. Together with
+  /// `badge_event` this shows whether the delay sat in the channel hop or in
+  /// the widget rebuild.
+  void noteCardBuild(String platform, String postId, DriveBackupState state) {
+    final key = postKey(platform, postId);
+    final previous = _lastCardBuildState[key];
+    if (previous == state) return;
+    _lastCardBuildState[key] = state;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] badge_rebuild post=${_shortHash(key)} state=${state.name} rebuild_ms=$now',
+      ),
+    );
+  }
+
+  DriveBackupState statusForRecord(HistoryRecord record) {
+    final uploadable = uploadableFilesForRecord(record);
+    if (uploadable.isEmpty) {
+      return statusForPost(record.platform, record.postId);
+    }
+    final fileStates = <DriveBackupState>[];
+    for (final file in uploadable) {
+      final job = _jobForFile(record, file);
+      fileStates.add(job?.state ?? DriveBackupState.none);
+    }
+    final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
+    for (final job in postJobs) {
+      if (job.role == 'xmp') {
+        fileStates.add(job.state);
+      }
+    }
+    return aggregateStates(fileStates);
+  }
+
+  /// True if ANY file or job belonging to [record] currently has a Drive backup
+  /// (so delete confirmation offers "同时删除 Google Drive 上的备份").
+  bool hasAnyDriveBackup(HistoryRecord record) {
+    final postJobs = (_jobsByPostKey[postKey(record.platform, record.postId)] ?? const [])
+        .where((j) => !j.isPostJson);
+    if (postJobs.any((j) => j.state == DriveBackupState.done || (j.driveFileId?.isNotEmpty == true))) {
+      return true;
+    }
+    for (final file in record.files) {
+      final job = _jobsByAssetId[assetIdForFile(record, file)];
+      if (job != null && (job.state == DriveBackupState.done || (job.driveFileId?.isNotEmpty == true))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  double? progressForPost(String platform, String postId) {
+    final jobs = _jobsByPostKey[postKey(platform, postId)];
+    if (jobs == null || jobs.isEmpty) return null;
+    var total = 0;
+    var uploaded = 0;
+    for (final j in jobs) {
+      if (j.state == DriveBackupState.cancelled) continue;
+      if (j.expectedSize > 0) {
+        total += j.expectedSize;
+        uploaded += j.state == DriveBackupState.done ? j.expectedSize : j.uploadedBytes;
+      }
+    }
+    if (total <= 0) return null;
+    return (uploaded / total).clamp(0.0, 1.0);
+  }
+
+  List<HistoryFile> uploadableFilesForRecord(HistoryRecord record) {
+    return record.files
+        .where((f) =>
+            f.mediaId != null &&
+            f.mediaId!.isNotEmpty &&
+            f.status != FileStatus.deleted &&
+            f.status != FileStatus.notFound)
+        .toList();
+  }
+
+  List<DriveUploadRequestItem> buildUploadItemsForRecord(HistoryRecord record) {
+    final files = uploadableFilesForRecord(record);
+    return files.map((file) {
+      final role = roleForFile(file);
+      return DriveUploadRequestItem(
+        mediaId: file.mediaId!,
+        platform: record.platform,
+        postId: record.postId,
+        itemIndex: file.itemIndex,
+        role: role,
+        fileName: file.filename,
+        mimeType: mimeTypeForFile(file),
+        downloadedAt: file.savedAt > 0 ? file.savedAt : record.createdAt.millisecondsSinceEpoch,
+        expectedSize: file.size ?? 0,
+        assetId: badgeKey(record.platform, record.postId, file.itemIndex, role),
+      );
+    }).toList();
+  }
+
+  List<String> assetIdsForRecord(HistoryRecord record) {
+    final ids = <String>{
+      for (final file in record.files) assetIdForFile(record, file),
+      for (final file in record.files) '${record.platform}:${record.postId}#${file.itemIndex}:xmp',
+      // P1-4: deleting a whole post's Drive backup also removes its posts JSON.
+      postAssetId(record.platform, record.postId),
+    };
+    final postJobs = _jobsByPostKey[postKey(record.platform, record.postId)] ?? const [];
+    for (final j in postJobs) {
+      ids.add(j.assetId);
+    }
+    return ids.toList();
+  }
+
+  List<String> assetIdsForFile(HistoryRecord record, HistoryFile file) {
+    return [
+      assetIdForFile(record, file),
+      '${record.platform}:${record.postId}#${file.itemIndex}:xmp',
+    ];
+  }
+
+  UnbackedSummary computeUnbackedSummary(List<HistoryRecord> records) {
+    final unbacked = <HistoryRecord>[];
+    var totalBytes = 0;
+    for (final r in records) {
+      if (r.isDeleted) continue;
+      final files = uploadableFilesForRecord(r);
+      if (files.isEmpty) continue;
+      if (statusForRecord(r) == DriveBackupState.done) continue;
+      unbacked.add(r);
+      for (final f in files) {
+        totalBytes += f.size ?? 0;
+      }
+    }
+    return UnbackedSummary(
+      postCount: unbacked.length,
+      totalBytes: totalBytes,
+      records: unbacked,
+    );
+  }
+
+  Future<void> ensureInitialized() async {
+    if (_initialized || _initializing || _disposed) return;
+    _initializing = true;
+    try {
+      final hasNative =
+          _eventStreamOverride != null || await DriveUploadService.nativeAvailable();
+      // build 113: a failed probe no longer locks the coordinator out for the
+      // process lifetime (DriveUploadService only caches positive results now),
+      // so returning here simply leaves this instance uninitialized — a later
+      // call (page open, app resume) re-probes and retries.
+      if (!hasNative) return; // unit tests / channel not registered yet
+      // Subscribe BEFORE the first snapshot. build 109 only subscribed after a
+      // successful refresh, so when the snapshot call failed at cold start (or
+      // the app was opened while the bubble engine was downloading) no
+      // subscription existed and the badge waited for an unrelated refresh.
+      _subscribeEvents();
+      final ok = await refresh();
+      if (ok) {
+        _initialized = true;
+        return;
+      }
+      if (_initAttempts < 5) {
+        _initAttempts++;
+        _initRetry?.cancel();
+        _initRetry = Timer(const Duration(milliseconds: 600), () {
+          _initRetry = null;
+          unawaited(ensureInitialized());
+        });
+      }
+    } catch (_) {
+      // Non-fatal in environments without platform channel (e.g. unit tests).
+    } finally {
+      _initializing = false;
+    }
+  }
+
+  /// Whether the Drive event bridge currently holds a live subscription.
+  /// Cleared by onError/onDone so a dead bridge is detectable (build 113).
+  bool get eventBridgeAlive => _sub != null;
+
+  /// build 113 (foreground recovery): rebuild the event subscription if it
+  /// died while the app was backgrounded, then pull a snapshot to catch up.
+  /// Called from the shell's `AppLifecycleState.resumed` handler.
+  Future<void> ensureEventBridge() async {
+    if (_disposed) return;
+    if (!_initialized) {
+      await ensureInitialized();
+      return;
+    }
+    if (_sub != null) return;
+    if (_eventStreamOverride == null) {
+      final hasNative = await DriveUploadService.nativeAvailable();
+      if (!hasNative) return;
+    }
+    _subscribeEvents();
+    _resubAttempts++;
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] event_bridge state=resubscribed attempt=$_resubAttempts cause=resume',
+      ),
+    );
+    await refresh();
+  }
+
+  /// (Re)subscribes to the Drive event stream: first subscription, backoff
+  /// retry, and foreground recovery all funnel through here.
+  void _subscribeEvents() {
+    _sub?.cancel();
+    _sub = null;
+    _resubRetry?.cancel();
+    _resubRetry = null;
+    final stream = _eventStreamOverride ?? DriveUploadService.events;
+    _sub = stream.listen(
+      _onEvent,
+      onError: (Object error) => _onStreamLost(error),
+      onDone: () => _onStreamLost(null),
+      // build 113: detach on error so the retry installs exactly one listener.
+      // Without this the errored subscription kept delivering to _onEvent and
+      // every re-subscribe silently doubled the event stream.
+      cancelOnError: true,
+    );
+  }
+
+  void _onStreamLost(Object? error) {
+    if (_disposed) return;
+    _sub = null;
+    _resubAttempts++;
+    // build 113: never swallow stream errors. The lost/resubscribed pair makes
+    // bridge health visible in v16dl.log (the build 111 report could only be
+    // diagnosed by a 66:0 emit/receive mismatch).
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] event_bridge state=lost attempt=$_resubAttempts '
+            'cause=${error == null ? 'done' : error.runtimeType}',
+      ),
+    );
+    _scheduleResubscribe();
+  }
+
+  void _scheduleResubscribe() {
+    if (_disposed) return;
+    _resubRetry?.cancel();
+    final baseMs = resubBackoffBase.inMilliseconds;
+    var ms = baseMs;
+    if (baseMs > 0) {
+      // 0.6s, 1.2s, 2.4s … capped at 30s.
+      final shift = (_resubAttempts - 1).clamp(0, 6).toInt();
+      ms = (baseMs * (1 << shift)).clamp(baseMs, 30000).toInt();
+    }
+    _resubRetry = Timer(Duration(milliseconds: ms), () {
+      _resubRetry = null;
+      if (_disposed || _sub != null) return;
+      _subscribeEvents();
+      unawaited(
+        DevLog.write(
+          'DRIVE',
+          '[DRIVE] event_bridge state=resubscribed attempt=$_resubAttempts',
+        ),
+      );
+      // Backfill whatever the bridge missed while it was down.
+      unawaited(refresh());
+    });
+  }
+
+  Future<bool> refresh() async {
+    try {
+      final jobs = await (_snapshotLoaderOverride != null
+          ? _snapshotLoaderOverride()
+          : DriveUploadService.snapshot());
+      final status = await (_queueStatusLoaderOverride != null
+          ? _queueStatusLoaderOverride()
+          : DriveUploadService.getQueueStatus());
+      _replaceSnapshot(jobs, status.pausedReason, status.wifiOnly);
+      _syncPostNotifiers();
+      _updateQueueSummary();
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _replaceSnapshot(
+    List<DriveUploadJobStatus> jobs,
+    String? pausedReason,
+    bool wifiOnly,
+  ) {
+    _jobsByAssetId.clear();
+    _jobsByPostKey.clear();
+    for (final job in jobs) {
+      _jobsByAssetId[job.assetId] = job;
+      _jobsByPostKey.putIfAbsent(postKey(job.platform, job.postId), () => []).add(job);
+    }
+    _pausedReason = pausedReason;
+    _wifiOnly = wifiOnly;
+  }
+
+  void _syncPostNotifiers([String? onlyPostKey]) {
+    if (onlyPostKey != null) {
+      final notifier = _postStateNotifiers[onlyPostKey];
+      if (notifier != null) {
+        final parts = onlyPostKey.split(':');
+        if (parts.length >= 2) {
+          final next = statusForPost(parts[0], parts.sublist(1).join(':'));
+          if (notifier.value != next) notifier.value = next;
+          _logPostStateRebuilt(onlyPostKey, next);
+        }
+      }
+      return;
+    }
+    for (final entry in _postStateNotifiers.entries) {
+      final parts = entry.key.split(':');
+      if (parts.length >= 2) {
+        final next = statusForPost(parts[0], parts.sublist(1).join(':'));
+        if (entry.value.value != next) entry.value.value = next;
+        _logPostStateRebuilt(entry.key, next);
+      }
+    }
+  }
+
+  void _updateQueueSummary() {
+    final relevant = _jobsByAssetId.values.where(
+      (j) =>
+          j.state != DriveBackupState.cancelled &&
+          j.state != DriveBackupState.skipped &&
+          !(j.state == DriveBackupState.done && j.reason == 'existing'),
+    );
+    var active = 0;
+    var done = 0;
+    var total = 0;
+    var failed = 0;
+    for (final j in relevant) {
+      total++;
+      if (!j.state.isTerminal) active++;
+      if (j.state == DriveBackupState.done) done++;
+      if (j.state == DriveBackupState.failed) failed++;
+    }
+    queueSummaryNotifier.value = DriveQueueSummary(
+      activeCount: active,
+      doneCount: done,
+      totalCount: total,
+      failedCount: failed,
+      pausedReason: _pausedReason,
+    );
+  }
+
+  void _onEvent(DriveUploadEvent event) {
+    // A delivered event is the only real proof the bridge is alive; it resets
+    // the re-subscribe backoff (build 113).
+    if (_resubAttempts > 0) _resubAttempts = 0;
+    // Badge latency probe (build 110): one line per native event carrying both
+    // clocks, so a slow badge shows whether the hop or the card rebuild lost
+    // the time.
+    if (event.assetId.isNotEmpty && event.type != 'job_progress') {
+      unawaited(
+        DevLog.write(
+          'DRIVE',
+          '[DRIVE] badge_event asset=${_shortHash(event.assetId)} '
+              'state=${event.state.name} native_ms=${event.nativeMs} '
+              'dart_recv_ms=${event.receivedAtMs}',
+        ),
+      );
+    }
+    // Legacy path: build 109 emitted `post_complete` and expected a live Flutter
+    // engine to write the JSON. build 110 queues a native `kind=post` task, so
+    // this only remains as a harmless fallback for an older native side.
+    if (event.type == 'post_complete') {
+      final key = event.assetId;
+      final idx = key.indexOf(':');
+      if (idx > 0) {
+        unawaited(upsertPostJsonFor(key.substring(0, idx), key.substring(idx + 1)));
+      }
+      return;
+    }
+    // Byte-progress events go ONLY to the queue page stream; they never rebuild history badges!
+    if (event.type == 'job_progress') {
+      if (event.assetId.isNotEmpty) {
+        final existing = _jobsByAssetId[event.assetId];
+        if (existing != null) {
+          _jobsByAssetId[event.assetId] = existing.copyWith(
+            expectedSize: event.totalBytes > 0 ? event.totalBytes : existing.expectedSize,
+            uploadedBytes: event.uploadedBytes,
+          );
+        }
+      }
+      _queueProgressController.add(event);
+      return;
+    }
+
+    if (event.type == 'queue_cleared' || event.type == 'snapshot_changed') {
+      unawaited(refresh());
+      return;
+    }
+
+    var stateChanged = false;
+    if (event.pausedReason != _pausedReason &&
+        (event.type == 'queue_paused' ||
+            event.type == 'queue_resumed' ||
+            event.pausedReason != null)) {
+      _pausedReason = event.pausedReason;
+      stateChanged = true;
+    }
+    if (event.type == 'queue_resumed') {
+      _pausedReason = null;
+      stateChanged = true;
+    }
+
+    String? affectedPostKey;
+    if (event.assetId.isNotEmpty) {
+      final existing = _jobsByAssetId[event.assetId];
+      if (existing != null) {
+        final nextState = event.state != DriveBackupState.none ? event.state : existing.state;
+        final updated = existing.copyWith(
+          expectedSize: event.totalBytes > 0 ? event.totalBytes : existing.expectedSize,
+          uploadedBytes: event.uploadedBytes,
+          state: nextState,
+          reason: event.reason,
+          driveFileId: event.driveFileId,
+        );
+        _jobsByAssetId[event.assetId] = updated;
+        affectedPostKey = postKey(existing.platform, existing.postId);
+        final list = _jobsByPostKey[affectedPostKey];
+        if (list != null) {
+          final idx = list.indexWhere((j) => j.assetId == event.assetId);
+          if (idx >= 0) {
+            list[idx] = updated;
+          } else {
+            list.add(updated);
+          }
+        }
+        stateChanged = true;
+      } else if (event.kind == 'post') {
+        // The posts JSON task is not part of any badge; pull a fresh snapshot so
+        // the queue page shows it.
+        unawaited(refresh());
+        return;
+      } else {
+        // build 110: a media job_state event for an asset we have never seen —
+        // the bubble engine enqueued the post after our last snapshot, so the
+        // card was bound to its listenable before the job existed. Build the
+        // job from the event itself and update that post's notifier
+        // synchronously: the badge appears in the same event-loop turn instead
+        // of waiting for a snapshot round-trip (which is what froze the badge
+        // in the field). The event only carries badge-relevant fields; the
+        // next refresh() replaces the placeholder ones (mediaId, fileName…).
+        final parsed = _parseAssetId(event.assetId);
+        if (parsed == null) {
+          unawaited(refresh());
+          return;
+        }
+        final job = DriveUploadJobStatus(
+          assetId: event.assetId,
+          mediaId: '',
+          platform: parsed.platform,
+          postId: parsed.postId,
+          itemIndex: parsed.itemIndex,
+          role: parsed.role,
+          fileName: '',
+          mimeType: 'application/octet-stream',
+          downloadedAt: 0,
+          expectedSize: event.totalBytes,
+          uploadedBytes: event.uploadedBytes,
+          state: event.state != DriveBackupState.none
+              ? event.state
+              : DriveBackupState.queued,
+          reason: event.reason,
+          driveFileId: event.driveFileId,
+        );
+        _jobsByAssetId[event.assetId] = job;
+        affectedPostKey = postKey(parsed.platform, parsed.postId);
+        _jobsByPostKey.putIfAbsent(affectedPostKey, () => []).add(job);
+        stateChanged = true;
+      }
+    }
+
+    if (stateChanged) {
+      _syncPostNotifiers(affectedPostKey);
+      _updateQueueSummary();
+      _queueProgressController.add(event);
+      notifyListeners();
+    }
+  }
+
+  Future<int> enqueuePosts(List<HistoryRecord> records) async {
+    final items = <DriveUploadRequestItem>[];
+    for (final r in records) {
+      items.addAll(buildUploadItemsForRecord(r));
+    }
+    if (items.isEmpty) return 0;
+    final count = _enqueueOverride != null
+        ? await _enqueueOverride(items)
+        : await DriveUploadService.enqueueUpload(items);
+    await refresh();
+    return count;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _initRetry?.cancel();
+    _initRetry = null;
+    _resubRetry?.cancel();
+    _resubRetry = null;
+    _sub?.cancel();
+    _sub = null;
+    _queueProgressController.close();
+    queueSummaryNotifier.dispose();
+    for (final n in _postStateNotifiers.values) {
+      n.dispose();
+    }
+    _postStateNotifiers.clear();
+    super.dispose();
+  }
+}

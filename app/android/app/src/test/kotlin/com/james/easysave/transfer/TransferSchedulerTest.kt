@@ -1046,4 +1046,73 @@ class TransferSchedulerTest {
         transfersDir.deleteRecursively()
         Unit
     }
+
+    @Test
+    fun testConcurrentSnapshotReadsDuringHighFrequencyMutations_neverThrows() = runBlocking {
+        val scheduler = TransferScheduler(
+            store = store,
+            workerFactory = { _ -> FakeWorker() },
+            networkChecker = TestNetworkChecker(isValidated = true),
+            scope = testScope,
+        )
+
+        val errorRef = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reader = Thread {
+            try {
+                while (!stop.get()) {
+                    val snap = scheduler.notificationSnapshot
+                    val jobsList = scheduler.jobsSnapshot
+                    assertTrue(snap.totalCount >= 0)
+                    assertTrue(jobsList.size >= 0)
+                    for (j in jobsList) {
+                        assertTrue(j.jobId.isNotEmpty())
+                    }
+                }
+            } catch (t: Throwable) {
+                errorRef.set(t)
+            }
+        }
+        reader.start()
+        try {
+            for (i in 1..200) {
+                val jid = "conc_job_$i"
+                scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = jid, category = JobCategory.IMAGE, fakePlan = "fast_ok")))
+                if (i % 4 == 0) scheduler.send(SchedulerEvent.Pause(jid))
+                if (i % 5 == 0) scheduler.send(SchedulerEvent.Cancel(jid))
+            }
+            pollUntil { scheduler.jobsSnapshot.isNotEmpty() }
+        } finally {
+            stop.set(true)
+            reader.join(3000L)
+        }
+
+        assertEquals(null, errorRef.get())
+        scheduler.shutdown()
+    }
+
+    @Test
+    fun testNotificationSnapshotCountsPerRoundAndExcludesCanceled() = runBlocking {
+        val scheduler = TransferScheduler(
+            store = store,
+            workerFactory = { _ -> FakeWorker() },
+            networkChecker = TestNetworkChecker(isValidated = true),
+            scope = testScope,
+        )
+
+        // Round 1: 2 jobs in batch_r1, 1 canceled -> round totalCount = 1, doneCount = 1, postCount = 1
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = "r1_1", batchId = "batch_r1", category = JobCategory.IMAGE, fakePlan = "fast_ok")))
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = "r1_2", batchId = "batch_r1", category = JobCategory.IMAGE, fakePlan = "slow_ok")))
+        scheduler.send(SchedulerEvent.Cancel("r1_2"))
+        pollUntil { scheduler.notificationSnapshot.isIdle && scheduler.notificationSnapshot.doneCount == 1 }
+        assertEquals(1, scheduler.notificationSnapshot.totalCount)
+        assertEquals(1, scheduler.notificationSnapshot.postCount)
+
+        // Round 2: new active round resets counts instead of accumulating Round 1
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = "r2_1", batchId = "batch_r2", category = JobCategory.IMAGE, fakePlan = "fast_ok")))
+        pollUntil { scheduler.notificationSnapshot.isIdle && scheduler.notificationSnapshot.totalCount == 1 && scheduler.notificationSnapshot.doneCount == 1 }
+        assertEquals(1, scheduler.notificationSnapshot.totalCount)
+        assertEquals(1, scheduler.notificationSnapshot.postCount)
+        scheduler.shutdown()
+    }
 }

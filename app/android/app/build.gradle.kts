@@ -67,6 +67,11 @@ android {
         // Match video_player_android 2.9.5; never ship a second Media3 version.
         implementation("androidx.media3:media3-exoplayer:1.9.2")
         implementation("com.squareup.okhttp3:okhttp:5.5.1")
+        // P1-0 Google Drive prototype (Credential Manager + GIS AuthorizationClient)
+        implementation("androidx.credentials:credentials:1.5.0")
+        implementation("androidx.credentials:credentials-play-services-auth:1.5.0")
+        implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
+        implementation("com.google.android.gms:play-services-auth:21.3.0")
         testImplementation("junit:junit:4.13.2")
         testImplementation("org.json:json:20240303")
         testImplementation("org.robolectric:robolectric:4.14.1")

@@ -44,6 +44,9 @@ abstract final class HostBridge {
   /// bubble's "打开 EasySave"). Consumed once by the shell.
   static final ValueNotifier<String?> openRequest = ValueNotifier<String?>(null);
 
+  /// Set when a notification tap requests opening an internal route (e.g. `upload_queue`).
+  static final ValueNotifier<String?> openRoute = ValueNotifier<String?>(null);
+
   /// Register the handler once, from main().
   static void init() {
     _channel.setMethodCallHandler((call) async {
@@ -58,6 +61,10 @@ abstract final class HostBridge {
         case 'openParse':
           openRequest.value = call.arguments as String?;
           unawaited(_channel.invokeMethod<void>('clearPendingOpen'));
+          break;
+        case 'openRoute':
+          openRoute.value = call.arguments as String?;
+          unawaited(_channel.invokeMethod<void>('clearPendingRoute'));
           break;
       }
       return null;

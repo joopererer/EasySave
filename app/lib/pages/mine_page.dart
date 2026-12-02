@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
+import '../services/badge_style.dart';
 import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
 import '../services/bubble_service.dart';
@@ -22,6 +23,7 @@ import '../services/settings.dart';
 import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
+import 'cloud_backup_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
 import 'transfer_self_check_page.dart';
@@ -1018,8 +1020,23 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
             child: Column(
               children: [
                 ListTile(
+                  key: const Key('mine_cloud_backup_entry'),
                   leading: const Icon(Icons.backup_outlined),
-                  title: const Text('备份与恢复'),
+                  title: const Text('云备份'),
+                  subtitle: const Text('备份到 Google Drive'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const CloudBackupPage(),
+                      ),
+                    );
+                    await _load();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.import_export),
+                  title: const Text('本地备份与恢复'),
                   subtitle: Text(
                     _settings.lastBackupTime != null
                         ? '上次备份：${_formatBackupTime(_settings.lastBackupTime!)}'
@@ -1158,6 +1175,38 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       );
                       await _saveSettings();
                     },
+                  ),
+                  // build 105: three cloud-backup badge designs, switched live.
+                  ListTile(
+                    key: const Key('backup_badge_style_tile'),
+                    title: const Text('备份角标样式'),
+                    subtitle: Text(
+                      switch (_settings.backupBadgeStyle) {
+                        BadgeStyle.a => 'A · 白云 + 彩色符号',
+                        BadgeStyle.b => 'B · 整朵云着色（默认）',
+                        BadgeStyle.c => 'C · 实心圆标',
+                      },
+                    ),
+                    trailing: SegmentedButton<BadgeStyle>(
+                      segments: const [
+                        ButtonSegment(value: BadgeStyle.a, label: Text('A')),
+                        ButtonSegment(value: BadgeStyle.b, label: Text('B')),
+                        ButtonSegment(value: BadgeStyle.c, label: Text('C')),
+                      ],
+                      selected: {_settings.backupBadgeStyle},
+                      showSelectedIcon: false,
+                      style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onSelectionChanged: (selection) async {
+                        final style = selection.first;
+                        setState(() => _settings.backupBadgeStyle = style);
+                        // Takes effect immediately, no restart.
+                        BadgeStyleController.set(style);
+                        await _saveSettings();
+                      },
+                    ),
                   ),
                   ListTile(
                     key: const Key('transfer_service_self_check'),

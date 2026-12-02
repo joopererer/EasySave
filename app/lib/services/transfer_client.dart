@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:async';
 import 'package:flutter/services.dart';
 
 /// 传输任务状态快照
@@ -25,6 +24,7 @@ class TransferJobSnapshot {
     this.provenanceStatus,
     this.historyPending = false,
     this.batchTotalCount = 0,
+    this.itemIndex,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -49,6 +49,7 @@ class TransferJobSnapshot {
       provenanceStatus: map['provenanceStatus'] as String?,
       historyPending: (map['historyPending'] as bool?) ?? false,
       batchTotalCount: (map['batchTotalCount'] as num?)?.toInt() ?? 0,
+      itemIndex: (map['itemIndex'] as num?)?.toInt(),
     );
   }
 
@@ -72,6 +73,7 @@ class TransferJobSnapshot {
   final String? provenanceStatus;
   final bool historyPending;
   final int batchTotalCount;
+  final int? itemIndex;
 }
 
 /// 传输事件基类
@@ -147,9 +149,13 @@ class TransferClient {
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
     Duration enqueueTimeout = const Duration(seconds: 10),
-  })  : _methodChannel = methodChannel ?? const MethodChannel('easysave/transfer'),
+  })  : _methodChannel = methodChannel ?? const MethodChannel(channelName),
         _eventChannel = eventChannel ?? const EventChannel('easysave/transfer/events'),
         _enqueueTimeout = enqueueTimeout;
+
+  /// Method channel shared with `TransferChannels.METHOD_CHANNEL_NAME`;
+  /// pinned by spec/transfer_channel_contract.json on both sides.
+  static const String channelName = 'easysave/transfer';
 
   final MethodChannel _methodChannel;
   final EventChannel _eventChannel;
@@ -211,6 +217,11 @@ class TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     final result = await _methodChannel.invokeMethod<String>('enqueue', {
       if (jobId != null) 'jobId': jobId,
@@ -229,6 +240,13 @@ class TransferClient {
       if (provenance != null) 'provenance': provenance,
       if (batchTotalCount != null && batchTotalCount > 0)
         'batchTotalCount': batchTotalCount,
+      if (platform != null && platform.trim().isNotEmpty)
+        'platform': platform.trim(),
+      if (postId != null && postId.trim().isNotEmpty) 'postId': postId.trim(),
+      if (itemIndex != null && itemIndex > 0) 'itemIndex': itemIndex,
+      if (role != null && role.trim().isNotEmpty) 'role': role.trim(),
+      if (mediaId != null && mediaId.trim().isNotEmpty)
+        'mediaId': mediaId.trim(),
     }).timeout(_enqueueTimeout);
     if (result == null || result.trim().isEmpty) {
       throw StateError('TransferService enqueue returned empty jobId');
@@ -355,11 +373,61 @@ class TransferClient {
     }
   }
 
-  Future<bool> ackHistoryWritten(List<String> jobIds) async {
+  /// Per-file facts the native auto-backup needs. At ack time everything is
+  /// known on the Dart side (it just wrote the history row), so the values
+  /// travel with the ack; transfer.db stays only as a fallback.
+  static Map<String, Object?> historyFileAckPayload({
+    required String jobId,
+    required String mediaId,
+    required String platform,
+    required String postId,
+    required int itemIndex,
+    required String role,
+  }) => {
+    'jobId': jobId,
+    'mediaId': mediaId,
+    'platform': platform,
+    'postId': postId,
+    'itemIndex': itemIndex,
+    'role': role,
+  };
+
+  /// Post-level metadata for the native posts JSON task (build 110). The body
+  /// of `posts/<platform>_<postId>.json` is generated natively, so the fields
+  /// the native side cannot know must ride along with the same ack.
+  /// Never include cookies, tokens or URL queries.
+  static Map<String, Object?> historyPostAckPayload({
+    required String platform,
+    required String postId,
+    String? sourceUrl,
+    String? title,
+    String? author,
+    String? aiLabel,
+    String? aiLabelSource,
+    int? downloadedAt,
+  }) => {
+    'platform': platform,
+    'postId': postId,
+    if (sourceUrl != null && sourceUrl.isNotEmpty) 'sourceUrl': sourceUrl,
+    if (title != null && title.isNotEmpty) 'title': title,
+    if (author != null && author.isNotEmpty) 'author': author,
+    if (aiLabel != null && aiLabel.isNotEmpty) 'aiLabel': aiLabel,
+    if (aiLabelSource != null && aiLabelSource.isNotEmpty)
+      'aiLabelSource': aiLabelSource,
+    if (downloadedAt != null) 'downloadedAt': downloadedAt,
+  };
+
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+    List<Map<String, Object?>>? posts,
+  }) async {
     if (jobIds.isEmpty) return true;
     try {
       final res = await _methodChannel.invokeMethod<bool>('ackHistoryWritten', {
         'jobIds': jobIds,
+        if (files != null && files.isNotEmpty) 'files': files,
+        if (posts != null && posts.isNotEmpty) 'posts': posts,
       });
       return res ?? false;
     } catch (_) {

@@ -63,6 +63,7 @@ class MainActivity : FlutterActivity() {
 
     // Url to open on the parse/preview page (from the bubble's "打开 EasySave").
     private var pendingOpen: String? = null
+    private var pendingRoute: String? = null
 
     private var bubbleChannel: MethodChannel? = null
 
@@ -112,9 +113,15 @@ class MainActivity : FlutterActivity() {
         hostChannel?.invokeMethod("openParseError", payload)
     }
 
-    /// Read the "open this url to preview" extra (bubble → 打开 EasySave).
+    /// Read the "open this url to preview" extra (bubble → 打开 EasySave) or route (notification → upload_queue).
     private fun handleOpenIntent(intent: Intent?) {
         val i = intent ?: return
+        val route = i.getStringExtra("open_route")
+        if (!route.isNullOrEmpty()) {
+            i.removeExtra("open_route")
+            pendingRoute = route
+            hostChannel?.invokeMethod("openRoute", route)
+        }
         val url = i.getStringExtra(EXTRA_OPEN_URL) ?: return
         i.removeExtra(EXTRA_OPEN_URL)
         pendingOpen = url
@@ -215,6 +222,11 @@ class MainActivity : FlutterActivity() {
                     pendingOpen = null
                     result.success(null)
                 }
+                "getPendingRoute" -> result.success(pendingRoute)
+                "clearPendingRoute" -> {
+                    pendingRoute = null
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -289,6 +301,13 @@ class MainActivity : FlutterActivity() {
                     else -> if (!SafStorageBridge(applicationContext).handle(call, result)) result.notImplemented()
                 }
             }
+
+        com.james.easysave.drive.DrivePrototypeBridge.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        com.james.easysave.drive.DriveUploadChannels.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        // build 110: the first pass after an upgrade runs a full two-way Drive
+        // baseline once (ignoring the 6h throttle) so records lost by the old
+        // "清除已完成" are adopted back from Drive.
+        com.james.easysave.drive.DriveUploadChannels.maybeRunStartupReconcile(this)
     }
 
     /// Ask the system to add the Quick Settings tile (Android 13+ shows a
@@ -320,6 +339,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (com.james.easysave.drive.DrivePrototypeBridge.onActivityResult(this, requestCode, resultCode, data)) {
+            return
+        }
         when (requestCode) {
             DELETE_REQUEST_CODE -> {
                 val reply = pendingDeleteResult

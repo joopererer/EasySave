@@ -44,6 +44,11 @@ class _BubbleFakeTransferClient extends TransferClient {
     String? policyKey,
     Map<String, dynamic>? provenance,
     int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
   }) async {
     enqueued.add({
       'jobId': jobId,
@@ -66,7 +71,11 @@ class _BubbleFakeTransferClient extends TransferClient {
   }
 
   @override
-  Future<bool> ackHistoryWritten(List<String> jobIds) async {
+  Future<bool> ackHistoryWritten(
+    List<String> jobIds, {
+    List<Map<String, Object?>>? files,
+    List<Map<String, Object?>>? posts,
+  }) async {
     acked.add(List<String>.from(jobIds));
     pendingHistoryToReturn = pendingHistoryToReturn
         .where((s) => !jobIds.contains(s.jobId))

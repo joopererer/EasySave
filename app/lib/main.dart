@@ -8,6 +8,7 @@ import 'services/album_name_registry.dart';
 import 'services/backup/startup_backup_coordinator.dart';
 import 'services/bubble_service.dart';
 import 'services/download_manager.dart';
+import 'services/drive_backup_state.dart';
 import 'services/gallery_locator_service.dart';
 import 'services/heic_self_check.dart';
 import 'services/host_bridge.dart';
@@ -40,6 +41,10 @@ Future<void> main() async {
   // Register background-download callbacks and recover batches that
   // finished while the app was dead.
   await DownloadManager.instance.init();
+  // build 110: subscribe to the native Drive events at startup, not lazily from
+  // the history page — otherwise a badge waits for the next page refresh when
+  // the app is opened while the bubble engine is still uploading.
+  unawaited(DriveBackupCoordinator.instance.ensureInitialized());
   await ParserManager.instance.init(canUpdate: true);
   unawaited(ParserManager.instance.checkForUpdates(trigger: 'startup'));
   // v1.8: Cold-start backup evaluation (ensures empty history check runs before auto-backup)

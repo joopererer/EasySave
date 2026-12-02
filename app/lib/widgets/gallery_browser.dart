@@ -16,6 +16,7 @@ import 'package:video_player/video_player.dart';
 import '../core/models.dart';
 import '../core/dev_log.dart';
 import '../core/media_request.dart';
+import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/live_pairs.dart';
@@ -28,6 +29,7 @@ import 'decoded_image_keeper.dart';
 import 'staged_photo.dart';
 import 'verified_asset_image.dart';
 import 'ai_label_badge.dart';
+import 'drive_backup_badge.dart';
 
 /// How many live photos started their motion clip (v1.11 batch 3).
 ///
@@ -982,6 +984,12 @@ class GalleryBrowserPage extends StatefulWidget {
     this.showSave = false,
     this.aiLabel,
     this.aiLabelSource,
+    this.driveBackupState,
+    this.onBackupPost,
+    this.onRebackupMissing,
+    this.hasDriveBackup = false,
+    this.onDeleteDriveItems,
+    this.onDeleteDrivePost,
   });
 
   final List<GalleryBrowserItem> items;
@@ -992,6 +1000,20 @@ class GalleryBrowserPage extends StatefulWidget {
   final String postUrl;
   final String? aiLabel;
   final String? aiLabelSource;
+  final DriveBackupState? driveBackupState;
+  final Future<void> Function()? onBackupPost;
+  final Future<void> Function()? onRebackupMissing;
+  final bool hasDriveBackup;
+
+  /// build 111 fix 4: called after a single-item delete when the post has a
+  /// Drive backup. [deleteDriveBackup] reflects the user's checkbox — checked
+  /// removes the Drive copies, unchecked keeps them but asks the host to mark
+  /// them `localDeleted` in the rebuilt post JSON.
+  final Future<void> Function(
+    List<GalleryBrowserItem> items, {
+    required bool deleteDriveBackup,
+  })? onDeleteDriveItems;
+  final Future<void> Function()? onDeleteDrivePost;
 
   /// How many media items the post had when it was parsed. The counter reads
   /// "position / total" — the item's own place in the post, not its place in
@@ -1344,37 +1366,58 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 
   /// Ask how the current item should be deleted. Returns false for "仅删除
   /// 记录" (the default), true for "同时删除相册文件", null when cancelled.
-  Future<bool?> _askDeleteMode(String title) => showModalBottomSheet<bool>(
-    context: context,
-    builder: (sheetContext) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-            child: Text(
-              '删除「$title」',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
+  Future<({bool deleteAlbumFiles, bool deleteDriveBackup})?> _askDeleteMode(
+    String title,
+  ) {
+    var deleteDrive = false;
+    return showModalBottomSheet<({bool deleteAlbumFiles, bool deleteDriveBackup})>(
+      context: context,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Text(
+                  '删除「$title」',
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (widget.hasDriveBackup)
+                CheckboxListTile(
+                  key: const Key('viewer_delete_drive_backup_checkbox'),
+                  value: deleteDrive,
+                  onChanged: (v) => setSheetState(() => deleteDrive = v ?? false),
+                  title: const Text('同时删除 Google Drive 上的备份', style: TextStyle(fontSize: 14)),
+                  controlAffinity: ListTileControlAffinity.leading,
+                ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: const Text('仅删除记录'),
+                subtitle: const Text('相册中的文件保留，可撤销'),
+                onTap: () => Navigator.of(sheetContext).pop((
+                  deleteAlbumFiles: false,
+                  deleteDriveBackup: deleteDrive,
+                )),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_forever),
+                title: const Text('同时删除相册文件'),
+                subtitle: const Text('会先请求系统确认，删除后无法撤销'),
+                onTap: () => Navigator.of(sheetContext).pop((
+                  deleteAlbumFiles: true,
+                  deleteDriveBackup: deleteDrive,
+                )),
+              ),
+              const SizedBox(height: 8),
+            ],
           ),
-          ListTile(
-            leading: const Icon(Icons.delete_outline),
-            title: const Text('仅删除记录'),
-            subtitle: const Text('相册中的文件保留，可撤销'),
-            onTap: () => Navigator.of(sheetContext).pop(false),
-          ),
-          ListTile(
-            leading: const Icon(Icons.delete_forever),
-            title: const Text('同时删除相册文件'),
-            subtitle: const Text('会先请求系统确认，删除后无法撤销'),
-            onTap: () => Navigator.of(sheetContext).pop(true),
-          ),
-          const SizedBox(height: 8),
-        ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   /// Delete what the bar acts on — the page in view, or every selected item.
   ///
@@ -1395,8 +1438,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     final title = items.length == 1
         ? (counts.livePhotos > 0 ? '实况（共 2 个文件）' : '第 ${_position.position} 项')
         : counts.format(nonLiveFallback: '已选的 ${items.length} 项');
-    final withFile = await _askDeleteMode(title);
-    if (withFile == null || !mounted) return;
+    final choice = await _askDeleteMode(title);
+    if (choice == null || !mounted) return;
+    final withFile = choice.deleteAlbumFiles;
     setState(() => _busy = true);
     final messenger = ScaffoldMessenger.of(context);
 
@@ -1419,6 +1463,23 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             messenger.showSnackBar(const SnackBar(content: Text('删除失败，请重试')));
           }
           return;
+        }
+        // build 111 fix 4: with a checkbox shown the user decided for every
+        // item (delete from Drive vs keep + mark localDeleted). Without a
+        // Drive backup there is nothing to do — checked or not.
+        if (widget.hasDriveBackup) {
+          final succeededItems = items
+              .map((e) => e.item)
+              .where((it) => result.succeededIndices.contains(it.index))
+              .toList();
+          if (succeededItems.isNotEmpty) {
+            unawaited(
+              widget.onDeleteDriveItems?.call(
+                succeededItems,
+                deleteDriveBackup: choice.deleteDriveBackup,
+              ),
+            );
+          }
         }
 
         for (final index in result.succeededIndices) {
@@ -1560,30 +1621,6 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       _currentIndex = position;
     });
     if (_pageController.hasClients) _pageController.jumpToPage(_currentIndex);
-  }
-
-  /// Nothing of the post is left: offer to drop the record as well.
-  Future<void> _askDeletePost() async {
-    final agreed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('这个帖子已经全部删除'),
-        content: const Text('帖子里的媒体都已删除，是否同时删除整条历史记录？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('保留记录'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('删除记录'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    if (agreed == true) await widget.onDeletePost?.call();
-    if (mounted) Navigator.of(context).pop();
   }
 
   /// Swap the visible pages, keeping the page the user was looking at.
@@ -2008,6 +2045,15 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                             ),
                                           ),
                                         ),
+                                        if (widget.driveBackupState != null &&
+                                            DriveBackupBadge.isVisibleState(
+                                              widget.driveBackupState!,
+                                            )) ...[
+                                          const SizedBox(width: 6),
+                                          DriveBackupBadge(
+                                            state: widget.driveBackupState!,
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),
@@ -2253,6 +2299,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           onSave: widget.showSave
                               ? () => Navigator.of(context).pop(true)
                               : null,
+                          driveBackupState: widget.driveBackupState,
+                          onBackupPost: widget.onBackupPost,
+                          onRebackupMissing: widget.onRebackupMissing,
                         ),
                       ],
                     ),
@@ -2268,7 +2317,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 }
 
 /// What the 「更多」 menu keeps once the bar cannot fit them all.
-enum _BrowserMoreAction { openOriginal, redownloadMissing }
+enum _BrowserMoreAction { openOriginal, redownloadMissing, backupPost, rebackupMissing }
 
 /// Bottom action bar of the fullscreen viewer.
 ///
@@ -2292,6 +2341,9 @@ class _BrowserActionBar extends StatelessWidget {
     required this.onShare,
     required this.onOpenOriginal,
     required this.onSave,
+    this.driveBackupState,
+    this.onBackupPost,
+    this.onRebackupMissing,
   });
 
   final int selectionCount;
@@ -2304,6 +2356,9 @@ class _BrowserActionBar extends StatelessWidget {
   final Future<void> Function()? onShare;
   final VoidCallback? onOpenOriginal;
   final VoidCallback? onSave;
+  final DriveBackupState? driveBackupState;
+  final Future<void> Function()? onBackupPost;
+  final Future<void> Function()? onRebackupMissing;
 
   /// One button slot: 48 dp high, and 48 dp wide keeps four of them side by
   /// side with the hint or the missing-items button on a 320 dp screen.
@@ -2565,11 +2620,60 @@ class _BrowserActionBar extends StatelessWidget {
           onOpenOriginal?.call();
         case _BrowserMoreAction.redownloadMissing:
           onRedownloadMissing?.call();
+        case _BrowserMoreAction.backupPost:
+          onBackupPost?.call();
+        case _BrowserMoreAction.rebackupMissing:
+          onRebackupMissing?.call();
       }
     },
     itemBuilder: (context) => [
       if (onOpenOriginal != null)
         _menuItem(_BrowserMoreAction.openOriginal, Icons.open_in_new, '打开原帖'),
+      if (onBackupPost != null || driveBackupState != null)
+        PopupMenuItem<_BrowserMoreAction>(
+          enabled: false,
+          height: 36,
+          padding: const EdgeInsets.only(left: 12, right: 12),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.cloud_outlined,
+                size: 16,
+                color: (driveBackupState == null ||
+                        !DriveBackupBadge.isVisibleState(driveBackupState!))
+                    ? Colors.white70
+                    : DriveBackupBadge.colorFor(
+                        driveBackupState!,
+                        context,
+                        onDark: true,
+                      ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '云备份：${DriveBackupBadge.labelFor(driveBackupState ?? DriveBackupState.none)}',
+                style: const TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+            ],
+          ),
+        ),
+      if (onBackupPost != null &&
+          (driveBackupState == null ||
+              driveBackupState == DriveBackupState.none ||
+              driveBackupState == DriveBackupState.cancelled ||
+              driveBackupState == DriveBackupState.skipped ||
+              driveBackupState == DriveBackupState.failed))
+        _menuItem(
+          _BrowserMoreAction.backupPost,
+          Icons.cloud_upload_outlined,
+          driveBackupState == DriveBackupState.failed ? '重试备份' : '备份此帖',
+        ),
+      if (onRebackupMissing != null && driveBackupState == DriveBackupState.cloudMissing)
+        _menuItem(
+          _BrowserMoreAction.rebackupMissing,
+          Icons.cloud_sync_outlined,
+          '重新备份',
+        ),
       if (missingInMenu && missingCount > 0 && onRedownloadMissing != null)
         _menuItem(
           _BrowserMoreAction.redownloadMissing,

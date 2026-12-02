@@ -9,8 +9,12 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
 class DeleteSheetResult {
-  const DeleteSheetResult({required this.deleteFiles});
+  const DeleteSheetResult({
+    required this.deleteFiles,
+    this.deleteDriveBackup = false,
+  });
   final bool deleteFiles;
+  final bool deleteDriveBackup;
 }
 
 /// [recordCount] records are about to be deleted; [itemCount] of their items
@@ -24,6 +28,7 @@ Future<DeleteSheetResult?> showDeleteRecordsSheet(
   required int itemCount,
   String? itemSummary,
   bool cancelDownloads = false,
+  bool hasDriveBackup = false,
 }) {
   return showModalBottomSheet<DeleteSheetResult>(
     context: context,
@@ -37,6 +42,7 @@ Future<DeleteSheetResult?> showDeleteRecordsSheet(
       itemCount: itemCount,
       itemSummary: itemSummary,
       cancelDownloads: cancelDownloads,
+      hasDriveBackup: hasDriveBackup,
     ),
   );
 }
@@ -47,8 +53,10 @@ class _DeleteSheet extends StatefulWidget {
     required this.itemCount,
     this.itemSummary,
     required this.cancelDownloads,
+    required this.hasDriveBackup,
   });
   final bool cancelDownloads;
+  final bool hasDriveBackup;
 
   final int recordCount;
   final int itemCount;
@@ -60,6 +68,7 @@ class _DeleteSheet extends StatefulWidget {
 
 class _DeleteSheetState extends State<_DeleteSheet> {
   bool _deleteFiles = false;
+  bool _deleteDriveBackup = false;
 
   @override
   Widget build(BuildContext context) {
@@ -127,6 +136,36 @@ class _DeleteSheetState extends State<_DeleteSheet> {
                   ],
                 ),
               ),
+            if (widget.hasDriveBackup) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: SecondaryBg.beige(context),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: InkWell(
+                  onTap: () =>
+                      setState(() => _deleteDriveBackup = !_deleteDriveBackup),
+                  child: Row(
+                    children: [
+                      Checkbox(
+                        key: const Key('delete_drive_backup_checkbox'),
+                        value: _deleteDriveBackup,
+                        onChanged: (v) =>
+                            setState(() => _deleteDriveBackup = v ?? false),
+                      ),
+                      const Expanded(
+                        child: Text(
+                          '同时删除 Google Drive 上的备份',
+                          style: TextStyle(fontSize: 14),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 20),
             Row(
               children: [
@@ -152,7 +191,10 @@ class _DeleteSheetState extends State<_DeleteSheet> {
                       shape: const StadiumBorder(),
                     ),
                     onPressed: () => Navigator.of(context).pop(
-                      DeleteSheetResult(deleteFiles: _deleteFiles),
+                      DeleteSheetResult(
+                        deleteFiles: _deleteFiles,
+                        deleteDriveBackup: _deleteDriveBackup,
+                      ),
                     ),
                     child: const Text('删除'),
                   ),

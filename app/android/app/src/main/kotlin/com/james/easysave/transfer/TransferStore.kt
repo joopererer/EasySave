@@ -26,7 +26,7 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "transfer.db"
-        const val DB_VERSION = 5
+        const val DB_VERSION = 6
         const val TABLE_JOBS = "transfer_jobs"
 
         const val COL_JOB_ID = "job_id"
@@ -55,6 +55,10 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
         const val COL_READBACK_MATCH = "readback_match"
         const val COL_HISTORY_PENDING = "history_pending"
         const val COL_BATCH_TOTAL_COUNT = "batch_total_count"
+        const val COL_PLATFORM = "platform"
+        const val COL_POST_ID = "post_id"
+        const val COL_ITEM_INDEX = "item_index"
+        const val COL_MIME = "mime"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -85,7 +89,11 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
                 $COL_PROVENANCE_STATUS TEXT,
                 $COL_READBACK_MATCH INTEGER,
                 $COL_HISTORY_PENDING INTEGER NOT NULL DEFAULT 0,
-                $COL_BATCH_TOTAL_COUNT INTEGER NOT NULL DEFAULT 0
+                $COL_BATCH_TOTAL_COUNT INTEGER NOT NULL DEFAULT 0,
+                $COL_PLATFORM TEXT,
+                $COL_POST_ID TEXT,
+                $COL_ITEM_INDEX INTEGER NOT NULL DEFAULT 1,
+                $COL_MIME TEXT
             )
             """.trimIndent()
         )
@@ -115,6 +123,12 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
         }
         if (oldVersion < 5) {
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $COL_BATCH_TOTAL_COUNT INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 6) {
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $COL_PLATFORM TEXT")
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $COL_POST_ID TEXT")
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $COL_ITEM_INDEX INTEGER NOT NULL DEFAULT 1")
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $COL_MIME TEXT")
         }
     }
 
@@ -146,6 +160,10 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
             put(COL_READBACK_MATCH, job.readbackMatch?.let { if (it) 1 else 0 })
             put(COL_HISTORY_PENDING, if (job.historyPending) 1 else 0)
             put(COL_BATCH_TOTAL_COUNT, job.batchTotalCount)
+            put(COL_PLATFORM, job.platform)
+            put(COL_POST_ID, job.postId)
+            put(COL_ITEM_INDEX, job.itemIndex)
+            put(COL_MIME, job.mime)
         }
         writableDatabase.insertWithOnConflict(
             TABLE_JOBS,
@@ -474,6 +492,10 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
             readbackMatch = optBoolean(COL_READBACK_MATCH),
             historyPending = optBoolean(COL_HISTORY_PENDING) ?: false,
             batchTotalCount = optLong(COL_BATCH_TOTAL_COUNT, 0L).toInt(),
+            platform = optString(COL_PLATFORM),
+            postId = optString(COL_POST_ID),
+            itemIndex = optLong(COL_ITEM_INDEX, 1L).toInt(),
+            mime = optString(COL_MIME),
         )
     }
 }

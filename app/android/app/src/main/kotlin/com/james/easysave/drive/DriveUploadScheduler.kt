@@ -1,0 +1,1230 @@
+package com.james.easysave.drive
+
+import com.james.easysave.transfer.NetworkCapabilityChecker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLException
+
+data class ResolvedDriveSource(
+    val source: DriveUploadSource,
+    val size: Long,
+    val mimeType: String,
+    val fileName: String,
+)
+
+data class DriveNotificationSummary(
+    val activeCount: Int,
+    val doneCount: Int,
+    val totalCount: Int,
+    val totalBytes: Long = 0L,
+    val uploadedBytes: Long = 0L,
+    val pausedReason: String? = null,
+    val isIdle: Boolean = activeCount == 0,
+    val failedCount: Int = 0,
+    /** Whether the default network is currently NET_CAPABILITY_VALIDATED. */
+    val networkValidated: Boolean = true,
+    /** Jobs currently UPLOADING or VERIFYING (bytes are moving). */
+    val runningCount: Int = 0,
+    /** Current Wi-Fi-only policy. */
+    val wifiOnly: Boolean = true,
+    /** Whether the current network is unmetered (validated && !metered). */
+    val unmetered: Boolean = true,
+)
+
+sealed interface DriveSchedulerEvent {
+    data class Enqueue(val jobs: List<DriveUploadJob>) : DriveSchedulerEvent
+    data class Cancel(val assetId: String) : DriveSchedulerEvent
+    data object CancelAllQueued : DriveSchedulerEvent
+    data object RemoveAllFailed : DriveSchedulerEvent
+    data class Retry(val assetId: String) : DriveSchedulerEvent
+    data object RetryAllFailed : DriveSchedulerEvent
+    data object ClearCompleted : DriveSchedulerEvent
+    data object ClearAll : DriveSchedulerEvent
+    data class SetWifiOnly(val enabled: Boolean) : DriveSchedulerEvent
+    data class PauseQueue(val reason: String) : DriveSchedulerEvent
+    data object ResumeQueue : DriveSchedulerEvent
+    data object Restore : DriveSchedulerEvent
+    data class NetworkChanged(val isAvailable: Boolean) : DriveSchedulerEvent
+    data class WorkerFinished(
+        val assetId: String,
+        val state: DriveJobState,
+        val reason: String? = null,
+        val driveFileId: String? = null,
+        val uploadedBytes: Long = 0L,
+        val pauseQueueReason: String? = null,
+        val md5: String? = null,
+    ) : DriveSchedulerEvent
+    data class Sync(val ack: CompletableDeferred<Unit>) : DriveSchedulerEvent
+}
+
+data class DriveUploadProgressEvent(
+    val type: String, // job_state | job_progress | queue_paused | queue_cleared
+    val assetId: String,
+    val state: DriveJobState,
+    val uploadedBytes: Long,
+    val totalBytes: Long,
+    val reason: String? = null,
+    val driveFileId: String? = null,
+    val pausedReason: String? = null,
+    /** When this event left the native side, for the badge latency log. */
+    val nativeMs: Long = System.currentTimeMillis(),
+    /** `media` or `post` (the posts JSON task). */
+    val kind: String = DriveUploadJob.KIND_MEDIA,
+)
+
+/**
+ * Single-thread actor upload scheduler (concurrency = 1) running inside TransferService.
+ * Persists queue state & resumable session URIs in drive_upload.db (drive_upload_jobs).
+ */
+class DriveUploadScheduler(
+    private val jobStore: DriveJobStore,
+    private val folderCache: DriveFolderCache,
+    private val apiClient: DriveApiClient,
+    private val tokenProvider: DriveTokenProvider,
+    private val mediaResolver: (mediaId: String) -> ResolvedDriveSource?,
+    private val networkChecker: NetworkCapabilityChecker,
+    private val scope: CoroutineScope,
+    private val eventListener: (DriveUploadProgressEvent) -> Unit = {},
+    private val onIdleChanged: ((Boolean) -> Unit)? = null,
+    private val backoffSeconds: List<Long> = DriveApiClient.DEFAULT_BACKOFF_SECONDS,
+    initialWifiOnly: Boolean = true,
+    private val networkEvalDelayMs: Long = 2_000L,
+    private val networkGraceWindowMs: Long = 15_000L,
+    private val networkGraceRetryDelayMs: Long = 5_000L,
+    /**
+     * Builds the `posts/<platform>_<postId>.json` body from local data only
+     * (drive_upload.db + transfer.db + acked post metadata), so the post task
+     * never needs a Flutter engine. Null disables the post task.
+     */
+    private val postJsonBuilder: ((platform: String, postId: String) -> String?)? = null,
+) : ReconcileJobSink {
+    companion object {
+        val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
+
+        fun isNetworkError(t: Throwable): Boolean {
+            var cur: Throwable? = t
+            while (cur != null) {
+                if (cur is UnknownHostException ||
+                    cur is ConnectException ||
+                    cur is SocketTimeoutException ||
+                    cur is SSLException
+                ) {
+                    return true
+                }
+                if (cur is IOException && cur !is DriveApiException) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            return false
+        }
+    }
+
+    val jobs = ConcurrentHashMap<String, DriveUploadJob>()
+    private val actorChannel = Channel<DriveSchedulerEvent>(Channel.UNLIMITED)
+
+    @Volatile
+    var wifiOnly: Boolean = initialWifiOnly
+        private set
+
+    @Volatile
+    var queuePausedReason: String? = null
+        private set
+
+    @Volatile
+    var notificationSnapshot: DriveNotificationSummary = DriveNotificationSummary(0, 0, 0)
+        private set
+
+    @Volatile
+    private var lastNetworkChangeAtMs: Long? = null
+
+    private var activeAssetId: String? = null
+    private var activeCoroutineJob: Job? = null
+    private var networkWaiter: CompletableDeferred<Unit>? = null
+    private var lastOrderTs: Long = 0L
+    private val lastProgressEmitMs = ConcurrentHashMap<String, Long>()
+
+    private fun nextOrderTs(): Long {
+        val now = System.currentTimeMillis()
+        lastOrderTs = if (now > lastOrderTs) now else lastOrderTs + 1L
+        return lastOrderTs
+    }
+
+    init {
+        scope.launch {
+            for (event in actorChannel) {
+                try {
+                    processEvent(event)
+                    publishNotificationSnapshot()
+                } catch (_: Throwable) {
+                } finally {
+                    if (event is DriveSchedulerEvent.Sync) {
+                        event.ack.complete(Unit)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Suspends until all previously enqueued actor events and snapshot updates complete. */
+    internal suspend fun awaitActorIdle() {
+        val ack = CompletableDeferred<Unit>()
+        send(DriveSchedulerEvent.Sync(ack))
+        ack.await()
+    }
+
+    private fun publishNotificationSnapshot() {
+        notificationSnapshot = computeNotificationSummary()
+    }
+
+    fun send(event: DriveSchedulerEvent) {
+        actorChannel.trySend(event)
+    }
+
+    fun isIdle(): Boolean {
+        if (activeAssetId != null) return false
+        if (queuePausedReason != null) return true
+        return jobs.values.none {
+            it.state == DriveJobState.QUEUED ||
+                it.state == DriveJobState.UPLOADING ||
+                it.state == DriveJobState.VERIFYING
+        }
+    }
+
+    fun enqueue(rawJobs: List<DriveUploadJob>): Int {
+        val valid = mutableListOf<DriveUploadJob>()
+        val byPost = LinkedHashMap<String, MutableList<String>>()
+        var rejected = 0
+        for (job in rawJobs) {
+            if (job.platform !in ALLOWED_PLATFORMS) {
+                DriveLog.enqueueRejected("no_platform")
+                rejected++
+                continue
+            }
+            valid.add(job)
+            byPost.getOrPut(job.postId) { mutableListOf() }.add(job.role)
+        }
+        for ((postId, roles) in byPost) {
+            DriveLog.enqueueSummary(postId, roles.size, roles.distinct(), rejected)
+        }
+        if (valid.isNotEmpty()) {
+            send(DriveSchedulerEvent.Enqueue(valid))
+        }
+        return valid.size
+    }
+
+    fun cancel(assetId: String) = send(DriveSchedulerEvent.Cancel(assetId))
+    fun cancelAllQueued() = send(DriveSchedulerEvent.CancelAllQueued)
+    fun removeAllFailed() = send(DriveSchedulerEvent.RemoveAllFailed)
+    fun retry(assetId: String) = send(DriveSchedulerEvent.Retry(assetId))
+    fun retryAllFailed() = send(DriveSchedulerEvent.RetryAllFailed)
+    /// "清除已完成": hides done/skipped jobs (queue_hidden=1) in drive_upload.db
+    /// without deleting them, so history badges keep seeing them as backed up.
+    /// Synchronous so the Flutter caller sees the updated snapshot immediately.
+    fun hideCompletedNow(): Int {
+        val targets = jobs.values.filter { it.state == DriveJobState.DONE || it.state == DriveJobState.SKIPPED }
+        var hidden = 0
+        for (cur in targets) {
+            if (!cur.queueHidden) {
+                val next = cur.copy(queueHidden = true)
+                jobs[next.assetId] = next
+                jobStore.upsertJob(next)
+                hidden++
+            }
+        }
+        return hidden
+    }
+    fun clearCompleted() = send(DriveSchedulerEvent.ClearCompleted)
+    fun clearAll() = send(DriveSchedulerEvent.ClearAll)
+    fun setWifiOnly(enabled: Boolean) = send(DriveSchedulerEvent.SetWifiOnly(enabled))
+    fun pauseQueue(reason: String) = send(DriveSchedulerEvent.PauseQueue(reason))
+    fun resumeQueue() = send(DriveSchedulerEvent.ResumeQueue)
+    fun restoreFromStore() = send(DriveSchedulerEvent.Restore)
+
+    /** P1-4 reconciliation: mark a job's state (e.g. DONE -> CLOUD_MISSING) and persist it. */
+    override fun markJobState(
+        assetId: String,
+        state: DriveJobState,
+        reason: String?,
+        driveFileId: String?,
+        sessionUri: String?,
+    ): DriveUploadJob? {
+        val cur = jobs[assetId] ?: jobStore.getJob(assetId) ?: return null
+        return updateJobState(cur, state, reason = reason, driveFileId = driveFileId, sessionUri = sessionUri)
+    }
+
+    /**
+     * P1-4 reconciliation: re-register a Drive-only file as done locally. The
+     * local record was lost (build 106 "清除已完成" deleted done rows), so the
+     * badge must come back without re-uploading anything.
+     */
+    override fun registerAdopted(job: DriveUploadJob): Boolean {
+        val existing = jobs[job.assetId] ?: jobStore.getJob(job.assetId)
+        if (existing != null) return false
+        val adopted = job.copy(
+            state = DriveJobState.DONE,
+            queueHidden = true,
+            kind = DriveUploadJob.KIND_MEDIA,
+            updatedAt = System.currentTimeMillis(),
+        )
+        jobs[adopted.assetId] = adopted
+        jobStore.upsertJob(adopted)
+        DriveLog.jobTransition(adopted.assetId, adopted.role, "none", adopted.state.value, "adopted")
+        emitState(adopted)
+        return true
+    }
+
+    /** P1-4 reconciliation: wake the dispatcher so re-queued jobs start. */
+    override fun kick() = dispatchNextIfIdle()
+
+    /**
+     * Queues the native `posts/<platform>_<postId>.json` task (build 110).
+     *
+     * De-duplicated by postKey through the single job id `post:<platform>:<postId>`;
+     * a post whose files change again (content_changed) re-queues the same task.
+     * It is the lowest priority in the queue so media bytes always go first.
+     */
+    fun enqueuePostJson(platform: String, postId: String, reason: String): Boolean {
+        if (postJsonBuilder == null) return false
+        val canonicalPlatform = platform.trim().lowercase()
+        val canonicalPost = postId.trim()
+        if (canonicalPlatform !in ALLOWED_PLATFORMS || canonicalPost.isEmpty()) return false
+        val postKey = NativePostJsonBuilder.postKey(canonicalPlatform, canonicalPost)
+        val files = jobs.values.count {
+            it.kind == DriveUploadJob.KIND_MEDIA &&
+                it.platform == canonicalPlatform &&
+                it.postId == canonicalPost &&
+                it.state == DriveJobState.DONE &&
+                !it.driveFileId.isNullOrBlank()
+        }
+        if (files == 0) return false
+        val assetId = NativePostJsonBuilder.postAssetId(canonicalPlatform, canonicalPost)
+        val current = jobs[assetId]
+        if (current != null && current.state in setOf(
+                DriveJobState.QUEUED,
+                DriveJobState.UPLOADING,
+                DriveJobState.VERIFYING,
+                DriveJobState.WAITING_NETWORK,
+                DriveJobState.WAITING_WIFI,
+            )
+        ) {
+            // Already pending: the queued task will read the latest local data.
+            return false
+        }
+        val job = DriveUploadJob(
+            assetId = assetId,
+            mediaId = "",
+            platform = canonicalPlatform,
+            postId = canonicalPost,
+            itemIndex = 0,
+            role = "post",
+            fileName = "posts/${canonicalPlatform}_$canonicalPost.json",
+            mimeType = "application/json",
+            downloadedAt = System.currentTimeMillis(),
+            expectedSize = 0L,
+            kind = DriveUploadJob.KIND_POST,
+        )
+        DriveLog.postEnqueue(postKey, files, reason)
+        send(DriveSchedulerEvent.Enqueue(listOf(job)))
+        return true
+    }
+
+    /**
+     * P1-4 "云端缺失" 重新备份: re-queue the CLOUD_MISSING jobs of a post (or a
+     * single asset) that still have a local file. Returns the number re-queued;
+     * caller distinguishes "both missing" from "enqueued" by targets count.
+     */
+    fun rebackupMissing(platform: String, postId: String?): Int {
+        val targets = jobs.values.filter {
+            it.state == DriveJobState.CLOUD_MISSING &&
+                it.platform == platform &&
+                (postId == null || it.postId == postId)
+        }
+        var enqueued = 0
+        for (job in targets) {
+            val present = try {
+                mediaResolver(job.mediaId) != null
+            } catch (_: Throwable) {
+                false
+            }
+            if (present) {
+                // build 111: drop the stale session/drive file so the re-backup
+                // cannot "resume" a session whose file already landed in trash.
+                updateJobState(
+                    job,
+                    DriveJobState.QUEUED,
+                    reason = null,
+                    driveFileId = null,
+                    sessionUri = null,
+                    updatedAt = nextOrderTs(),
+                )
+                enqueued++
+            }
+        }
+        if (enqueued > 0) dispatchNextIfIdle()
+        return enqueued
+    }
+
+    /** Number of CLOUD_MISSING jobs currently held (for re-backup target detection). */
+    fun countCloudMissing(platform: String, postId: String?): Int = jobs.values.count {
+        it.state == DriveJobState.CLOUD_MISSING &&
+            it.platform == platform &&
+            (postId == null || it.postId == postId)
+    }
+
+    fun snapshot(): List<DriveUploadJob> {
+        if (jobs.isNotEmpty()) {
+            return jobs.values.sortedByDescending { it.downloadedAt }
+        }
+        return try {
+            jobStore.getAllJobs().also { loaded ->
+                loaded.forEach { jobs[it.assetId] = it }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    // 本轮活跃统计（仅限 Actor 线程读写）：从转为活跃开始，到全部空闲为止，不跨轮次累计
+    private val roundAssetIds = LinkedHashSet<String>()
+    private var roundActive = false
+
+    fun notificationSummary(): DriveNotificationSummary = notificationSnapshot
+
+    private fun computeNotificationSummary(): DriveNotificationSummary {
+        val nonTerminal = jobs.values.filter {
+            !it.state.isTerminal &&
+                !(it.state == DriveJobState.DONE && it.reason == "existing")
+        }
+        if (nonTerminal.isNotEmpty()) {
+            if (!roundActive) {
+                roundAssetIds.clear()
+                roundActive = true
+            }
+            for (j in nonTerminal) {
+                roundAssetIds.add(j.assetId)
+            }
+        } else {
+            roundActive = false
+        }
+        val relevant = roundAssetIds.mapNotNull { jobs[it] }.filter {
+            it.state != DriveJobState.CANCELLED &&
+                it.state != DriveJobState.SKIPPED &&
+                !(it.state == DriveJobState.DONE && it.reason == "existing")
+        }
+        val activeCount = nonTerminal.size
+        val doneCount = relevant.count { it.state == DriveJobState.DONE }
+        val failedCount = relevant.count { it.state == DriveJobState.FAILED }
+        val runningCount = jobs.values.count {
+            it.state == DriveJobState.UPLOADING || it.state == DriveJobState.VERIFYING
+        }
+        val totalBytes = relevant.sumOf { if (it.expectedSize > 0) it.expectedSize else 0L }
+        val uploadedBytes = relevant.sumOf {
+            if (it.state == DriveJobState.DONE) it.expectedSize else it.uploadedBytes
+        }
+        return DriveNotificationSummary(
+            activeCount = activeCount,
+            doneCount = doneCount,
+            totalCount = relevant.size,
+            totalBytes = totalBytes,
+            uploadedBytes = uploadedBytes,
+            pausedReason = queuePausedReason,
+            isIdle = activeCount == 0,
+            failedCount = failedCount,
+            networkValidated = networkChecker.isDefaultNetworkValidated(),
+            runningCount = runningCount,
+            wifiOnly = wifiOnly,
+            unmetered = networkChecker.isDefaultNetworkUnmetered(),
+        )
+    }
+
+    private fun updateJobState(
+        cur: DriveUploadJob,
+        newState: DriveJobState,
+        reason: String? = cur.reason,
+        driveFileId: String? = cur.driveFileId,
+        uploadedBytes: Long = cur.uploadedBytes,
+        updatedAt: Long = System.currentTimeMillis(),
+        md5: String? = cur.md5,
+        sessionUri: String? = cur.sessionUri,
+    ): DriveUploadJob {
+        if (!DriveJobState.isValidTransition(cur.state, newState)) {
+            DriveLog.w("illegal_transition asset=${cur.assetId.take(12)} ${cur.state.value}->${newState.value} reason=${reason ?: "none"}")
+            return cur
+        }
+        if (cur.state != newState || cur.reason != reason) {
+            DriveLog.jobTransition(cur.assetId, cur.role, cur.state.value, newState.value, reason)
+        }
+        val next = cur.copy(
+            state = newState,
+            reason = reason,
+            driveFileId = driveFileId,
+            uploadedBytes = uploadedBytes,
+            updatedAt = updatedAt,
+            md5 = md5,
+            sessionUri = sessionUri,
+        )
+        jobs[next.assetId] = next
+        jobStore.upsertJob(next)
+        emitState(next)
+        return next
+    }
+
+    private fun processEvent(event: DriveSchedulerEvent) {
+        when (event) {
+            is DriveSchedulerEvent.Sync -> Unit
+            is DriveSchedulerEvent.Restore -> {
+                jobStore.cleanupOldRecords()
+                val stored = jobStore.getAllJobs()
+                for (j in stored) {
+                    val restored = if (!j.state.isTerminal && j.state != DriveJobState.QUEUED) {
+                        j.copy(state = DriveJobState.QUEUED, reason = null, updatedAt = nextOrderTs()).also {
+                            jobStore.upsertJob(it)
+                        }
+                    } else {
+                        j
+                    }
+                    jobs[restored.assetId] = restored
+                }
+                dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.Enqueue -> {
+                for (j in event.jobs) {
+                    val existing = jobs[j.assetId] ?: jobStore.getJob(j.assetId)
+                    if (existing != null && !existing.state.isTerminal) {
+                        continue
+                    }
+                    val queued = j.copy(
+                        state = DriveJobState.QUEUED,
+                        reason = null,
+                        updatedAt = nextOrderTs(),
+                    )
+                    DriveLog.jobTransition(queued.assetId, queued.role, "none", queued.state.value, null)
+                    jobs[queued.assetId] = queued
+                    jobStore.upsertJob(queued)
+                    emitState(queued)
+                }
+                dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.Cancel -> {
+                val cur = jobs[event.assetId] ?: return
+                if (cur.state.isTerminal && cur.state != DriveJobState.FAILED) return
+                if (activeAssetId == event.assetId) {
+                    activeCoroutineJob?.cancel()
+                    activeCoroutineJob = null
+                    activeAssetId = null
+                }
+                updateJobState(cur, DriveJobState.CANCELLED, reason = "cancelled")
+                notifyIdleChanged()
+                dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.RemoveAllFailed -> {
+                for (cur in jobs.values.toList()) {
+                    if (cur.state == DriveJobState.FAILED) {
+                        updateJobState(cur, DriveJobState.CANCELLED, reason = "cancelled")
+                    }
+                }
+                notifyIdleChanged()
+            }
+            is DriveSchedulerEvent.CancelAllQueued -> {
+                activeCoroutineJob?.cancel()
+                activeCoroutineJob = null
+                activeAssetId = null
+                networkWaiter?.cancel()
+                networkWaiter = null
+                for (cur in jobs.values.toList()) {
+                    if (!cur.state.isTerminal) {
+                        updateJobState(cur, DriveJobState.CANCELLED, reason = "cancelled")
+                    }
+                }
+                notifyIdleChanged()
+            }
+            is DriveSchedulerEvent.Retry -> {
+                val cur = jobs[event.assetId] ?: jobStore.getJob(event.assetId) ?: return
+                if (cur.state != DriveJobState.FAILED &&
+                    cur.state != DriveJobState.SKIPPED &&
+                    cur.state != DriveJobState.CANCELLED &&
+                    cur.state != DriveJobState.CLOUD_MISSING
+                ) {
+                    return
+                }
+                if (queuePausedReason == "storage_quota_exceeded" || queuePausedReason == "needs_reauth") {
+                    queuePausedReason = null
+                }
+                updateJobState(
+                    cur,
+                    DriveJobState.QUEUED,
+                    reason = null,
+                    driveFileId = null,
+                    sessionUri = null,
+                    updatedAt = nextOrderTs(),
+                )
+                dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.RetryAllFailed -> {
+                if (queuePausedReason == "storage_quota_exceeded") {
+                    queuePausedReason = null
+                }
+                for (cur in jobs.values.toList()) {
+                    if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED) {
+                        updateJobState(
+                            cur,
+                            DriveJobState.QUEUED,
+                            reason = null,
+                            driveFileId = null,
+                            sessionUri = null,
+                            updatedAt = nextOrderTs(),
+                        )
+                    }
+                }
+                dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.ClearCompleted -> {
+                hideCompletedNow()
+                eventListener(
+                    DriveUploadProgressEvent(
+                        type = "queue_cleared",
+                        assetId = "",
+                        state = DriveJobState.DONE,
+                        uploadedBytes = 0L,
+                        totalBytes = 0L,
+                    ),
+                )
+            }
+            is DriveSchedulerEvent.ClearAll -> {
+                activeCoroutineJob?.cancel()
+                activeCoroutineJob = null
+                activeAssetId = null
+                queuePausedReason = null
+                jobs.clear()
+                jobStore.clearAllJobs()
+                eventListener(
+                    DriveUploadProgressEvent(
+                        type = "queue_cleared",
+                        assetId = "",
+                        state = DriveJobState.DONE,
+                        uploadedBytes = 0L,
+                        totalBytes = 0L,
+                    ),
+                )
+                notifyIdleChanged()
+            }
+            is DriveSchedulerEvent.SetWifiOnly -> {
+                wifiOnly = event.enabled
+                if (!wifiOnly) {
+                    for (cur in jobs.values.toList()) {
+                        if (cur.state == DriveJobState.WAITING_WIFI) {
+                            updateJobState(cur, DriveJobState.QUEUED, reason = null, updatedAt = nextOrderTs())
+                        }
+                    }
+                    networkWaiter?.complete(Unit)
+                    networkWaiter = null
+                    dispatchNextIfIdle()
+                }
+            }
+            is DriveSchedulerEvent.PauseQueue -> {
+                activeAssetId?.let { id ->
+                    activeCoroutineJob?.cancel()
+                    activeCoroutineJob = null
+                    activeAssetId = null
+                    jobs[id]?.let { cur ->
+                        if (!cur.state.isTerminal) {
+                            updateJobState(cur, DriveJobState.QUEUED, reason = event.reason)
+                        }
+                    }
+                }
+                queuePausedReason = event.reason
+                emitPaused(event.reason)
+                notifyIdleChanged()
+            }
+            is DriveSchedulerEvent.ResumeQueue -> {
+                queuePausedReason = null
+                dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.NetworkChanged -> {
+                lastNetworkChangeAtMs = System.currentTimeMillis()
+                val canProceed = if (wifiOnly) {
+                    networkChecker.isDefaultNetworkUnmetered()
+                } else {
+                    networkChecker.isDefaultNetworkValidated()
+                }
+                if (canProceed) {
+                    // Preserve original updatedAt order so waiting jobs resume serially in order.
+                    for (cur in jobs.values.sortedBy { it.updatedAt }) {
+                        if (cur.state == DriveJobState.WAITING_NETWORK || cur.state == DriveJobState.WAITING_WIFI) {
+                            updateJobState(cur, DriveJobState.QUEUED, reason = null, updatedAt = cur.updatedAt)
+                        }
+                    }
+                    networkWaiter?.complete(Unit)
+                    networkWaiter = null
+                    dispatchNextIfIdle()
+                }
+            }
+            is DriveSchedulerEvent.WorkerFinished -> {
+                if (activeAssetId == event.assetId) {
+                    activeAssetId = null
+                    activeCoroutineJob = null
+                }
+                if (event.pauseQueueReason != null) {
+                    jobs[event.assetId]?.let { cur ->
+                        updateJobState(cur, DriveJobState.QUEUED, reason = event.pauseQueueReason)
+                    }
+                    queuePausedReason = event.pauseQueueReason
+                    emitPaused(event.pauseQueueReason)
+                    notifyIdleChanged()
+                    return
+                }
+                val cur = jobs[event.assetId]
+                if (cur != null && cur.reason != "cancelled") {
+                    val updated = updateJobState(
+                        cur = cur,
+                        newState = event.state,
+                        reason = event.reason,
+                        driveFileId = event.driveFileId ?: cur.driveFileId,
+                        uploadedBytes = if (event.uploadedBytes > 0) event.uploadedBytes else cur.uploadedBytes,
+                        md5 = event.md5 ?: cur.md5,
+                    )
+                    if (updated.state == DriveJobState.DONE) {
+                        maybeEnqueuePostJson(updated)
+                    }
+                }
+                dispatchNextIfIdle()
+            }
+        }
+    }
+
+    private fun dispatchNextIfIdle() {
+        if (activeAssetId != null) return
+        if (queuePausedReason != null) {
+            notifyIdleChanged()
+            return
+        }
+        val next = jobs.values
+            .filter { it.state == DriveJobState.QUEUED }
+            // The posts JSON task is the lowest priority: its bytes are tiny but
+            // it must never delay a user's media upload.
+            .sortedWith(compareBy({ if (it.kind == DriveUploadJob.KIND_POST) 1 else 0 }, { it.updatedAt }))
+            .firstOrNull()
+        if (next == null) {
+            notifyIdleChanged()
+            return
+        }
+
+        // Check network & Wi-Fi constraint before starting worker
+        if (!networkChecker.isDefaultNetworkValidated()) {
+            updateJobState(next, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+            notifyIdleChanged()
+            return
+        }
+        if (wifiOnly && !networkChecker.isDefaultNetworkUnmetered()) {
+            updateJobState(next, DriveJobState.WAITING_WIFI, reason = "waiting_wifi")
+            notifyIdleChanged()
+            return
+        }
+
+        activeAssetId = next.assetId
+        val uploading = updateJobState(next, DriveJobState.UPLOADING, reason = null)
+        notifyIdleChanged()
+
+        activeCoroutineJob = scope.launch(Dispatchers.IO) {
+            runWorker(uploading)
+        }
+    }
+
+    private suspend fun awaitNetworkConstraint(job: DriveUploadJob) {
+        while (true) {
+            if (!networkChecker.isDefaultNetworkValidated()) {
+                val deferred = CompletableDeferred<Unit>()
+                networkWaiter = deferred
+                if (networkChecker.isDefaultNetworkValidated()) {
+                    networkWaiter = null
+                    continue
+                }
+                jobs[job.assetId]?.let { cur ->
+                    if (!cur.state.isTerminal) {
+                        updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                    }
+                }
+                deferred.await()
+                continue
+            }
+            if (wifiOnly && !networkChecker.isDefaultNetworkUnmetered()) {
+                val deferred = CompletableDeferred<Unit>()
+                networkWaiter = deferred
+                if (networkChecker.isDefaultNetworkUnmetered()) {
+                    networkWaiter = null
+                    continue
+                }
+                jobs[job.assetId]?.let { cur ->
+                    if (!cur.state.isTerminal) {
+                        updateJobState(cur, DriveJobState.WAITING_WIFI, reason = "waiting_wifi")
+                    }
+                }
+                deferred.await()
+                continue
+            }
+            return
+        }
+    }
+
+    private suspend fun runWorker(job: DriveUploadJob) {
+        if (job.kind == DriveUploadJob.KIND_POST) {
+            runPostJsonWorker(job)
+            return
+        }
+        var retryCount = 0
+        while (true) {
+            try {
+                awaitNetworkConstraint(job)
+                val resolved = mediaResolver(job.mediaId)
+                if (resolved == null) {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.SKIPPED,
+                            reason = "source_missing",
+                        ),
+                    )
+                    return
+                }
+
+                val existing = apiClient.findByAssetId(job.assetId, tokenProvider)
+                if (existing != null && existing.size == resolved.size) {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.DONE,
+                            reason = "existing",
+                            driveFileId = existing.id,
+                            uploadedBytes = resolved.size,
+                            md5 = existing.md5Checksum,
+                        ),
+                    )
+                    return
+                }
+
+                val ym = SimpleDateFormat("yyyy-MM", Locale.US).format(Date(job.downloadedAt))
+                val folderId = if (existing == null) {
+                    apiClient.ensureMediaFolderPath(
+                        platform = job.platform,
+                        yearMonth = ym,
+                        tokenProvider = tokenProvider,
+                        folderCache = folderCache,
+                        verifyCached = true,
+                    )
+                } else {
+                    job.folderId ?: ""
+                }
+
+                val props = DriveApiClient.buildMediaAppProperties(
+                    platform = job.platform,
+                    postId = job.postId,
+                    itemIndex = job.itemIndex,
+                    role = job.role,
+                )
+
+                val res = apiClient.uploadSourceResumable(
+                    uploadId = job.assetId,
+                    source = resolved.source,
+                    sourceLabel = "media:${job.mediaId}",
+                    fileName = job.fileName.ifBlank { resolved.fileName },
+                    mimeType = job.mimeType.ifBlank { resolved.mimeType },
+                    folderId = folderId,
+                    assetId = job.assetId,
+                    tokenProvider = tokenProvider,
+                    appProperties = props,
+                    existingFileId = existing?.id,
+                    initialSessionUri = jobs[job.assetId]?.sessionUri ?: job.sessionUri,
+                    folderRecovery = if (existing == null) {
+                        {
+                            folderCache.clearAllFolders()
+                            apiClient.ensureMediaFolderPath(
+                                platform = job.platform,
+                                yearMonth = ym,
+                                tokenProvider = tokenProvider,
+                                folderCache = folderCache,
+                                verifyCached = true,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    networkChecker = networkChecker,
+                    waitForNetwork = { awaitNetworkConstraint(job) },
+                    backoffSeconds = backoffSeconds,
+                    onSessionCreated = { newUri ->
+                        jobs[job.assetId]?.let { cur ->
+                            val withUri = cur.copy(
+                                sessionUri = newUri,
+                                folderId = folderId,
+                                updatedAt = System.currentTimeMillis(),
+                            )
+                            jobs[job.assetId] = withUri
+                            jobStore.upsertJob(withUri)
+                        }
+                    },
+                    onProgress = { uploaded, total, _, _ ->
+                        jobs[job.assetId]?.let { cur ->
+                            if (cur.state.isTerminal) return@let
+                            val updated = cur.copy(
+                                uploadedBytes = uploaded,
+                                expectedSize = total,
+                                updatedAt = System.currentTimeMillis(),
+                            )
+                            jobs[job.assetId] = updated
+                            jobStore.upsertJob(updated)
+                            val now = System.currentTimeMillis()
+                            val lastEmit = lastProgressEmitMs[job.assetId] ?: 0L
+                            if (now - lastEmit >= 500L || uploaded >= total) {
+                                lastProgressEmitMs[job.assetId] = now
+                                eventListener(
+                                    DriveUploadProgressEvent(
+                                        type = "job_progress",
+                                        assetId = job.assetId,
+                                        state = DriveJobState.UPLOADING,
+                                        uploadedBytes = uploaded,
+                                        totalBytes = total,
+                                    ),
+                                )
+                            }
+                        }
+                    },
+                    onStateChanged = { state, uploaded, _ ->
+                        val mapped = when (state) {
+                            DriveUploadState.WAITING_NETWORK ->
+                                if (wifiOnly && networkChecker.isDefaultNetworkValidated() && !networkChecker.isDefaultNetworkUnmetered()) {
+                                    DriveJobState.WAITING_WIFI
+                                } else {
+                                    DriveJobState.WAITING_NETWORK
+                                }
+                            else -> DriveJobState.UPLOADING
+                        }
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) {
+                                updateJobState(cur, mapped, uploadedBytes = uploaded)
+                            }
+                        }
+                    },
+                    onVerifying = {
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) {
+                                updateJobState(cur, DriveJobState.VERIFYING)
+                            }
+                        }
+                    },
+                )
+
+                send(
+                    DriveSchedulerEvent.WorkerFinished(
+                        assetId = job.assetId,
+                        state = DriveJobState.DONE,
+                        reason = null,
+                        driveFileId = res.driveFileId,
+                        uploadedBytes = res.uploadedBytes,
+                        md5 = res.md5Checksum,
+                    ),
+                )
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: DriveApiException) {
+                if (e.code == "needs_auth" || e.code == "needs_reauth") {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.QUEUED,
+                            pauseQueueReason = "needs_reauth",
+                        ),
+                    )
+                    return
+                } else if (e.code == "storage_quota_exceeded") {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.QUEUED,
+                            pauseQueueReason = "storage_quota_exceeded",
+                        ),
+                    )
+                    return
+                } else if (isNetworkError(e) || (e.statusCode != null && (e.statusCode >= 500 || e.statusCode == 429 || e.statusCode == 408))) {
+                    val curUploaded = jobs[job.assetId]?.uploadedBytes ?: job.uploadedBytes
+                    if (isNetworkError(e)) {
+                        DriveLog.retry("worker", e.javaClass.simpleName, "eval_2s", curUploaded, job.expectedSize)
+                        if (networkEvalDelayMs > 0L) delay(networkEvalDelayMs)
+                        if (!networkChecker.isDefaultNetworkValidated()) {
+                            awaitNetworkConstraint(job)
+                            jobs[job.assetId]?.let { cur ->
+                                if (!cur.state.isTerminal) updateJobState(cur, DriveJobState.UPLOADING, reason = null)
+                            }
+                            continue
+                        }
+                        if (wifiOnly && !networkChecker.isDefaultNetworkUnmetered()) {
+                            awaitNetworkConstraint(job)
+                            jobs[job.assetId]?.let { cur ->
+                                if (!cur.state.isTerminal) updateJobState(cur, DriveJobState.UPLOADING, reason = null)
+                            }
+                            continue
+                        }
+                        val lastChange = lastNetworkChangeAtMs
+                        val withinGrace = lastChange != null && (System.currentTimeMillis() - lastChange) <= networkGraceWindowMs
+                        if (withinGrace) {
+                            DriveLog.retry("worker", e.javaClass.simpleName, "grace_5s", curUploaded, job.expectedSize)
+                            if (networkGraceRetryDelayMs > 0L) delay(networkGraceRetryDelayMs)
+                            continue
+                        }
+                    }
+                    retryCount++
+                    if (retryCount > backoffSeconds.size) {
+                        DriveLog.retry("worker", e.javaClass.simpleName, "failed", curUploaded, job.expectedSize)
+                        send(
+                            DriveSchedulerEvent.WorkerFinished(
+                                assetId = job.assetId,
+                                state = DriveJobState.FAILED,
+                                reason = e.code,
+                            ),
+                        )
+                        return
+                    }
+                    val waitSec = backoffSeconds[retryCount - 1]
+                    DriveLog.retry("worker", e.javaClass.simpleName, "retry_$retryCount", curUploaded, job.expectedSize)
+                    if (waitSec > 0L) delay(waitSec * 1000L)
+                    continue
+                } else {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.FAILED,
+                            reason = e.code,
+                        ),
+                    )
+                    return
+                }
+            } catch (t: Throwable) {
+                val curUploaded = jobs[job.assetId]?.uploadedBytes ?: job.uploadedBytes
+                if (isNetworkError(t)) {
+                    DriveLog.retry("worker", t.javaClass.simpleName, "eval_2s", curUploaded, job.expectedSize)
+                    if (networkEvalDelayMs > 0L) delay(networkEvalDelayMs)
+                    if (!networkChecker.isDefaultNetworkValidated()) {
+                        awaitNetworkConstraint(job)
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) updateJobState(cur, DriveJobState.UPLOADING, reason = null)
+                        }
+                        continue
+                    }
+                    if (wifiOnly && !networkChecker.isDefaultNetworkUnmetered()) {
+                        awaitNetworkConstraint(job)
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) updateJobState(cur, DriveJobState.UPLOADING, reason = null)
+                        }
+                        continue
+                    }
+                    val lastChange = lastNetworkChangeAtMs
+                    val withinGrace = lastChange != null && (System.currentTimeMillis() - lastChange) <= networkGraceWindowMs
+                    if (withinGrace) {
+                        DriveLog.retry("worker", t.javaClass.simpleName, "grace_5s", curUploaded, job.expectedSize)
+                        if (networkGraceRetryDelayMs > 0L) delay(networkGraceRetryDelayMs)
+                        continue
+                    }
+                }
+                retryCount++
+                if (retryCount > backoffSeconds.size) {
+                    DriveLog.retry("worker", t.javaClass.simpleName, "failed", curUploaded, job.expectedSize)
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.FAILED,
+                            reason = t.javaClass.simpleName,
+                        ),
+                    )
+                    return
+                }
+                val waitSec = backoffSeconds[retryCount - 1]
+                DriveLog.retry("worker", t.javaClass.simpleName, "retry_$retryCount", curUploaded, job.expectedSize)
+                if (waitSec > 0L) delay(waitSec * 1000L)
+                continue
+            }
+        }
+    }
+
+    /**
+     * Uploads the `posts/<platform>_<postId>.json` task. The body is built on
+     * the native side from drive_upload.db + transfer.db + the acked post
+     * metadata, so this runs with no Flutter engine and no media file access.
+     */
+    private suspend fun runPostJsonWorker(job: DriveUploadJob) {
+        val builder = postJsonBuilder
+        var retryCount = 0
+        while (true) {
+            try {
+                awaitNetworkConstraint(job)
+                val json = builder?.invoke(job.platform, job.postId)
+                if (json == null) {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.SKIPPED,
+                            reason = "post_meta_missing",
+                        ),
+                    )
+                    return
+                }
+                val postKey = NativePostJsonBuilder.postKey(job.platform, job.postId)
+                val res = apiClient.upsertPost(
+                    postKey = postKey,
+                    json = json,
+                    fileName = NativePostJsonBuilder.postMetaFileName(job.platform, job.postId),
+                    tokenProvider = tokenProvider,
+                    folderCache = folderCache,
+                    networkChecker = networkChecker,
+                    waitForNetwork = { awaitNetworkConstraint(job) },
+                )
+                send(
+                    DriveSchedulerEvent.WorkerFinished(
+                        assetId = job.assetId,
+                        state = DriveJobState.DONE,
+                        reason = null,
+                        driveFileId = res.driveFileId,
+                        uploadedBytes = res.uploadedBytes,
+                        md5 = res.md5Checksum,
+                    ),
+                )
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: DriveApiException) {
+                if (e.code == "needs_auth" || e.code == "needs_reauth") {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.QUEUED,
+                            pauseQueueReason = "needs_reauth",
+                        ),
+                    )
+                    return
+                }
+                if (e.code == "storage_quota_exceeded") {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.QUEUED,
+                            pauseQueueReason = "storage_quota_exceeded",
+                        ),
+                    )
+                    return
+                }
+                if (isNetworkError(e) || (e.statusCode != null && (e.statusCode >= 500 || e.statusCode == 429))) {
+                    if (networkChecker.isDefaultNetworkValidated()) {
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) {
+                                updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                            }
+                        }
+                    }
+                    awaitNetworkConstraint(job)
+                    continue
+                }
+                if (retryCount < backoffSeconds.size) {
+                    retryCount++
+                    delay(backoffSeconds[retryCount - 1] * 1000L)
+                    continue
+                }
+                send(
+                    DriveSchedulerEvent.WorkerFinished(
+                        assetId = job.assetId,
+                        state = DriveJobState.FAILED,
+                        reason = e.code,
+                    ),
+                )
+                return
+            } catch (t: Throwable) {
+                if (isNetworkError(t)) {
+                    if (networkChecker.isDefaultNetworkValidated()) {
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) {
+                                updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                            }
+                        }
+                    }
+                    awaitNetworkConstraint(job)
+                    continue
+                }
+                if (retryCount >= backoffSeconds.size) {
+                    send(
+                        DriveSchedulerEvent.WorkerFinished(
+                            assetId = job.assetId,
+                            state = DriveJobState.FAILED,
+                            reason = t.javaClass.simpleName,
+                        ),
+                    )
+                    return
+                }
+                retryCount++
+                delay(backoffSeconds[retryCount - 1] * 1000L)
+            }
+        }
+    }
+
+    private fun emitState(job: DriveUploadJob, totalOverride: Long? = null) {
+        eventListener(
+            DriveUploadProgressEvent(
+                type = "job_state",
+                assetId = job.assetId,
+                state = job.state,
+                uploadedBytes = job.uploadedBytes,
+                totalBytes = totalOverride ?: job.expectedSize,
+                reason = job.reason,
+                driveFileId = job.driveFileId,
+                pausedReason = queuePausedReason,
+            ),
+        )
+    }
+
+    /**
+     * P1-4 post JSON trigger (build 110): once every file of a post is DONE,
+     * queue the native `kind=post` task. Nothing here depends on a Flutter
+     * engine being alive — the scheduler itself writes the JSON.
+     */
+    private fun maybeEnqueuePostJson(doneJob: DriveUploadJob) {
+        if (doneJob.kind == DriveUploadJob.KIND_POST) return
+        val siblings = jobs.values.filter {
+            it.kind == DriveUploadJob.KIND_MEDIA &&
+                it.postId == doneJob.postId &&
+                it.platform == doneJob.platform
+        }
+        if (siblings.isEmpty()) return
+        if (siblings.any { it.state != DriveJobState.DONE }) return
+        enqueuePostJson(doneJob.platform, doneJob.postId, "complete")
+    }
+
+    private fun emitPaused(reason: String) {
+        eventListener(
+            DriveUploadProgressEvent(
+                type = "queue_paused",
+                assetId = "",
+                state = DriveJobState.QUEUED,
+                uploadedBytes = 0L,
+                totalBytes = 0L,
+                reason = reason,
+                pausedReason = reason,
+            ),
+        )
+    }
+
+    private fun notifyIdleChanged() {
+        onIdleChanged?.invoke(isIdle())
+    }
+}

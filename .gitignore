@@ -18,3 +18,11 @@ pulled*/
 *.keystore
 key.properties
 
+# Release R8/ProGuard mappings archived per build
+release-mappings/
+
+# Temporary test/gradle scratch directories and logs
+t/
+*.log
+
+

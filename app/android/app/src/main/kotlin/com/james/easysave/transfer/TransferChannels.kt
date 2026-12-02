@@ -28,6 +28,20 @@ object TransferChannels {
     private val eventSinks = CopyOnWriteArrayList<EventChannel.EventSink>()
     private val channelScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    /**
+     * One entry of the `files` list of `ackHistoryWritten`: the facts the Dart
+     * history writer knew when it wrote the row. The native auto-backup
+     * prefers these; transfer.db and <jobId>.meta are only fallbacks.
+     */
+    data class AckHistoryFile(
+        val jobId: String,
+        val mediaId: String,
+        val platform: String,
+        val postId: String,
+        val itemIndex: Int,
+        val role: String,
+    )
+
     fun register(context: Context, messenger: BinaryMessenger) {
         val appContext = context.applicationContext
 
@@ -72,27 +86,6 @@ object TransferChannels {
                     MainThreadLagMonitor.start(channelScope)
                 }
 
-                val job = TransferJob(
-                    jobId = jobId,
-                    direction = direction,
-                    category = category,
-                    batchId = batchId,
-                    pairId = pairId,
-                    fakePlan = fakePlan,
-                    batchTotalCount = batchTotalCount,
-                )
-
-                val url = args["url"] as? String
-                val headersRaw = (args["headers"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
-                val headers = headersRaw.entries.associate { it.key.toString() to it.value.toString() }
-                val cookie = args["cookie"] as? String
-                val allowedCookieDomains = (args["allowedCookieDomains"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                val policyHostsRaw = (args["policyHosts"] as? List<*>)?.mapNotNull { it as? Map<*, *> } ?: emptyList()
-                val policyHosts = policyHostsRaw.mapNotNull {
-                    val domain = it["domain"] as? String ?: return@mapNotNull null
-                    val includeSubdomains = (it["includeSubdomains"] as? Boolean) ?: false
-                    com.james.easysave.policy.MediaPolicyRedirects.HostRule(domain, includeSubdomains)
-                }
                 val mime = args["mime"] as? String
                 val policyKey = args["policyKey"] as? String
                 val provenanceRaw = args["provenance"] as? Map<*, *>
@@ -107,6 +100,44 @@ object TransferChannels {
                         }
                     }
                     convert(raw)
+                }
+                val provPlatform = (args["platform"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: (provenance?.get("platform") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: ((provenance?.get("source") as? Map<*, *>)?.get("platform") as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: policyKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                val provPostId = (args["postId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: (provenance?.get("sourceId") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: ((provenance?.get("source") as? Map<*, *>)?.get("id") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val provItemIndex = (args["itemIndex"] as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: (provenance?.get("itemIndex") as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: ((provenance?.get("source") as? Map<*, *>)?.get("itemIndex") as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: 1
+
+                val job = TransferJob(
+                    jobId = jobId,
+                    direction = direction,
+                    category = category,
+                    batchId = batchId,
+                    pairId = pairId,
+                    fakePlan = fakePlan,
+                    batchTotalCount = batchTotalCount,
+                    platform = provPlatform,
+                    postId = provPostId,
+                    itemIndex = provItemIndex,
+                    mime = mime,
+                )
+                com.james.easysave.HostService.dismissParsingNotification(context)
+
+                val url = args["url"] as? String
+                val headersRaw = (args["headers"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
+                val headers = headersRaw.entries.associate { it.key.toString() to it.value.toString() }
+                val cookie = args["cookie"] as? String
+                val allowedCookieDomains = (args["allowedCookieDomains"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                val policyHostsRaw = (args["policyHosts"] as? List<*>)?.mapNotNull { it as? Map<*, *> } ?: emptyList()
+                val policyHosts = policyHostsRaw.mapNotNull {
+                    val domain = it["domain"] as? String ?: return@mapNotNull null
+                    val includeSubdomains = (it["includeSubdomains"] as? Boolean) ?: false
+                    com.james.easysave.policy.MediaPolicyRedirects.HostRule(domain, includeSubdomains)
                 }
 
                 if (!url.isNullOrBlank()) {
@@ -278,8 +309,51 @@ object TransferChannels {
             "ackHistoryWritten" -> {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
                 val jobIds = (args["jobIds"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                // Per-file facts sent by the Dart history writer. Preferred
+                // over transfer.db: everything is known at ack time there.
+                val filesRaw = args["files"] as? List<*>
+                val ackFiles = filesRaw?.mapNotNull { raw ->
+                    val map = raw as? Map<*, *> ?: return@mapNotNull null
+                    val ackJobId = (map["jobId"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    AckHistoryFile(
+                        jobId = ackJobId,
+                        mediaId = (map["mediaId"] as? String)?.trim().orEmpty(),
+                        platform = (map["platform"] as? String)?.trim()?.lowercase().orEmpty(),
+                        postId = (map["postId"] as? String)?.trim().orEmpty(),
+                        itemIndex = (map["itemIndex"] as? Number)?.toInt() ?: 1,
+                        role = (map["role"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: "main",
+                    )
+                } ?: emptyList()
+                // build 110: post-level metadata (sourceUrl / title / author / AI
+                // label) travels with the same ack so the native posts JSON task
+                // can be built with no Flutter engine alive.
+                val postsRaw = args["posts"] as? List<*>
+                val postMetas = postsRaw?.mapNotNull { raw ->
+                    val map = raw as? Map<*, *> ?: return@mapNotNull null
+                    val platform = (map["platform"] as? String)?.trim()?.lowercase().orEmpty()
+                    val postId = (map["postId"] as? String)?.trim().orEmpty()
+                    if (platform.isBlank() || postId.isBlank()) return@mapNotNull null
+                    com.james.easysave.drive.DrivePostMeta(
+                        postKey = "$platform:$postId",
+                        platform = platform,
+                        postId = postId,
+                        sourceUrl = (map["sourceUrl"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        title = (map["title"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        author = (map["author"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        aiLabel = (map["aiLabel"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        aiLabelSource = (map["aiLabelSource"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        downloadedAt = (map["downloadedAt"] as? Number)?.toLong() ?: 0L,
+                    )
+                } ?: emptyList()
                 channelScope.launch(Dispatchers.IO) {
                     scheduler.store.clearHistoryPending(jobIds)
+                    com.james.easysave.drive.DriveUploadChannels.recordPostMeta(context, postMetas)
+                    com.james.easysave.drive.DriveUploadChannels.maybeAutoEnqueueFromAck(
+                        context,
+                        jobIds,
+                        scheduler.store,
+                        ackFiles = ackFiles,
+                    )
                     mainHandler.post { result.success(true) }
                 }
             }
@@ -456,7 +530,10 @@ object TransferChannels {
                 try {
                     sink.success(payload)
                 } catch (t: Throwable) {
+                    // build 113: dead sink removed from the process-level
+                    // registry so a Dart re-subscribe can install a fresh one.
                     eventSinks.remove(sink)
+                    TransferLog.w("event_bridge sink_dropped type=${event::class.simpleName} error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
                 }
             }
         }

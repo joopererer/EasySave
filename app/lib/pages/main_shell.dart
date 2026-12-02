@@ -10,14 +10,18 @@ import '../services/backup/backup_service.dart';
 import '../services/backup/startup_backup_coordinator.dart';
 import '../services/bubble_service.dart';
 import '../services/download_manager.dart';
+import '../services/drive_backup_state.dart';
+import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
+import 'download_queue_page.dart';
 import 'history_page.dart';
 import 'mine_page.dart';
 import 'parse_page.dart';
+import 'upload_queue_page.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -45,11 +49,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     HostBridge.parseError.addListener(_consumeHostError);
     HostBridge.openRequest.addListener(_consumeHostOpen);
+    HostBridge.openRoute.addListener(_consumeHostRoute);
     DownloadManager.instance.onBatchSuccess.addListener(_checkBackupFolderHint);
     // A cold-start error may already be present before the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _consumeHostError();
       _consumeHostOpen();
+      _consumeHostRoute();
       _checkStartupRestoreGuide();
       // After an update the persisted folder grant may be gone: report it here
       // (banner + log) instead of letting any later save clear the setting.
@@ -62,6 +68,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     HostBridge.parseError.removeListener(_consumeHostError);
     HostBridge.openRequest.removeListener(_consumeHostOpen);
+    HostBridge.openRoute.removeListener(_consumeHostRoute);
     DownloadManager.instance.onBatchSuccess.removeListener(_checkBackupFolderHint);
     super.dispose();
   }
@@ -132,16 +139,49 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     parsePage.showExternalUrl(url);
   }
 
+  void _consumeHostRoute() {
+    final route = HostBridge.openRoute.value;
+    if (route == null || route.isEmpty || !mounted) return;
+    HostBridge.openRoute.value = null;
+    if (route == 'upload_queue') {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const UploadQueuePage()),
+      );
+    } else if (route == 'download_queue') {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const DownloadQueuePage()),
+      );
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Pick up downloads that completed while the app was suspended.
     if (state == AppLifecycleState.resumed) {
+      // build 113: event bridges can die (onError/onDone) while the app is
+      // backgrounded. Rebuild them if needed and pull a snapshot so any
+      // state missed while the bridge was down is backfilled. Both calls
+      // early-return when the subscription is still alive.
+      unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
+      DownloadManager.instance.ensureTransferEventsSubscribed();
       DownloadManager.instance.reconcile();
+      // P1-4: reconcile with Drive when the app returns to the foreground
+      // (native 6h throttle keeps this cheap).
+      unawaited(_reconcileDriveOnResume());
       // Also re-check the parser channel: updates are only fetched in the
       // foreground, and "returned to the app" is the moment a new release can
       // be picked up without waiting for the next cold start. The check itself
       // keeps a minimum interval.
       unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
+    }
+  }
+
+  Future<void> _reconcileDriveOnResume() async {
+    try {
+      await DriveUploadService.reconcile(force: false);
+    } catch (_) {
+      // Platform channel absent / not signed in: next foreground or the
+      // cloud-backup page will retry.
     }
   }
 

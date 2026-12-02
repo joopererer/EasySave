@@ -1,0 +1,452 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+enum DriveBackupState {
+  none,
+  queued,
+  waitingNetwork,
+  waitingWifi,
+  uploading,
+  verifying,
+  done,
+  failed,
+  skipped,
+  cancelled,
+
+  /// Reconciliation found the file locally present but missing on Drive
+  /// (deleted, in the trash, or size mismatch). Kept assetId, cleared
+  /// driveFileId. Auto-backup re-queues it; otherwise the badge shows
+  /// "云端缺失" and offers "重新备份".
+  cloudMissing;
+
+  static DriveBackupState fromValue(String? v) {
+    switch (v) {
+      case 'queued':
+        return DriveBackupState.queued;
+      case 'waiting_network':
+        return DriveBackupState.waitingNetwork;
+      case 'waiting_wifi':
+        return DriveBackupState.waitingWifi;
+      case 'uploading':
+        return DriveBackupState.uploading;
+      case 'verifying':
+        return DriveBackupState.verifying;
+      case 'done':
+        return DriveBackupState.done;
+      case 'failed':
+        return DriveBackupState.failed;
+      case 'skipped':
+        return DriveBackupState.skipped;
+      case 'cancelled':
+        return DriveBackupState.cancelled;
+      case 'cloud_missing':
+        return DriveBackupState.cloudMissing;
+      default:
+        return DriveBackupState.none;
+    }
+  }
+
+  bool get isTerminal =>
+      this == DriveBackupState.done ||
+      this == DriveBackupState.failed ||
+      this == DriveBackupState.skipped ||
+      this == DriveBackupState.cancelled;
+
+  bool get isInFlight =>
+      this == DriveBackupState.queued ||
+      this == DriveBackupState.waitingNetwork ||
+      this == DriveBackupState.waitingWifi ||
+      this == DriveBackupState.uploading ||
+      this == DriveBackupState.verifying;
+}
+
+class DriveUploadRequestItem {
+  const DriveUploadRequestItem({
+    required this.mediaId,
+    required this.platform,
+    required this.postId,
+    required this.itemIndex,
+    this.role = 'main',
+    required this.fileName,
+    required this.mimeType,
+    required this.downloadedAt,
+    required this.expectedSize,
+    this.assetId,
+  });
+
+  final String mediaId;
+  final String platform;
+  final String postId;
+  final int itemIndex;
+  final String role;
+  final String fileName;
+  final String mimeType;
+  final int downloadedAt;
+  final int expectedSize;
+  final String? assetId;
+
+  Map<String, Object?> toMap() => {
+        'mediaId': mediaId,
+        'platform': platform,
+        'postId': postId,
+        'itemIndex': itemIndex,
+        'role': role,
+        'fileName': fileName,
+        'mimeType': mimeType,
+        'downloadedAt': downloadedAt,
+        'expectedSize': expectedSize,
+        if (assetId != null) 'assetId': assetId,
+      };
+}
+
+class DriveUploadJobStatus {
+  DriveUploadJobStatus({
+    required this.assetId,
+    required this.mediaId,
+    required this.platform,
+    required this.postId,
+    required this.itemIndex,
+    required this.role,
+    required this.fileName,
+    required this.mimeType,
+    required this.downloadedAt,
+    required this.expectedSize,
+    required this.uploadedBytes,
+    required this.state,
+    this.reason,
+    this.driveFileId,
+    this.queueHidden = false,
+    this.kind = 'media',
+    this.md5,
+  });
+
+  final String assetId;
+  final String mediaId;
+  final String platform;
+  final String postId;
+  final int itemIndex;
+  final String role;
+  final String fileName;
+  final String mimeType;
+  final int downloadedAt;
+  final int expectedSize;
+  final int uploadedBytes;
+  final DriveBackupState state;
+  final String? reason;
+  final String? driveFileId;
+
+  /// 1 when hidden by "清除已完成": still backed up (badge keeps showing it),
+  /// but not shown in the upload-queue page.
+  final bool queueHidden;
+
+  /// `media` or `post` (the `posts/<platform>_<postId>.json` task, build 110).
+  final String kind;
+
+  /// Drive-reported MD5 of the uploaded bytes (null for the post JSON task).
+  final String? md5;
+
+  bool get isPostJson => kind == 'post';
+
+  factory DriveUploadJobStatus.fromMap(Map<Object?, Object?> map) {
+    return DriveUploadJobStatus(
+      assetId: map['assetId'] as String? ?? '',
+      mediaId: map['mediaId'] as String? ?? '',
+      platform: map['platform'] as String? ?? '',
+      postId: map['postId'] as String? ?? '',
+      itemIndex: (map['itemIndex'] as num?)?.toInt() ?? 1,
+      role: map['role'] as String? ?? 'main',
+      fileName: map['fileName'] as String? ?? '',
+      mimeType: map['mimeType'] as String? ?? 'application/octet-stream',
+      downloadedAt: (map['downloadedAt'] as num?)?.toInt() ?? 0,
+      expectedSize: (map['expectedSize'] as num?)?.toInt() ?? 0,
+      uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
+      state: DriveBackupState.fromValue(map['state'] as String?),
+      reason: map['reason'] as String?,
+      driveFileId: map['driveFileId'] as String?,
+      queueHidden: map['queueHidden'] as bool? ?? false,
+      kind: map['kind'] as String? ?? 'media',
+      md5: map['md5'] as String?,
+    );
+  }
+
+  DriveUploadJobStatus copyWith({
+    int? expectedSize,
+    int? uploadedBytes,
+    DriveBackupState? state,
+    String? reason,
+    String? driveFileId,
+  }) {
+    return DriveUploadJobStatus(
+      assetId: assetId,
+      mediaId: mediaId,
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
+      role: role,
+      fileName: fileName,
+      mimeType: mimeType,
+      downloadedAt: downloadedAt,
+      expectedSize: expectedSize ?? this.expectedSize,
+      uploadedBytes: uploadedBytes ?? this.uploadedBytes,
+      state: state ?? this.state,
+      reason: reason ?? this.reason,
+      driveFileId: driveFileId ?? this.driveFileId,
+      queueHidden: queueHidden,
+      kind: kind,
+      md5: md5,
+    );
+  }
+}
+
+class DriveUploadEvent {
+  DriveUploadEvent({
+    required this.type,
+    required this.assetId,
+    required this.state,
+    required this.uploadedBytes,
+    required this.totalBytes,
+    this.reason,
+    this.driveFileId,
+    this.pausedReason,
+    this.nativeMs = 0,
+    this.kind = 'media',
+  });
+
+  final String type;
+  final String assetId;
+  final DriveBackupState state;
+  final int uploadedBytes;
+  final int totalBytes;
+  final String? reason;
+  final String? driveFileId;
+  final String? pausedReason;
+
+  /// Milliseconds on the native clock when the event left Kotlin. Pairs with
+  /// [receivedAtMs] for the `[DRIVE] badge_event` latency line (build 110).
+  final int nativeMs;
+
+  /// `media` or `post` (the posts JSON task).
+  final String kind;
+
+  /// Milliseconds on the Dart clock when the coordinator handled the event.
+  final int receivedAtMs = DateTime.now().millisecondsSinceEpoch;
+
+  factory DriveUploadEvent.fromMap(Map<Object?, Object?> map) {
+    return DriveUploadEvent(
+      type: map['type'] as String? ?? '',
+      assetId: map['assetId'] as String? ?? '',
+      state: DriveBackupState.fromValue(map['state'] as String?),
+      uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
+      totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
+      reason: map['reason'] as String?,
+      driveFileId: map['driveFileId'] as String?,
+      pausedReason: map['pausedReason'] as String?,
+      nativeMs: (map['nativeMs'] as num?)?.toInt() ?? 0,
+      kind: map['kind'] as String? ?? 'media',
+    );
+  }
+}
+
+class DriveQueueStatus {
+  DriveQueueStatus({
+    required this.pausedReason,
+    required this.wifiOnly,
+  });
+
+  final String? pausedReason;
+  final bool wifiOnly;
+}
+
+class DriveUploadService {
+  static const MethodChannel _channel = MethodChannel('easysave/drive');
+  static const EventChannel _events = EventChannel('easysave/drive/events');
+
+  /// Whether a native side is listening on the Drive channel. Without it
+  /// `receiveBroadcastStream()` reports a MissingPluginException through
+  /// FlutterError instead of the stream, which would fail every widget test
+  /// that mounts the history page.
+  ///
+  /// build 113: only a **positive** probe is cached. Caching a negative result
+  /// permanently silenced the event bridge for the whole process whenever the
+  /// first ping raced channel registration (or ran on an engine whose channels
+  /// were not attached yet) — the coordinator then never re-subscribed. A
+  /// failed probe now leaves the cache unset so the next call re-probes.
+  static bool? _nativeAvailable;
+
+  @visibleForTesting
+  static void resetNativeAvailableForTesting() => _nativeAvailable = null;
+
+  static Future<bool> nativeAvailable() async {
+    final cached = _nativeAvailable;
+    if (cached == true) return true;
+    var ok = false;
+    try {
+      ok = await _channel.invokeMethod<bool>('ping') ?? false;
+    } catch (_) {
+      ok = false;
+    }
+    _nativeAvailable = ok;
+    return ok;
+  }
+
+  static Stream<DriveUploadEvent> get events {
+    // build 113: no cached-false gate. Returning an empty stream when a stale
+    // probe said "unavailable" made every re-subscribe attempt a no-op — the
+    // coordinator could never recover. Listening again on
+    // `receiveBroadcastStream()` triggers a fresh native onListen, so a
+    // re-subscribe re-attaches the sink. Callers still probe
+    // `nativeAvailable()` before the first subscribe (widget-test safety).
+    return _events
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => DriveUploadEvent.fromMap(e as Map<Object?, Object?>));
+  }
+
+  static Future<int> enqueueUpload(List<DriveUploadRequestItem> files) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('enqueueUpload', {
+      'files': files.map((f) => f.toMap()).toList(),
+    });
+    return (res?['enqueued'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<void> cancel(String assetId) async {
+    await _channel.invokeMethod<void>('cancel', {'assetId': assetId});
+  }
+
+  static Future<void> cancelAllQueued() async {
+    await _channel.invokeMethod<void>('cancelAllQueued');
+  }
+
+  static Future<void> retry(String assetId) async {
+    await _channel.invokeMethod<void>('retry', {'assetId': assetId});
+  }
+
+  static Future<int> retryAllFailed() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('retryAllFailed');
+    return (res?['retried'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<void> removeAllFailed() async {
+    await _channel.invokeMethod<void>('removeAllFailed');
+  }
+
+  static Future<int> clearCompleted() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('clearCompleted');
+    return (res?['cleared'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<int> clearAllJobs() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('clearAllJobs');
+    return (res?['cleared'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<void> setUploadPolicy({required bool wifiOnly}) async {
+    await _channel.invokeMethod<void>('setUploadPolicy', {'wifiOnly': wifiOnly});
+  }
+
+  static Future<void> pauseQueue(String reason) async {
+    await _channel.invokeMethod<void>('pauseQueue', {'reason': reason});
+  }
+
+  static Future<void> resumeQueue() async {
+    await _channel.invokeMethod<void>('resumeQueue');
+  }
+
+  static Future<Map<String, dynamic>> deleteDriveBackups(List<String> assetIds) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'deleteDriveBackups',
+      {'assetIds': assetIds},
+    );
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  /// build 111 fix 4: single-item delete where the user kept the Drive copy.
+  /// Marks the job rows (no Drive call, no deletion); the rebuilt post JSON
+  /// then lists those files with `localDeleted: true` so a future restore is
+  /// the user's decision. Returns how many rows were actually marked.
+  static Future<int> markLocalDeleted(List<String> assetIds) async {
+    if (assetIds.isEmpty) return 0;
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'markLocalDeleted',
+      {'assetIds': assetIds},
+    );
+    return (res?['marked'] as num?)?.toInt() ?? 0;
+  }
+
+  static Future<DriveQueueStatus> getQueueStatus() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('getQueueStatus');
+    return DriveQueueStatus(
+      pausedReason: res?['pausedReason'] as String?,
+      wifiOnly: res?['wifiOnly'] as bool? ?? true,
+    );
+  }
+
+  static Future<List<DriveUploadJobStatus>> snapshot() async {
+    final res = await _channel.invokeListMethod<Object?>('snapshot');
+    if (res == null) return const [];
+    return res
+        .whereType<Map<Object?, Object?>>()
+        .map(DriveUploadJobStatus.fromMap)
+        .toList();
+  }
+
+  /// P1-4 reconciliation (Drive Changes API). Pass [force] for the manual
+  /// "立即检查" button (bypasses the 6-hour throttle).
+  static Future<Map<String, dynamic>> reconcile({bool force = false}) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('reconcile', {
+      'force': force,
+    });
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  /// Creates or updates `posts/<platform>_<postId>.json` on Drive (dedup by postKey).
+  static Future<String?> upsertPost({
+    required String platform,
+    required String postId,
+    required String json,
+  }) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('upsertPost', {
+      'platform': platform,
+      'postId': postId,
+      'json': json,
+    });
+    return res?['driveFileId'] as String?;
+  }
+
+  /// build 110: the ONE way to (re)write a post's JSON. The native scheduler
+  /// builds the body from drive_upload.db + transfer.db and uploads it as a
+  /// low-priority `kind=post` queue task, so it completes even when only the
+  /// background engine is alive. Returns whether a new task was queued
+  /// (false = already pending, or nothing of the post is backed up).
+  static Future<bool> enqueuePostJson({
+    required String platform,
+    required String postId,
+    String reason = 'content_changed',
+  }) async {
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>('enqueuePostJson', {
+        'platform': platform,
+        'postId': postId,
+        'reason': reason,
+      });
+      return res?['queued'] as bool? ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// P1-4 "云端缺失 / 重新备份": re-queue a post's cloud-missing files that are
+  /// still present locally. Returns `{enqueued, targets}`; when `targets > 0`
+  /// and `enqueued == 0` the local file is also gone ("本机和云端都没有这个文件").
+  static Future<Map<String, dynamic>> rebackupMissing({
+    required String platform,
+    String? postId,
+  }) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>('rebackupMissing', {
+      'platform': platform,
+      if (postId != null) 'postId': postId,
+    });
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+}
+

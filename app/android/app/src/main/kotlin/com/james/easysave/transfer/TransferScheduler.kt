@@ -26,6 +26,24 @@ interface CancellableTimer {
     fun cancel()
 }
 
+data class TransferNotificationSnapshot(
+    val totalCount: Int,
+    val doneCount: Int,
+    val activeCount: Int,
+    val totalBytes: Long,
+    val readBytes: Long,
+    val isIdle: Boolean,
+    val postCount: Int = 0,
+    /** Jobs of this round parked in waiting_network (device offline). */
+    val waitingNetworkCount: Int = 0,
+    /** Jobs of this round that ended in a real failure (HTTP 404, sniff, import…). */
+    val failedCount: Int = 0,
+    /** Jobs of this round currently RUNNING (bytes are being read). */
+    val runningCount: Int = 0,
+    /** Jobs of this round currently FINISHING (finalizer writing to disk). */
+    val finishingCount: Int = 0,
+)
+
 class CoroutineTransferClock(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
@@ -141,8 +159,21 @@ class TransferScheduler(
 
     private val channel = Channel<SchedulerEvent>(Channel.UNLIMITED)
 
-    // 内存中的任务镜像
+    // 内存中的任务镜像（仅限 Actor 线程读写；外部读取请使用下方的不可变快照）
     val jobs = LinkedHashMap<String, TransferJob>()
+
+    // 本轮活跃统计（仅限 Actor 线程读写）：从转为活跃开始，到全部空闲为止，不跨轮次累计
+    private val roundJobIds = LinkedHashSet<String>()
+    private var roundActive = false
+
+    @Volatile
+    var notificationSnapshot: TransferNotificationSnapshot =
+        TransferNotificationSnapshot(0, 0, 0, 0L, 0L, true, 0)
+        private set
+
+    @Volatile
+    var jobsSnapshot: List<TransferJob> = emptyList()
+        private set
 
     // 运行中的 Worker 协程 Handle
     private val runningWorkers = ConcurrentHashMap<String, Job>()
@@ -178,6 +209,7 @@ class TransferScheduler(
                 }
                 try {
                     handleEvent(event)
+                    publishSnapshots()
                 } catch (t: Throwable) {
                     TransferLog.e("Error processing event $event: ${t.message}", t)
                 } finally {
@@ -881,12 +913,7 @@ class TransferScheduler(
             }
         }
 
-        val activeCount = jobs.values.count {
-            it.state == JobState.QUEUED ||
-                it.state == JobState.RUNNING ||
-                it.state == JobState.WAITING_NETWORK ||
-                it.state == JobState.FINISHING
-        }
+        val activeCount = jobs.values.count { it.state.isInFlight }
         onIdleChanged?.invoke(activeCount == 0)
     }
 
@@ -916,6 +943,52 @@ class TransferScheduler(
 
     private fun cancelWorker(jobId: String) {
         runningWorkers.remove(jobId)?.cancel(CancellationException("cancelled_by_scheduler"))
+    }
+
+    private fun publishSnapshots() {
+        val all = jobs.values
+        // In-flight only: a job parked for the user (paused / interrupted /
+        // storage_full) must not keep the "传输中" notification alive nor block
+        // the 60 s idle stop (build 105: the notification stuck at 5/6 while a
+        // stale non-terminal job from an earlier round was counted as active).
+        val active = all.filter { it.state.isInFlight }
+        if (active.isNotEmpty()) {
+            if (!roundActive) {
+                roundJobIds.clear()
+                roundActive = true
+            }
+            for (j in active) {
+                roundJobIds.add(j.jobId)
+            }
+        } else {
+            roundActive = false
+        }
+        val roundJobs = roundJobIds.mapNotNull { jobs[it] }.filter { it.state != JobState.CANCELED }
+        val totalCount = roundJobs.size
+        val doneCount = roundJobs.count { it.state == JobState.DONE }
+        val postCount = roundJobs.mapNotNull { it.batchId?.takeIf { b -> b.isNotBlank() } }.distinct().size
+        val waitingNetworkCount = roundJobs.count { it.state == JobState.WAITING_NETWORK }
+        val failedCount = roundJobs.count { it.state == JobState.FAILED }
+        val runningCount = active.count { it.state == JobState.RUNNING }
+        val finishingCount = active.count { it.state == JobState.FINISHING }
+        val totalBytes = roundJobs.sumOf { if (it.totalBytes > 0) it.totalBytes else 0L }
+        val readBytes = roundJobs.sumOf {
+            if (it.state == JobState.DONE && it.fileSize > 0) it.fileSize else it.bytesRead
+        }
+        notificationSnapshot = TransferNotificationSnapshot(
+            totalCount = totalCount,
+            doneCount = doneCount,
+            activeCount = active.size,
+            totalBytes = totalBytes,
+            readBytes = readBytes,
+            isIdle = active.isEmpty(),
+            postCount = postCount,
+            waitingNetworkCount = waitingNetworkCount,
+            failedCount = failedCount,
+            runningCount = runningCount,
+            finishingCount = finishingCount,
+        )
+        jobsSnapshot = all.map { it.copy() }
     }
 
     private fun emitStateChange(jobId: String, from: JobState, to: JobState, reason: String?, retryCount: Int) {

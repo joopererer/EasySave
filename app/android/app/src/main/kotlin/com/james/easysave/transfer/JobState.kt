@@ -42,6 +42,16 @@ enum class JobState(val value: String) {
     val isTerminal: Boolean
         get() = this == DONE || this == FAILED || this == CANCELED
 
+    /**
+     * The scheduler is working on the job by itself (queued, running,
+     * finishing, or parked until the network is back). A job waiting for the
+     * user (paused, interrupted, storage full) is not in flight: it must not
+     * keep the "传输中" notification up nor block the idle stop.
+     */
+    val isInFlight: Boolean
+        get() = this == QUEUED || this == RUNNING || this == WAITING_NETWORK ||
+            this == WAITING_PAIR || this == FINISHING
+
     companion object {
         fun fromValue(value: String): JobState {
             return entries.firstOrNull { it.value.equals(value, ignoreCase = true) }

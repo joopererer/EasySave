@@ -252,5 +252,59 @@ void main() {
       expect(postIdOfUrl('not a url'), isNull);
     });
   });
+
+  group('postIdentityOfUrl', () {
+    test('extracts platform and postId for canonical and resolved short links', () {
+      expect(
+        postIdentityOfUrl('https://www.instagram.com/p/DeM3KzPktAC/'),
+        (platform: 'instagram', postId: 'DeM3KzPktAC'),
+      );
+      expect(
+        postIdentityOfUrl(
+          'http://xhslink.com/a/abc',
+          resolvedUrl: 'https://www.xiaohongshu.com/explore/$xhsId?xsec_token=t',
+        ),
+        (platform: 'xhs', postId: xhsId),
+      );
+      expect(postIdentityOfUrl('http://xhslink.com/a/abc'), isNull);
+    });
+  });
+
+  group('clipPromptDecision (build 114)', () {
+    test('prioritizes alreadyPrompted > inHistory > inQueue > showPrompt', () {
+      expect(
+        clipPromptDecision(
+          promptedKey: 'https://www.instagram.com/p/DeM3KzPktAC/',
+          inHistory: true,
+          inQueue: true,
+        ),
+        (showPrompt: false, reason: ClipPromptSkipReason.alreadyPrompted),
+      );
+      expect(
+        clipPromptDecision(
+          promptedKey: null,
+          inHistory: true,
+          inQueue: true,
+        ),
+        (showPrompt: false, reason: ClipPromptSkipReason.inHistory),
+      );
+      expect(
+        clipPromptDecision(
+          promptedKey: null,
+          inHistory: false,
+          inQueue: true,
+        ),
+        (showPrompt: false, reason: ClipPromptSkipReason.inQueue),
+      );
+      expect(
+        clipPromptDecision(
+          promptedKey: null,
+          inHistory: false,
+          inQueue: false,
+        ),
+        (showPrompt: true, reason: null),
+      );
+    });
+  });
 }
 
