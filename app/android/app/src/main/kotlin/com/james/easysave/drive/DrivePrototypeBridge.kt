@@ -628,10 +628,14 @@ object DrivePrototypeBridge {
 
     private fun emitEvent(payload: Map<String, Any?>) {
         mainHandler.post {
-            eventSinks.forEach { sink ->
+            // build 113: drop dead sinks so the registry only holds live
+            // engine connections (same fix as DriveUploadChannels).
+            for (sink in eventSinks) {
                 try {
                     sink.success(payload)
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    eventSinks.remove(sink)
+                    DriveLog.w("[DRIVE] event_bridge state=sink_dropped channel=prototype error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
                 }
             }
         }

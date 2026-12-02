@@ -530,7 +530,10 @@ object TransferChannels {
                 try {
                     sink.success(payload)
                 } catch (t: Throwable) {
+                    // build 113: dead sink removed from the process-level
+                    // registry so a Dart re-subscribe can install a fresh one.
                     eventSinks.remove(sink)
+                    TransferLog.w("event_bridge sink_dropped type=${event::class.simpleName} error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
                 }
             }
         }

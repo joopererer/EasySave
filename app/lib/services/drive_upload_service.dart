@@ -264,7 +264,13 @@ class DriveUploadService {
   /// Whether a native side is listening on the Drive channel. Without it
   /// `receiveBroadcastStream()` reports a MissingPluginException through
   /// FlutterError instead of the stream, which would fail every widget test
-  /// that mounts the history page. Cached after the first probe.
+  /// that mounts the history page.
+  ///
+  /// build 113: only a **positive** probe is cached. Caching a negative result
+  /// permanently silenced the event bridge for the whole process whenever the
+  /// first ping raced channel registration (or ran on an engine whose channels
+  /// were not attached yet) — the coordinator then never re-subscribed. A
+  /// failed probe now leaves the cache unset so the next call re-probes.
   static bool? _nativeAvailable;
 
   @visibleForTesting
@@ -272,7 +278,7 @@ class DriveUploadService {
 
   static Future<bool> nativeAvailable() async {
     final cached = _nativeAvailable;
-    if (cached != null) return cached;
+    if (cached == true) return true;
     var ok = false;
     try {
       ok = await _channel.invokeMethod<bool>('ping') ?? false;
@@ -284,7 +290,12 @@ class DriveUploadService {
   }
 
   static Stream<DriveUploadEvent> get events {
-    if (_nativeAvailable == false) return const Stream<DriveUploadEvent>.empty();
+    // build 113: no cached-false gate. Returning an empty stream when a stale
+    // probe said "unavailable" made every re-subscribe attempt a no-op — the
+    // coordinator could never recover. Listening again on
+    // `receiveBroadcastStream()` triggers a fresh native onListen, so a
+    // re-subscribe re-attaches the sink. Callers still probe
+    // `nativeAvailable()` before the first subscribe (widget-test safety).
     return _events
         .receiveBroadcastStream()
         .where((e) => e is Map)

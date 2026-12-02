@@ -147,6 +147,12 @@ class TransferService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // build 113: event-sink registries (TransferChannels / DriveUploadChannels /
+        // DrivePrototypeBridge) and sharedScheduler are process-level singletons,
+        // NOT owned by this service. A restart here re-attaches the scheduler's
+        // eventListener to those registries, so already-connected engines keep
+        // receiving events across stopSelf() -> restart cycles. onDestroy must
+        // never clear them.
         scheduler = getOrCreateScheduler(this)
         com.james.easysave.drive.DriveUploadChannels.getOrCreateScheduler(this)
         com.james.easysave.drive.DriveUploadChannels.maybeRunStartupReconcile(this)

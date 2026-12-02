@@ -837,10 +837,17 @@ object DriveUploadChannels {
             "kind" to event.kind,
         )
         mainHandler.post {
-            eventSinks.forEach { sink ->
+            // build 113: a sink that throws is a dead engine connection. Remove
+            // it from the process-level registry so a later Dart re-subscribe
+            // (onListen) installs a fresh sink instead of broadcasting into a
+            // list that only ever grows. eventSinks is a CopyOnWriteArrayList,
+            // so removal during iteration is safe.
+            for (sink in eventSinks) {
                 try {
                     sink.success(payload)
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    eventSinks.remove(sink)
+                    DriveLog.w("[DRIVE] event_bridge state=sink_dropped event=${event.type} error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
                 }
             }
         }

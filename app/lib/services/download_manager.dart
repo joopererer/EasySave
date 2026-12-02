@@ -1710,6 +1710,11 @@ class DownloadManager extends ChangeNotifier {
 
   @visibleForTesting
   void clearBatchesForTesting() {
+    _transferEventsSub?.cancel();
+    _transferEventsSub = null;
+    _transferEventsResubRetry?.cancel();
+    _transferEventsResubRetry = null;
+    _transferEventsResubAttempts = 0;
     for (final timer in _networkRetryTimers.values) {
       timer.cancel();
     }
@@ -7895,10 +7900,78 @@ class DownloadManager extends ChangeNotifier {
   @visibleForTesting
   void subscribeTransferEventsForTesting() => _subscribeTransferEvents();
 
+  // build 113: transfer event-bridge resilience (same pattern as the Drive
+  // coordinator). A stream error/done used to kill the subscription silently;
+  // now it is logged and rebuilt with backoff, and each rebuild pulls the
+  // scheduler snapshot so state missed while the bridge was down is backfilled.
+  int _transferEventsResubAttempts = 0;
+  Timer? _transferEventsResubRetry;
+
+  /// Backoff base for transfer event re-subscription (1s doubling to 30s).
+  /// Tests set it to zero so the retry timer fires on the next turn.
+  @visibleForTesting
+  Duration transferEventsResubBase = const Duration(seconds: 1);
+
+  /// Whether the transfer event subscription is alive (build 113).
+  bool get transferEventsAlive => _transferEventsSub != null;
+
+  /// build 113 (requirement 3): rebuild the transfer event subscription if it
+  /// died while the app was backgrounded, then sync from the snapshot.
+  void ensureTransferEventsSubscribed() {
+    if (_transferEventsSub != null) return;
+    _subscribeTransferEvents();
+    unawaited(syncTransferBatchesFromSnapshot());
+  }
+
   void _subscribeTransferEvents() {
     _transferEventsSub?.cancel();
-    _transferEventsSub = _transferClient.events.listen((event) {
-      unawaited(_handleTransferEvent(event));
+    _transferEventsSub = null;
+    _transferEventsResubRetry?.cancel();
+    _transferEventsResubRetry = null;
+    _transferEventsSub = _transferClient.events.listen(
+      (event) {
+        if (_transferEventsResubAttempts > 0) _transferEventsResubAttempts = 0;
+        unawaited(_handleTransferEvent(event));
+      },
+      onError: (Object error) => _onTransferEventsLost('error'),
+      onDone: () => _onTransferEventsLost('done'),
+      // build 113: detach on error so the retry installs exactly one listener.
+      cancelOnError: true,
+    );
+  }
+
+  void _onTransferEventsLost(String cause) {
+    _transferEventsSub = null;
+    _transferEventsResubAttempts++;
+    unawaited(
+      DevLog.write(
+        'XFER',
+        '[XFER] event_bridge state=lost attempt=$_transferEventsResubAttempts cause=$cause',
+      ),
+    );
+    _scheduleTransferEventsResubscribe();
+  }
+
+  void _scheduleTransferEventsResubscribe() {
+    _transferEventsResubRetry?.cancel();
+    final baseMs = transferEventsResubBase.inMilliseconds;
+    var ms = baseMs;
+    if (baseMs > 0) {
+      final shift = (_transferEventsResubAttempts - 1).clamp(0, 5).toInt();
+      ms = (baseMs * (1 << shift)).clamp(baseMs, 30000).toInt();
+    }
+    _transferEventsResubRetry = Timer(Duration(milliseconds: ms), () {
+      _transferEventsResubRetry = null;
+      if (_transferEventsSub != null) return;
+      _subscribeTransferEvents();
+      unawaited(
+        DevLog.write(
+          'XFER',
+          '[XFER] event_bridge state=resubscribed attempt=$_transferEventsResubAttempts',
+        ),
+      );
+      // Backfill jobs that changed while the bridge was down.
+      unawaited(syncTransferBatchesFromSnapshot());
     });
   }
 

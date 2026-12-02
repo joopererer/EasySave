@@ -85,6 +85,21 @@ class DriveBackupCoordinator extends ChangeNotifier {
   Timer? _initRetry;
   StreamSubscription<DriveUploadEvent>? _sub;
 
+  // build 113: event-bridge resilience. The build 111 field report showed 66
+  // native state transitions with 0 Dart deliveries — the subscription died
+  // silently and nothing rebuilt it. A dead subscription is now cleared, logged
+  // and re-established with backoff; every resubscribe is followed by a
+  // snapshot pull so events missed while the bridge was down are backfilled.
+  bool _disposed = false;
+  int _resubAttempts = 0;
+  Timer? _resubRetry;
+
+  /// Backoff base for event-bridge re-subscription. Production uses 600ms
+  /// (doubling up to 30s); tests set it to zero so the retry timer fires on
+  /// the next event-loop turn.
+  @visibleForTesting
+  Duration resubBackoffBase = const Duration(milliseconds: 600);
+
   String? get pausedReason => _pausedReason;
   bool get wifiOnly => _wifiOnly;
   bool get isInitialized => _initialized;
@@ -410,20 +425,21 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   Future<void> ensureInitialized() async {
-    if (_initialized || _initializing) return;
+    if (_initialized || _initializing || _disposed) return;
     _initializing = true;
     try {
       final hasNative =
           _eventStreamOverride != null || await DriveUploadService.nativeAvailable();
-      if (!hasNative) return; // unit tests / unsupported platform
+      // build 113: a failed probe no longer locks the coordinator out for the
+      // process lifetime (DriveUploadService only caches positive results now),
+      // so returning here simply leaves this instance uninitialized — a later
+      // call (page open, app resume) re-probes and retries.
+      if (!hasNative) return; // unit tests / channel not registered yet
       // Subscribe BEFORE the first snapshot. build 109 only subscribed after a
       // successful refresh, so when the snapshot call failed at cold start (or
       // the app was opened while the bubble engine was downloading) no
       // subscription existed and the badge waited for an unrelated refresh.
-      _sub ??= (_eventStreamOverride ?? DriveUploadService.events).listen(
-        _onEvent,
-        onError: (_) {},
-      );
+      _subscribeEvents();
       final ok = await refresh();
       if (ok) {
         _initialized = true;
@@ -442,6 +458,96 @@ class DriveBackupCoordinator extends ChangeNotifier {
     } finally {
       _initializing = false;
     }
+  }
+
+  /// Whether the Drive event bridge currently holds a live subscription.
+  /// Cleared by onError/onDone so a dead bridge is detectable (build 113).
+  bool get eventBridgeAlive => _sub != null;
+
+  /// build 113 (foreground recovery): rebuild the event subscription if it
+  /// died while the app was backgrounded, then pull a snapshot to catch up.
+  /// Called from the shell's `AppLifecycleState.resumed` handler.
+  Future<void> ensureEventBridge() async {
+    if (_disposed) return;
+    if (!_initialized) {
+      await ensureInitialized();
+      return;
+    }
+    if (_sub != null) return;
+    if (_eventStreamOverride == null) {
+      final hasNative = await DriveUploadService.nativeAvailable();
+      if (!hasNative) return;
+    }
+    _subscribeEvents();
+    _resubAttempts++;
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] event_bridge state=resubscribed attempt=$_resubAttempts cause=resume',
+      ),
+    );
+    await refresh();
+  }
+
+  /// (Re)subscribes to the Drive event stream: first subscription, backoff
+  /// retry, and foreground recovery all funnel through here.
+  void _subscribeEvents() {
+    _sub?.cancel();
+    _sub = null;
+    _resubRetry?.cancel();
+    _resubRetry = null;
+    final stream = _eventStreamOverride ?? DriveUploadService.events;
+    _sub = stream.listen(
+      _onEvent,
+      onError: (Object error) => _onStreamLost(error),
+      onDone: () => _onStreamLost(null),
+      // build 113: detach on error so the retry installs exactly one listener.
+      // Without this the errored subscription kept delivering to _onEvent and
+      // every re-subscribe silently doubled the event stream.
+      cancelOnError: true,
+    );
+  }
+
+  void _onStreamLost(Object? error) {
+    if (_disposed) return;
+    _sub = null;
+    _resubAttempts++;
+    // build 113: never swallow stream errors. The lost/resubscribed pair makes
+    // bridge health visible in v16dl.log (the build 111 report could only be
+    // diagnosed by a 66:0 emit/receive mismatch).
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] event_bridge state=lost attempt=$_resubAttempts '
+            'cause=${error == null ? 'done' : error.runtimeType}',
+      ),
+    );
+    _scheduleResubscribe();
+  }
+
+  void _scheduleResubscribe() {
+    if (_disposed) return;
+    _resubRetry?.cancel();
+    final baseMs = resubBackoffBase.inMilliseconds;
+    var ms = baseMs;
+    if (baseMs > 0) {
+      // 0.6s, 1.2s, 2.4s … capped at 30s.
+      final shift = (_resubAttempts - 1).clamp(0, 6).toInt();
+      ms = (baseMs * (1 << shift)).clamp(baseMs, 30000).toInt();
+    }
+    _resubRetry = Timer(Duration(milliseconds: ms), () {
+      _resubRetry = null;
+      if (_disposed || _sub != null) return;
+      _subscribeEvents();
+      unawaited(
+        DevLog.write(
+          'DRIVE',
+          '[DRIVE] event_bridge state=resubscribed attempt=$_resubAttempts',
+        ),
+      );
+      // Backfill whatever the bridge missed while it was down.
+      unawaited(refresh());
+    });
   }
 
   Future<bool> refresh() async {
@@ -527,6 +633,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   void _onEvent(DriveUploadEvent event) {
+    // A delivered event is the only real proof the bridge is alive; it resets
+    // the re-subscribe backoff (build 113).
+    if (_resubAttempts > 0) _resubAttempts = 0;
     // Badge latency probe (build 110): one line per native event carrying both
     // clocks, so a slow badge shows whether the hop or the card rebuild lost
     // the time.
@@ -675,8 +784,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _initRetry?.cancel();
     _initRetry = null;
+    _resubRetry?.cancel();
+    _resubRetry = null;
     _sub?.cancel();
     _sub = null;
     _queueProgressController.close();

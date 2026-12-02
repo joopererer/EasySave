@@ -10,6 +10,7 @@ import '../services/backup/backup_service.dart';
 import '../services/backup/startup_backup_coordinator.dart';
 import '../services/bubble_service.dart';
 import '../services/download_manager.dart';
+import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
@@ -157,6 +158,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Pick up downloads that completed while the app was suspended.
     if (state == AppLifecycleState.resumed) {
+      // build 113: event bridges can die (onError/onDone) while the app is
+      // backgrounded. Rebuild them if needed and pull a snapshot so any
+      // state missed while the bridge was down is backfilled. Both calls
+      // early-return when the subscription is still alive.
+      unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
+      DownloadManager.instance.ensureTransferEventsSubscribed();
       DownloadManager.instance.reconcile();
       // P1-4: reconcile with Drive when the app returns to the foreground
       // (native 6h throttle keeps this cheap).
