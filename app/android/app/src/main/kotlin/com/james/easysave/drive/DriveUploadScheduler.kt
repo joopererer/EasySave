@@ -68,6 +68,7 @@ sealed interface DriveSchedulerEvent {
         val pauseQueueReason: String? = null,
         val md5: String? = null,
     ) : DriveSchedulerEvent
+    data class Sync(val ack: CompletableDeferred<Unit>) : DriveSchedulerEvent
 }
 
 data class DriveUploadProgressEvent(
@@ -170,9 +171,20 @@ class DriveUploadScheduler(
                     processEvent(event)
                     publishNotificationSnapshot()
                 } catch (_: Throwable) {
+                } finally {
+                    if (event is DriveSchedulerEvent.Sync) {
+                        event.ack.complete(Unit)
+                    }
                 }
             }
         }
+    }
+
+    /** Suspends until all previously enqueued actor events and snapshot updates complete. */
+    internal suspend fun awaitActorIdle() {
+        val ack = CompletableDeferred<Unit>()
+        send(DriveSchedulerEvent.Sync(ack))
+        ack.await()
     }
 
     private fun publishNotificationSnapshot() {
@@ -474,6 +486,7 @@ class DriveUploadScheduler(
 
     private fun processEvent(event: DriveSchedulerEvent) {
         when (event) {
+            is DriveSchedulerEvent.Sync -> Unit
             is DriveSchedulerEvent.Restore -> {
                 jobStore.cleanupOldRecords()
                 val stored = jobStore.getAllJobs()
@@ -624,7 +637,6 @@ class DriveUploadScheduler(
                 }
             }
             is DriveSchedulerEvent.PauseQueue -> {
-                queuePausedReason = event.reason
                 activeAssetId?.let { id ->
                     activeCoroutineJob?.cancel()
                     activeCoroutineJob = null
@@ -635,6 +647,7 @@ class DriveUploadScheduler(
                         }
                     }
                 }
+                queuePausedReason = event.reason
                 emitPaused(event.reason)
                 notifyIdleChanged()
             }
@@ -667,10 +680,10 @@ class DriveUploadScheduler(
                     activeCoroutineJob = null
                 }
                 if (event.pauseQueueReason != null) {
-                    queuePausedReason = event.pauseQueueReason
                     jobs[event.assetId]?.let { cur ->
                         updateJobState(cur, DriveJobState.QUEUED, reason = event.pauseQueueReason)
                     }
+                    queuePausedReason = event.pauseQueueReason
                     emitPaused(event.pauseQueueReason)
                     notifyIdleChanged()
                     return
@@ -735,24 +748,32 @@ class DriveUploadScheduler(
     private suspend fun awaitNetworkConstraint(job: DriveUploadJob) {
         while (true) {
             if (!networkChecker.isDefaultNetworkValidated()) {
+                val deferred = CompletableDeferred<Unit>()
+                networkWaiter = deferred
+                if (networkChecker.isDefaultNetworkValidated()) {
+                    networkWaiter = null
+                    continue
+                }
                 jobs[job.assetId]?.let { cur ->
                     if (!cur.state.isTerminal) {
                         updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
                     }
                 }
-                val deferred = CompletableDeferred<Unit>()
-                networkWaiter = deferred
                 deferred.await()
                 continue
             }
             if (wifiOnly && !networkChecker.isDefaultNetworkUnmetered()) {
+                val deferred = CompletableDeferred<Unit>()
+                networkWaiter = deferred
+                if (networkChecker.isDefaultNetworkUnmetered()) {
+                    networkWaiter = null
+                    continue
+                }
                 jobs[job.assetId]?.let { cur ->
                     if (!cur.state.isTerminal) {
                         updateJobState(cur, DriveJobState.WAITING_WIFI, reason = "waiting_wifi")
                     }
                 }
-                val deferred = CompletableDeferred<Unit>()
-                networkWaiter = deferred
                 deferred.await()
                 continue
             }
@@ -1106,9 +1127,11 @@ class DriveUploadScheduler(
                     return
                 }
                 if (isNetworkError(e) || (e.statusCode != null && (e.statusCode >= 500 || e.statusCode == 429))) {
-                    jobs[job.assetId]?.let { cur ->
-                        if (!cur.state.isTerminal) {
-                            updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                    if (networkChecker.isDefaultNetworkValidated()) {
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) {
+                                updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                            }
                         }
                     }
                     awaitNetworkConstraint(job)
@@ -1129,9 +1152,11 @@ class DriveUploadScheduler(
                 return
             } catch (t: Throwable) {
                 if (isNetworkError(t)) {
-                    jobs[job.assetId]?.let { cur ->
-                        if (!cur.state.isTerminal) {
-                            updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                    if (networkChecker.isDefaultNetworkValidated()) {
+                        jobs[job.assetId]?.let { cur ->
+                            if (!cur.state.isTerminal) {
+                                updateJobState(cur, DriveJobState.WAITING_NETWORK, reason = "network_unavailable")
+                            }
                         }
                     }
                     awaitNetworkConstraint(job)

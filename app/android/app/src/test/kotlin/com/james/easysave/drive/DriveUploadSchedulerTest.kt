@@ -1,12 +1,14 @@
 package com.james.easysave.drive
 
 import com.james.easysave.transfer.NetworkCapabilityChecker
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
@@ -24,11 +26,24 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class DriveUploadSchedulerTest {
 
-    private class InMemoryJobStore : DriveJobStore {
+    private val waiters = CopyOnWriteArrayList<Pair<() -> Boolean, CompletableDeferred<Unit>>>()
+
+    private fun notifyWaiters() {
+        for (entry in waiters) {
+            if (entry.first()) {
+                if (entry.second.complete(Unit)) {
+                    waiters.remove(entry)
+                }
+            }
+        }
+    }
+
+    private inner class InMemoryJobStore : DriveJobStore {
         val map = LinkedHashMap<String, DriveUploadJob>()
         @Synchronized
         override fun upsertJob(job: DriveUploadJob) {
             map[job.assetId] = job
+            notifyWaiters()
         }
 
         @Synchronized
@@ -40,6 +55,7 @@ class DriveUploadSchedulerTest {
         @Synchronized
         override fun deleteJob(assetId: String) {
             map.remove(assetId)
+            notifyWaiters()
         }
 
         @Synchronized
@@ -51,12 +67,14 @@ class DriveUploadSchedulerTest {
                     count++
                 }
             }
+            notifyWaiters()
             return count
         }
 
         @Synchronized
         override fun clearAllJobs() {
             map.clear()
+            notifyWaiters()
         }
     }
 
@@ -125,7 +143,8 @@ class DriveUploadSchedulerTest {
         )
         jobStore.upsertJob(done)
         sched.send(DriveSchedulerEvent.Restore)
-        waitUntil { sched.snapshot().size == 1 }
+        sched.awaitActorIdle()
+        assertEquals(1, sched.snapshot().size)
 
         val hidden = sched.hideCompletedNow()
         assertEquals(1, hidden)
@@ -153,12 +172,23 @@ class DriveUploadSchedulerTest {
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 5000L, predicate: () -> Boolean) {
-        val start = System.currentTimeMillis()
-        while (!predicate()) {
-            if (System.currentTimeMillis() - start > timeoutMs) {
-                throw AssertionError("Timed out waiting for condition")
+        if (predicate()) return
+        val deferred = CompletableDeferred<Unit>()
+        val entry = predicate to deferred
+        waiters.add(entry)
+        if (predicate()) {
+            if (deferred.complete(Unit)) {
+                waiters.remove(entry)
             }
-            delay(20L)
+            return
+        }
+        try {
+            withTimeout(timeoutMs) {
+                deferred.await()
+            }
+        } catch (e: TimeoutCancellationException) {
+            waiters.remove(entry)
+            throw AssertionError("Timed out waiting for condition", e)
         }
     }
 
@@ -187,7 +217,11 @@ class DriveUploadSchedulerTest {
             mediaResolver = { mediaId -> mediaMap[mediaId] },
             networkChecker = networkChecker,
             scope = scope,
-            eventListener = { ev -> eventsOut?.add(ev) },
+            eventListener = { ev ->
+                eventsOut?.add(ev)
+                notifyWaiters()
+            },
+            onIdleChanged = { notifyWaiters() },
             backoffSeconds = listOf(0L, 0L),
             networkEvalDelayMs = 0L,
             networkGraceWindowMs = 15_000L,
@@ -559,7 +593,8 @@ class DriveUploadSchedulerTest {
                 ),
             ),
         )
-        waitUntil { jobStore.getJob("xhs:poff#1:main")?.state == DriveJobState.WAITING_NETWORK }
+        sched.awaitActorIdle()
+        assertEquals(DriveJobState.WAITING_NETWORK, jobStore.getJob("xhs:poff#1:main")?.state)
         val snap = sched.notificationSnapshot
         // Offline: there are active jobs, all parked for network, none moving bytes.
         assertEquals(1, snap.activeCount)
@@ -590,8 +625,9 @@ class DriveUploadSchedulerTest {
                 ),
             ),
         )
-        waitUntil { sched.notificationSnapshot.totalCount == 1 }
+        sched.awaitActorIdle()
         val snap = sched.notificationSnapshot
+        assertEquals(1, snap.totalCount)
         assertEquals(0, snap.runningCount)
         assertEquals(true, snap.networkValidated)
     }
@@ -822,6 +858,7 @@ class DriveUploadSchedulerTest {
         )
 
         waitUntil { sched.queuePausedReason == "storage_quota_exceeded" }
+        sched.awaitActorIdle()
         assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:pquota#1:main")?.state)
         assertEquals("storage_quota_exceeded", sched.queuePausedReason)
         assertEquals(6, server.requestCount)
@@ -876,12 +913,14 @@ class DriveUploadSchedulerTest {
         )
 
         waitUntil { sched.queuePausedReason == "needs_reauth" }
+        sched.awaitActorIdle()
         assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:preauth#1:main")?.state)
 
         failAuth = false
         sched.resumeQueue()
 
         waitUntil { jobStore.getJob("xhs:preauth#1:main")?.state == DriveJobState.DONE }
+        sched.awaitActorIdle()
         assertEquals(null, sched.queuePausedReason)
     }
 
@@ -989,14 +1028,13 @@ class DriveUploadSchedulerTest {
                 ),
             ),
         )
-        waitUntil { sched.snapshot().size == 2 && sched.notificationSummary().totalCount == 2 }
+        sched.awaitActorIdle()
+        assertEquals(2, sched.snapshot().size)
         assertEquals(2, sched.notificationSummary().totalCount)
 
         sched.cancel("xhs:pc1#1:main")
-        waitUntil {
-            jobStore.getJob("xhs:pc1#1:main")?.state == DriveJobState.CANCELLED &&
-                sched.notificationSummary().totalCount == 1
-        }
+        sched.awaitActorIdle()
+        assertEquals(DriveJobState.CANCELLED, jobStore.getJob("xhs:pc1#1:main")?.state)
         assertEquals(1, sched.notificationSummary().totalCount)
 
         // Illegal state transitions rejected by transition table
@@ -1029,12 +1067,12 @@ class DriveUploadSchedulerTest {
         }
         jobs.forEach { jobStore.upsertJob(it) }
         sched.send(DriveSchedulerEvent.Restore)
-        waitUntil { sched.snapshot().size == 20 }
+        sched.awaitActorIdle()
+        assertEquals(20, sched.snapshot().size)
 
         sched.removeAllFailed()
-        waitUntil {
-            (1..10).all { jobStore.getJob("xhs:pconc#$it:main")?.state == DriveJobState.CANCELLED }
-        }
+        sched.awaitActorIdle()
+        assertTrue((1..10).all { jobStore.getJob("xhs:pconc#$it:main")?.state == DriveJobState.CANCELLED })
         assertTrue((11..20).all { jobStore.getJob("xhs:pconc#$it:main")?.state == DriveJobState.QUEUED })
 
         // Concurrency test: writer mutates queue while reader polls notificationSnapshot at high frequency
@@ -1072,6 +1110,7 @@ class DriveUploadSchedulerTest {
                 )
                 if (round % 3 == 0) sched.cancel(aid)
             }
+            sched.awaitActorIdle()
         } finally {
             done.set(true)
             reader.join(3000L)
@@ -1123,10 +1162,8 @@ class DriveUploadSchedulerTest {
         sched.enqueue(listOf(job1))
         // Second enqueue of same assetId while active/done must not duplicate
         sched.enqueue(listOf(job1))
-        waitUntil {
-            jobStore.getJob("xhs:pr1#1:main")?.state == DriveJobState.DONE &&
-                sched.notificationSummary().doneCount == 1
-        }
+        waitUntil { jobStore.getJob("xhs:pr1#1:main")?.state == DriveJobState.DONE }
+        sched.awaitActorIdle()
         assertEquals(1, sched.snapshot().size)
         assertEquals(1, sched.notificationSummary().totalCount)
         assertEquals(1, sched.notificationSummary().doneCount)
@@ -1156,21 +1193,25 @@ class DriveUploadSchedulerTest {
         jobStore.upsertJob(j1)
         jobStore.upsertJob(j2)
         sched.send(DriveSchedulerEvent.Restore)
-        waitUntil { sched.snapshot().size == 2 }
+        sched.awaitActorIdle()
+        assertEquals(2, sched.snapshot().size)
 
         sched.send(DriveSchedulerEvent.WorkerFinished(j1.assetId, DriveJobState.DONE, driveFileId = "d1"))
-        waitUntil { jobStore.getJob(j1.assetId)?.state == DriveJobState.DONE }
+        sched.awaitActorIdle()
+        assertEquals(DriveJobState.DONE, jobStore.getJob(j1.assetId)?.state)
         // One of two files done: no post task yet.
         assertNull(jobStore.getJob("post:xhs:p2"))
 
         sched.send(DriveSchedulerEvent.WorkerFinished(j2.assetId, DriveJobState.DONE, driveFileId = "d2"))
-        waitUntil { jobStore.getJob("post:xhs:p2") != null }
+        sched.awaitActorIdle()
+        sched.awaitActorIdle()
         val postJob = jobStore.getJob("post:xhs:p2")!!
         assertEquals("post", postJob.kind)
         assertEquals("post", postJob.role)
         // De-duplicated by postKey even when the completion fires again.
         sched.send(DriveSchedulerEvent.WorkerFinished(j2.assetId, DriveJobState.DONE, driveFileId = "d2"))
-        delay(120L)
+        sched.awaitActorIdle()
+        sched.awaitActorIdle()
         assertEquals(1, sched.snapshot().count { it.kind == "post" })
     }
 
@@ -1203,7 +1244,8 @@ class DriveUploadSchedulerTest {
         val sched = makeScheduler(emptyMap(), postJsonBuilder = { _, _ -> json })
         jobStore.upsertJob(mediaJob("xhs:p3#1:main", postId = "p3").copy(state = DriveJobState.DONE, driveFileId = "d1"))
         sched.send(DriveSchedulerEvent.Restore)
-        waitUntil { sched.snapshot().size == 1 }
+        sched.awaitActorIdle()
+        assertEquals(1, sched.snapshot().size)
 
         val queued = sched.enqueuePostJson("xhs", "p3", "content_changed")
         assertTrue(queued)
@@ -1248,7 +1290,8 @@ class DriveUploadSchedulerTest {
             ),
         )
         sched.send(DriveSchedulerEvent.Restore)
-        waitUntil { sched.snapshot().size == 1 }
+        sched.awaitActorIdle()
+        assertEquals(1, sched.snapshot().size)
 
         // Reconciler flips DONE -> CLOUD_MISSING: the stale session and Drive id
         // must both be cleared.
@@ -1312,10 +1355,11 @@ class DriveUploadSchedulerTest {
             ),
         )
         sched.send(DriveSchedulerEvent.Restore)
-        waitUntil { sched.snapshot().size == 1 }
+        sched.awaitActorIdle()
+        assertEquals(1, sched.snapshot().size)
 
         sched.retry("xhs:pr#1:main")
-        waitUntil { jobStore.getJob("xhs:pr#1:main")?.state == DriveJobState.QUEUED }
+        sched.awaitActorIdle()
         val queued = jobStore.getJob("xhs:pr#1:main")!!
         assertEquals(DriveJobState.QUEUED, queued.state)
         assertNull(queued.sessionUri)
