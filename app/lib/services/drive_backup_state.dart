@@ -249,7 +249,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   /// ':' (handled like [postKey]). Returns null for anything else, in which
   /// case the caller falls back to a snapshot refresh.
   static ({String platform, String postId, int itemIndex, String role})?
-      _parseAssetId(String assetId) {
+      parseAssetId(String assetId) {
     final hashIdx = assetId.indexOf('#');
     if (hashIdx <= 0) return null;
     final colonIdx = assetId.indexOf(':');
@@ -731,7 +731,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
         // of waiting for a snapshot round-trip (which is what froze the badge
         // in the field). The event only carries badge-relevant fields; the
         // next refresh() replaces the placeholder ones (mediaId, fileName…).
-        final parsed = _parseAssetId(event.assetId);
+        final parsed = parseAssetId(event.assetId);
         if (parsed == null) {
           unawaited(refresh());
           return;

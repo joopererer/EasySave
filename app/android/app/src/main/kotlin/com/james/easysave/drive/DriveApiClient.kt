@@ -335,7 +335,21 @@ class DriveApiClient(
      * Full baseline: every EasySave-created media file (`appProperties.kind=media`),
      * paged. Fields limited to id / appProperties / size / md5Checksum / trashed.
      */
-    suspend fun listMediaFilesBaseline(tokenProvider: DriveTokenProvider): List<DriveRemoteMedia> {
+    suspend fun listMediaFilesBaseline(tokenProvider: DriveTokenProvider): List<DriveRemoteMedia> =
+        listFilesByKind(kind = "media", op = "media_baseline", tokenProvider = tokenProvider)
+
+    /**
+     * Lists every EasySave-created post metadata JSON (`appProperties.kind=post`),
+     * paged and read-only.
+     */
+    suspend fun listPostFiles(tokenProvider: DriveTokenProvider): List<DriveRemoteMedia> =
+        listFilesByKind(kind = "post", op = "post_baseline", tokenProvider = tokenProvider)
+
+    private suspend fun listFilesByKind(
+        kind: String,
+        op: String,
+        tokenProvider: DriveTokenProvider,
+    ): List<DriveRemoteMedia> {
         val out = mutableListOf<DriveRemoteMedia>()
         var pageToken: String? = null
         do {
@@ -343,14 +357,14 @@ class DriveApiClient(
                 .addPathSegments("drive/v3/files")
                 .addQueryParameter(
                     "q",
-                    "appProperties has { key='kind' and value='media' } and trashed=false",
+                    "appProperties has { key='kind' and value='$kind' } and trashed=false",
                 )
                 .addQueryParameter("fields", "nextPageToken,files(id,appProperties,size,md5Checksum,trashed)")
                 .addQueryParameter("spaces", "drive")
                 .addQueryParameter("pageSize", "1000")
             if (pageToken != null) builder.addQueryParameter("pageToken", pageToken)
             val url = builder.build()
-            executeWithAuthRetry("media_baseline", tokenProvider) { token ->
+            executeWithAuthRetry(op, tokenProvider) { token ->
                 Request.Builder()
                     .url(url)
                     .header("Authorization", "Bearer $token")
@@ -358,7 +372,7 @@ class DriveApiClient(
                     .build()
             }.use { resp ->
                 if (!resp.isSuccessful) {
-                    throw DriveApiException("media_baseline_failed", "HTTP ${resp.code}", resp.code)
+                    throw DriveApiException("${op}_failed", "HTTP ${resp.code}", resp.code)
                 }
                 val root = JSONObject(resp.body.string())
                 parseRemoteFiles(root.optJSONArray("files"), out)
@@ -366,6 +380,53 @@ class DriveApiClient(
             }
         } while (pageToken != null)
         return out
+    }
+
+    /**
+     * Downloads a small UTF-8 file (e.g. `posts/<platform>_<postId>.json`) via
+     * `files.get?alt=media`. Read-only and bounded by [maxBytes].
+     */
+    suspend fun downloadFileText(
+        fileId: String,
+        tokenProvider: DriveTokenProvider,
+        maxBytes: Long = 2L * 1024L * 1024L,
+    ): String {
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addPathSegment(fileId)
+            .addQueryParameter("alt", "media")
+            .build()
+        executeWithAuthRetry("file_download_text", tokenProvider) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }.use { resp ->
+            if (!resp.isSuccessful) {
+                throw DriveApiException("file_download_failed", "HTTP ${resp.code}", resp.code)
+            }
+            val body = resp.body
+            val contentLen = body.contentLength()
+            if (contentLen > maxBytes) {
+                throw DriveApiException("file_too_large", "Payload exceeds $maxBytes bytes", resp.code)
+            }
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            body.byteStream().use { input ->
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw DriveApiException("file_too_large", "Payload exceeds $maxBytes bytes", resp.code)
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            return String(out.toByteArray(), StandardCharsets.UTF_8)
+        }
     }
 
     /** Incremental changes since [pageToken]. Returns changed media/post files + a new token. */

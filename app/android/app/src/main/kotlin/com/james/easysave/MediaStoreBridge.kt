@@ -234,6 +234,8 @@ class MediaStoreBridge(private val context: Context) {
             "mediaDuration" -> mediaDuration(call, result)
             "checkMediaPresent" -> checkMediaPresent(call, result)
             "diagnoseMediaDup" -> diagnoseMediaDup(call, result)
+            "mediaMd5" -> mediaMd5(call, result)
+            "listSidecars" -> listSidecars(result)
             else -> return false
         }
         return true
@@ -769,6 +771,81 @@ class MediaStoreBridge(private val context: Context) {
             }
         } catch (e: Exception) {
             result.error("scan_failed", e.message, null)
+        }
+    }
+
+    /** Read-only MD5 hex digest of a MediaStore file by numeric ID. */
+    private fun mediaMd5(call: MethodCall, result: MethodChannel.Result) {
+        val mediaId = call.argument<String>("id")?.toLongOrNull()
+        if (mediaId == null) {
+            result.error("bad_args", "id must be a numeric media id", null)
+            return
+        }
+        val main = Handler(Looper.getMainLooper())
+        headerPool.execute {
+            val md5 = try {
+                val info = resolvePresentMedia(context, mediaId.toString())
+                if (info == null) {
+                    null
+                } else {
+                    val md = MessageDigest.getInstance("MD5")
+                    val buf = ByteArray(64 * 1024)
+                    context.contentResolver.openInputStream(info.uri)?.use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            md.update(buf, 0, n)
+                        }
+                    }
+                    md.digest().joinToString("") { "%02x".format(it) }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            main.post { result.success(md5) }
+        }
+    }
+
+    /** Read-only list of C2PA `.xmp` sidecars in `Download/EasySave/`. */
+    private fun listSidecars(result: MethodChannel.Result) {
+        val main = Handler(Looper.getMainLooper())
+        headerPool.execute {
+            val out = mutableListOf<Map<String, Any?>>()
+            if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    val selection = buildString {
+                        append("${MediaStore.MediaColumns.RELATIVE_PATH} = ?")
+                        append(" AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?")
+                        append(" AND (${MediaStore.MediaColumns.IS_PENDING} IS NULL OR ${MediaStore.MediaColumns.IS_PENDING} = 0)")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            append(" AND (${MediaStore.MediaColumns.IS_TRASHED} IS NULL OR ${MediaStore.MediaColumns.IS_TRASHED} = 0)")
+                        }
+                    }
+                    context.contentResolver.query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        arrayOf(
+                            MediaStore.MediaColumns._ID,
+                            MediaStore.MediaColumns.DISPLAY_NAME,
+                            MediaStore.MediaColumns.SIZE,
+                        ),
+                        selection,
+                        arrayOf(C2paStoragePolicy.RELATIVE_PATH, "%.xmp"),
+                        null,
+                    )?.use { c ->
+                        while (c.moveToNext()) {
+                            out.add(
+                                mapOf(
+                                    "id" to c.getLong(0).toString(),
+                                    "displayName" to (c.getString(1) ?: ""),
+                                    "size" to c.getLong(2),
+                                ),
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            main.post { result.success(out) }
         }
     }
 }

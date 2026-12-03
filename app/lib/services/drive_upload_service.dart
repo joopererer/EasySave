@@ -448,5 +448,14 @@ class DriveUploadService {
     });
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
+
+  /// Read-only snapshot of Drive `posts/*.json` and `kind=media` files for the
+  /// v1.15 restore dry-run in Developer Options. Never mutates local or remote state.
+  static Future<Map<String, dynamic>> fetchRestoreDryRunSnapshot() async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'fetchRestoreDryRunSnapshot',
+    );
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
 }
 

@@ -2021,6 +2021,16 @@ class HistoryDb {
     });
   }
 
+  /// Strictly read-only read of all records (including soft-deleted rows),
+  /// without triggering background file repairs or mutating in-memory caches.
+  Future<List<HistoryRecord>> getAllIncludingDeletedReadOnly() async {
+    final rows = await _db.query(
+      'history_records',
+      orderBy: 'created_at DESC, id DESC',
+    );
+    return rows.map(HistoryRecord.fromMap).toList();
+  }
+
   /// Total count of non-deleted records.
   Future<int> countActive() async {
     final result = await _db.rawQuery(

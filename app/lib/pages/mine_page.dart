@@ -3,12 +3,14 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
 import '../services/badge_style.dart';
+import '../services/drive_restore_dry_run.dart';
 import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
 import '../services/bubble_service.dart';
@@ -58,6 +60,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   final _nicknames = <String, String>{};
   Set<String> _lastExpired = const {};
   bool _pendingBubbleEnable = false;
+  bool _runningRestoreDryRun = false;
+  RestoreDryRunResult? _restoreDryRunResult;
+  String? _restoreDryRunError;
 
   @override
   void initState() {
@@ -1234,11 +1239,183 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       );
                     },
                   ),
+                  ListTile(
+                    key: const Key('restore_dryrun_tile'),
+                    title: const Text('恢复预演（只读）'),
+                    subtitle: const Text('读取 Drive posts/*.json 与媒体清单，与本地历史和相册对比（不写入任何数据）'),
+                    trailing: _runningRestoreDryRun
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.play_arrow_outlined),
+                    onTap: _runningRestoreDryRun ? null : _runRestoreDryRun,
+                  ),
+                  if (_restoreDryRunError != null)
+                    Padding(
+                      key: const Key('restore_dryrun_error'),
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          _restoreDryRunError!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_restoreDryRunResult != null)
+                    _RestoreDryRunStatsPanel(
+                      key: const Key('restore_dryrun_stats'),
+                      result: _restoreDryRunResult!,
+                      formatBytes: _formatBytes,
+                    ),
                 ],
               ),
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Future<void> _runRestoreDryRun() async {
+    setState(() {
+      _runningRestoreDryRun = true;
+      _restoreDryRunError = null;
+    });
+    try {
+      final result = await DriveRestoreDryRunService.run();
+      if (!mounted) return;
+      setState(() {
+        _restoreDryRunResult = result;
+        _runningRestoreDryRun = false;
+      });
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      final message = switch (e.code) {
+        'not_signed_in' => '请先在「我的 → 云备份」连接 Google Drive',
+        'missing_scope' || 'needs_auth' => 'Google Drive 授权已失效，请重新授权后再试',
+        _ => e.message?.isNotEmpty == true ? e.message! : e.code,
+      };
+      setState(() {
+        _restoreDryRunError = message;
+        _runningRestoreDryRun = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _restoreDryRunError = '预演失败：$e';
+        _runningRestoreDryRun = false;
+      });
+    }
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+}
+
+class _RestoreDryRunStatsPanel extends StatelessWidget {
+  const _RestoreDryRunStatsPanel({
+    super.key,
+    required this.result,
+    required this.formatBytes,
+  });
+
+  final RestoreDryRunResult result;
+  final String Function(int) formatBytes;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final items = <(String, String)>[
+      ('posts_cloud', '${result.postsCloud}'),
+      ('posts_local', '${result.postsLocal}'),
+      ('posts_new', '${result.postsNew}'),
+      ('posts_local_deleted', '${result.postsLocalDeleted}'),
+      ('files_cloud', '${result.filesCloud}'),
+      ('files_in_gallery', '${result.filesInGallery}'),
+      ('files_cloud_only', '${result.filesCloudOnly}'),
+      ('files_orphan', '${result.filesOrphan}'),
+      (
+        'bytes_to_download',
+        '${result.bytesToDownload} (${formatBytes(result.bytesToDownload)})',
+      ),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  '预演结果（只读 · ${result.elapsedMs}ms）',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                if (result.galleryPermission == 'denied')
+                  Text(
+                    '仅匹配本应用相册文件',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            for (final (label, value) in items)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      label,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      value,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+            SelectableText(
+              result.toLogLine(),
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

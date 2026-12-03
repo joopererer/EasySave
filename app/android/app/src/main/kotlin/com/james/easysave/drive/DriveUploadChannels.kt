@@ -18,7 +18,12 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -798,6 +803,82 @@ object DriveUploadChannels {
                         "jobs" to list,
                     ),
                 )
+            }
+            "fetchRestoreDryRunSnapshot" -> {
+                val appContext = context.applicationContext
+                val auth = DriveAuthManager.getInstance(appContext)
+                if (!auth.isSignedIn()) {
+                    result.error("not_signed_in", "未连接 Google 账号", null)
+                    return
+                }
+                if (!auth.hasDriveScopeCached()) {
+                    result.error("missing_scope", "未授权 Google Drive 权限", null)
+                    return
+                }
+                if (auth.needsReauth()) {
+                    result.error("needs_auth", "需要重新授权 Google Drive", null)
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val startMs = System.currentTimeMillis()
+                    try {
+                        val api = DriveApiClient()
+                        val tp = auth.tokenProvider(appContext)
+                        val (postFiles, mediaFiles) = coroutineScope {
+                            val postsDeferred = async { api.listPostFiles(tp) }
+                            val mediaDeferred = async { api.listMediaFilesBaseline(tp) }
+                            postsDeferred.await() to mediaDeferred.await()
+                        }
+                        val sem = Semaphore(4)
+                        val postJsons = coroutineScope {
+                            postFiles.map { pf ->
+                                async {
+                                    sem.withPermit {
+                                        val json = api.downloadFileText(pf.fileId, tp)
+                                        mapOf(
+                                            "driveFileId" to pf.fileId,
+                                            "postKey" to pf.assetId,
+                                            "json" to json,
+                                        )
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        val mediaList = mediaFiles
+                            .filter { it.kind == DriveUploadJob.KIND_MEDIA && !it.trashed }
+                            .map { mf ->
+                                mapOf(
+                                    "assetId" to mf.assetId,
+                                    "fileId" to mf.fileId,
+                                    "size" to mf.size,
+                                    "md5Checksum" to mf.md5Checksum,
+                                    "platform" to mf.props["platform"].orEmpty(),
+                                    "postId" to mf.props["postId"].orEmpty(),
+                                    "itemIndex" to (mf.props["itemIndex"]?.toIntOrNull() ?: 1),
+                                    "role" to mf.props["role"].orEmpty().ifBlank { "main" },
+                                )
+                            }
+                        val elapsedMs = System.currentTimeMillis() - startMs
+                        DriveLog.d("[DRIVE] restore_dryrun_fetch posts=${postJsons.size} media=${mediaList.size} ms=$elapsedMs")
+                        mainHandler.post {
+                            result.success(
+                                mapOf(
+                                    "postJsons" to postJsons,
+                                    "mediaFiles" to mediaList,
+                                    "elapsedMs" to elapsedMs,
+                                ),
+                            )
+                        }
+                    } catch (e: DriveApiException) {
+                        mainHandler.post {
+                            result.error(e.code, e.message, null)
+                        }
+                    } catch (t: Throwable) {
+                        mainHandler.post {
+                            result.error("dryrun_failed", t.message ?: t.javaClass.simpleName, null)
+                        }
+                    }
+                }
             }
             else -> result.notImplemented()
         }

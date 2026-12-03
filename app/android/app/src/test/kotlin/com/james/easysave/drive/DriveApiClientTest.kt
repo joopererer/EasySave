@@ -1007,4 +1007,97 @@ class DriveApiClientTest {
         val chunkReq = server.takeRequest()
         assertTrue(chunkReq.url.encodedPath.endsWith("session/done_fresh"))
     }
+
+    @Test
+    fun `listPostFiles paginates kind=post and downloadFileText retries 401 and caps size`() = runBlocking {
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """
+                    {
+                      "nextPageToken": "page_2",
+                      "files": [
+                        {
+                          "id": "post_drv_1",
+                          "size": "120",
+                          "md5Checksum": "aaa",
+                          "trashed": false,
+                          "appProperties": {"kind": "post", "postKey": "xhs:111", "schema": "1"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """
+                    {
+                      "files": [
+                        {
+                          "id": "post_drv_2",
+                          "size": "150",
+                          "md5Checksum": "bbb",
+                          "trashed": false,
+                          "appProperties": {"kind": "post", "postKey": "instagram:222", "schema": "1"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        // downloadFileText: 401 -> refresh -> 200
+        server.enqueue(MockResponse.Builder().code(401).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"schema":1,"platform":"xhs","postId":"111","files":[]}""")
+                .build(),
+        )
+        // downloadFileText exceeding maxBytes fails cleanly
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("0123456789ABCDEF")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        val client = createClient()
+        val posts = client.listPostFiles(tokenProvider)
+        assertEquals(2, posts.size)
+        assertEquals("xhs:111", posts[0].assetId)
+        assertEquals("post_drv_1", posts[0].fileId)
+        assertEquals("instagram:222", posts[1].assetId)
+
+        val req1 = server.takeRequest()
+        assertTrue(req1.url.queryParameter("q")?.contains("kind' and value='post'") == true)
+        val req2 = server.takeRequest()
+        assertEquals("page_2", req2.url.queryParameter("pageToken"))
+
+        val jsonText = client.downloadFileText("post_drv_1", tokenProvider)
+        assertTrue(jsonText.contains(""""postId":"111""""))
+
+        val dlReq1 = server.takeRequest()
+        assertEquals("media", dlReq1.url.queryParameter("alt"))
+        assertEquals("Bearer tok_1", dlReq1.headers["Authorization"])
+        val dlReq2 = server.takeRequest()
+        assertEquals("Bearer tok_2", dlReq2.headers["Authorization"])
+
+        try {
+            client.downloadFileText("post_drv_2", tokenProvider, maxBytes = 8L)
+            fail("Expected file_too_large")
+        } catch (e: DriveApiException) {
+            assertEquals("file_too_large", e.code)
+        }
+    }
 }
