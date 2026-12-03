@@ -918,9 +918,10 @@ class HistoryRecord {
 }
 
 class HistoryDb {
-  HistoryDb._(this._db);
+  HistoryDb._(this._db, {this.isShadowInstance = false});
 
   final Database _db;
+  final bool isShadowInstance;
   final _knownRecords = <String, HistoryRecord>{};
   static String _postKey(String platform, String postId) =>
       '${SiteRegistry.current.canonicalId(platform)}:$postId';
@@ -1339,7 +1340,10 @@ class HistoryDb {
         whereArgs: [site.id, site.platform, ''],
       );
     }
-    final historyDb = HistoryDb._(db);
+    final historyDb = HistoryDb._(
+      db,
+      isShadowInstance: dbPath != null && dbPath != _defaultKey,
+    );
     if (dbPath == null) {
       DevLog.write(
         'HIST',
@@ -2149,6 +2153,28 @@ class HistoryDb {
         orderBy: 'created_at ASC, id ASC',
       );
       return rows.map(HistoryRecord.fromMap).toList();
+    });
+  }
+
+  /// Replaces all records in a shadow restore database inside one transaction.
+  ///
+  /// P2-2a guard: refuses to run on the default production database.
+  Future<void> replaceAllForShadow(List<HistoryRecord> records) async {
+    if (!isShadowInstance || identical(this, _readyInstances[_defaultKey])) {
+      throw StateError('Refusing shadow restore write on default HistoryDb');
+    }
+    await _writeTransaction<void>((txn) async {
+      await txn.delete('history_records');
+      for (final record in records) {
+        final map = record.toMap()
+          ..remove('id')
+          ..['file_count'] = record.savedFiles.length;
+        await txn.insert(
+          'history_records',
+          map,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
     });
   }
 

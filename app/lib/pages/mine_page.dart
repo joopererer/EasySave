@@ -10,6 +10,7 @@ import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
 import '../services/badge_style.dart';
+import '../services/drive_restore_catalog_service.dart';
 import '../services/drive_restore_dry_run.dart';
 import '../services/drive_upload_service.dart';
 import '../widgets/drive_backup_badge.dart';
@@ -66,6 +67,10 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   CatalogSyncProgress? _restoreDryRunProgress;
   RestoreDryRunResult? _restoreDryRunResult;
   String? _restoreDryRunError;
+  bool _runningShadowRestore = false;
+  CatalogSyncProgress? _shadowRestoreProgress;
+  ShadowRestoreDiffReport? _shadowRestoreReport;
+  String? _shadowRestoreError;
 
   @override
   void initState() {
@@ -1298,6 +1303,44 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       result: _restoreDryRunResult!,
                       formatBytes: _formatBytes,
                     ),
+                  ListTile(
+                    key: const Key('restore_shadow_button'),
+                    leading: const Icon(Icons.layers_outlined),
+                    title: const Text('恢复到影子库'),
+                    subtitle: Text(
+                      _runningShadowRestore && _shadowRestoreProgress != null
+                          ? _shadowRestoreProgress!.displayLabel
+                          : '重建至独立影子库 history_restore_shadow.db 并输出差异报告（不写真实库）',
+                    ),
+                    trailing: _runningShadowRestore
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.play_arrow_outlined),
+                    onTap: _runningShadowRestore ? null : _runShadowRestore,
+                  ),
+                  if (_shadowRestoreError != null)
+                    Padding(
+                      key: const Key('restore_shadow_error'),
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          _shadowRestoreError!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_shadowRestoreReport != null)
+                    _ShadowRestoreDiffPanel(
+                      key: const Key('restore_shadow_stats'),
+                      report: _shadowRestoreReport!,
+                    ),
                 ],
               ),
             ),
@@ -1354,6 +1397,49 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
         _restoreDryRunError = '预演失败：$e';
         _restoreDryRunProgress = null;
         _runningRestoreDryRun = false;
+      });
+    }
+  }
+
+  Future<void> _runShadowRestore() async {
+    setState(() {
+      _runningShadowRestore = true;
+      _shadowRestoreProgress = const CatalogSyncProgress(stage: 'listing');
+      _shadowRestoreError = null;
+    });
+    try {
+      final report = await DriveRestoreCatalogService.restoreToShadow(
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() {
+            _shadowRestoreProgress = progress;
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _shadowRestoreReport = report;
+        _shadowRestoreProgress = null;
+        _runningShadowRestore = false;
+      });
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      final message = switch (e.code) {
+        'not_signed_in' => '请先在「我的 → 云备份」连接 Google Drive',
+        'missing_scope' || 'needs_auth' => 'Google Drive 授权已失效，请重新授权后再试',
+        _ => e.message?.isNotEmpty == true ? e.message! : e.code,
+      };
+      setState(() {
+        _shadowRestoreError = message;
+        _shadowRestoreProgress = null;
+        _runningShadowRestore = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _shadowRestoreError = '影子库恢复失败：$e';
+        _shadowRestoreProgress = null;
+        _runningShadowRestore = false;
       });
     }
   }
@@ -1455,6 +1541,105 @@ class _RestoreDryRunStatsPanel extends StatelessWidget {
             const SizedBox(height: 8),
             SelectableText(
               result.toLogLine(),
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ShadowRestoreDiffPanel extends StatelessWidget {
+  const _ShadowRestoreDiffPanel({super.key, required this.report});
+
+  final ShadowRestoreDiffReport report;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final summary = <(String, String)>[
+      ('shadow_posts', '${report.shadowPosts}'),
+      ('shadow_files', '${report.shadowFiles}'),
+      ('新增 (added)', '${report.addedCount}'),
+      ('缺失 (missing)', '${report.missingCount}'),
+      ('状态不同 (status_diff)', '${report.statusDiffCount}'),
+      ('元数据不同 (meta_diff)', '${report.metaDiffCount}'),
+    ];
+    final sections = <(String, int, List<ShadowDiffItem>)>[
+      ('新增明细', report.addedCount, report.addedDetails),
+      ('缺失明细', report.missingCount, report.missingDetails),
+      ('状态不同明细', report.statusDiffCount, report.statusDiffDetails),
+      ('元数据不同明细', report.metaDiffCount, report.metaDiffDetails),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '影子库差异报告（${report.elapsedMs}ms）',
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            for (final (label, value) in summary)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      label,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      value,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            for (final (title, total, details) in sections)
+              if (details.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '$title（显示 ${details.length}/$total）',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final item in details)
+                  Text(
+                    item.toDisplayLine(),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                    ),
+                  ),
+              ],
+            const SizedBox(height: 8),
+            SelectableText(
+              report.toLogLine(),
               style: theme.textTheme.bodySmall?.copyWith(
                 fontFamily: 'monospace',
                 fontSize: 11,

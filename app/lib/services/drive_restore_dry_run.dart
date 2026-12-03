@@ -654,6 +654,15 @@ class DriveRestoreDryRunService {
   }
 
   static Future<({String permission, List<DryRunGalleryAsset> assets, Set<String> sidecars})>
+      loadGalleryReadOnly() => _loadGalleryReadOnly();
+
+  static Future<XmpProvenance?> readProvenanceReadOnly(DryRunGalleryAsset asset) =>
+      _readProvenanceReadOnly(asset);
+
+  static Future<String?> readMd5ReadOnly(DryRunGalleryAsset asset) =>
+      _readMd5ReadOnly(asset);
+
+  static Future<({String permission, List<DryRunGalleryAsset> assets, Set<String> sidecars})>
       _loadGalleryReadOnly() async {
     final settings = await AppSettings.load();
     final albums = [
