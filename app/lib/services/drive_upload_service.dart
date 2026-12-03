@@ -548,5 +548,19 @@ class DriveUploadService {
     bool forceFull = false,
   }) =>
       syncRestoreCatalog(forceFull: forceFull);
+
+  /// v1.15 P2-2b: registers restored Drive files into `drive_upload.db` as
+  /// `DONE` + `queueHidden = true` with `driveFileId`/`md5`/`size` so auto-backup
+  /// never re-uploads already-backed-up restored items.
+  static Future<int> registerRestoredDriveFiles(
+    List<Map<String, Object?>> files,
+  ) async {
+    if (files.isEmpty) return 0;
+    final res = await _channel.invokeMethod<int>(
+      'registerRestoredDriveFiles',
+      {'files': files},
+    );
+    return res ?? 0;
+  }
 }
 

@@ -35,7 +35,6 @@ enum FileStatus {
   cloudOnly,
 }
 
-
 class HistoryFile {
   HistoryFile({
     required this.filename,
@@ -162,7 +161,8 @@ class HistoryFile {
         : (map['undecodable'] as num?)?.toInt() == 1,
     md5: map['md5'] as String?,
     rowVer: map['row_ver'] as String?,
-    driveFileId: map['drive_file_id'] as String? ?? map['driveFileId'] as String?,
+    driveFileId:
+        map['drive_file_id'] as String? ?? map['driveFileId'] as String?,
     mimeType: map['mime_type'] as String? ?? map['mimeType'] as String?,
   );
 
@@ -286,7 +286,6 @@ Set<int> deletedItemIndices(Iterable<HistoryFile> rows) {
   };
 }
 
-
 /// Whether a stored file row is a *winner* when two rows describe the same
 /// album file: a real 1-based index with written provenance is preferred.
 int _keeperRank(HistoryFile file) =>
@@ -321,7 +320,8 @@ List<HistoryFile>? repairHistoryFiles(List<HistoryFile> files) {
     for (final i in group.skip(1)) {
       if (_keeperRank(working[i]) > _keeperRank(working[keeper]) ||
           (_keeperRank(working[i]) == _keeperRank(working[keeper]) &&
-              working[i].savedAt > working[keeper].savedAt)) keeper = i;
+              working[i].savedAt > working[keeper].savedAt))
+        keeper = i;
     }
     for (final i in group) {
       if (i != keeper) keep[i] = false;
@@ -454,10 +454,7 @@ Future<void> _ensureFilesJsonCloudOnlySchemaV9(DatabaseExecutor db) async {
 }
 
 Future<void> _validateFilesJsonRoundTrip(DatabaseExecutor db) async {
-  final rows = await db.query(
-    'history_records',
-    columns: ['id', 'files_json'],
-  );
+  final rows = await db.query('history_records', columns: ['id', 'files_json']);
   for (final row in rows) {
     final raw = row['files_json'] as String?;
     if (raw == null || raw.isEmpty) continue;
@@ -481,7 +478,7 @@ Future<void> _validateFilesJsonRoundTrip(DatabaseExecutor db) async {
 String? buildItemsJsonFromFiles(
   Iterable<HistoryFile> files, {
   Map<int, ({num? width, num? height, num? duration, String? thumbnailUrl})>?
-      metadataByIndex,
+  metadataByIndex,
 }) {
   final byIndex = <int, List<HistoryFile>>{};
   for (final f in files) {
@@ -504,10 +501,7 @@ String? buildItemsJsonFromFiles(
         'videoUrl': vid.filename,
       };
     } else if (img != null) {
-      entry = <String, Object?>{
-        'type': 'image',
-        'url': img.filename,
-      };
+      entry = <String, Object?>{'type': 'image', 'url': img.filename};
     } else if (vid != null) {
       entry = <String, Object?>{
         'type': 'video',
@@ -673,8 +667,9 @@ class HistoryRecord {
       files.where(isCloudOnlyHistoryFile).toList();
 
   /// Local album items plus cloud-only catalog items (used for card counts and "全部").
-  List<HistoryFile> get catalogFiles =>
-      files.where((f) => isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f)).toList();
+  List<HistoryFile> get catalogFiles => files
+      .where((f) => isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f))
+      .toList();
 
   /// The post's media total as parsed, so the viewer can say "3 / 8" about an
   /// original position that does not depend on how many files were saved.
@@ -707,7 +702,6 @@ class HistoryRecord {
       return null;
     }
   }
-
 
   /// Soft delete flag. When true, record is hidden from UI but files remain in gallery
   /// and can be restored on rebuild. See spec/metadata.md §7.1.
@@ -872,7 +866,8 @@ class HistoryRecord {
 
     // An explicitly stored empty list means no file was saved. Only legacy
     // records without a file list may infer old local file identifiers.
-    if (resolvedFiles.isEmpty && (filesJsonStr == null || filesJsonStr.isEmpty)) {
+    if (resolvedFiles.isEmpty &&
+        (filesJsonStr == null || filesJsonStr.isEmpty)) {
       resolvedFiles = inferHistoryFiles(
         postId: postId,
         authorName: authorName ?? '',
@@ -905,16 +900,21 @@ class HistoryRecord {
   }
 }
 
-({List<HistoryRecord> records, List<int> repairs, int decodeMs}) _decodeHistoryRows(
-    List<Map<String, Object?>> rows) {
+({List<HistoryRecord> records, List<int> repairs, int decodeMs})
+_decodeHistoryRows(List<Map<String, Object?>> rows) {
   final watch = Stopwatch()..start();
   final records = <HistoryRecord>[];
   final repairs = <int>[];
   for (var index = 0; index < rows.length; index++) {
     records.add(HistoryRecord.fromMap(rows[index]));
-    if (historyFilesNeedRepair(rows[index]['files_json'] as String?)) repairs.add(index);
+    if (historyFilesNeedRepair(rows[index]['files_json'] as String?))
+      repairs.add(index);
   }
-  return (records: records, repairs: repairs, decodeMs: watch.elapsedMilliseconds);
+  return (
+    records: records,
+    repairs: repairs,
+    decodeMs: watch.elapsedMilliseconds,
+  );
 }
 
 class HistoryDb {
@@ -928,9 +928,11 @@ class HistoryDb {
   void _remember(HistoryRecord record) =>
       _knownRecords[_postKey(record.platform, record.postId)] = record;
   static List<HistoryFile> knownSavedFiles(String platform, String postId) {
-    final record = _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
+    final record =
+        _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
     return record == null || record.isDeleted ? const [] : record.savedFiles;
   }
+
   static String engine = 'main';
   Future<T> _writeTransaction<T>(Future<T> Function(Transaction) action) async {
     final watch = Stopwatch()..start();
@@ -944,15 +946,23 @@ class HistoryDb {
         return action(txn);
       });
     } catch (error) {
-      busy = error is DatabaseException &&
-          (error.toString().contains('locked') || error.toString().contains('SQLITE_BUSY'));
+      busy =
+          error is DatabaseException &&
+          (error.toString().contains('locked') ||
+              error.toString().contains('SQLITE_BUSY'));
       rethrow;
     } finally {
-      unawaited(DevLog.write('HistoryDb', 'event=write engine=$engine '
-          'waitMs=${acquired ? waitMs : watch.elapsedMilliseconds} '
-          'ioMs=${acquired ? watch.elapsedMilliseconds - waitMs : 0} busy=${busy ? 1 : 0}'));
+      unawaited(
+        DevLog.write(
+          'HistoryDb',
+          'event=write engine=$engine '
+              'waitMs=${acquired ? waitMs : watch.elapsedMilliseconds} '
+              'ioMs=${acquired ? watch.elapsedMilliseconds - waitMs : 0} busy=${busy ? 1 : 0}',
+        ),
+      );
     }
   }
+
   Future<void>? _activeFileRepair;
   Future<void> _scheduledRepairs = Future.value();
   Future<void> settleRepairs() => _scheduledRepairs;
@@ -960,7 +970,10 @@ class HistoryDb {
   static final _postLocks = <int, Future<void>>{};
 
   /// Serializes operations on a single post record across deletion and scan.
-  static Future<T> withPostLock<T>(int recordId, Future<T> Function() action) async {
+  static Future<T> withPostLock<T>(
+    int recordId,
+    Future<T> Function() action,
+  ) async {
     final key = '#postLock_$recordId';
     if (Zone.current[key] == true) {
       return action();
@@ -971,10 +984,7 @@ class HistoryDb {
     final completer = Completer<void>();
     _postLocks[recordId] = completer.future;
     try {
-      return await runZoned(
-        action,
-        zoneValues: {key: true},
-      );
+      return await runZoned(action, zoneValues: {key: true});
     } finally {
       _postLocks.remove(recordId);
       completer.complete();
@@ -1061,7 +1071,8 @@ class HistoryDb {
         .toSet();
     final oldHas = oldIds.isNotEmpty;
     final newHas = newIds.isNotEmpty;
-    final mediaIdChanged = oldIds.length != newIds.length || !oldIds.containsAll(newIds);
+    final mediaIdChanged =
+        oldIds.length != newIds.length || !oldIds.containsAll(newIds);
     final oldType = _rowMediaType(oldFiles);
     final newType = _rowMediaType(newFiles);
     final typeChanged = oldType != newType;
@@ -1194,7 +1205,8 @@ class HistoryDb {
 
   /// Retry a timed-out open without replacing a healthy shared connection.
   static void retryPendingOpen() {
-    if (!_readyInstances.containsKey(_defaultKey)) _instances.remove(_defaultKey);
+    if (!_readyInstances.containsKey(_defaultKey))
+      _instances.remove(_defaultKey);
   }
 
   /// Cache key for the default database (the only one the app uses).
@@ -1205,13 +1217,16 @@ class HistoryDb {
     final existing = _instances[key];
     if (existing != null) return existing;
     late final Future<HistoryDb> opening;
-    opening = _open(dbPath).then((db) {
-      if (identical(_instances[key], opening)) _readyInstances[key] = db;
-      return db;
-    }, onError: (Object error, StackTrace stack) {
-      if (identical(_instances[key], opening)) _instances.remove(key);
-      Error.throwWithStackTrace(error, stack);
-    });
+    opening = _open(dbPath).then(
+      (db) {
+        if (identical(_instances[key], opening)) _readyInstances[key] = db;
+        return db;
+      },
+      onError: (Object error, StackTrace stack) {
+        if (identical(_instances[key], opening)) _instances.remove(key);
+        Error.throwWithStackTrace(error, stack);
+      },
+    );
     return _instances[key] = opening;
   }
 
@@ -1237,10 +1252,14 @@ class HistoryDb {
           'CREATE TABLE IF NOT EXISTS resolved_post_links('
           'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
         );
-        await db.execute('CREATE INDEX IF NOT EXISTS history_visible_recent '
-            'ON history_records(is_deleted, created_at DESC, id DESC)');
-        await db.execute('CREATE INDEX IF NOT EXISTS history_post_id_folded '
-            'ON history_records(LOWER(post_id))');
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS history_visible_recent '
+          'ON history_records(is_deleted, created_at DESC, id DESC)',
+        );
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS history_post_id_folded '
+          'ON history_records(LOWER(post_id))',
+        );
       },
       onCreate: (db, version) => db.execute(
         'CREATE TABLE history_records('
@@ -1425,7 +1444,12 @@ class HistoryDb {
       }
       final existing =
           await _getByPostUrl(txn, record.postUrl, includeDeleted: true) ??
-          await _getByPostId(txn, record.postId, includeDeleted: true, platform: record.platform);
+          await _getByPostId(
+            txn,
+            record.postId,
+            includeDeleted: true,
+            platform: record.platform,
+          );
       existingSnapshot = existing;
       if (existing != null) {
         final recordByMediaId = <String, HistoryFile>{
@@ -1534,7 +1558,8 @@ class HistoryDb {
         );
         final nextMap = mergedRecord.toMap();
         final prevMap = existing.toMap();
-        final unchanged = nextMap.length == prevMap.length &&
+        final unchanged =
+            nextMap.length == prevMap.length &&
             nextMap.entries.every((e) => prevMap[e.key] == e.value);
         if (unchanged) {
           committedRecord = existing;
@@ -1550,12 +1575,14 @@ class HistoryDb {
         return mergedFiles.length;
       }
 
-      final insertedId = await txn.insert(
-        'history_records',
-        {...record.toMap(), 'file_count': record.savedFiles.length},
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-      committedRecord = HistoryRecord.fromMap({...record.toMap(), 'id': insertedId});
+      final insertedId = await txn.insert('history_records', {
+        ...record.toMap(),
+        'file_count': record.savedFiles.length,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      committedRecord = HistoryRecord.fromMap({
+        ...record.toMap(),
+        'id': insertedId,
+      });
       return record.files.length;
     });
     if (writtenCount != null) {
@@ -1611,10 +1638,15 @@ class HistoryDb {
           : oldPost.aiLabel,
     );
     final itemsJson = fresh.items.isNotEmpty
-        ? jsonEncode([for (final item in fresh.items) item.toJson()]) : old.itemsJson;
-    if (old.authorName == merged.author.name && old.title == merged.title &&
-        old.caption == merged.caption && old.aiLabel == merged.aiLabel?.text &&
-        old.aiLabelSource == merged.aiLabel?.source && old.itemsJson == itemsJson) return merged;
+        ? jsonEncode([for (final item in fresh.items) item.toJson()])
+        : old.itemsJson;
+    if (old.authorName == merged.author.name &&
+        old.title == merged.title &&
+        old.caption == merged.caption &&
+        old.aiLabel == merged.aiLabel?.text &&
+        old.aiLabelSource == merged.aiLabel?.source &&
+        old.itemsJson == itemsJson)
+      return merged;
     await _db.update(
       'history_records',
       {
@@ -1654,7 +1686,8 @@ class HistoryDb {
       );
       if (records.isEmpty) return;
       final currentJson = records.first['files_json'] as String?;
-      final currentDeleted = (records.first['is_deleted'] as num?)?.toInt() ?? 0;
+      final currentDeleted =
+          (records.first['is_deleted'] as num?)?.toInt() ?? 0;
       if (currentJson == encoded && (!restoreDeleted || currentDeleted == 0)) {
         return;
       }
@@ -1684,7 +1717,10 @@ class HistoryDb {
           'HIST',
           'file rows written source=$source post=$postId count=${normalized.length}',
         );
-        logRefreshTrigger(postId, source == 'thumb-repair' ? 'thumb-repair' : 'notify-upsert');
+        logRefreshTrigger(
+          postId,
+          source == 'thumb-repair' ? 'thumb-repair' : 'notify-upsert',
+        );
         notifyChanged('updateFiles id=$id rows=$rows');
       }
       _knownRecords.removeWhere((_, record) => record.id == id);
@@ -1748,17 +1784,25 @@ class HistoryDb {
             if (proposedId != null && proposedId.isNotEmpty)
               claimedMediaIds.add(proposedId);
             if (change.$2.status == FileStatus.notFound &&
-                current.status == FileStatus.unknown && current.mediaId == null && current.assetId == null) continue;
+                current.status == FileStatus.unknown &&
+                current.mediaId == null &&
+                current.assetId == null)
+              continue;
             // Deterministic source priority: a download-written mediaId must
             // not be overwritten by gallery-scan with a different or empty id.
-            final hasCurrentId = current.mediaId != null && current.mediaId!.isNotEmpty;
+            final hasCurrentId =
+                current.mediaId != null && current.mediaId!.isNotEmpty;
             final keepDownloadId = current.rowVer == 'download' && hasCurrentId;
             final nextMediaId = keepDownloadId
                 ? current.mediaId
-                : (proposedId != null && proposedId.isNotEmpty ? proposedId : current.mediaId);
-            final changedByScan = nextMediaId != current.mediaId ||
+                : (proposedId != null && proposedId.isNotEmpty
+                      ? proposedId
+                      : current.mediaId);
+            final changedByScan =
+                nextMediaId != current.mediaId ||
                 change.$2.status != current.status ||
-                (change.$2.relativePath != null && change.$2.relativePath != current.relativePath);
+                (change.$2.relativePath != null &&
+                    change.$2.relativePath != current.relativePath);
             merged.add(
               current.copyWith(
                 mediaId: nextMediaId,
@@ -1776,7 +1820,10 @@ class HistoryDb {
         if (changed) {
           await txn.update(
             'history_records',
-            {'files_json': encoded, 'file_count': repaired.where(isSavedHistoryFile).length},
+            {
+              'files_json': encoded,
+              'file_count': repaired.where(isSavedHistoryFile).length,
+            },
             where: 'id = ?',
             whereArgs: [id],
           );
@@ -1929,24 +1976,40 @@ class HistoryDb {
   }
 
   Future<HistoryRecord?> getByPostUrl(String postUrl) async {
-    final rows = await _db.query('history_records', where: 'post_url = ?',
-        whereArgs: [postUrl], limit: 1);
+    final rows = await _db.query(
+      'history_records',
+      where: 'post_url = ?',
+      whereArgs: [postUrl],
+      limit: 1,
+    );
     if (rows.isEmpty) return null;
     final record = HistoryRecord.fromMap(rows.first);
     return historyFilesNeedRepair(rows.first['files_json'] as String?)
-        ? _persistFileRepair(record) : record;
+        ? _persistFileRepair(record)
+        : record;
   }
 
   Future<HistoryRecord?> getByPostId(String postId, {String? platform}) async {
     final site = platform == null ? null : SiteRegistry.current.byId(platform);
-    final rows = await _db.query('history_records',
-        where: 'LOWER(post_id) = LOWER(?)${platform == null ? '' : ' AND (platform = ? OR platform = ?)'}',
-        whereArgs: [postId, if (platform != null) ...[site?.id ?? platform, site?.platform ?? platform]], limit: 1);
+    final rows = await _db.query(
+      'history_records',
+      where:
+          'LOWER(post_id) = LOWER(?)${platform == null ? '' : ' AND (platform = ? OR platform = ?)'}',
+      whereArgs: [
+        postId,
+        if (platform != null) ...[
+          site?.id ?? platform,
+          site?.platform ?? platform,
+        ],
+      ],
+      limit: 1,
+    );
     if (rows.isEmpty) return null;
     final record = HistoryRecord.fromMap(rows.first);
     _remember(record);
     return historyFilesNeedRepair(rows.first['files_json'] as String?)
-        ? _persistFileRepair(record) : record;
+        ? _persistFileRepair(record)
+        : record;
   }
 
   static Future<HistoryRecord?> _getByPostUrl(
@@ -1972,10 +2035,15 @@ class HistoryDb {
   }) async {
     final rows = await db.query(
       'history_records',
-      where: 'LOWER(post_id) = LOWER(?)${platform == null ? '' : ' AND (platform = ? OR platform = ?)'}',
-      whereArgs: [postId, if (platform != null) ...[
-        SiteRegistry.current.byId(platform)?.id ?? platform,
-        SiteRegistry.current.byId(platform)?.platform ?? platform]],
+      where:
+          'LOWER(post_id) = LOWER(?)${platform == null ? '' : ' AND (platform = ? OR platform = ?)'}',
+      whereArgs: [
+        postId,
+        if (platform != null) ...[
+          SiteRegistry.current.byId(platform)?.id ?? platform,
+          SiteRegistry.current.byId(platform)?.platform ?? platform,
+        ],
+      ],
       limit: 1,
     );
     if (rows.isEmpty) return null;
@@ -2060,7 +2128,9 @@ class HistoryDb {
         ? await compute(_decodeHistoryRows, snapshot)
         : _decodeHistoryRows(snapshot);
     final records = decoded.records;
-    for (final record in records) { _remember(record); }
+    for (final record in records) {
+      _remember(record);
+    }
     final repairWatch = Stopwatch()..start();
     // The decoded snapshot is already repaired. Persist separately so a read
     // never waits for a writer lock just to render history.
@@ -2068,15 +2138,29 @@ class HistoryDb {
     _scheduledRepairs = () async {
       await previousRepairs;
       for (final index in decoded.repairs) {
-        try { await _persistFileRepair(records[index]); } catch (_) { /* Retry next read. */ }
+        try {
+          await _persistFileRepair(records[index]);
+        } catch (_) {
+          /* Retry next read. */
+        }
       }
     }();
-    unawaited(DevLog.write('HistoryDb', 'event=read engine=$engine waitMs=0 '
-        'ioMs=$queryMs busy=0'));
-    unawaited(DevLog.write('HistoryTiming', 'step=recent rows=${rows.length} '
-        'decodeMode=${rows.length > 100 ? 'background' : 'inline'} '
-        'queryMs=$queryMs decodeMs=${decoded.decodeMs} repairCount=${decoded.repairs.length} '
-        'repairMs=${repairWatch.elapsedMilliseconds} ms=${watch.elapsedMilliseconds}'));
+    unawaited(
+      DevLog.write(
+        'HistoryDb',
+        'event=read engine=$engine waitMs=0 '
+            'ioMs=$queryMs busy=0',
+      ),
+    );
+    unawaited(
+      DevLog.write(
+        'HistoryTiming',
+        'step=recent rows=${rows.length} '
+            'decodeMode=${rows.length > 100 ? 'background' : 'inline'} '
+            'queryMs=$queryMs decodeMs=${decoded.decodeMs} repairCount=${decoded.repairs.length} '
+            'repairMs=${repairWatch.elapsedMilliseconds} ms=${watch.elapsedMilliseconds}',
+      ),
+    );
     return records;
   }
 
@@ -2105,7 +2189,9 @@ class HistoryDb {
           'post_id': records.first['post_id'],
           'deleted_at': DateTime.now().microsecondsSinceEpoch,
         }, conflictAlgorithm: ConflictAlgorithm.replace);
-        clearedFiles = _countStoredFiles(records.first['files_json'] as String?);
+        clearedFiles = _countStoredFiles(
+          records.first['files_json'] as String?,
+        );
       }
       return txn.update(
         'history_records',
@@ -2178,6 +2264,162 @@ class HistoryDb {
     });
   }
 
+  /// P2-2b: Atomically applies [records] to this database inside a single
+  /// transaction, reads back the written rows, and runs [verifyInTxn]. If
+  /// [verifyInTxn] throws, the entire SQLite transaction is rolled back.
+  Future<void> applyRestoreTransactionally(
+    List<HistoryRecord> records, {
+    required Future<void> Function(List<HistoryRecord> written) verifyInTxn,
+  }) async {
+    late List<HistoryRecord> committed;
+    await _writeTransaction<void>((txn) async {
+      await txn.delete('history_records');
+      for (final record in records) {
+        final map = record.toMap()
+          ..remove('id')
+          ..['file_count'] = record.savedFiles.length;
+        await txn.insert(
+          'history_records',
+          map,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      final rows = await txn.query(
+        'history_records',
+        orderBy: 'created_at DESC, id DESC',
+      );
+      committed = rows.map(HistoryRecord.fromMap).toList();
+      await verifyInTxn(committed);
+    });
+    _knownRecords.clear();
+    for (final r in committed) {
+      _remember(r);
+    }
+    notifyChanged('drive restore');
+  }
+
+  /// P2-2b "找回": unhides a soft-deleted post and restores any `deleted`
+  /// files that have a `driveFileId` back to `cloudOnly` (without touching the
+  /// local album).
+  Future<void> unhideRestoredRecord(int recordId) async {
+    HistoryRecord? updated;
+    await _writeTransaction<void>((txn) async {
+      final rows = await txn.query(
+        'history_records',
+        where: 'id = ?',
+        whereArgs: [recordId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final existing = HistoryRecord.fromMap(rows.first);
+      final nextFiles = [
+        for (final f in existing.files)
+          if (f.status == FileStatus.deleted &&
+              f.driveFileId != null &&
+              f.driveFileId!.isNotEmpty)
+            f.copyWith(status: FileStatus.cloudOnly)
+          else
+            f,
+      ];
+      final nextItemsJson =
+          buildItemsJsonFromFiles(nextFiles) ?? existing.itemsJson;
+      updated = HistoryRecord(
+        id: existing.id,
+        platform: existing.platform,
+        platformDisplayName: existing.platformDisplayName,
+        postId: existing.postId,
+        authorName: existing.authorName,
+        title: existing.title,
+        caption: existing.caption,
+        aiLabel: existing.aiLabel,
+        aiLabelSource: existing.aiLabelSource,
+        thumbnailUrl: existing.thumbnailUrl,
+        postUrl: existing.postUrl,
+        fileCount: nextFiles.where(isSavedHistoryFile).length,
+        createdAt: existing.createdAt,
+        itemsJson: nextItemsJson,
+        files: nextFiles,
+        isDeleted: false,
+        downloadError: existing.downloadError,
+      );
+      await txn.update(
+        'history_records',
+        updated!.toMap(),
+        where: 'id = ?',
+        whereArgs: [recordId],
+      );
+    });
+    if (updated != null) {
+      _remember(updated!);
+      notifyChanged('unhide restored post=${updated!.postId}');
+    }
+  }
+
+  /// P2-2b "找回": unhides a single `deleted` file inside a post, restoring
+  /// it to `cloudOnly` (when `driveFileId` is present) and unhiding the parent
+  /// post if needed.
+  Future<void> unhideRestoredFile(
+    int recordId,
+    int itemIndex,
+    bool isImage,
+  ) async {
+    HistoryRecord? updated;
+    await _writeTransaction<void>((txn) async {
+      final rows = await txn.query(
+        'history_records',
+        where: 'id = ?',
+        whereArgs: [recordId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final existing = HistoryRecord.fromMap(rows.first);
+      final nextFiles = [
+        for (final f in existing.files)
+          if (f.itemIndex == itemIndex &&
+              f.isImage == isImage &&
+              f.status == FileStatus.deleted)
+            f.copyWith(
+              status: (f.driveFileId != null && f.driveFileId!.isNotEmpty)
+                  ? FileStatus.cloudOnly
+                  : FileStatus.notFound,
+            )
+          else
+            f,
+      ];
+      final nextItemsJson =
+          buildItemsJsonFromFiles(nextFiles) ?? existing.itemsJson;
+      updated = HistoryRecord(
+        id: existing.id,
+        platform: existing.platform,
+        platformDisplayName: existing.platformDisplayName,
+        postId: existing.postId,
+        authorName: existing.authorName,
+        title: existing.title,
+        caption: existing.caption,
+        aiLabel: existing.aiLabel,
+        aiLabelSource: existing.aiLabelSource,
+        thumbnailUrl: existing.thumbnailUrl,
+        postUrl: existing.postUrl,
+        fileCount: nextFiles.where(isSavedHistoryFile).length,
+        createdAt: existing.createdAt,
+        itemsJson: nextItemsJson,
+        files: nextFiles,
+        isDeleted: false,
+        downloadError: existing.downloadError,
+      );
+      await txn.update(
+        'history_records',
+        updated!.toMap(),
+        where: 'id = ?',
+        whereArgs: [recordId],
+      );
+    });
+    if (updated != null) {
+      _remember(updated!);
+      notifyChanged('unhide restored file=${updated!.postId}#$itemIndex');
+    }
+  }
+
   /// Strictly read-only read of all records (including soft-deleted rows),
   /// without triggering background file repairs or mutating in-memory caches.
   Future<List<HistoryRecord>> getAllIncludingDeletedReadOnly() async {
@@ -2220,12 +2462,10 @@ class HistoryDb {
   Future<int> repairIncompleteTransferRows({
     Future<({String? filename, String? relativePath, int? size})?> Function(
       String mediaId,
-    )? lookup,
+    )?
+    lookup,
   }) async {
-    final rows = await _db.query(
-      'history_records',
-      where: 'is_deleted = 0',
-    );
+    final rows = await _db.query('history_records', where: 'is_deleted = 0');
     var repairedCount = 0;
     for (final raw in rows) {
       final record = HistoryRecord.fromMap(raw);
@@ -2233,7 +2473,8 @@ class HistoryDb {
       final updatedFiles = <HistoryFile>[];
       for (final file in record.files) {
         final mediaId = file.mediaId;
-        final needsRel = file.relativePath == null || file.relativePath!.isEmpty;
+        final needsRel =
+            file.relativePath == null || file.relativePath!.isEmpty;
         final needsName = file.filename.isEmpty;
         final needsSize = file.size == null || file.size == 0;
         if (file.status == FileStatus.found &&

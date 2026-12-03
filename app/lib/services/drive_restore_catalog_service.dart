@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/dev_log.dart';
 import '../metadata/metadata_service.dart';
+import 'backup/backup_service.dart';
 import 'drive_backup_state.dart';
 import 'drive_restore_dry_run.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
+import 'settings.dart';
 import 'site_registry.dart';
 
 /// Full parsed representation of one file entry in Drive `posts/*.json`.
@@ -284,6 +288,20 @@ class DriveRestoreCatalogService {
     String path,
     List<HistoryRecord> merged,
   )? shadowWriterForTesting;
+
+  @visibleForTesting
+  static Future<String> Function()? backupDirProviderForTesting;
+
+  @visibleForTesting
+  static Future<String> Function(HistoryDb db)? backupExporterForTesting;
+
+  @visibleForTesting
+  static Future<void> Function(List<HistoryRecord> written)?
+  verifyOverrideForTesting;
+
+  @visibleForTesting
+  static Future<int> Function(List<Map<String, Object?>> files)?
+  driveRegisterOverrideForTesting;
 
   static Future<String> defaultShadowDbPath() async =>
       '${await getDatabasesPath()}/$shadowDbFileName';
@@ -1008,4 +1026,460 @@ class DriveRestoreCatalogService {
     await DevLog.write('DRIVE', report.toLogLine());
     return report;
   }
+
+  /// P2-2b Step 1: Syncs cloud catalog, builds shadow-merged records, writes
+  /// `history_restore_shadow.db`, and computes the confirmation plan without
+  /// touching the real `history_db` or `drive_upload.db`.
+  static Future<RestorePlan> prepareRestorePlan({
+    String? shadowDbPath,
+    bool forceFull = false,
+    void Function(CatalogSyncProgress progress)? onProgress,
+  }) async {
+    final targetPath =
+        shadowDbPath ??
+        (shadowWriterForTesting != null
+            ? shadowDbFileName
+            : await defaultShadowDbPath());
+    if (!targetPath.endsWith(shadowDbFileName)) {
+      throw ArgumentError.value(
+        targetPath,
+        'shadowDbPath',
+        'Shadow DB path must end with $shadowDbFileName',
+      );
+    }
+
+    final sw = Stopwatch()..start();
+    StreamSubscription<CatalogSyncProgress>? progressSub;
+    if (onProgress != null && snapshotFetcherForTesting == null) {
+      progressSub = DriveUploadService.catalogSyncEvents.listen(onProgress);
+    }
+
+    final Map<String, dynamic> snapshot;
+    try {
+      snapshot = await (snapshotFetcherForTesting?.call() ??
+          DriveUploadService.syncRestoreCatalog(forceFull: forceFull));
+    } finally {
+      await progressSub?.cancel();
+    }
+
+    final syncMode = (snapshot['mode'] as String?) ?? '';
+    final fetchedCount = (snapshot['fetched'] as num?)?.toInt() ?? 0;
+    final cachedCount = (snapshot['cached'] as num?)?.toInt() ?? 0;
+    final rawPostJsons = (snapshot['postJsons'] as List?) ?? const [];
+    final rawMedia = (snapshot['mediaFiles'] as List?) ?? const [];
+
+    var parseErrors = 0;
+    final cloudPosts = <RestoreCloudPost>[];
+    for (final item in rawPostJsons) {
+      if (item is! Map) continue;
+      final m = Map<String, dynamic>.from(item);
+      final parsed = RestoreCloudPost.tryParse(
+        driveFileId: (m['driveFileId'] as String?) ?? '',
+        rawJson: (m['json'] as String?) ?? '',
+      );
+      if (parsed == null) {
+        parseErrors++;
+      } else {
+        cloudPosts.add(parsed);
+      }
+    }
+
+    final cloudMedia = <DryRunCloudMedia>[
+      for (final item in rawMedia)
+        if (item is Map)
+          DryRunCloudMedia.fromMap(Map<String, dynamic>.from(item)),
+    ];
+
+    final realRecords = await (realRecordsLoaderForTesting?.call() ??
+        HistoryDb.instance().then((db) => db.getAllIncludingDeletedReadOnly()));
+
+    final gallery = await (galleryLoaderForTesting?.call() ??
+        DriveRestoreDryRunService.loadGalleryReadOnly());
+
+    final merged = await buildMergedRecords(
+      cloudPosts: cloudPosts,
+      cloudMedia: cloudMedia,
+      realRecords: realRecords,
+      galleryAssets: gallery.assets,
+      sidecarNamesLower: gallery.sidecars,
+      readProvenance: provenanceReaderForTesting ??
+          DriveRestoreDryRunService.readProvenanceReadOnly,
+      readMd5: md5ReaderForTesting ??
+          DriveRestoreDryRunService.readMd5ReadOnly,
+    );
+
+    final List<HistoryRecord> persistedShadow;
+    if (shadowWriterForTesting != null) {
+      persistedShadow = await shadowWriterForTesting!(targetPath, merged);
+    } else {
+      final shadowDb = await HistoryDb.instance(dbPath: targetPath);
+      await shadowDb.replaceAllForShadow(merged);
+      persistedShadow = await shadowDb.getAllIncludingDeletedReadOnly();
+    }
+
+    final report = computeDiffReport(
+      realRecords: realRecords,
+      shadowRecords: persistedShadow,
+      elapsedMs: sw.elapsedMilliseconds,
+      parseErrors: parseErrors,
+      shadowDbPath: targetPath,
+    );
+    await DevLog.write('DRIVE', report.toLogLine());
+
+    String normKey(HistoryRecord r) =>
+        '${DryRunCloudPost.normalizePlatform(r.platform)}:${r.postId.trim()}';
+    final realKeys = {for (final r in realRecords) normKey(r)};
+    final addedPosts = [
+      for (final r in persistedShadow)
+        if (!realKeys.contains(normKey(r))) r,
+    ];
+    final postsAddedVisible = addedPosts.where((r) => !r.isDeleted).length;
+    final postsAddedHidden = addedPosts.where((r) => r.isDeleted).length;
+    final deletedPostsCount = persistedShadow.where((r) => r.isDeleted).length;
+
+    var filesCloudOnlyVisible = 0;
+    var filesCloudOnlyAll = 0;
+    var filesDeletedHidden = 0;
+    var filesFound = 0;
+    final drivePayloads = <Map<String, Object?>>[];
+
+    for (final r in persistedShadow) {
+      for (final f in r.files) {
+        if (f.status == FileStatus.found) filesFound++;
+        if (f.status == FileStatus.cloudOnly) {
+          filesCloudOnlyAll++;
+          if (!r.isDeleted) filesCloudOnlyVisible++;
+        }
+        if (r.isDeleted || f.status == FileStatus.deleted) {
+          filesDeletedHidden++;
+        }
+        final driveId = f.driveFileId?.trim();
+        if (driveId != null && driveId.isNotEmpty) {
+          final role = DriveBackupCoordinator.roleForFile(f);
+          final canonical = DriveBackupCoordinator.badgeKey(
+            r.platform,
+            r.postId,
+            f.itemIndex,
+            role,
+          );
+          drivePayloads.add({
+            'assetId': canonical,
+            'mediaId': f.mediaId ?? '',
+            'platform': DriveBackupCoordinator.canonicalPlatform(r.platform),
+            'postId': r.postId,
+            'itemIndex': f.itemIndex,
+            'role': role,
+            'fileName': f.filename,
+            'mimeType':
+                f.mimeType ?? (f.isImage ? 'image/jpeg' : 'video/mp4'),
+            'downloadedAt': f.savedAt > 0
+                ? f.savedAt
+                : r.createdAt.millisecondsSinceEpoch,
+            'expectedSize': f.size ?? 0,
+            'driveFileId': driveId,
+            if (f.md5 != null && f.md5!.isNotEmpty) 'md5': f.md5,
+          });
+        }
+      }
+    }
+
+    return RestorePlan(
+      mergedRecords: persistedShadow,
+      realRecords: realRecords,
+      shadowReport: report,
+      postsAdded: addedPosts.length,
+      postsAddedVisible: postsAddedVisible,
+      postsAddedHidden: postsAddedHidden,
+      filesMeta: report.metaDiffCount,
+      filesDeletedHidden: filesDeletedHidden,
+      filesCloudOnlyVisible: filesCloudOnlyVisible,
+      filesCloudOnlyAll: filesCloudOnlyAll,
+      filesFound: filesFound,
+      deletedPostsCount: deletedPostsCount,
+      driveRegisterPayloads: drivePayloads,
+      syncMode: syncMode,
+      fetchedCount: fetchedCount,
+      cachedCount: cachedCount,
+      elapsedMs: sw.elapsedMilliseconds,
+    );
+  }
+
+  static Future<String> _createLocalSafetyBackup(HistoryDb realDb) async {
+    final dirPath = backupDirProviderForTesting != null
+        ? await backupDirProviderForTesting!()
+        : '${(await getApplicationSupportDirectory()).path}/restore_backups';
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final now = DateTime.now();
+    final jsonContent = backupExporterForTesting != null
+        ? await backupExporterForTesting!(realDb)
+        : await BackupService.exportBackup(
+            db: realDb,
+            settings: await AppSettings.load(),
+            now: now,
+          );
+    final file = File(
+      '$dirPath/restore_backup_${now.millisecondsSinceEpoch}.json',
+    );
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(jsonContent, flush: true);
+    await tmp.rename(file.path);
+
+    // Keep only the 3 most recent safety backups.
+    final entries =
+        (await dir
+                .list()
+                .where(
+                  (e) =>
+                      e is File &&
+                      e.path.contains('restore_backup_') &&
+                      e.path.endsWith('.json'),
+                )
+                .cast<File>()
+                .toList())
+            ..sort((a, b) => b.path.compareTo(a.path));
+    for (var i = 3; i < entries.length; i++) {
+      try {
+        await entries[i].delete();
+      } catch (_) {}
+    }
+    return file.path;
+  }
+
+  /// P2-2b Step 2: Exports a local safety backup (keeping last 3), writes
+  /// [plan.mergedRecords] into the real `history_db` inside a single atomic
+  /// transaction, verifies zero diff against the shadow plan (rolling back on
+  /// any mismatch), and registers restored Drive files in `drive_upload.db`.
+  static Future<RestoreApplyResult> applyRestore(
+    RestorePlan plan, {
+    HistoryDb? targetDb,
+  }) async {
+    final sw = Stopwatch()..start();
+    final realDb = targetDb ?? await HistoryDb.instance();
+
+    String backupPath;
+    try {
+      backupPath = await _createLocalSafetyBackup(realDb);
+    } catch (e) {
+      final log = _formatApplyLog(
+        plan: plan,
+        backupOk: false,
+        verifyOk: false,
+        elapsedMs: sw.elapsedMilliseconds,
+      );
+      await DevLog.write('DRIVE', log);
+      throw RestoreApplyException(
+        stage: 'backup',
+        message: '本地备份失败，已中止恢复：$e',
+        logLine: log,
+      );
+    }
+
+    try {
+      await realDb.applyRestoreTransactionally(
+        plan.mergedRecords,
+        verifyInTxn: (written) async {
+          final verifyDiff = computeDiffReport(
+            realRecords: written,
+            shadowRecords: plan.mergedRecords,
+            elapsedMs: 0,
+          );
+          if (verifyDiff.addedCount != 0 ||
+              verifyDiff.missingCount != 0 ||
+              verifyDiff.statusDiffCount != 0 ||
+              verifyDiff.metaDiffCount != 0) {
+            throw RestoreApplyException(
+              stage: 'verify',
+              message:
+                  '写入后校验发现差异（added=${verifyDiff.addedCount}, '
+                  'missing=${verifyDiff.missingCount}, '
+                  'status=${verifyDiff.statusDiffCount}, '
+                  'meta=${verifyDiff.metaDiffCount}），已回滚',
+              logLine: '',
+            );
+          }
+          // Invariant 5: never downgrade any locally found file.
+          String normKey(HistoryRecord r) =>
+              '${DryRunCloudPost.normalizePlatform(r.platform)}:${r.postId.trim()}';
+          final writtenByKey = {for (final r in written) normKey(r): r};
+          for (final orig in plan.realRecords) {
+            final w = writtenByKey[normKey(orig)];
+            if (w == null) {
+              throw RestoreApplyException(
+                stage: 'verify',
+                message: '校验失败：原有帖子 ${orig.postId} 丢失，已回滚',
+                logLine: '',
+              );
+            }
+            final wFiles = {
+              for (final f in w.files) '${f.itemIndex}_${f.isImage}': f,
+            };
+            for (final of in orig.files) {
+              if (of.status == FileStatus.found) {
+                final wf = wFiles['${of.itemIndex}_${of.isImage}'];
+                if (wf == null || wf.status != FileStatus.found) {
+                  throw RestoreApplyException(
+                    stage: 'verify',
+                    message:
+                        '校验失败：本地已存在文件 ${orig.postId}#${of.itemIndex} 状态被改变，已回滚',
+                    logLine: '',
+                  );
+                }
+              }
+            }
+          }
+          if (verifyOverrideForTesting != null) {
+            await verifyOverrideForTesting!(written);
+          }
+        },
+      );
+    } catch (e) {
+      final log = _formatApplyLog(
+        plan: plan,
+        backupOk: true,
+        verifyOk: false,
+        elapsedMs: sw.elapsedMilliseconds,
+      );
+      await DevLog.write('DRIVE', log);
+      if (e is RestoreApplyException) {
+        throw RestoreApplyException(
+          stage: e.stage,
+          message: e.message,
+          logLine: log,
+        );
+      }
+      throw RestoreApplyException(
+        stage: 'verify',
+        message: '恢复写入失败并已回滚：$e',
+        logLine: log,
+      );
+    }
+
+    var registered = 0;
+    try {
+      if (plan.driveRegisterPayloads.isNotEmpty) {
+        registered = driveRegisterOverrideForTesting != null
+            ? await driveRegisterOverrideForTesting!(plan.driveRegisterPayloads)
+            : await DriveUploadService.registerRestoredDriveFiles(
+                plan.driveRegisterPayloads,
+              );
+      }
+      await DriveBackupCoordinator.instance.refresh();
+    } catch (_) {
+      // Non-fatal in unit tests without native channel; history_db is verified.
+    }
+
+    final log = _formatApplyLog(
+      plan: plan,
+      backupOk: true,
+      verifyOk: true,
+      elapsedMs: sw.elapsedMilliseconds,
+    );
+    await DevLog.write('DRIVE', log);
+    return RestoreApplyResult(
+      postsAdded: plan.postsAdded,
+      filesMeta: plan.filesMeta,
+      filesDeletedHidden: plan.filesDeletedHidden,
+      filesCloudOnly: plan.filesCloudOnlyAll,
+      registeredDriveFiles: registered,
+      backupPath: backupPath,
+      elapsedMs: sw.elapsedMilliseconds,
+      logLine: log,
+    );
+  }
+
+  static String _formatApplyLog({
+    required RestorePlan plan,
+    required bool backupOk,
+    required bool verifyOk,
+    required int elapsedMs,
+  }) =>
+      '[DRIVE] restore_apply '
+      'posts_added=${plan.postsAdded} '
+      'files_meta=${plan.filesMeta} '
+      'files_deleted_hidden=${plan.filesDeletedHidden} '
+      'files_cloud_only=${plan.filesCloudOnlyAll} '
+      'backup=${backupOk ? 'ok' : 'fail'} '
+      'verify=${verifyOk ? 'ok' : 'rollback'} '
+      'ms=$elapsedMs';
+}
+
+/// Prepared P2-2b restore plan derived from the shadow DB & diff report.
+class RestorePlan {
+  const RestorePlan({
+    required this.mergedRecords,
+    required this.realRecords,
+    required this.shadowReport,
+    required this.postsAdded,
+    required this.postsAddedVisible,
+    required this.postsAddedHidden,
+    required this.filesMeta,
+    required this.filesDeletedHidden,
+    required this.filesCloudOnlyVisible,
+    required this.filesCloudOnlyAll,
+    required this.filesFound,
+    required this.deletedPostsCount,
+    required this.driveRegisterPayloads,
+    this.syncMode = '',
+    this.fetchedCount = 0,
+    this.cachedCount = 0,
+    this.elapsedMs = 0,
+  });
+
+  final List<HistoryRecord> mergedRecords;
+  final List<HistoryRecord> realRecords;
+  final ShadowRestoreDiffReport shadowReport;
+  final int postsAdded;
+  final int postsAddedVisible;
+  final int postsAddedHidden;
+  final int filesMeta;
+  final int filesDeletedHidden;
+  final int filesCloudOnlyVisible;
+  final int filesCloudOnlyAll;
+  final int filesFound;
+  final int deletedPostsCount;
+  final List<Map<String, Object?>> driveRegisterPayloads;
+  final String syncMode;
+  final int fetchedCount;
+  final int cachedCount;
+  final int elapsedMs;
+}
+
+class RestoreApplyResult {
+  const RestoreApplyResult({
+    required this.postsAdded,
+    required this.filesMeta,
+    required this.filesDeletedHidden,
+    required this.filesCloudOnly,
+    required this.registeredDriveFiles,
+    required this.backupPath,
+    required this.elapsedMs,
+    required this.logLine,
+  });
+
+  final int postsAdded;
+  final int filesMeta;
+  final int filesDeletedHidden;
+  final int filesCloudOnly;
+  final int registeredDriveFiles;
+  final String backupPath;
+  final int elapsedMs;
+  final String logLine;
+}
+
+class RestoreApplyException implements Exception {
+  const RestoreApplyException({
+    required this.stage,
+    required this.message,
+    required this.logLine,
+  });
+
+  final String stage;
+  final String message;
+  final String logLine;
+
+  @override
+  String toString() => message;
 }

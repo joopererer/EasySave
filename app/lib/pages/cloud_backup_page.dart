@@ -12,6 +12,7 @@ import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
 import '../services/settings.dart';
+import 'cloud_restore_page.dart';
 import 'upload_queue_page.dart';
 
 /// Gateway abstraction for CloudBackupPage (enables widget testing without platform channels).
@@ -980,6 +981,33 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                   ),
                 ],
                 const SizedBox(height: 16),
+                Card(
+                  child: ListTile(
+                    key: const Key('cloud_restore_entry'),
+                    leading: const Icon(Icons.cloud_download_outlined),
+                    title: const Text('从 Google Drive 恢复'),
+                    subtitle: Text(
+                      canUpload
+                          ? '从云端目录重建历史记录与仅在云端文件索引'
+                          : '请先连接 Google Drive 账号后再恢复',
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: _busy
+                        ? null
+                        : () async {
+                            if (!canUpload) {
+                              await _connect();
+                              return;
+                            }
+                            await Navigator.of(context).push<bool>(
+                              MaterialPageRoute<bool>(
+                                builder: (_) => const CloudRestorePage(),
+                              ),
+                            );
+                          },
+                  ),
+                ),
+                const SizedBox(height: 12),
                 Card(
                   child: ListTile(
                     key: const Key('cloud_upload_queue_entry'),

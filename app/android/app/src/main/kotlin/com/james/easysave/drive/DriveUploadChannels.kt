@@ -1149,6 +1149,70 @@ object DriveUploadChannels {
                     }
                 }
             }
+            "registerRestoredDriveFiles" -> {
+                val appContext = context.applicationContext
+                val rawFiles = call.argument<List<Map<String, Any?>>>("files") ?: emptyList()
+                scope.launch(Dispatchers.IO) {
+                    val store = DriveUploadStore(appContext)
+                    val sched = getSchedulerOrNull()
+                    var registered = 0
+                    val now = System.currentTimeMillis()
+                    for (m in rawFiles) {
+                        val assetId = (m["assetId"] as? String)?.trim().orEmpty()
+                        val driveFileId = (m["driveFileId"] as? String)?.trim().orEmpty()
+                        val platform = (m["platform"] as? String)?.trim()?.lowercase().orEmpty()
+                        val postId = (m["postId"] as? String)?.trim().orEmpty()
+                        if (assetId.isEmpty() || driveFileId.isEmpty() || platform.isEmpty() || postId.isEmpty()) {
+                            continue
+                        }
+                        val expectedSize = (m["expectedSize"] as? Number)?.toLong() ?: 0L
+                        val job = DriveUploadJob(
+                            assetId = assetId,
+                            mediaId = (m["mediaId"] as? String)?.trim().orEmpty(),
+                            platform = platform,
+                            postId = postId,
+                            itemIndex = (m["itemIndex"] as? Number)?.toInt() ?: 1,
+                            role = (m["role"] as? String)?.trim()?.ifEmpty { "main" } ?: "main",
+                            fileName = (m["fileName"] as? String)?.trim().orEmpty(),
+                            mimeType = (m["mimeType"] as? String)?.trim()?.ifEmpty { "application/octet-stream" }
+                                ?: "application/octet-stream",
+                            downloadedAt = (m["downloadedAt"] as? Number)?.toLong() ?: now,
+                            expectedSize = expectedSize,
+                            uploadedBytes = expectedSize,
+                            state = DriveJobState.DONE,
+                            driveFileId = driveFileId,
+                            queueHidden = true,
+                            kind = DriveUploadJob.KIND_MEDIA,
+                            md5 = (m["md5"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+                            updatedAt = now,
+                        )
+                        val existing = store.getJob(assetId)
+                        if (existing == null) {
+                            if (sched != null) {
+                                if (sched.registerAdopted(job)) registered++
+                            } else {
+                                store.upsertJob(job)
+                                registered++
+                            }
+                        } else if (existing.state != DriveJobState.DONE || existing.driveFileId.isNullOrBlank()) {
+                            val updated = existing.copy(
+                                state = DriveJobState.DONE,
+                                queueHidden = true,
+                                driveFileId = driveFileId,
+                                md5 = job.md5 ?: existing.md5,
+                                expectedSize = if (expectedSize > 0) expectedSize else existing.expectedSize,
+                                uploadedBytes = if (expectedSize > 0) expectedSize else existing.uploadedBytes,
+                                mediaId = job.mediaId.ifEmpty { existing.mediaId },
+                                updatedAt = now,
+                            )
+                            store.upsertJob(updated)
+                            registered++
+                        }
+                    }
+                    DriveLog.d("[DRIVE] restore_register count=$registered total=${rawFiles.size}")
+                    mainHandler.post { result.success(registered) }
+                }
+            }
             else -> result.notImplemented()
         }
     }

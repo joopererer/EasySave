@@ -130,6 +130,7 @@ void main() {
 
     // Renders immediately without blocking on quotaCompleter
     expect(find.byType(ListView), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('上传队列'), 200);
     expect(find.text('上传队列'), findsOneWidget);
     // Excludes cancelled; counts done separately rather than "共 3 条记录"
     expect(find.text('已完成 2 项'), findsOneWidget);

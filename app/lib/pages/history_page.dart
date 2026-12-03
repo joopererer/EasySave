@@ -132,6 +132,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   final _searchController = TextEditingController();
   String _platform = 'all';
   BackupStatusFilter _backupFilter = BackupStatusFilter.all;
+  bool _showDeleted = false;
   String? _author;
 
   bool _selectionMode = false;
@@ -512,16 +513,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final readStartedAt = DateTime.now();
     try {
       final records = await retryHistoryRead(
-          () => HistoryDb.instance().then((db) => db.recent(limit: 10000)),
+          () => HistoryDb.instance().then(
+            (db) => _showDeleted
+                ? db.getAllIncludingDeletedReadOnly()
+                : db.recent(limit: 10000),
+          ),
           deadline: _historyRefresh.deadline);
       if (!mounted) return;
       final oldPostIds = _records.map((r) => r.postId).toSet();
       final hadRecordsBefore = _records.isNotEmpty;
-      final newRecords = dropDeletedRecords(
-        records,
-        ids: _suppressedIds(readStartedAt),
-        postKeys: _suppressedPostKeys(readStartedAt),
-      );
+      final newRecords = _showDeleted
+          ? records
+          : dropDeletedRecords(
+              records,
+              ids: _suppressedIds(readStartedAt),
+              postKeys: _suppressedPostKeys(readStartedAt),
+            );
       final incomingPostIds = newRecords.map((r) => r.postId).toSet();
       final addedPostIds = incomingPostIds.difference(oldPostIds);
 
@@ -635,11 +642,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     setState(() {
       _platform = 'all';
       _backupFilter = BackupStatusFilter.all;
+      _showDeleted = false;
       _author = null;
       _query = '';
       _searchOpen = false;
       _searchController.clear();
     });
+    unawaited(_reload());
     _afterPositionKeyChange();
   }
 
@@ -1317,6 +1326,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
     try {
       final record0 = record;
+      final targetFiles = highlightItemIndex != null
+          ? record0.visibleFiles
+                .where((f) => f.itemIndex == highlightItemIndex)
+                .toList()
+          : record0.visibleFiles;
+      if (targetFiles.isNotEmpty && targetFiles.every(isCloudOnlyHistoryFile)) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('下载回手机的功能即将推出')),
+          );
+        }
+        return;
+      }
       final post = record0.toPost();
       // Everything the browser may show: present files **and** the ones the
       // album confirmed as gone. A post whose files all left the device still
@@ -2538,6 +2560,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _afterPositionKeyChange();
           },
         ),
+      if (_showDeleted)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_deleted'),
+          prefix: '状态：',
+          label: '显示已删除',
+          onClear: () {
+            setState(() => _showDeleted = false);
+            unawaited(_reload());
+            _afterPositionKeyChange();
+          },
+        ),
     ];
     return HistoryFilterBar(tags: tags);
   }
@@ -2635,25 +2668,83 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _backupStatusMenu() {
-    return PopupMenuButton<BackupStatusFilter>(
+    return PopupMenuButton<Object>(
       key: const ValueKey('backup-status-filter'),
       tooltip: '备份状态筛选',
       onSelected: (v) {
-        if (v == _backupFilter) return;
-        setState(() => _backupFilter = v);
-        _afterPositionKeyChange();
+        if (v == '__toggle_deleted__') {
+          setState(() => _showDeleted = !_showDeleted);
+          unawaited(_reload());
+          _afterPositionKeyChange();
+          return;
+        }
+        if (v is BackupStatusFilter && v != _backupFilter) {
+          setState(() => _backupFilter = v);
+          _afterPositionKeyChange();
+        }
       },
       itemBuilder: (_) => [
         for (final f in BackupStatusFilter.values)
-          PopupMenuItem<BackupStatusFilter>(
+          PopupMenuItem<Object>(
             value: f,
             child: Text(f == _backupFilter ? '${f.label}（当前）' : f.label),
           ),
+        const PopupMenuDivider(),
+        CheckedPopupMenuItem<Object>(
+          key: const ValueKey('toggle_show_deleted'),
+          value: '__toggle_deleted__',
+          checked: _showDeleted,
+          child: const Text('显示已删除'),
+        ),
       ],
       child: _toolbarButtonInner(
         icon: Icons.cloud_outlined,
-        active: _backupFilter != BackupStatusFilter.all,
+        active: _backupFilter != BackupStatusFilter.all || _showDeleted,
       ),
+    );
+  }
+
+  Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
+    final hasDeletedFiles = record.files.any(isDeletedHistoryFile);
+    if (!_showDeleted || (!record.isDeleted && !hasDeletedFiles)) {
+      return card;
+    }
+    return Stack(
+      children: [
+        Opacity(opacity: 0.55, child: card),
+        if (record.id != null)
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Material(
+              color: Theme.of(context).colorScheme.primaryContainer,
+              borderRadius: BorderRadius.circular(14),
+              elevation: 2,
+              child: InkWell(
+                key: Key('unhide_post_${record.postId}'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: () async {
+                  final db = await HistoryDb.instance();
+                  await db.unhideRestoredRecord(record.id!);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    '找回',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).colorScheme.onPrimaryContainer,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -3002,8 +3093,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       record.postId,
                       effectiveDriveState,
                     );
-                    return WaterfallPostCard(
-                  key: ValueKey('wf-${record.id}'),
+                    return _wrapDeletedCard(
+                      record,
+                      WaterfallPostCard(
+                        key: ValueKey('wf-${record.id}'),
                   record: record,
                   selectionMode: _selectionMode,
                   selected: _selected.contains(key),
@@ -3028,6 +3121,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   onTap: () => _openRecord(record),
                   onLongPress: () => _handleCardLongPress(record, key),
                   onToggleSelect: () => _toggleSelection(key),
+                      ),
                     );
                   },
                 ))));
@@ -3113,8 +3207,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                             record.postId,
                             effectiveDriveState,
                           );
-                          return ListPostRow(
-                        record: record,
+                          return _wrapDeletedCard(
+                            record,
+                            ListPostRow(
+                              record: record,
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
                         driveBackupState: effectiveDriveState,
@@ -3137,6 +3233,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         onToggleSelect: () => _toggleSelection(key),
                         onReparse: () => _reparse(record),
                         onOpenOriginal: () => _openOriginal(record.postUrl),
+                            ),
                           );
                         },
                       ),
