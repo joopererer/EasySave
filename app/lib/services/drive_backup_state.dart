@@ -336,6 +336,23 @@ class DriveBackupCoordinator extends ChangeNotifier {
     );
   }
 
+  void _logBadgeTrace({
+    required String postKeyValue,
+    required String assetId,
+    required String step,
+    required DriveBackupState state,
+    required bool changed,
+  }) {
+    unawaited(
+      DevLog.write(
+        'DRIVE',
+        '[DRIVE] badge_trace post=${_shortHash(postKeyValue)} '
+            'asset=${_shortHash(assetId)} step=$step '
+            'state=${state.name} changed=${changed ? 'y' : 'n'}',
+      ),
+    );
+  }
+
   final Map<String, DriveBackupState> _lastCardBuildState = {};
 
   /// Records when a history card rebuilt its badge. build 110 logged every
@@ -669,15 +686,34 @@ class DriveBackupCoordinator extends ChangeNotifier {
     _wifiOnly = wifiOnly;
   }
 
-  void _syncPostNotifiers([String? onlyPostKey]) {
+  void _syncPostNotifiers([String? onlyPostKey, String? traceAssetId]) {
     if (onlyPostKey != null) {
-      final notifier = _postStateNotifiers[onlyPostKey];
-      if (notifier != null) {
-        final parts = onlyPostKey.split(':');
-        if (parts.length >= 2) {
-          final next = statusForPost(parts[0], parts.sublist(1).join(':'));
-          if (notifier.value != next) notifier.value = next;
+      final parts = onlyPostKey.split(':');
+      if (parts.length >= 2) {
+        final next = statusForPost(parts[0], parts.sublist(1).join(':'));
+        final notifier = _postStateNotifiers[onlyPostKey];
+        final didChange = notifier != null && notifier.value != next;
+        if (traceAssetId != null) {
+          _logBadgeTrace(
+            postKeyValue: onlyPostKey,
+            assetId: traceAssetId,
+            step: 'computed',
+            state: next,
+            changed: didChange,
+          );
+        }
+        if (notifier != null) {
+          if (didChange) notifier.value = next;
           _logPostStateRebuilt(onlyPostKey, next);
+        }
+        if (traceAssetId != null) {
+          _logBadgeTrace(
+            postKeyValue: onlyPostKey,
+            assetId: traceAssetId,
+            step: 'notified',
+            state: next,
+            changed: didChange,
+          );
         }
       }
       return;
@@ -726,6 +762,17 @@ class DriveBackupCoordinator extends ChangeNotifier {
     // clocks, so a slow badge shows whether the hop or the card rebuild lost
     // the time.
     if (event.assetId.isNotEmpty && event.type != 'job_progress') {
+      final parsedForTrace = parseAssetId(event.assetId);
+      final tracePostKey = parsedForTrace != null
+          ? postKey(parsedForTrace.platform, parsedForTrace.postId)
+          : event.assetId;
+      _logBadgeTrace(
+        postKeyValue: tracePostKey,
+        assetId: event.assetId,
+        step: 'recv',
+        state: event.state,
+        changed: false,
+      );
       unawaited(
         DevLog.write(
           'DRIVE',
@@ -815,7 +862,21 @@ class DriveBackupCoordinator extends ChangeNotifier {
           }
         }
         stateChanged = true;
+        _logBadgeTrace(
+          postKeyValue: affectedPostKey,
+          assetId: event.assetId,
+          step: 'mapped',
+          state: nextState,
+          changed: existing.state != nextState,
+        );
       } else if (event.kind == 'post') {
+        _logBadgeTrace(
+          postKeyValue: event.assetId,
+          assetId: event.assetId,
+          step: 'mapped',
+          state: event.state,
+          changed: false,
+        );
         // The posts JSON task is not part of any badge; pull a fresh snapshot so
         // the queue page shows it.
         unawaited(refresh());
@@ -831,9 +892,19 @@ class DriveBackupCoordinator extends ChangeNotifier {
         // next refresh() replaces the placeholder ones (mediaId, fileName…).
         final parsed = parseAssetId(event.assetId);
         if (parsed == null) {
+          _logBadgeTrace(
+            postKeyValue: event.assetId,
+            assetId: event.assetId,
+            step: 'mapped',
+            state: event.state,
+            changed: false,
+          );
           unawaited(refresh());
           return;
         }
+        final resolvedState = event.state != DriveBackupState.none
+            ? event.state
+            : DriveBackupState.queued;
         final job = DriveUploadJobStatus(
           assetId: event.assetId,
           mediaId: '',
@@ -846,9 +917,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
           downloadedAt: 0,
           expectedSize: event.totalBytes,
           uploadedBytes: event.uploadedBytes,
-          state: event.state != DriveBackupState.none
-              ? event.state
-              : DriveBackupState.queued,
+          state: resolvedState,
           reason: event.reason,
           driveFileId: event.driveFileId,
         );
@@ -856,11 +925,21 @@ class DriveBackupCoordinator extends ChangeNotifier {
         affectedPostKey = postKey(parsed.platform, parsed.postId);
         _jobsByPostKey.putIfAbsent(affectedPostKey, () => []).add(job);
         stateChanged = true;
+        _logBadgeTrace(
+          postKeyValue: affectedPostKey,
+          assetId: event.assetId,
+          step: 'mapped',
+          state: resolvedState,
+          changed: true,
+        );
       }
     }
 
     if (stateChanged) {
-      _syncPostNotifiers(affectedPostKey);
+      _syncPostNotifiers(
+        affectedPostKey,
+        event.assetId.isNotEmpty ? event.assetId : null,
+      );
       _updateQueueSummary();
       _queueProgressController.add(event);
       notifyListeners();

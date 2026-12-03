@@ -630,4 +630,91 @@ void main() {
     expect(snapshots, 1);
     coordinator.dispose();
   });
+
+  test('computeRestoreDryRun classifies and logs orphan details (no_post, no_item, bad_asset_id)', () async {
+    final orphanLogs = <String>[];
+    final result = await computeRestoreDryRun(
+      cloudPosts: [
+        DryRunCloudPost(
+          driveFileId: 'df_post_p1',
+          platform: 'xhs',
+          postId: 'p1',
+          files: const [
+            DryRunCloudPostFile(
+              itemIndex: 1,
+              role: 'main',
+              assetId: 'xhs:p1#1:main',
+              driveFileId: 'df_1',
+              fileName: 'p1_1.jpg',
+              mime: 'image/jpeg',
+              size: 1000,
+            ),
+          ],
+        ),
+      ],
+      cloudMedia: const [
+        // 1. no_post: post p2 has no posts/*.json
+        DryRunCloudMedia(
+          assetId: 'xhs:p2#1:main',
+          fileId: 'df_no_post',
+          size: 500,
+          platform: 'xhs',
+          postId: 'p2',
+          itemIndex: 1,
+          role: 'main',
+        ),
+        // 2. no_item: post p1 exists, but item #2 is not in p1's JSON
+        DryRunCloudMedia(
+          assetId: 'xhs:p1#2:main',
+          fileId: 'df_no_item',
+          size: 500,
+          platform: 'xhs',
+          postId: 'p1',
+          itemIndex: 2,
+          role: 'main',
+        ),
+        // 3. bad_asset_id: unparseable assetId
+        DryRunCloudMedia(
+          assetId: 'malformed_id',
+          fileId: 'df_bad',
+          size: 500,
+          platform: '',
+          postId: '',
+          itemIndex: 1,
+          role: 'main',
+        ),
+      ],
+      localRecords: const [],
+      galleryAssets: const [],
+      orphanLogs: orphanLogs,
+    );
+
+    expect(result.filesOrphan, 3);
+    expect(orphanLogs, hasLength(3));
+    expect(
+      orphanLogs[0],
+      allOf(
+        contains('[DRIVE] restore_dryrun_orphan '),
+        contains('platform=xhs'),
+        contains('postId=p2'),
+        contains('reason=no_post'),
+      ),
+    );
+    expect(
+      orphanLogs[1],
+      allOf(
+        contains('[DRIVE] restore_dryrun_orphan '),
+        contains('platform=xhs'),
+        contains('postId=p1'),
+        contains('reason=no_item'),
+      ),
+    );
+    expect(
+      orphanLogs[2],
+      allOf(
+        contains('[DRIVE] restore_dryrun_orphan '),
+        contains('reason=bad_asset_id'),
+      ),
+    );
+  });
 }

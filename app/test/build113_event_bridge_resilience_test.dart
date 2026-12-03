@@ -330,6 +330,58 @@ void main() {
       await controller.close();
       coord.dispose();
     });
+
+    test(
+      'postStateListenable updates live across events and ignores catalog_sync_progress',
+      () async {
+        final controller = StreamController<DriveUploadEvent>.broadcast();
+        final coord = DriveBackupCoordinator.forTest(
+          eventStream: controller.stream,
+          snapshotLoader: () async => const [],
+          queueStatusLoader: () async =>
+              DriveQueueStatus(pausedReason: null, wifiOnly: true),
+        );
+        await coord.ensureInitialized();
+
+        final listenable = coord.postStateListenable('xhs', 'p_live');
+        final seen = <DriveBackupState>[];
+        listenable.addListener(() => seen.add(listenable.value));
+
+        controller.add(
+          DriveUploadEvent(
+            type: 'catalog_sync_progress',
+            assetId: '',
+            state: DriveBackupState.done,
+            uploadedBytes: 1,
+            totalBytes: 3,
+            reason: 'fetching_json',
+            kind: 'catalog',
+          ),
+        );
+        controller.add(_driveEvent('xhs:p_live#1:main', DriveBackupState.queued));
+        await pumpEventQueue();
+        controller.add(
+          _driveEvent('xhs:p_live#1:main', DriveBackupState.uploading),
+        );
+        await pumpEventQueue();
+        controller.add(
+          _driveEvent('xhs:p_live#1:main', DriveBackupState.verifying),
+        );
+        await pumpEventQueue();
+        controller.add(_driveEvent('xhs:p_live#1:main', DriveBackupState.done));
+        await pumpEventQueue();
+
+        expect(seen, [
+          DriveBackupState.queued,
+          DriveBackupState.uploading,
+          DriveBackupState.verifying,
+          DriveBackupState.done,
+        ]);
+
+        await controller.close();
+        coord.dispose();
+      },
+    );
   });
 
   group('DownloadManager transfer event bridge', () {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -255,6 +256,7 @@ Future<RestoreDryRunResult> computeRestoreDryRun({
   int elapsedMs = 0,
   String galleryPermission = 'unknown',
   int parseErrors = 0,
+  List<String>? orphanLogs,
 }) async {
   // 1. Index local history_db (active vs soft-deleted) without mutating anything.
   final activeLocalByKey = <String, HistoryRecord>{};
@@ -465,6 +467,35 @@ Future<RestoreDryRunResult> computeRestoreDryRun({
     final ref = postFileByDriveId[cm.fileId] ?? postFileByAssetId[cm.assetId];
     if (ref == null) {
       filesOrphan++;
+      if (orphanLogs != null) {
+        final parsed = DriveBackupCoordinator.parseAssetId(cm.assetId);
+        final String reason;
+        if (parsed == null) {
+          reason = 'bad_asset_id';
+        } else {
+          final key =
+              '${DryRunCloudPost.normalizePlatform(parsed.platform)}:${parsed.postId.trim()}';
+          reason = cloudPostByKey.containsKey(key) ? 'no_item' : 'no_post';
+        }
+        final platform = cm.platform.isNotEmpty
+            ? DryRunCloudPost.normalizePlatform(cm.platform)
+            : (parsed != null
+                  ? DryRunCloudPost.normalizePlatform(parsed.platform)
+                  : '');
+        final postId = cm.postId.isNotEmpty
+            ? cm.postId.trim()
+            : (parsed?.postId.trim() ?? '');
+        final assetHash = sha256
+            .convert(utf8.encode(cm.assetId))
+            .bytes
+            .take(4)
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join();
+        orphanLogs.add(
+          '[DRIVE] restore_dryrun_orphan asset=$assetHash '
+          'platform=$platform postId=$postId reason=$reason',
+        );
+      }
       continue;
     }
     final (cp, pf) = ref;
@@ -583,6 +614,7 @@ class DriveRestoreDryRunService {
     // 3. Read local gallery index & sidecars (read-only).
     final gallery = await (galleryLoaderForTesting?.call() ?? _loadGalleryReadOnly());
 
+    final orphanLogs = <String>[];
     final computed = await computeRestoreDryRun(
       cloudPosts: cloudPosts,
       cloudMedia: cloudMedia,
@@ -594,7 +626,11 @@ class DriveRestoreDryRunService {
       elapsedMs: sw.elapsedMilliseconds,
       galleryPermission: gallery.permission,
       parseErrors: parseErrors,
+      orphanLogs: orphanLogs,
     );
+    for (final line in orphanLogs) {
+      await DevLog.write('DRIVE', line);
+    }
     final result = RestoreDryRunResult(
       postsCloud: computed.postsCloud,
       postsLocal: computed.postsLocal,

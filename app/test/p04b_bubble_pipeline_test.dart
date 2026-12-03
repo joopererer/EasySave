@@ -365,4 +365,46 @@ void main() {
       'https://v16.tiktok.com/fresh_video.mp4',
     );
   });
+
+  test('settled foreign transfer-pipeline batch is not re-acked by settle repair', () async {
+    DownloadManager.owner = DownloadBatch.sourceMain;
+    final dm = DownloadManager.instance;
+    final post = _makePost('settled_foreign_1');
+
+    // Simulate a bubble-downloaded batch already settled with historyWritten=true
+    // and settledBy=null (transfer pipeline has no engine ownership).
+    final job = DownloadJob(
+      key: 'k_settled_1',
+      label: '视频',
+      filename: 'settled_foreign_1_0.mp4',
+      urls: const ['https://example.com/v.mp4'],
+      isImage: false,
+      itemIndex: 1,
+    )
+      ..usesNewTransferPipeline = true
+      ..transferJobId = 'xfer_settled_1'
+      ..state = JobState.done
+      ..saved = true
+      ..mediaId = '9001';
+
+    final batch = DownloadBatch(
+      batchId: 'b_settled_foreign_1',
+      album: 'EasySave',
+      platform: post.platform,
+      postId: post.id,
+      postUrl: post.url,
+      source: DownloadBatch.sourceBackground,
+      jobs: [job],
+      pipeline: DownloadBatch.pipelineTransfer,
+    )..historyWritten = true;
+
+    // Seed HistoryDb so the record is not an empty placeholder.
+    await writeBatchHistory(testDb, batch, recovered: false);
+    dm.setBatchForTesting(batch);
+    fakeClient.acked.clear();
+
+    final repaired = await dm.repairUnsettledSavedBatchesForTesting();
+    expect(repaired, isFalse);
+    expect(fakeClient.acked, isEmpty);
+  });
 }

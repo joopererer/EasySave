@@ -716,5 +716,105 @@ void main() {
     await controller.close();
     coord.dispose();
   });
+
+  test(
+    'badge replay (build121): 4 files queued -> uploading -> verifying -> done with interleaved catalog_sync_progress',
+    () async {
+      DevLog.resetRecentForTesting();
+      final controller = StreamController<DriveUploadEvent>.broadcast();
+      final coord = DriveBackupCoordinator.forTest(
+        eventStream: controller.stream,
+        snapshotLoader: () async => const <DriveUploadJobStatus>[],
+        queueStatusLoader: () async =>
+            DriveQueueStatus(pausedReason: null, wifiOnly: true),
+      );
+      await coord.ensureInitialized();
+
+      final badge = coord.postStateListenable('xhs', 'p27257280');
+      expect(badge.value, DriveBackupState.none);
+      final transitions = <DriveBackupState>[];
+      badge.addListener(() => transitions.add(badge.value));
+
+      void emitMedia(int index, DriveBackupState state) {
+        controller.add(
+          DriveUploadEvent(
+            type: 'job_state',
+            assetId: 'xhs:p27257280#$index:main',
+            state: state,
+            uploadedBytes: state == DriveBackupState.done ? 1024 : 0,
+            totalBytes: 1024,
+          ),
+        );
+      }
+
+      void emitCatalogSync(String stage, int completed, int total) {
+        controller.add(
+          DriveUploadEvent(
+            type: 'catalog_sync_progress',
+            assetId: '',
+            state: DriveBackupState.done,
+            uploadedBytes: completed,
+            totalBytes: total,
+            reason: stage,
+            kind: 'catalog',
+          ),
+        );
+      }
+
+      Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+      // 4 files queued + interleaved catalog_sync_progress
+      emitCatalogSync('listing', 0, 0);
+      for (var i = 1; i <= 4; i++) {
+        emitMedia(i, DriveBackupState.queued);
+      }
+      emitCatalogSync('fetching_json', 1, 2);
+      await settle();
+      expect(badge.value, DriveBackupState.queued);
+
+      // 4 files uploading -> verifying -> done sequentially
+      for (var i = 1; i <= 4; i++) {
+        emitMedia(i, DriveBackupState.uploading);
+        await settle();
+        expect(badge.value, DriveBackupState.uploading);
+
+        emitCatalogSync('fetching_json', 2, 2);
+        emitMedia(i, DriveBackupState.verifying);
+        await settle();
+        expect(badge.value, DriveBackupState.verifying);
+
+        emitMedia(i, DriveBackupState.done);
+        await settle();
+        expect(
+          badge.value,
+          i < 4 ? DriveBackupState.queued : DriveBackupState.done,
+        );
+      }
+
+      emitCatalogSync('comparing_local', 0, 0);
+      await settle();
+      expect(badge.value, DriveBackupState.done);
+
+      // Verify badge walked queued -> uploading -> verifying -> done and never
+      // regressed to none.
+      expect(transitions.contains(DriveBackupState.none), isFalse);
+      expect(transitions.first, DriveBackupState.queued);
+      expect(transitions.contains(DriveBackupState.uploading), isTrue);
+      expect(transitions.contains(DriveBackupState.verifying), isTrue);
+      expect(transitions.last, DriveBackupState.done);
+
+      final traceLines = DevLog.recentLines(200)
+          .where((l) => l.contains('[DRIVE] badge_trace '))
+          .toList();
+      expect(traceLines.any((l) => l.contains('step=recv')), isTrue);
+      expect(traceLines.any((l) => l.contains('step=mapped')), isTrue);
+      expect(traceLines.any((l) => l.contains('step=computed')), isTrue);
+      expect(traceLines.any((l) => l.contains('step=notified') && l.contains('changed=y')), isTrue);
+
+      await controller.close();
+      coord.dispose();
+      DevLog.resetRecentForTesting();
+    },
+  );
 }
 

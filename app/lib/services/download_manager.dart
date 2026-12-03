@@ -7722,9 +7722,16 @@ class DownloadManager extends ChangeNotifier {
           );
       if (!allSaved) continue;
 
+      // Rule 6: transfer-pipeline batches have no engine ownership, so
+      // historyWritten == true already means settled (settledBy is only set
+      // for legacy batches). Treating foreign bubble batches with
+      // historyWritten == true as unsettled caused _repairUnsettledSavedBatches
+      // to re-run _afterTerminal -> ackHistoryWritten on every startup/resume.
       final isSettled =
           batch.historyWritten &&
-          (batch.source == DownloadManager.owner || batch.settledBy != null);
+          (batch.usesNewTransferPipeline ||
+              batch.source == DownloadManager.owner ||
+              batch.settledBy != null);
       bool needsRepair = !isSettled;
       if (isSettled) {
         // If already marked settled, only repair if HistoryDb actually has an empty placeholder (files=0)
