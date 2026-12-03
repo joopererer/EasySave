@@ -375,11 +375,11 @@ class _PreviewPageState extends State<PreviewPage> {
     ).showSnackBar(const SnackBar(content: Text('正在处理保存请求')));
     try {
       await _saveSelection();
-    } on AlreadyDownloading {
+    } on AlreadyDownloading catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('已在下载中')));
+        ).showSnackBar(SnackBar(content: Text(e.toString())));
       }
     } on MediaPolicyException {
       if (mounted) {

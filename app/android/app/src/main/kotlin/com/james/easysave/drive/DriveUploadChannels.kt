@@ -278,6 +278,7 @@ object DriveUploadChannels {
         store: com.james.easysave.transfer.TransferStore,
         ackFiles: List<com.james.easysave.transfer.TransferChannels.AckHistoryFile> = emptyList(),
         schedulerOverride: DriveUploadScheduler? = null,
+        driveStoreOverride: DriveUploadStore? = null,
         sidecarFinder: ((Context, String) -> Triple<String, String, Long>?)? = null,
         startServiceFn: ((Context) -> Unit)? = null,
         enqueueFn: ((List<DriveUploadJob>) -> Int)? = null,
@@ -299,28 +300,55 @@ object DriveUploadChannels {
         }
 
         val transfersDir = java.io.File(appContext.filesDir, "transfers")
+        val driveStore = driveStoreOverride ?: DriveUploadStore(appContext)
         val ackById = ackFiles.associateBy { it.jobId }
         val driveJobs = mutableListOf<DriveUploadJob>()
         val postIds = mutableSetOf<String>()
         var withMediaId = 0
         var withPlatform = 0
+        var alreadyDoneCount = 0
+
+        fun addIfNotAlreadyDone(candidate: DriveUploadJob) {
+            val existing = schedulerOverride?.jobs?.get(candidate.assetId)
+                ?: driveStore.getJob(candidate.assetId)
+            if (existing != null &&
+                existing.kind == DriveUploadJob.KIND_MEDIA &&
+                existing.state == DriveJobState.DONE &&
+                !existing.driveFileId.isNullOrBlank()
+            ) {
+                alreadyDoneCount++
+                if (existing.mediaId != candidate.mediaId && candidate.mediaId.isNotBlank()) {
+                    val refreshed = existing.copy(
+                        mediaId = candidate.mediaId,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    driveStore.upsertJob(refreshed)
+                    schedulerOverride?.jobs?.set(candidate.assetId, refreshed)
+                }
+                DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${candidate.assetId}")
+                return
+            }
+            driveJobs.add(candidate)
+        }
 
         for (jobId in jobIds) {
-            val tJob = store.getJob(jobId) ?: continue
+            val tJob = store.getJob(jobId)
             val ack = ackById[jobId]
+            if (tJob == null && ack == null) continue
 
             // Prefer the facts carried by the ack itself (the Dart history
             // writer knows platform / postId / itemIndex / role / mediaId for
             // every file it just wrote). transfer.db and <jobId>.meta are only
             // fallbacks for the paths that never produce an ack payload.
-            val mediaId = (ack?.mediaId?.takeIf { it.isNotBlank() } ?: tJob.mediaId)?.trim().orEmpty()
+            val mediaId = (ack?.mediaId?.takeIf { it.isNotBlank() } ?: tJob?.mediaId)?.trim().orEmpty()
             if (mediaId.isEmpty()) continue
             withMediaId++
 
-            var platform = (ack?.platform?.takeIf { it.isNotBlank() } ?: tJob.platform)?.trim()?.lowercase().orEmpty()
-            var postId = (ack?.postId?.takeIf { it.isNotBlank() } ?: tJob.postId)?.trim().orEmpty()
-            var itemIndex = ack?.itemIndex ?: tJob.itemIndex
-            var metaMime = tJob.mime?.takeIf { it.isNotBlank() }
+            var platform = (ack?.platform?.takeIf { it.isNotBlank() } ?: tJob?.platform)?.trim()?.lowercase().orEmpty()
+            var postId = (ack?.postId?.takeIf { it.isNotBlank() } ?: tJob?.postId)?.trim().orEmpty()
+            var itemIndex = ack?.itemIndex ?: tJob?.itemIndex ?: 1
+            var metaMime = ack?.mimeType?.takeIf { it.isNotBlank() }
+                ?: tJob?.mime?.takeIf { it.isNotBlank() }
 
             if (platform.isEmpty() || postId.isEmpty()) {
                 val metaFile = java.io.File(transfersDir, "$jobId.meta")
@@ -347,13 +375,21 @@ object DriveUploadChannels {
             }
             withPlatform++
             postIds.add(postId)
-            val mimeType = metaMime
-                ?: if (tJob.category == com.james.easysave.transfer.JobCategory.IMAGE) "image/jpeg" else "video/mp4"
             val role = ack?.role?.takeIf { it.isNotBlank() }
-                ?: if (!tJob.pairId.isNullOrBlank() && mimeType.startsWith("video/")) "live_video" else "main"
+                ?: if (!tJob?.pairId.isNullOrBlank() && (metaMime?.startsWith("video/") == true || tJob?.category == com.james.easysave.transfer.JobCategory.LARGE_FILE)) "live_video" else "main"
+            val mimeType = metaMime
+                ?: if (tJob?.category == com.james.easysave.transfer.JobCategory.IMAGE || role == "main") "image/jpeg" else "video/mp4"
             val assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, role)
-            val fileName = tJob.title?.takeIf { it.isNotBlank() } ?: "${postId}_$itemIndex"
-            driveJobs.add(
+            val fileName = ack?.fileName?.takeIf { it.isNotBlank() }
+                ?: tJob?.title?.takeIf { it.isNotBlank() }
+                ?: "${postId}_$itemIndex"
+            val downloadedAt = ack?.downloadedAt?.takeIf { it > 0L }
+                ?: tJob?.createdAt?.takeIf { it > 0L }
+                ?: System.currentTimeMillis()
+            val expectedSize = ack?.expectedSize?.takeIf { it > 0L }
+                ?: tJob?.fileSize
+                ?: 0L
+            addIfNotAlreadyDone(
                 DriveUploadJob(
                     assetId = assetId,
                     mediaId = mediaId,
@@ -363,8 +399,8 @@ object DriveUploadChannels {
                     role = role,
                     fileName = fileName,
                     mimeType = mimeType,
-                    downloadedAt = tJob.createdAt,
-                    expectedSize = tJob.fileSize,
+                    downloadedAt = downloadedAt,
+                    expectedSize = expectedSize,
                 ),
             )
             DriveLog.badgeKey(
@@ -377,7 +413,7 @@ object DriveUploadChannels {
                 val sidecar = (sidecarFinder ?: ::findSidecarMedia)(appContext, mediaId)
                 if (sidecar != null) {
                     val (xmpMediaId, xmpName, xmpSize) = sidecar
-                    driveJobs.add(
+                    addIfNotAlreadyDone(
                         DriveUploadJob(
                             assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, "xmp"),
                             mediaId = xmpMediaId,
@@ -387,7 +423,7 @@ object DriveUploadChannels {
                             role = "xmp",
                             fileName = xmpName,
                             mimeType = "application/rdf+xml",
-                            downloadedAt = tJob.createdAt,
+                            downloadedAt = downloadedAt,
                             expectedSize = xmpSize,
                         ),
                     )
@@ -399,12 +435,18 @@ object DriveUploadChannels {
         val ackCount = jobIds.count { ackById[it] != null }
         if (driveJobs.isEmpty()) {
             val detailReason = when {
+                alreadyDoneCount > 0 -> "already_backed_up"
                 withMediaId == 0 -> "missing_media_id"
                 withPlatform == 0 -> "missing_platform_or_post_id"
                 else -> "no_eligible_media"
             }
             DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, detailReason, ackCount)
-            DriveLog.autoEnqueue(postLabel, "native", 0, "no_eligible_media")
+            DriveLog.autoEnqueue(
+                postLabel,
+                "native",
+                0,
+                if (alreadyDoneCount > 0) "already_backed_up" else "no_eligible_media",
+            )
             return
         }
         val testHooks = autoEnqueueHooksForTesting

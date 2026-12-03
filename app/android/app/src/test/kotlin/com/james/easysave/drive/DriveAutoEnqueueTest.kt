@@ -271,4 +271,82 @@ class DriveAutoEnqueueTest {
             store.close()
         }
     }
+
+    @Test
+    fun `associated ack without transfer row enqueues unless already done`() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        setAutoBackup(context, true)
+        val transferStore = TransferStore(context, "auto_assoc_t_${System.nanoTime()}.db")
+        val driveStore = DriveUploadStore(context, "auto_assoc_d_${System.nanoTime()}.db")
+        try {
+            val ackFiles = listOf(
+                com.james.easysave.transfer.TransferChannels.AckHistoryFile(
+                    jobId = "assoc:b_assoc_1:b_assoc_1-0",
+                    mediaId = "701",
+                    platform = "xhs",
+                    postId = "post_assoc_701",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "post_assoc_701_1.mp4",
+                    mimeType = "video/mp4",
+                    expectedSize = 3138698L,
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+            val enqueued = mutableListOf<DriveUploadJob>()
+            DriveUploadChannels.maybeAutoEnqueueFromAck(
+                context = context,
+                jobIds = listOf("assoc:b_assoc_1:b_assoc_1-0"),
+                store = transferStore,
+                ackFiles = ackFiles,
+                driveStoreOverride = driveStore,
+                sidecarFinder = { _, _ -> null },
+                startServiceFn = {},
+                enqueueFn = { jobs ->
+                    enqueued.addAll(jobs)
+                    jobs.size
+                },
+            )
+            assertEquals(1, enqueued.size)
+            assertEquals("xhs:post_assoc_701#1:main", enqueued.first().assetId)
+            assertEquals("701", enqueued.first().mediaId)
+            assertEquals("post_assoc_701_1.mp4", enqueued.first().fileName)
+            assertEquals(3138698L, enqueued.first().expectedSize)
+
+            // Mark the item already backed up on Drive; associating it again (even with a
+            // refreshed mediaId) must NOT re-enqueue an upload.
+            driveStore.upsertJob(
+                enqueued.first().copy(
+                    state = DriveJobState.DONE,
+                    driveFileId = "drv_already_701",
+                ),
+            )
+            enqueued.clear()
+            val ackRefreshed = listOf(
+                ackFiles.single().copy(mediaId = "702"),
+            )
+            DriveUploadChannels.maybeAutoEnqueueFromAck(
+                context = context,
+                jobIds = listOf("assoc:b_assoc_1:b_assoc_1-0"),
+                store = transferStore,
+                ackFiles = ackRefreshed,
+                driveStoreOverride = driveStore,
+                sidecarFinder = { _, _ -> null },
+                startServiceFn = {},
+                enqueueFn = { jobs ->
+                    enqueued.addAll(jobs)
+                    jobs.size
+                },
+            )
+            assertTrue(enqueued.isEmpty())
+            val stored = driveStore.getJob("xhs:post_assoc_701#1:main")!!
+            assertEquals(DriveJobState.DONE, stored.state)
+            assertEquals("drv_already_701", stored.driveFileId)
+            assertEquals("702", stored.mediaId)
+        } finally {
+            driveStore.close()
+            transferStore.close()
+        }
+    }
 }

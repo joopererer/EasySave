@@ -2794,6 +2794,100 @@ class DownloadManager extends ChangeNotifier {
     ], existing);
   }
 
+  /// Preflight / adoption for re-download & conflicting batches.
+  ///
+  /// Adopts unsettled terminal batches or stalled foreign batches (`action=adopt`)
+  /// so re-download can proceed, or logs `action=prompt` when an active batch
+  /// is still processing [postId].
+  Future<({bool proceed, String? blockerBatchId, String action})>
+  prepareRedownload(String platform, String postId) async {
+    final normPlatform = platform.trim().toLowerCase();
+    final normPostId = postId.trim();
+    if (normPlatform.isEmpty || normPostId.isEmpty) {
+      return (proceed: true, blockerBatchId: null, action: 'none');
+    }
+    if (prepareStartForTesting != null) {
+      await prepareStartForTesting!();
+    } else {
+      await init();
+    }
+    final candidates = <String, DownloadBatch>{};
+    for (final b in await liveBatches()) {
+      if (b.platform.trim().toLowerCase() == normPlatform &&
+          b.postId.trim() == normPostId) {
+        candidates[b.batchId] = b;
+      }
+    }
+    for (final b in _batches.values) {
+      if (b.platform.trim().toLowerCase() == normPlatform &&
+          b.postId.trim() == normPostId) {
+        candidates.putIfAbsent(b.batchId, () => b);
+      }
+    }
+
+    var adoptedAny = false;
+    String? lastAdoptedId;
+    for (final b in candidates.values) {
+      if (b.isTerminal &&
+          b.historyWritten &&
+          (b.source == DownloadManager.owner || b.settledBy != null)) {
+        await DownloadClaims.release(b.batchId);
+        continue;
+      }
+
+      var canAdopt = b.isTerminal ||
+          (b.source != DownloadManager.owner &&
+              await _isStalledForeignBatch(b));
+      if (!canAdopt && b.usesNewTransferPipeline) {
+        try {
+          await _syncTransferBatchFromServiceSnapshot(b);
+          if (b.isTerminal) canAdopt = true;
+        } catch (_) {}
+      }
+
+      if (canAdopt) {
+        if (!b.isTerminal) {
+          for (final j in b.jobs) {
+            if (!j.isTerminal) {
+              j.state = j.saved ? JobState.done : JobState.canceled;
+              j.transferState = j.saved ? 'done' : 'canceled';
+            }
+          }
+        }
+        _batches[b.batchId] = b;
+        await _persist(b);
+        await _afterTerminal(
+          b,
+          recovered: true,
+          reason: 'redownload_adopt',
+          fromTransferPipeline: b.usesNewTransferPipeline,
+          transferTrigger: 'redownload_adopt',
+        );
+        await DownloadClaims.release(b.batchId);
+        adoptedAny = true;
+        lastAdoptedId = b.batchId;
+        unawaited(
+          DevLog.write(
+            'V16DL',
+            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=adopt',
+          ),
+        );
+      } else {
+        unawaited(
+          DevLog.write(
+            'V16DL',
+            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=prompt',
+          ),
+        );
+        return (proceed: false, blockerBatchId: b.batchId, action: 'prompt');
+      }
+    }
+    if (adoptedAny) {
+      return (proceed: true, blockerBatchId: lastAdoptedId, action: 'adopt');
+    }
+    return (proceed: true, blockerBatchId: null, action: 'none');
+  }
+
   Future<DownloadBatch> startBatch(
     ParsedPost post,
     List<int> selected, {
@@ -2879,13 +2973,44 @@ class DownloadManager extends ChangeNotifier {
             ..usesNewTransferPipeline = useNewPipeline,
       ],
     );
-    final accepted = (await _reserve(batch, batch.jobs)).toSet();
+    final plannedJobs = List<DownloadJob>.of(batch.jobs);
+    var accepted = (await _reserve(batch, batch.jobs)).toSet();
     batch.jobs.removeWhere(
       (j) => !accepted.contains(
         downloadIdentity(batch.platform, batch.postId, j.itemIndex, j.isImage),
       ),
     );
-    if (batch.jobs.isEmpty) throw AlreadyDownloading();
+    if (batch.jobs.isEmpty) {
+      final resolved = await prepareRedownload(batch.platform, batch.postId);
+      if (resolved.proceed) {
+        batch.jobs
+          ..clear()
+          ..addAll(plannedJobs);
+        accepted = (await _reserve(batch, batch.jobs)).toSet();
+        batch.jobs.removeWhere(
+          (j) => !accepted.contains(
+            downloadIdentity(
+              batch.platform,
+              batch.postId,
+              j.itemIndex,
+              j.isImage,
+            ),
+          ),
+        );
+      }
+      if (batch.jobs.isEmpty) {
+        if (resolved.action != 'prompt') {
+          unawaited(
+            DevLog.write(
+              'V16DL',
+              'redownload_blocked post=${batch.postId} '
+                  'by_batch=${resolved.blockerBatchId ?? "claim"} action=prompt',
+            ),
+          );
+        }
+        throw AlreadyDownloading(resolved.blockerBatchId);
+      }
+    }
     try {
       if (prepareStartForTesting != null) {
         await prepareStartForTesting!();
@@ -2966,7 +3091,14 @@ class DownloadManager extends ChangeNotifier {
     }
     await _persist(batch);
     notifyListeners();
-    if (batch.isTerminal) await _afterTerminal(batch, recovered: false);
+    if (batch.isTerminal) {
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'enqueue_terminal',
+      );
+    }
     return batch;
   }
 
@@ -4696,7 +4828,12 @@ class DownloadManager extends ChangeNotifier {
       job.state = JobState.failed;
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
 
@@ -4722,7 +4859,12 @@ class DownloadManager extends ChangeNotifier {
       job.state = JobState.failed;
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
 
@@ -5327,7 +5469,12 @@ class DownloadManager extends ChangeNotifier {
       _settledBatchIds.remove(batch.batchId);
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     _log(
@@ -5712,7 +5859,12 @@ class DownloadManager extends ChangeNotifier {
           : '该资源地址不在允许范围内';
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     if (isStorageFullError(diagnostic) ||
@@ -6445,6 +6597,7 @@ class DownloadManager extends ChangeNotifier {
         final needsSnapshotSync = batch.jobs.any(
           (j) =>
               j.state == JobState.done &&
+              (j.transferJobId != null && j.transferJobId!.isNotEmpty) &&
               ((j.mediaId == null || j.mediaId!.isEmpty) ||
                   (j.savedTitle == null || j.savedTitle!.isEmpty) ||
                   (j.relativePath == null || j.relativePath!.isEmpty) ||
@@ -6494,22 +6647,38 @@ class DownloadManager extends ChangeNotifier {
       if (batch.usesNewTransferPipeline) {
         final ackFiles = <Map<String, Object?>>[];
         for (final j in batch.jobs) {
-          final transferJobId = j.transferJobId;
           final mediaId = j.mediaId;
-          if (transferJobId == null ||
-              transferJobId.isEmpty ||
-              j.state != JobState.done) {
+          if (j.state != JobState.done ||
+              !j.saved ||
+              mediaId == null ||
+              mediaId.trim().isEmpty) {
             continue;
           }
-          if (mediaId == null || mediaId.trim().isEmpty) continue;
+          final rawTransferId = j.transferJobId;
+          final isAssoc = rawTransferId == null || rawTransferId.isEmpty;
+          final ackJobId = isAssoc
+              ? 'assoc:${batch.batchId}:${j.key}'
+              : rawTransferId;
+          final assocName = (j.savedTitle?.isNotEmpty == true)
+              ? j.savedTitle
+              : j.filename;
+          final assocMime = j.isImage
+              ? 'image/jpeg'
+              : (j.filename.toLowerCase().endsWith('.mov')
+                  ? 'video/quicktime'
+                  : 'video/mp4');
           ackFiles.add(
             TransferClient.historyFileAckPayload(
-              jobId: transferJobId,
+              jobId: ackJobId,
               mediaId: mediaId,
               platform: batch.platform,
               postId: batch.postId,
               itemIndex: j.itemIndex,
               role: driveRoleOf(j),
+              fileName: isAssoc ? assocName : null,
+              mimeType: isAssoc ? assocMime : null,
+              expectedSize: isAssoc ? j.fileBytes : null,
+              downloadedAt: isAssoc ? batch.startedAt : null,
             ),
           );
         }
@@ -6721,7 +6890,12 @@ class DownloadManager extends ChangeNotifier {
       );
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     if (job.state != JobState.failed && job.state != JobState.canceled) return;
@@ -6750,7 +6924,12 @@ class DownloadManager extends ChangeNotifier {
           ..errorCode = null;
         await _persist(batch);
         notifyListeners();
-        await _afterTerminal(batch, recovered: false);
+        await _afterTerminal(
+          batch,
+          recovered: false,
+          fromTransferPipeline: batch.usesNewTransferPipeline,
+          transferTrigger: 'retry_album',
+        );
         return;
       }
     } catch (e) {
@@ -6863,7 +7042,12 @@ class DownloadManager extends ChangeNotifier {
       }
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     // 3a: Await any job currently in the finishing stage
@@ -7575,7 +7759,13 @@ class DownloadManager extends ChangeNotifier {
         batch.historyWritten = false;
         batch.settledBy = null;
         _batches[batch.batchId] = batch;
-        await _afterTerminal(batch, recovered: true, reason: 'settle_repair');
+        await _afterTerminal(
+          batch,
+          recovered: true,
+          reason: 'settle_repair',
+          fromTransferPipeline: batch.usesNewTransferPipeline,
+          transferTrigger: 'settle_repair',
+        );
         repaired = true;
       }
     }
@@ -7587,7 +7777,11 @@ class DownloadManager extends ChangeNotifier {
   /// startup and when returning to the foreground.
   Future<void> reconcile() async {
     if (!_ready) {
+      if (prepareStartForTesting != null) {
+      await prepareStartForTesting!();
+    } else {
       await init();
+    }
     }
     if (_reconcileFuture != null) {
       await _reconcileFuture;
@@ -7831,7 +8025,12 @@ class DownloadManager extends ChangeNotifier {
     if (batch.isTerminal) {
       if (!batch.historyWritten ||
           (batch.source != DownloadManager.owner && batch.settledBy == null)) {
-        await _afterTerminal(batch, recovered: true);
+        await _afterTerminal(
+          batch,
+          recovered: true,
+          fromTransferPipeline: batch.usesNewTransferPipeline,
+          transferTrigger: 'reconcile_legacy',
+        );
         changed = true;
       }
     }
@@ -8391,6 +8590,7 @@ class DownloadManager extends ChangeNotifier {
               ..mediaId = existing.id
               ..savedTitle = existing.title
               ..relativePath = existing.relativePath
+              ..fileBytes = albumSize
               ..assetId = read?.assetId
               ..provenanceItemCount = read?.itemCount
               ..provenanceCapturedBy = read?.capturedBy
@@ -8398,6 +8598,7 @@ class DownloadManager extends ChangeNotifier {
               ..transferState = 'done'
               ..progress = 1.0
               ..saved = true;
+            GalleryLocatorService.instance.markPublished([existing.id]);
             await _persist(batch);
             notifyListeners();
             return;

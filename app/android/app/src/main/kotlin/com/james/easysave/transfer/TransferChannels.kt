@@ -40,6 +40,10 @@ object TransferChannels {
         val postId: String,
         val itemIndex: Int,
         val role: String,
+        val fileName: String? = null,
+        val mimeType: String? = null,
+        val expectedSize: Long? = null,
+        val downloadedAt: Long? = null,
     )
 
     fun register(context: Context, messenger: BinaryMessenger) {
@@ -333,6 +337,10 @@ object TransferChannels {
                         postId = (map["postId"] as? String)?.trim().orEmpty(),
                         itemIndex = (map["itemIndex"] as? Number)?.toInt() ?: 1,
                         role = (map["role"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: "main",
+                        fileName = (map["fileName"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        mimeType = (map["mimeType"] as? String)?.trim()?.takeIf { it.isNotBlank() },
+                        expectedSize = (map["expectedSize"] as? Number)?.toLong(),
+                        downloadedAt = (map["downloadedAt"] as? Number)?.toLong(),
                     )
                 } ?: emptyList()
                 // build 110: post-level metadata (sourceUrl / title / author / AI

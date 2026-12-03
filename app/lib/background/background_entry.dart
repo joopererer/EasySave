@@ -17,6 +17,7 @@ import '../services/site_registry.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
 import '../services/download_claims.dart';
+import '../services/clipboard_guard.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/links.dart';
@@ -290,6 +291,7 @@ Future<void> _beginBatch(
     settings,
     onBatchReady: (batch) {
       queued = batch;
+      unawaited(recordBatchAliasUrl(batch.batchId, url));
       unawaited(
         _announceBatchStarted(
           channel,
@@ -477,6 +479,12 @@ Future<void> _handleSubmit(
   for (final raw in urls) {
     final url = raw.trim();
     if (url.isEmpty) continue;
+    unawaited(
+      markBubbleLinkActive(url).timeout(
+        backgroundNativeTimeout,
+        onTimeout: () {},
+      ),
+    );
     final started = DateTime.now();
     final sw = Stopwatch()..start();
     try {
@@ -705,6 +713,7 @@ Future<void> _handleSubmit(
         selected: false,
       );
       anyStarted = true;
+      unawaited(clearBubbleLinkActive(url));
     } on TimeoutException {
       await _log(
         channel,
@@ -781,6 +790,13 @@ Future<void> _handleSubmit(
         safeMessage,
       );
       await _error(channel, url, ParseErrorCode.invalidPage, safeMessage);
+    } finally {
+      unawaited(
+        clearBubbleLinkActive(url).timeout(
+          backgroundNativeTimeout,
+          onTimeout: () {},
+        ),
+      );
     }
   }
 

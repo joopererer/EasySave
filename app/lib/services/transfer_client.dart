@@ -399,6 +399,10 @@ class TransferClient {
     required String postId,
     required int itemIndex,
     required String role,
+    String? fileName,
+    String? mimeType,
+    int? expectedSize,
+    int? downloadedAt,
   }) => {
     'jobId': jobId,
     'mediaId': mediaId,
@@ -406,6 +410,10 @@ class TransferClient {
     'postId': postId,
     'itemIndex': itemIndex,
     'role': role,
+    if (fileName != null && fileName.isNotEmpty) 'fileName': fileName,
+    if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
+    if (expectedSize != null && expectedSize > 0) 'expectedSize': expectedSize,
+    if (downloadedAt != null && downloadedAt > 0) 'downloadedAt': downloadedAt,
   };
 
   /// Post-level metadata for the native posts JSON task (build 110). The body

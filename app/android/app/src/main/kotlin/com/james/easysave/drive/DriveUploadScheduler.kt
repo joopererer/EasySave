@@ -508,6 +508,22 @@ class DriveUploadScheduler(
                     if (existing != null && !existing.state.isTerminal) {
                         continue
                     }
+                    if (j.kind == DriveUploadJob.KIND_MEDIA &&
+                        existing != null &&
+                        existing.state == DriveJobState.DONE &&
+                        !existing.driveFileId.isNullOrBlank()
+                    ) {
+                        if (existing.mediaId != j.mediaId && j.mediaId.isNotBlank()) {
+                            val refreshed = existing.copy(
+                                mediaId = j.mediaId,
+                                updatedAt = nextOrderTs(),
+                            )
+                            jobs[j.assetId] = refreshed
+                            jobStore.upsertJob(refreshed)
+                            emitState(refreshed)
+                        }
+                        continue
+                    }
                     val queued = j.copy(
                         state = DriveJobState.QUEUED,
                         reason = null,

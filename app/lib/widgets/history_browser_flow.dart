@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 
 import '../core/models.dart';
 import '../pages/preview_page.dart';
+import '../services/download_manager.dart';
 import '../services/history_db.dart';
 import '../services/history_deletion.dart';
 import '../services/history_item_delete.dart';
@@ -89,6 +90,18 @@ Future<GalleryBrowserRefresh?> redownloadRecordItems(
 ) async {
   if (indices.isEmpty) return null;
   final messenger = ScaffoldMessenger.of(context);
+  final preflight = await DownloadManager.instance.prepareRedownload(
+    record.platform,
+    record.postId,
+  );
+  if (!context.mounted) return null;
+  if (!preflight.proceed) {
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      const SnackBar(content: Text('该帖子正在处理中')),
+    );
+    return null;
+  }
   messenger.hideCurrentSnackBar();
   messenger.showSnackBar(
     const SnackBar(content: Text('正在重新解析原帖…'), duration: Duration(seconds: 2)),
