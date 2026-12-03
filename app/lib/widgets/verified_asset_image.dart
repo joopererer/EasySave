@@ -82,10 +82,18 @@ class VerifiedAssetImage extends StatefulWidget {
   static final Map<String, Future<String?>> _inFlightVideoExtracts = {};
   static bool _prefsHydrated = false;
 
+  static int _safeModified(AssetEntity asset) {
+    try {
+      return asset.modifiedDateSecond ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   /// Cache key binding a thumbnail decision to both MediaStore ID and
   /// modification time so replacing or re-downloading the asset invalidates it.
   static String thumbCacheKey(AssetEntity asset) =>
-      '${asset.id}|${asset.modifiedDateSecond ?? 0}';
+      '${asset.id}|${_safeModified(asset)}';
 
   static void _ensurePrefsHydrated() {
     if (_prefsHydrated) return;
@@ -195,7 +203,7 @@ class VerifiedAssetImage extends StatefulWidget {
                 .invokeMethod<String>('extractVideoThumb', {
                   'mediaId': asset.id,
                   'maxSize': maxSize,
-                  'modifiedSec': asset.modifiedDateSecond ?? 0,
+                  'modifiedSec': _safeModified(asset),
                 })
                 .timeout(const Duration(seconds: 6)));
         if (path != null && path.isNotEmpty) {
@@ -429,6 +437,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
         return;
       }
       _retryAttempted = true;
+      _cachedProvider = null;
       _listenToStream();
     });
   }
@@ -502,7 +511,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   void didUpdateWidget(VerifiedAssetImage old) {
     super.didUpdateWidget(old);
     if (old.asset.id != widget.asset.id ||
-        old.asset.modifiedDateSecond != widget.asset.modifiedDateSecond ||
+        VerifiedAssetImage._safeModified(old.asset) !=
+            VerifiedAssetImage._safeModified(widget.asset) ||
         old.isOriginal != widget.isOriginal) {
       _retryTimer?.cancel();
       _initLoadState(clearVideoExtract: true);

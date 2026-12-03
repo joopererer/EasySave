@@ -47,6 +47,9 @@ class DriveBackupBadge extends StatefulWidget {
   /// Blue of the upload progress ring (the backup theme blue).
   static const Color kRingBlue = Color(0xFF42A5F5);
 
+  /// Cyan-teal of the restore-from-Drive ring & `cloudOnly` outline.
+  static const Color kRestoringTeal = Color(0xFF00ACC1);
+
   /// Badge box: 22dp in every design (spec build 105).
   static const double kSize = BackupBadgePainter.size;
 
@@ -65,6 +68,8 @@ class DriveBackupBadge extends StatefulWidget {
         return '上传中';
       case DriveBackupState.verifying:
         return '校验中';
+      case DriveBackupState.restoring:
+        return '正在下载回手机';
       case DriveBackupState.queued:
         return '排队中';
       case DriveBackupState.waitingNetwork:
@@ -75,6 +80,8 @@ class DriveBackupBadge extends StatefulWidget {
         return '备份失败';
       case DriveBackupState.cloudMissing:
         return '云端缺失';
+      case DriveBackupState.cloudOnly:
+        return '仅在云端';
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:
@@ -91,6 +98,9 @@ class DriveBackupBadge extends StatefulWidget {
       case DriveBackupState.uploading:
       case DriveBackupState.verifying:
         return kUploadingBlue;
+      case DriveBackupState.restoring:
+      case DriveBackupState.cloudOnly:
+        return kRestoringTeal;
       case DriveBackupState.waitingNetwork:
       case DriveBackupState.waitingWifi:
         return Colors.grey.shade400;
@@ -124,7 +134,8 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
 
   bool get _isSpinningState =>
       widget.state == DriveBackupState.uploading ||
-      widget.state == DriveBackupState.verifying;
+      widget.state == DriveBackupState.verifying ||
+      widget.state == DriveBackupState.restoring;
 
   @override
   void initState() {
@@ -242,6 +253,9 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
         ? DriveBackupState.waitingNetwork
         : widget.state;
     final kind = BackupBadgePainter.kindFor(effective);
+    final ringColor = kind == BackupBadgeKind.restoring
+        ? DriveBackupBadge.kRestoringTeal
+        : DriveBackupBadge.kRingBlue;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return ValueListenableBuilder<BadgeStyle>(
       valueListenable: BadgeStyleController.notifier,
@@ -255,7 +269,7 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
                   painter: BackupBadgePainter(
                     kind: kind,
                     style: style,
-                    ringColor: DriveBackupBadge.kRingBlue,
+                    ringColor: ringColor,
                     rotation: reduceMotion ? 0.0 : _controller.value,
                   ),
                 ),
@@ -264,7 +278,7 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
                 painter: BackupBadgePainter(
                   kind: kind,
                   style: style,
-                  ringColor: DriveBackupBadge.kRingBlue,
+                  ringColor: ringColor,
                 ),
               ),
       ),

@@ -11,6 +11,8 @@ import '../services/album_name_registry.dart';
 import '../services/auth.dart';
 import '../services/badge_style.dart';
 import '../services/drive_restore_dry_run.dart';
+import '../services/drive_upload_service.dart';
+import '../widgets/drive_backup_badge.dart';
 import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
 import '../services/bubble_service.dart';
@@ -1185,12 +1187,30 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   ListTile(
                     key: const Key('backup_badge_style_tile'),
                     title: const Text('备份角标样式'),
-                    subtitle: Text(
-                      switch (_settings.backupBadgeStyle) {
-                        BadgeStyle.a => 'A · 白云 + 彩色符号',
-                        BadgeStyle.b => 'B · 整朵云着色（默认）',
-                        BadgeStyle.c => 'C · 实心圆标',
-                      },
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          switch (_settings.backupBadgeStyle) {
+                            BadgeStyle.a => 'A · 白云 + 彩色符号',
+                            BadgeStyle.b => 'B · 整朵云着色（默认）',
+                            BadgeStyle.c => 'C · 实心圆标',
+                          },
+                        ),
+                        const SizedBox(height: 6),
+                        const Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            DriveBackupBadge(state: DriveBackupState.done),
+                            DriveBackupBadge(state: DriveBackupState.uploading),
+                            DriveBackupBadge(state: DriveBackupState.cloudMissing),
+                            DriveBackupBadge(state: DriveBackupState.cloudOnly),
+                            DriveBackupBadge(state: DriveBackupState.restoring),
+                          ],
+                        ),
+                      ],
                     ),
                     trailing: SegmentedButton<BadgeStyle>(
                       segments: const [

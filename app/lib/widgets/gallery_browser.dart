@@ -3824,12 +3824,15 @@ Widget viewerStillPlaceholder({
       errorBuilder: (_, _, _) => const SizedBox.shrink(),
     );
   }
+  final mediaItem = item.toMediaItem();
+  final hasRemoteCover = urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
+      (mediaItem.thumbnailUrl?.isNotEmpty == true);
   return CoverImage(
-    item: item.toMediaItem(),
+    item: mediaItem,
     platform: platform,
     fit: fit,
     cacheWidth: 400,
-    errorPlaceholder: const SizedBox.shrink(),
+    errorPlaceholder: hasRemoteCover ? null : const SizedBox.shrink(),
     onFrame: onFrame,
   );
 }
@@ -3845,16 +3848,20 @@ Widget viewerFullStill({
   VoidCallback? onFrame,
   VoidCallback? onFailed,
 }) {
+  final mediaItem = item.toMediaItem();
+  final hasRemoteCover = urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
+      (mediaItem.thumbnailUrl?.isNotEmpty == true);
+  final fallbackPlaceholder = hasRemoteCover ? null : const SizedBox.shrink();
   final asset = item.asset;
   if (asset != null) {
     return VerifiedAssetImage(
       asset,
       fallback: CoverImage(
-        item: item.toMediaItem(),
+        item: mediaItem,
         platform: platform,
         fit: fit,
         fullResolution: true,
-        errorPlaceholder: const SizedBox.shrink(),
+        errorPlaceholder: fallbackPlaceholder,
       ),
       isOriginal: true,
       fit: fit,
@@ -3869,11 +3876,11 @@ Widget viewerFullStill({
     );
   }
   return CoverImage(
-    item: item.toMediaItem(),
+    item: mediaItem,
     platform: platform,
     fit: fit,
     fullResolution: true,
-    errorPlaceholder: const SizedBox.shrink(),
+    errorPlaceholder: fallbackPlaceholder,
     onFrame: () {
       onFrame?.call();
       signals.onFrame();

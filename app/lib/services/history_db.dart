@@ -29,6 +29,10 @@ enum FileStatus {
   /// record and the album file. The row stays so the item is never counted as
   /// missing, never offered for a re-download and never resurrected by a scan.
   deleted,
+
+  /// Restored from Google Drive catalog while the media file has not yet been
+  /// downloaded back to the local device album.
+  cloudOnly,
 }
 
 
@@ -50,6 +54,8 @@ class HistoryFile {
     this.undecodable,
     this.md5,
     this.rowVer,
+    this.driveFileId,
+    this.mimeType,
   });
 
   final String filename;
@@ -104,8 +110,14 @@ class HistoryFile {
   final String? md5;
 
   /// Last writer that produced this row (`download`, `gallery-scan`,
-  /// `settle_repair`), or null for legacy rows.
+  /// `settle_repair`, `drive_restore`), or null for legacy rows.
   final String? rowVer;
+
+  /// Google Drive file ID for items restored from or uploaded to Drive backup.
+  final String? driveFileId;
+
+  /// MIME type recorded for the backed-up media file (e.g. `image/jpeg`, `video/mp4`).
+  final String? mimeType;
 
   Map<String, Object?> toMap() => {
     'filename': filename,
@@ -124,6 +136,8 @@ class HistoryFile {
     if (undecodable != null) 'undecodable': undecodable == true ? 1 : 0,
     if (md5 != null) 'md5': md5,
     if (rowVer != null) 'row_ver': rowVer,
+    if (driveFileId != null) 'drive_file_id': driveFileId,
+    if (mimeType != null) 'mime_type': mimeType,
   };
 
   factory HistoryFile.fromMap(Map<String, Object?> map) => HistoryFile(
@@ -148,6 +162,8 @@ class HistoryFile {
         : (map['undecodable'] as num?)?.toInt() == 1,
     md5: map['md5'] as String?,
     rowVer: map['row_ver'] as String?,
+    driveFileId: map['drive_file_id'] as String? ?? map['driveFileId'] as String?,
+    mimeType: map['mime_type'] as String? ?? map['mimeType'] as String?,
   );
 
   HistoryFile copyWith({
@@ -167,6 +183,8 @@ class HistoryFile {
     bool? undecodable,
     String? md5,
     String? rowVer,
+    String? driveFileId,
+    String? mimeType,
   }) => HistoryFile(
     filename: filename ?? this.filename,
     savedAt: savedAt ?? this.savedAt,
@@ -184,6 +202,8 @@ class HistoryFile {
     undecodable: undecodable ?? this.undecodable,
     md5: md5 ?? this.md5,
     rowVer: rowVer ?? this.rowVer,
+    driveFileId: driveFileId ?? this.driveFileId,
+    mimeType: mimeType ?? this.mimeType,
   );
 }
 
@@ -206,6 +226,10 @@ bool isDeletedHistoryFile(HistoryFile file) =>
 bool isMissingHistoryFile(HistoryFile file) =>
     file.status == FileStatus.notFound;
 
+/// Whether a row is only backed up in Google Drive and not yet restored locally.
+bool isCloudOnlyHistoryFile(HistoryFile file) =>
+    file.status == FileStatus.cloudOnly;
+
 /// A row the browser may show: everything except what the user deleted in the
 /// app. A missing row is still shown, as a placeholder with its re-download
 /// button.
@@ -222,6 +246,7 @@ bool isShowableHistoryFile(HistoryFile file) =>
     isVisibleHistoryFile(file) &&
     (isSavedHistoryFile(file) ||
         isMissingHistoryFile(file) ||
+        isCloudOnlyHistoryFile(file) ||
         file.mediaId?.isNotEmpty == true ||
         file.assetId?.isNotEmpty == true);
 
@@ -419,6 +444,16 @@ Future<void> _cleanResidualFileRows(Database db) async {
 /// when the `md5` field is introduced on [HistoryFile] (older rows keep `md5: null`
 /// without altering any existing fields).
 Future<void> _ensureFilesJsonMd5SchemaV8(DatabaseExecutor db) async {
+  await _validateFilesJsonRoundTrip(db);
+}
+
+/// Idempotent v9 migration: ensures existing `files_json` entries remain valid
+/// when `drive_file_id`, `mime_type`, and [FileStatus.cloudOnly] are introduced.
+Future<void> _ensureFilesJsonCloudOnlySchemaV9(DatabaseExecutor db) async {
+  await _validateFilesJsonRoundTrip(db);
+}
+
+Future<void> _validateFilesJsonRoundTrip(DatabaseExecutor db) async {
   final rows = await db.query(
     'history_records',
     columns: ['id', 'files_json'],
@@ -429,7 +464,6 @@ Future<void> _ensureFilesJsonMd5SchemaV8(DatabaseExecutor db) async {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! List) continue;
-      // Round-trip validation only; preserves all existing keys and omits null md5.
       final files = [
         for (final item in decoded)
           if (item is Map) HistoryFile.fromMap(item.cast<String, Object?>()),
@@ -439,6 +473,59 @@ Future<void> _ensureFilesJsonMd5SchemaV8(DatabaseExecutor db) async {
       continue;
     }
   }
+}
+
+/// Builds a compact `items_json` representation from [files] so restored posts
+/// reconstructed from cloud metadata carry accurate Live/image/video items.
+/// Returns null when [files] contains no non-deleted entries.
+String? buildItemsJsonFromFiles(
+  Iterable<HistoryFile> files, {
+  Map<int, ({num? width, num? height, num? duration, String? thumbnailUrl})>?
+      metadataByIndex,
+}) {
+  final byIndex = <int, List<HistoryFile>>{};
+  for (final f in files) {
+    if (isDeletedHistoryFile(f)) continue;
+    byIndex.putIfAbsent(f.itemIndex, () => <HistoryFile>[]).add(f);
+  }
+  if (byIndex.isEmpty) return null;
+  final sortedIndices = byIndex.keys.toList()..sort();
+  final items = <Map<String, Object?>>[];
+  for (final idx in sortedIndices) {
+    final group = byIndex[idx]!;
+    final img = group.where((f) => f.isImage).firstOrNull;
+    final vid = group.where((f) => !f.isImage).firstOrNull;
+    final meta = metadataByIndex?[idx];
+    Map<String, Object?>? entry;
+    if (img != null && vid != null) {
+      entry = <String, Object?>{
+        'type': 'live',
+        'url': img.filename,
+        'videoUrl': vid.filename,
+      };
+    } else if (img != null) {
+      entry = <String, Object?>{
+        'type': 'image',
+        'url': img.filename,
+      };
+    } else if (vid != null) {
+      entry = <String, Object?>{
+        'type': 'video',
+        'url': vid.filename,
+        'videoUrl': vid.filename,
+      };
+    }
+    if (entry == null) continue;
+    if (meta?.width != null) entry['width'] = meta!.width;
+    if (meta?.height != null) entry['height'] = meta!.height;
+    if (meta?.duration != null) entry['duration'] = meta!.duration;
+    if (meta?.thumbnailUrl != null && meta!.thumbnailUrl!.isNotEmpty) {
+      entry['thumbnailUrl'] = meta.thumbnailUrl;
+    }
+    items.add(entry);
+  }
+  if (items.isEmpty) return null;
+  return jsonEncode(items);
 }
 
 List<HistoryFile> inferHistoryFiles({
@@ -580,6 +667,14 @@ class HistoryRecord {
   /// of this count, and neither are rows the album never confirmed.
   List<HistoryFile> get missingFiles =>
       files.where(isMissingHistoryFile).toList();
+
+  /// Items present in Google Drive backup that are not yet stored locally.
+  List<HistoryFile> get cloudOnlyFiles =>
+      files.where(isCloudOnlyHistoryFile).toList();
+
+  /// Local album items plus cloud-only catalog items (used for card counts and "全部").
+  List<HistoryFile> get catalogFiles =>
+      files.where((f) => isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f)).toList();
 
   /// The post's media total as parsed, so the viewer can say "3 / 8" about an
   /// original position that does not depend on how many files were saved.
@@ -1123,7 +1218,7 @@ class HistoryDb {
     final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
     final db = await openDatabase(
       path,
-      version: 8,
+      version: 9,
       // Two engines (main UI isolate + background isolate) can hold a
       // connection to the same file. WAL lets readers work while a writer is
       // active, and busy_timeout makes a writer wait for the lock instead of
@@ -1228,6 +1323,9 @@ class HistoryDb {
         }
         if (oldVersion < 8) {
           await _ensureFilesJsonMd5SchemaV8(db);
+        }
+        if (oldVersion < 9) {
+          await _ensureFilesJsonCloudOnlySchemaV9(db);
         }
       },
     );
@@ -1344,7 +1442,10 @@ class HistoryDb {
         final carried = existing.isDeleted
             ? const <HistoryFile>[]
             : existing.files.where(
-                (f) => isSavedHistoryFile(f) || isDeletedHistoryFile(f),
+                (f) =>
+                    isSavedHistoryFile(f) ||
+                    isDeletedHistoryFile(f) ||
+                    isCloudOnlyHistoryFile(f),
               );
         final carriedKeys = <String>{};
         final fileMap = <String, HistoryFile>{};

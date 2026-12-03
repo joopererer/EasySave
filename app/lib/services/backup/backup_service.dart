@@ -86,6 +86,7 @@ abstract final class BackupService {
   static bool _exportable(HistoryFile f) =>
       f.status == FileStatus.found ||
       f.status == FileStatus.deleted ||
+      f.status == FileStatus.cloudOnly ||
       f.mediaId?.trim().isNotEmpty == true ||
       f.assetId?.trim().isNotEmpty == true;
 
@@ -94,6 +95,7 @@ abstract final class BackupService {
     FileStatus.found => BackupFileStatus.inDevice,
     FileStatus.notFound => BackupFileStatus.missing,
     FileStatus.deleted => BackupFileStatus.deleted,
+    FileStatus.cloudOnly => BackupFileStatus.cloudOnly,
     FileStatus.unknown => BackupFileStatus.unknown,
   };
 
@@ -365,7 +367,9 @@ abstract final class BackupService {
             mediaId: match?.asset.id,
             status: match != null
                 ? FileStatus.found
-                : (indexed ? FileStatus.notFound : FileStatus.unknown),
+                : (f.status == BackupFileStatus.cloudOnly
+                      ? FileStatus.cloudOnly
+                      : (indexed ? FileStatus.notFound : FileStatus.unknown)),
             itemIndex: f.itemIndex,
             isImage: isImage,
             assetId: f.assetId,

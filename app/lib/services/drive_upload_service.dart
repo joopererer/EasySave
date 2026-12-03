@@ -17,7 +17,13 @@ enum DriveBackupState {
   /// (deleted, in the trash, or size mismatch). Kept assetId, cleared
   /// driveFileId. Auto-backup re-queues it; otherwise the badge shows
   /// "云端缺失" and offers "重新备份".
-  cloudMissing;
+  cloudMissing,
+
+  /// Restored from Drive catalog while the media file lives only on Drive.
+  cloudOnly,
+
+  /// Currently downloading a `cloudOnly` item back to the local album.
+  restoring;
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -41,6 +47,10 @@ enum DriveBackupState {
         return DriveBackupState.cancelled;
       case 'cloud_missing':
         return DriveBackupState.cloudMissing;
+      case 'cloud_only':
+        return DriveBackupState.cloudOnly;
+      case 'restoring':
+        return DriveBackupState.restoring;
       default:
         return DriveBackupState.none;
     }

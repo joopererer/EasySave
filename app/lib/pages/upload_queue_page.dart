@@ -27,6 +27,7 @@ int _bucketOrder(DriveBackupState state) {
   switch (state) {
     case DriveBackupState.uploading:
     case DriveBackupState.verifying:
+    case DriveBackupState.restoring:
       return 0; // In progress at top
     case DriveBackupState.queued:
       return 1; // Queued in execution order
@@ -38,6 +39,7 @@ int _bucketOrder(DriveBackupState state) {
     case DriveBackupState.failed:
       return 3; // Failed
     case DriveBackupState.done:
+    case DriveBackupState.cloudOnly:
     case DriveBackupState.skipped:
     case DriveBackupState.cancelled:
     case DriveBackupState.none:
@@ -297,6 +299,10 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
         return '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
       case DriveBackupState.cloudMissing:
         return '云端缺失 · 点击重新备份';
+      case DriveBackupState.cloudOnly:
+        return '仅在云端 · 可按需下载回相册';
+      case DriveBackupState.restoring:
+        return '正在下载回手机…';
       case DriveBackupState.cancelled:
       case DriveBackupState.none:
         return '';

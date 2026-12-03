@@ -70,6 +70,17 @@ Widget historyGroupSliver({
   );
 }
 
+enum BackupStatusFilter {
+  all('全部'),
+  backedUp('已备份'),
+  unbacked('未备份'),
+  cloudMissing('云端缺失'),
+  cloudOnly('仅在云端');
+
+  const BackupStatusFilter(this.label);
+  final String label;
+}
+
 class HistoryPage extends StatefulWidget {
   const HistoryPage({
     super.key,
@@ -120,6 +131,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String _query = '';
   final _searchController = TextEditingController();
   String _platform = 'all';
+  BackupStatusFilter _backupFilter = BackupStatusFilter.all;
   String? _author;
 
   bool _selectionMode = false;
@@ -178,6 +190,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     GalleryLocatorService.instance.addListener(_onLocatorChanged);
     HostBridge.historyRevision.addListener(_onHostHistoryChanged);
+    DriveBackupCoordinator.instance.addListener(_onBackupStateChanged);
     DownloadManager.instance.addListener(_refreshDownloads);
     unawaited(DriveBackupCoordinator.instance.ensureInitialized());
     // Connectivity only changes what the cards say while a batch waits.
@@ -365,6 +378,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     GalleryLocatorService.instance.removeListener(_onLocatorChanged);
     HostBridge.historyRevision.removeListener(_onHostHistoryChanged);
+    DriveBackupCoordinator.instance.removeListener(_onBackupStateChanged);
     _listenedDb?.removeListener(_onDbChanged);
     _listenedDb = null;
     DownloadManager.instance.removeListener(_refreshDownloads);
@@ -379,6 +393,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _onHostHistoryChanged() {
     if (!mounted) return;
     unawaited(_reload());
+  }
+
+  void _onBackupStateChanged() {
+    if (!mounted) return;
+    if (_backupFilter != BackupStatusFilter.all) {
+      setState(() {});
+    }
   }
 
   @override
@@ -559,10 +580,47 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   // ---------------------------------------------------------------- filtering
 
+  bool _matchesBackupState(
+    DriveBackupState state, {
+    required bool hasCloudOnly,
+  }) {
+    switch (_backupFilter) {
+      case BackupStatusFilter.all:
+        return true;
+      case BackupStatusFilter.backedUp:
+        return state == DriveBackupState.done;
+      case BackupStatusFilter.cloudMissing:
+        return state == DriveBackupState.cloudMissing;
+      case BackupStatusFilter.cloudOnly:
+        return state == DriveBackupState.cloudOnly || hasCloudOnly;
+      case BackupStatusFilter.unbacked:
+        return state != DriveBackupState.done &&
+            state != DriveBackupState.cloudMissing &&
+            state != DriveBackupState.cloudOnly &&
+            !hasCloudOnly;
+    }
+  }
+
+  bool _matchesBackupFilter(HistoryRecord r) {
+    if (_backupFilter == BackupStatusFilter.all) return true;
+    final state = DriveBackupCoordinator.instance.statusForRecord(r);
+    return _matchesBackupState(state, hasCloudOnly: r.cloudOnlyFiles.isNotEmpty);
+  }
+
+  bool _mediaEntryMatchesBackupFilter(HistoryRecord r, SavedMediaEntry entry) {
+    if (_backupFilter == BackupStatusFilter.all) return true;
+    final state = DriveBackupCoordinator.instance.statusForFile(r, entry.cover);
+    return _matchesBackupState(
+      state,
+      hasCloudOnly: isCloudOnlyHistoryFile(entry.cover),
+    );
+  }
+
   List<HistoryRecord> get _filtered {
     final q = _query.trim().toLowerCase();
     return _records.where((r) {
       if (_platform != 'all' && !SiteRegistry.current.sameSite(r.platform, _platform)) return false;
+      if (!_matchesBackupFilter(r)) return false;
       if (_author != null && (r.authorName ?? '') != _author) return false;
       if (q.isNotEmpty) {
         final title = (r.title ?? '').toLowerCase();
@@ -576,6 +634,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _clearFilters() {
     setState(() {
       _platform = 'all';
+      _backupFilter = BackupStatusFilter.all;
       _author = null;
       _query = '';
       _searchOpen = false;
@@ -593,6 +652,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     view: _view.name,
     author: _author,
     platform: _platform,
+    backup: _backupFilter.name,
     query: _query,
     sort: _sort.name,
     creatorSort: _creatorSort.name,
@@ -1791,7 +1851,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   List<_MediaGroup> _groupMedia(List<HistoryRecord> records) {
     final all = <HistThumbRef>[];
     for (final r in records) {
-      for (final entry in pairSavedMedia(r.savedFiles)) {
+      for (final entry in pairSavedMedia(r.catalogFiles)) {
+        if (!_mediaEntryMatchesBackupFilter(r, entry)) continue;
         all.add(HistThumbRef(r, entry.itemIndex));
       }
     }
@@ -1857,8 +1918,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   DateTime _fileSavedAt(HistThumbRef ref) {
-    for (final f in ref.record.savedFiles) {
-      if (f.itemIndex == ref.itemIndex) {
+    for (final f in ref.record.catalogFiles) {
+      if (f.itemIndex == ref.itemIndex && f.savedAt > 0) {
         return DateTime.fromMillisecondsSinceEpoch(f.savedAt);
       }
     }
@@ -2045,7 +2106,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final filtered = _filtered;
     final itemCount = filtered.fold<int>(
       0,
-      (sum, r) => sum + savedMediaEntryCount(r.savedFiles),
+      (sum, r) => sum + savedMediaEntryCount(r.catalogFiles),
     );
     return AppBar(
       title: Column(
@@ -2077,6 +2138,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           }),
         ),
         _platformMenu(),
+        _backupStatusMenu(),
         if (_view == HistoryView.creators)
           _creatorSortMenu()
         else
@@ -2466,6 +2528,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _afterPositionKeyChange();
           },
         ),
+      if (_backupFilter != BackupStatusFilter.all)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_backup'),
+          prefix: '备份：',
+          label: _backupFilter.label,
+          onClear: () {
+            setState(() => _backupFilter = BackupStatusFilter.all);
+            _afterPositionKeyChange();
+          },
+        ),
     ];
     return HistoryFilterBar(tags: tags);
   }
@@ -2558,6 +2630,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       child: _toolbarButtonInner(
         icon: Icons.filter_list,
         active: _platform != 'all',
+      ),
+    );
+  }
+
+  Widget _backupStatusMenu() {
+    return PopupMenuButton<BackupStatusFilter>(
+      key: const ValueKey('backup-status-filter'),
+      tooltip: '备份状态筛选',
+      onSelected: (v) {
+        if (v == _backupFilter) return;
+        setState(() => _backupFilter = v);
+        _afterPositionKeyChange();
+      },
+      itemBuilder: (_) => [
+        for (final f in BackupStatusFilter.values)
+          PopupMenuItem<BackupStatusFilter>(
+            value: f,
+            child: Text(f == _backupFilter ? '${f.label}（当前）' : f.label),
+          ),
+      ],
+      child: _toolbarButtonInner(
+        icon: Icons.cloud_outlined,
+        active: _backupFilter != BackupStatusFilter.all,
       ),
     );
   }
@@ -2896,13 +2991,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                   builder: (context, driveState, _) {
-                    DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId, driveState);
+                    final effectiveDriveState =
+                        (driveState == DriveBackupState.none &&
+                                record.visibleFiles.isNotEmpty &&
+                                record.visibleFiles.every(isCloudOnlyHistoryFile))
+                            ? DriveBackupState.cloudOnly
+                            : driveState;
+                    DriveBackupCoordinator.instance.noteCardBuild(
+                      record.platform,
+                      record.postId,
+                      effectiveDriveState,
+                    );
                     return WaterfallPostCard(
                   key: ValueKey('wf-${record.id}'),
                   record: record,
                   selectionMode: _selectionMode,
                   selected: _selected.contains(key),
-                  driveBackupState: driveState,
+                  driveBackupState: effectiveDriveState,
                   downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
                   downloadBatch: _downloadBatches[record.postId],
                   downloadPaused: _isPaused(record.postId),
@@ -2997,12 +3102,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       child: ValueListenableBuilder<DriveBackupState>(
                         valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                         builder: (context, driveState, _) {
-                          DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId, driveState);
+                          final effectiveDriveState =
+                              (driveState == DriveBackupState.none &&
+                                      record.visibleFiles.isNotEmpty &&
+                                      record.visibleFiles.every(isCloudOnlyHistoryFile))
+                                  ? DriveBackupState.cloudOnly
+                                  : driveState;
+                          DriveBackupCoordinator.instance.noteCardBuild(
+                            record.platform,
+                            record.postId,
+                            effectiveDriveState,
+                          );
                           return ListPostRow(
                         record: record,
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
-                        driveBackupState: driveState,
+                        driveBackupState: effectiveDriveState,
                         downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
                   downloadBatch: _downloadBatches[record.postId],
                         downloadPaused: _isPaused(record.postId),
@@ -3040,6 +3155,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _allWaterfall(ScrollController controller) {
     final groups = _groupMedia(_filtered);
+    if (groups.isEmpty) {
+      return _emptyFiltered();
+    }
     return _refreshWrapper(
       KeyedSubtree(
         key: _scrollContainerKey,

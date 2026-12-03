@@ -5,10 +5,19 @@ import 'package:flutter/material.dart';
 import '../services/badge_style.dart';
 import '../services/drive_upload_service.dart';
 
-/// Visual kind of a backup badge: collapses [DriveBackupState] into the six
-/// states the three designs share (done / uploading / queued / waiting /
-/// failed / cloudMissing).
-enum BackupBadgeKind { done, uploading, queued, waiting, failed, cloudMissing }
+/// Visual kind of a backup badge: collapses [DriveBackupState] into the eight
+/// states the three designs share (done / uploading / restoring / queued /
+/// waiting / failed / cloudMissing / cloudOnly).
+enum BackupBadgeKind {
+  done,
+  uploading,
+  restoring,
+  queued,
+  waiting,
+  failed,
+  cloudMissing,
+  cloudOnly,
+}
 
 /// Palette of one badge state for one design. [shape] paints the cloud (A, B)
 /// or the disc (C); [symbol] is the centre glyph; [disc] the dark translucent
@@ -62,16 +71,19 @@ class BackupBadgePainter extends CustomPainter {
 
   static const double size = 22;
 
-  // ---- palette (spec build 105) ----
+  // ---- palette (spec build 105 + v1.15 cloudOnly/restoring) ----
   static const Color _bDoneCloud = Color(0xFF7CB342);
   static const Color _bUpCloud = Color(0xFF42A5F5);
+  static const Color _bRestoreCloud = Color(0xFF00ACC1);
   static const Color _bQueuedCloud = Color(0xFF9AA3AD);
   static const Color _bWaitCloud = Color(0xFF78828C);
   static const Color _bFailCloud = Color(0xFFF57C00);
   static const Color _bMissingCloud = Color(0xFFFFB300); // amber: cloud missing
+  static const Color _bCloudOnlyOutline = Color(0xFF00ACC1);
 
   static const Color _aDoneSym = Color(0xFF2E9E3E);
   static const Color _aUpSym = Color(0xFF1E88E5);
+  static const Color _aRestoreSym = Color(0xFF0097A7);
   static const Color _aQueuedSym = Color(0xFF454F59);
   static const Color _aWaitCloud = Color(0xFFAEB6BF);
   static const Color _aWaitSym = Color(0xFF454F59);
@@ -80,10 +92,12 @@ class BackupBadgePainter extends CustomPainter {
 
   static const Color _cDone = Color(0xFF43A047);
   static const Color _cUp = Color(0xFF1E88E5);
+  static const Color _cRestore = Color(0xFF0097A7);
   static const Color _cQueued = Color(0xFF8E98A3);
   static const Color _cWait = Color(0xFF6B7580);
   static const Color _cFail = Color(0xFFEF6C00);
   static const Color _cMissing = Color(0xFFE89C00);
+  static const Color _cCloudOnly = Color(0xFF0097A7);
 
   static const Color _disc = Color(0x73000000); // black 45%
 
@@ -99,6 +113,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: _bDoneCloud, symbol: white, disc: _disc);
           case BackupBadgeKind.uploading:
             return const _BadgeColors(shape: _bUpCloud, symbol: white, disc: _disc);
+          case BackupBadgeKind.restoring:
+            return const _BadgeColors(shape: _bRestoreCloud, symbol: white, disc: _disc);
           case BackupBadgeKind.queued:
             return const _BadgeColors(shape: _bQueuedCloud, symbol: white, disc: _disc);
           case BackupBadgeKind.waiting:
@@ -107,6 +123,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: _bFailCloud, symbol: white, disc: _disc);
           case BackupBadgeKind.cloudMissing:
             return const _BadgeColors(shape: _bMissingCloud, symbol: white, disc: _disc);
+          case BackupBadgeKind.cloudOnly:
+            return const _BadgeColors(shape: _bCloudOnlyOutline, symbol: Colors.transparent, disc: _disc);
         }
       case BadgeStyle.a:
         switch (kind) {
@@ -114,6 +132,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: Colors.white, symbol: _aDoneSym, disc: _disc);
           case BackupBadgeKind.uploading:
             return const _BadgeColors(shape: Colors.white, symbol: _aUpSym, disc: _disc);
+          case BackupBadgeKind.restoring:
+            return const _BadgeColors(shape: Colors.white, symbol: _aRestoreSym, disc: _disc);
           case BackupBadgeKind.queued:
             return const _BadgeColors(
               shape: Colors.white,
@@ -127,6 +147,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: Colors.white, symbol: _aFailSym, disc: _disc);
           case BackupBadgeKind.cloudMissing:
             return const _BadgeColors(shape: Colors.white, symbol: _aMissingSym, disc: _disc);
+          case BackupBadgeKind.cloudOnly:
+            return const _BadgeColors(shape: Colors.white, symbol: Colors.transparent, disc: _disc);
         }
       case BadgeStyle.c:
         switch (kind) {
@@ -135,6 +157,9 @@ class BackupBadgePainter extends CustomPainter {
           case BackupBadgeKind.uploading:
             // Disc shrinks; the dark backdrop + progress ring sit outside.
             return const _BadgeColors(shape: _cUp, symbol: Colors.white, disc: _disc, stroke: Colors.white);
+          case BackupBadgeKind.restoring:
+            // Mirrors uploading with teal fill and downward arrow.
+            return const _BadgeColors(shape: _cRestore, symbol: Colors.white, disc: _disc, stroke: Colors.white);
           case BackupBadgeKind.queued:
             return const _BadgeColors(shape: _cQueued, symbol: Colors.white, stroke: Colors.white);
           case BackupBadgeKind.waiting:
@@ -143,6 +168,8 @@ class BackupBadgePainter extends CustomPainter {
             return const _BadgeColors(shape: _cFail, symbol: Colors.white, stroke: Colors.white);
           case BackupBadgeKind.cloudMissing:
             return const _BadgeColors(shape: _cMissing, symbol: Colors.white, stroke: Colors.white);
+          case BackupBadgeKind.cloudOnly:
+            return const _BadgeColors(shape: _cCloudOnly, symbol: Colors.white, stroke: Colors.white);
         }
     }
   }
@@ -155,24 +182,51 @@ class BackupBadgePainter extends CustomPainter {
     final center = Offset(size.width / 2, size.height / 2);
     final k = s / 22.0;
     final colors = _colors;
-    final uploading = kind == BackupBadgeKind.uploading;
-    // Dark translucent disc (A, B always; C only while uploading).
+    final spinning =
+        kind == BackupBadgeKind.uploading || kind == BackupBadgeKind.restoring;
+    // Dark translucent disc (A, B always; C only while spinning).
     final disc = colors.disc;
     if (disc != null) {
       canvas.drawCircle(center, 11 * k, Paint()..color = disc);
     }
 
-    if (uploading) {
+    if (spinning) {
       _paintRing(canvas, center, k);
     }
 
     if (style == BadgeStyle.c) {
-      _paintDiscShape(canvas, center, k, colors, shrink: uploading);
+      _paintDiscShape(canvas, center, k, colors, shrink: spinning);
+      if (kind == BackupBadgeKind.cloudOnly) {
+        _paintCloudOutline(
+          canvas,
+          center,
+          k,
+          colors.symbol,
+          strokeWidth: 1.4 * k,
+          scale: 0.78,
+        );
+        return;
+      }
+    } else if (kind == BackupBadgeKind.cloudOnly) {
+      _paintCloudOutline(
+        canvas,
+        center,
+        k,
+        colors.shape,
+        strokeWidth: 1.6 * k,
+      );
+      return;
     } else {
       _paintCloud(canvas, center, k, colors.shape, colors.shapeOpacity);
     }
 
-    _paintSymbol(canvas, center, k, colors.symbol, compact: style == BadgeStyle.c && uploading);
+    _paintSymbol(
+      canvas,
+      center,
+      k,
+      colors.symbol,
+      compact: style == BadgeStyle.c && spinning,
+    );
   }
 
   void _paintRing(Canvas canvas, Offset center, double k) {
@@ -218,6 +272,49 @@ class BackupBadgePainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = stroke
         ..color = colors.stroke ?? Colors.white,
+    );
+  }
+
+  /// Reusable outer silhouette for hollow cloud outline strokes (`StrokeJoin.round`).
+  static Path _buildCloudPath(Offset center, double k, {double scale = 1.0}) {
+    final s = k * scale;
+    final cx = center.dx;
+    final cy = center.dy + 0.4 * s;
+    final base = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(cx - 6.2 * s, cy - 0.2 * s, 12.4 * s, 5.0 * s),
+          Radius.circular(2.5 * s),
+        ),
+      );
+    final left = Path()
+      ..addOval(Rect.fromCircle(center: Offset(cx - 3.0 * s, cy + 0.3 * s), radius: 3.1 * s));
+    final top = Path()
+      ..addOval(Rect.fromCircle(center: Offset(cx + 0.6 * s, cy - 1.2 * s), radius: 4.0 * s));
+    final right = Path()
+      ..addOval(Rect.fromCircle(center: Offset(cx + 3.6 * s, cy + 0.6 * s), radius: 2.9 * s));
+    var cloud = Path.combine(PathOperation.union, base, left);
+    cloud = Path.combine(PathOperation.union, cloud, top);
+    return Path.combine(PathOperation.union, cloud, right);
+  }
+
+  void _paintCloudOutline(
+    Canvas canvas,
+    Offset center,
+    double k,
+    Color color, {
+    required double strokeWidth,
+    double scale = 1.0,
+  }) {
+    final path = _buildCloudPath(center, k, scale: scale);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeJoin = StrokeJoin.round
+        ..strokeCap = StrokeCap.round,
     );
   }
 
@@ -267,6 +364,15 @@ class BackupBadgePainter extends CustomPainter {
           ..lineTo(cx, cy - 3.2 * s)
           ..lineTo(cx + 2.8 * s, cy - 0.4 * s);
         canvas.drawPath(p, paint);
+      case BackupBadgeKind.restoring:
+        // Down arrow: symmetric mirror of uploading.
+        final p = Path()
+          ..moveTo(cx, cy - 3.2 * s)
+          ..lineTo(cx, cy + 3.0 * s)
+          ..moveTo(cx - 2.8 * s, cy + 0.4 * s)
+          ..lineTo(cx, cy + 3.2 * s)
+          ..lineTo(cx + 2.8 * s, cy + 0.4 * s);
+        canvas.drawPath(p, paint);
       case BackupBadgeKind.queued:
         // Clock: circle + hands.
         final r = 3.3 * s;
@@ -315,6 +421,9 @@ class BackupBadgePainter extends CustomPainter {
           stem,
         );
         canvas.drawCircle(Offset(cx, cy + 3.0 * s), 1.05 * s, Paint()..color = color);
+      case BackupBadgeKind.cloudOnly:
+        // Hollow cloud outline has no center symbol (OneDrive online-only convention).
+        break;
     }
   }
 
@@ -334,6 +443,8 @@ class BackupBadgePainter extends CustomPainter {
       case DriveBackupState.uploading:
       case DriveBackupState.verifying:
         return BackupBadgeKind.uploading;
+      case DriveBackupState.restoring:
+        return BackupBadgeKind.restoring;
       case DriveBackupState.queued:
         return BackupBadgeKind.queued;
       case DriveBackupState.waitingNetwork:
@@ -343,6 +454,8 @@ class BackupBadgePainter extends CustomPainter {
         return BackupBadgeKind.failed;
       case DriveBackupState.cloudMissing:
         return BackupBadgeKind.cloudMissing;
+      case DriveBackupState.cloudOnly:
+        return BackupBadgeKind.cloudOnly;
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:

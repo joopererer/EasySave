@@ -135,7 +135,7 @@ double allMediaCardHeight(MediaItem? item, double width) =>
 
 /// The media item an [AllMediaCard] shows for [itemIndex].
 MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) {
-  final entries = pairSavedMedia(record.savedFiles);
+  final entries = pairSavedMedia(record.catalogFiles);
   final matchingEntry = entries.where((e) => e.itemIndex == itemIndex).firstOrNull;
   final post = record.toPost();
   final visible = record.visibleFiles;
@@ -988,7 +988,7 @@ class WaterfallPostCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cover = coverItemFor(record);
-    final itemCount = savedMediaEntryCount(record.savedFiles);
+    final itemCount = savedMediaEntryCount(record.catalogFiles);
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final radius = BorderRadius.circular(20);
 
@@ -1263,7 +1263,7 @@ class ListPostRow extends StatelessWidget {
     final cover = coverItemFor(record);
     // Items, never files: a Live photo's still and clip are one item, and this
     // number is what the row says (v1.11 build 59).
-    final itemCount = savedMediaEntryCount(record.savedFiles);
+    final itemCount = savedMediaEntryCount(record.catalogFiles);
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final badge = listTypeBadge(cover);
 
