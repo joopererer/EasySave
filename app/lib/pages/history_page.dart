@@ -43,6 +43,7 @@ import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/gallery_browser.dart';
+import '../widgets/history_filter_bar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
 import 'cloud_backup_page.dart';
@@ -1835,6 +1836,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _permissionBanners(),
             _videoBackfillHintBanner(),
             if (!_selectionMode) _viewSwitcher(),
+            if (!_selectionMode) _activeFilterBar(),
             if (_searchOpen && !_selectionMode) _searchField(),
             Expanded(
               child: Stack(
@@ -2399,39 +2401,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ],
             ),
           ),
-          // Active filter chips take the free space and scroll when they do
-          // not fit, so the queue button on the right never gets pushed out.
-          Expanded(
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                reverse: true,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_author != null)
-                      _filterChip(
-                        _author!,
-                        () {
-                          setState(() => _author = null);
-                          _afterPositionKeyChange();
-                        },
-                      ),
-                    if (_platform != 'all')
-                      _filterChip(
-                        _platformLabel(_platform),
-                        () {
-                          setState(() => _platform = 'all');
-                          _afterPositionKeyChange();
-                        },
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 4),
+          const Spacer(),
           _uploadQueueButton(),
           _queueButton(),
         ],
@@ -2439,19 +2409,30 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _filterChip(String label, VoidCallback onClear) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 6),
-      child: Chip(
-        label: Text(label, style: const TextStyle(fontSize: 12)),
-        deleteIcon: const Icon(Icons.close, size: 14),
-        onDeleted: onClear,
-        visualDensity: VisualDensity.compact,
-        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        backgroundColor: SecondaryBg.pink(context),
-        side: BorderSide.none,
-      ),
-    );
+  Widget _activeFilterBar() {
+    final tags = <HistoryFilterTag>[
+      if (_author != null)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_author'),
+          prefix: '创作者：',
+          label: _author!.isEmpty ? '未知作者' : _author!,
+          suffix: ' · ${_filtered.length} 个帖子',
+          onClear: () {
+            setState(() => _author = null);
+            _afterPositionKeyChange();
+          },
+        ),
+      if (_platform != 'all')
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_platform'),
+          label: _platformLabel(_platform),
+          onClear: () {
+            setState(() => _platform = 'all');
+            _afterPositionKeyChange();
+          },
+        ),
+    ];
+    return HistoryFilterBar(tags: tags);
   }
 
   Widget _searchField() {

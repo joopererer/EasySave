@@ -5,7 +5,7 @@
 
 ## 1. 当前状态（截至 v1.14.0 发布）
 
-- **App**：仓库内 `pubspec.yaml` 为 `1.14.0+115`（v1.14.0，versionCode 115），`app/lib/core/app_version.dart` 默认版本为 `1.14.0`。
+- **App**：仓库内 `pubspec.yaml` 为 `1.14.0+116`（v1.14.0，versionCode 116），`app/lib/core/app_version.dart` 默认版本为 `1.14.0`。
 - **包名（applicationId）**：`com.joopererer.easysave`（`app/android/app/build.gradle.kts` 中 `namespace` 与 Kotlin 源码包路径仍保持 `com.james.easysave`，原因：Android 构建中 `applicationId` 与代码 `namespace` 相互独立，保持 Kotlin 包名不变可避免大量类引用、ProGuard 规则与既有测试路径改动）。可直接覆盖安装 v1.13.0。
 - **下载与云端传输链路**：`TransferService` 为默认统一传输服务（下载与 Google Drive 上传共用同一后台服务与合并通知）；「开发者选项」仍保留「使用旧下载链路（回退用）」开关（默认关闭）。
 - **Google Drive 云备份（v2.0 阶段 1）**：已完成登录授权（`drive.file` 范围）、默认关闭的自动备份、仅 Wi-Fi 策略、可续传上传队列、A/B/C 三套角标、Drive 网页删除对账补传、`posts/<platform>_<postId>.json` 写入与删除同步清理。
@@ -14,8 +14,8 @@
 - **parser 发布状态**：已发布。`master` 上的 merge commit
   `fdc9386` 打了 annotated tag `parser-v1.4.17`，Release 资产与
   `spec/v2/manifest.json` 已由 CI 更新，`tools/verify_v2_channel.mjs` 校验通过。
-- **versionCode 规则**：v1.14.0 正式包使用 **versionCode 115**（dev 验证包曾用到 114）。**下一个正式 versionCode 必须 ≥ 116**。
-- **App 发布状态**：v1.14.0 准备就绪（versionCode 115，待真机按 `docs/tasks/v1.14.md` 回归清单验证通过后再打 tag 推送）。
+- **versionCode 规则**：v1.14.0 正式包使用 **versionCode 116**（dev 验证包曾用到 114，RC1 曾用到 115）。**下一个正式 versionCode 必须 ≥ 117**。
+- **App 发布状态**：v1.14.0 准备就绪（versionCode 116，待真机按 `docs/tasks/v1.14.md` 回归清单验证通过后再打 tag 推送）。
 
 ## 2. 分支与发布流程
 

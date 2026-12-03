@@ -64,11 +64,11 @@ enum class JobState(val value: String) {
             PAUSED to setOf(QUEUED, CANCELED),
             WAITING_NETWORK to setOf(QUEUED, CANCELED),
             WAITING_PAIR to setOf(FINISHING, FAILED, CANCELED),
-            INTERRUPTED to setOf(QUEUED, CANCELED),
+            INTERRUPTED to setOf(QUEUED, FAILED, CANCELED),
             STORAGE_FULL to setOf(QUEUED, CANCELED),
             FINISHING to setOf(DONE, FAILED, CANCELED),
             DONE to emptySet(),
-            FAILED to emptySet(),
+            FAILED to setOf(QUEUED),
             CANCELED to emptySet(),
         )
 

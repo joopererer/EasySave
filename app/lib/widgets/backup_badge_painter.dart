@@ -41,6 +41,7 @@ class BackupBadgePainter extends CustomPainter {
     required this.style,
     required this.ringColor,
     this.progress,
+    this.rotation = 0.0,
     this.darkMode = false,
   });
 
@@ -50,8 +51,11 @@ class BackupBadgePainter extends CustomPainter {
   /// Blue of the upload progress ring (the backup theme blue).
   final Color ringColor;
 
-  /// 0..1 while uploading; null draws a fixed 270° arc.
+  /// 0..1 while uploading; null draws a fixed 270° indeterminate arc.
   final double? progress;
+
+  /// 0..1 turn offset applied to the indeterminate uploading ring.
+  final double rotation;
 
   /// Only used by the golden sheet to render the dark-mode variant.
   final bool darkMode;
@@ -180,6 +184,7 @@ class BackupBadgePainter extends CustomPainter {
       ..color = Colors.white.withValues(alpha: 0.28);
     canvas.drawCircle(center, radius, track);
     final sweep = ((progress ?? 0.75).clamp(0.0, 1.0)) * 2 * math.pi;
+    final startAngle = -math.pi / 2 + rotation * 2 * math.pi;
     final arc = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = stroke
@@ -187,7 +192,7 @@ class BackupBadgePainter extends CustomPainter {
       ..color = ringColor;
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: radius),
-      -math.pi / 2,
+      startAngle,
       sweep,
       false,
       arc,
@@ -319,6 +324,7 @@ class BackupBadgePainter extends CustomPainter {
       old.style != style ||
       old.ringColor != ringColor ||
       old.progress != progress ||
+      old.rotation != rotation ||
       old.darkMode != darkMode;
 
   static BackupBadgeKind kindFor(DriveBackupState state) {

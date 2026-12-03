@@ -13,13 +13,14 @@ import 'backup_badge_painter.dart';
 /// [BadgeStyleController] so switching it repaints every badge at once.
 ///
 /// - done: green (B cloud / C disc) or green check (A)
-/// - uploading / verifying: blue + up arrow + progress ring (theme blue,
-///   28% white track)
-/// - queued: grey + clock
+/// - uploading / verifying: blue + up arrow + continuously rotating
+///   indeterminate arc (theme blue, 28% white track; static when system
+///   reduce-motion / disableAnimations is enabled or when off-screen)
+/// - queued: grey + clock (no animation)
 /// - waiting (network, Wi-Fi, needs reauth, quota): dark grey + pause
 /// - failed: orange + exclamation
 /// - none / skipped / cancelled render nothing.
-class DriveBackupBadge extends StatelessWidget {
+class DriveBackupBadge extends StatefulWidget {
   const DriveBackupBadge({
     super.key,
     required this.state,
@@ -31,7 +32,8 @@ class DriveBackupBadge extends StatelessWidget {
   final DriveBackupState state;
   final String? pausedReason;
 
-  /// 0..1 upload progress for the ring; null draws a fixed arc.
+  /// Legacy optional parameter; uploading / verifying always draw an
+  /// indeterminate rotating arc and never read upload progress.
   final double? progress;
 
   /// Box size; the painter scales its 22-unit design space. 22dp everywhere
@@ -95,7 +97,7 @@ class DriveBackupBadge extends StatelessWidget {
       case DriveBackupState.failed:
         return kFailedOrange;
       case DriveBackupState.cloudMissing:
-        return Color(0xFFFFB300);
+        return const Color(0xFFFFB300);
       case DriveBackupState.none:
       case DriveBackupState.skipped:
       case DriveBackupState.cancelled:
@@ -104,30 +106,167 @@ class DriveBackupBadge extends StatelessWidget {
   }
 
   @override
+  State<DriveBackupBadge> createState() => DriveBackupBadgeState();
+}
+
+class DriveBackupBadgeState extends State<DriveBackupBadge>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  );
+
+  ScrollPosition? _scrollPosition;
+  bool _postFrameScheduled = false;
+
+  @visibleForTesting
+  bool get isAnimatingForTesting => _controller.isAnimating;
+
+  bool get _isSpinningState =>
+      widget.state == DriveBackupState.uploading ||
+      widget.state == DriveBackupState.verifying;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleSync();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextScroll = Scrollable.maybeOf(context)?.position;
+    if (!identical(nextScroll, _scrollPosition)) {
+      _scrollPosition?.removeListener(_onScrollChanged);
+      _scrollPosition = nextScroll;
+      _scrollPosition?.addListener(_onScrollChanged);
+    }
+    _syncAnimation();
+    if (_scrollPosition != null) {
+      _scheduleSync();
+    }
+  }
+
+  @override
+  void didUpdateWidget(DriveBackupBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state ||
+        oldWidget.pausedReason != widget.pausedReason) {
+      _syncAnimation();
+      if (_scrollPosition != null) {
+        _scheduleSync();
+      }
+    }
+  }
+
+  void _onScrollChanged() {
+    if (!mounted) return;
+    final ro = context.findRenderObject();
+    if (ro is! RenderBox || !ro.attached) {
+      if (_controller.isAnimating) {
+        _controller.stop();
+      }
+      return;
+    }
+    _scheduleSync();
+  }
+
+  void _scheduleSync() {
+    if (_postFrameScheduled || !mounted) return;
+    _postFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _postFrameScheduled = false;
+      if (mounted) {
+        _syncAnimation();
+      }
+    });
+  }
+
+  bool _isWithinViewport() {
+    if (!mounted) return false;
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null) return true;
+    final ro = context.findRenderObject();
+    if (ro is! RenderBox || !ro.attached || !ro.hasSize) {
+      return false;
+    }
+    final scrollRo = scrollable.context.findRenderObject();
+    if (scrollRo is! RenderBox || !scrollRo.attached || !scrollRo.hasSize) {
+      return false;
+    }
+    final topLeft = ro.localToGlobal(Offset.zero, ancestor: scrollRo);
+    final badgeRect = topLeft & ro.size;
+    final viewportRect = Offset.zero & scrollRo.size;
+    return badgeRect.overlaps(viewportRect);
+  }
+
+  void _syncAnimation() {
+    if (!mounted) return;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final tickerEnabled = TickerMode.of(context);
+    final shouldAnimate = _isSpinningState &&
+        !reduceMotion &&
+        tickerEnabled &&
+        _isWithinViewport();
+    if (shouldAnimate) {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else {
+      if (_controller.isAnimating) {
+        _controller.stop();
+      }
+      if (reduceMotion && _controller.value != 0.0) {
+        _controller.value = 0.0;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollPosition?.removeListener(_onScrollChanged);
+    _scrollPosition = null;
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (!isVisibleState(state)) {
+    if (!DriveBackupBadge.isVisibleState(widget.state)) {
       return const SizedBox.shrink();
     }
     // A queue paused for reauth / quota is a "waiting" state, not "queued".
-    final effective = (state == DriveBackupState.queued &&
-            (pausedReason == 'needs_reauth' ||
-                pausedReason == 'storage_quota_exceeded'))
+    final effective = (widget.state == DriveBackupState.queued &&
+            (widget.pausedReason == 'needs_reauth' ||
+                widget.pausedReason == 'storage_quota_exceeded'))
         ? DriveBackupState.waitingNetwork
-        : state;
+        : widget.state;
     final kind = BackupBadgePainter.kindFor(effective);
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return ValueListenableBuilder<BadgeStyle>(
       valueListenable: BadgeStyleController.notifier,
       builder: (context, style, _) => SizedBox(
-        width: size,
-        height: size,
-        child: CustomPaint(
-          painter: BackupBadgePainter(
-            kind: kind,
-            style: style,
-            ringColor: kRingBlue,
-            progress: progress,
-          ),
-        ),
+        width: widget.size,
+        height: widget.size,
+        child: _isSpinningState
+            ? AnimatedBuilder(
+                animation: _controller,
+                builder: (_, _) => CustomPaint(
+                  painter: BackupBadgePainter(
+                    kind: kind,
+                    style: style,
+                    ringColor: DriveBackupBadge.kRingBlue,
+                    rotation: reduceMotion ? 0.0 : _controller.value,
+                  ),
+                ),
+              )
+            : CustomPaint(
+                painter: BackupBadgePainter(
+                  kind: kind,
+                  style: style,
+                  ringColor: DriveBackupBadge.kRingBlue,
+                ),
+              ),
       ),
     );
   }

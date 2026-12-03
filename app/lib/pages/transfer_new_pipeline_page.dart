@@ -229,8 +229,6 @@ class _TransferNewPipelinePageState extends State<TransferNewPipelinePage> {
           .cast<Map>()
           .map((m) => m.cast<String, dynamic>())
           .toList();
-      final cookieDomains = ((downloadConfig['cookieDomains'] as List?) ?? [])
-          .cast<String>();
 
       final ts = DateTime.now().millisecondsSinceEpoch.toRadixString(36);
       final isLive = plannedFiles.length == 2 && plannedFiles.every((f) => f.isLivePhoto);
@@ -250,6 +248,7 @@ class _TransferNewPipelinePageState extends State<TransferNewPipelinePage> {
         final declaredResources = policy.resourcesFor(targetItem);
         final resource = resourceForCandidate(policy, declaredResources, targetCandidateUrl);
         final authorized = await policy.authorize(resource);
+        final cookieDomains = resource.request.cookieDomains;
 
         final candidateLabel = candidateLabelOf(targetCandidateUrl);
         final isVideo = !targetPlanned.isImage;
