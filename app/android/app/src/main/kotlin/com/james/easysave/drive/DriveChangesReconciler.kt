@@ -142,6 +142,8 @@ class DriveChangesReconciler(
     private val localFacts: ((platform: String, postId: String, itemIndex: Int, role: String) -> LocalMediaLookup)? = null,
     /** Queues the native post JSON task for the given `platform to postId` pairs. */
     private val postJsonEnqueue: ((List<Pair<String, String>>, String) -> Int)? = null,
+    /** v1.15 P2-1: keeps drive_post_cache / drive_remote_media_cache coherent when changes.list consumes the shared cursor. */
+    private val catalogCache: DriveCatalogCacheStore? = null,
 ) {
     companion object {
         const val PREF_START_PAGE_TOKEN = "drive_reconcile_start_page_token"
@@ -265,6 +267,26 @@ class DriveChangesReconciler(
         if (!newToken.isNullOrBlank()) {
             prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
+        if (catalogCache != null && prefs.getLong(DriveCatalogSyncer.PREF_CATALOG_CACHE_SEEDED, 0L) == 1L) {
+            val now = nowMs()
+            catalogCache.replaceAllRemoteMediaCaches(
+                media.map { rf ->
+                    DriveCachedRemoteMedia(
+                        driveFileId = rf.fileId,
+                        assetId = rf.assetId,
+                        size = rf.size,
+                        md5 = rf.md5Checksum,
+                        modifiedTime = rf.modifiedTime,
+                        trashed = false,
+                        platform = rf.props["platform"].orEmpty().ifBlank { platformOf(rf.assetId) },
+                        postId = rf.props["postId"].orEmpty().ifBlank { postIdOf(rf.assetId) },
+                        itemIndex = rf.props["itemIndex"]?.toIntOrNull() ?: 1,
+                        role = rf.props["role"].orEmpty().ifBlank { "main" },
+                        updatedAt = now,
+                    )
+                },
+            )
+        }
         val ms = nowMs() - start
         DriveLog.reconcileBaseline(
             localChecked = tracked.size,
@@ -306,7 +328,58 @@ class DriveChangesReconciler(
         val toMissing = mutableListOf<DriveUploadJob>()
         val affectedPosts = LinkedHashSet<Pair<String, String>>()
 
+        val cache = if (catalogCache != null &&
+            prefs.getLong(DriveCatalogSyncer.PREF_CATALOG_CACHE_SEEDED, 0L) == 1L
+        ) {
+            catalogCache
+        } else {
+            null
+        }
+        val now = nowMs()
+
         for (change in page.changes) {
+            if (cache != null) {
+                val rf = change.file
+                val isPost = rf?.kind == DriveUploadJob.KIND_POST ||
+                    (rf == null && cache.getPostCache(change.fileId) != null)
+                val isMedia = rf?.kind == DriveUploadJob.KIND_MEDIA ||
+                    (rf == null && cache.getRemoteMediaCache(change.fileId) != null)
+                if (change.removed || change.trashed) {
+                    if (isPost) cache.deletePostCache(change.fileId)
+                    if (isMedia) {
+                        if (change.removed) {
+                            cache.deleteRemoteMediaCache(change.fileId)
+                        } else {
+                            cache.markRemoteMediaTrashed(change.fileId, trashed = true)
+                        }
+                    }
+                } else if (rf != null) {
+                    if (isPost) {
+                        cache.markPostCacheNeedsRefetch(
+                            driveFileId = rf.fileId,
+                            postKey = rf.assetId,
+                            modifiedTime = rf.modifiedTime,
+                            md5Checksum = rf.md5Checksum,
+                        )
+                    } else if (isMedia) {
+                        cache.upsertRemoteMediaCache(
+                            DriveCachedRemoteMedia(
+                                driveFileId = rf.fileId,
+                                assetId = rf.assetId,
+                                size = rf.size,
+                                md5 = rf.md5Checksum,
+                                modifiedTime = rf.modifiedTime,
+                                trashed = false,
+                                platform = rf.props["platform"].orEmpty().ifBlank { platformOf(rf.assetId) },
+                                postId = rf.props["postId"].orEmpty().ifBlank { postIdOf(rf.assetId) },
+                                itemIndex = rf.props["itemIndex"]?.toIntOrNull() ?: 1,
+                                role = rf.props["role"].orEmpty().ifBlank { "main" },
+                                updatedAt = now,
+                            ),
+                        )
+                    }
+                }
+            }
             // Post JSON files only matter for the post task queue, never for badges.
             val job = change.assetId?.let { byAsset[it] } ?: byFileId[change.fileId]
             if (job == null) {

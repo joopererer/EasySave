@@ -257,6 +257,32 @@ class DriveUploadEvent {
   }
 }
 
+class CatalogSyncProgress {
+  const CatalogSyncProgress({
+    required this.stage,
+    this.completed = 0,
+    this.total = 0,
+  });
+
+  /// `'listing'` | `'fetching_json'` | `'comparing_local'`
+  final String stage;
+  final int completed;
+  final int total;
+
+  String get displayLabel {
+    switch (stage) {
+      case 'listing':
+        return '列出文件…';
+      case 'fetching_json':
+        return total > 0 ? '拉取 JSON（$completed/$total）' : '拉取 JSON…';
+      case 'comparing_local':
+        return '对比本地…';
+      default:
+        return '同步中…';
+    }
+  }
+}
+
 class DriveQueueStatus {
   DriveQueueStatus({
     required this.pausedReason,
@@ -311,6 +337,17 @@ class DriveUploadService {
         .where((e) => e is Map)
         .map((e) => DriveUploadEvent.fromMap(e as Map<Object?, Object?>));
   }
+
+  /// v1.15 P2-1: stream of native cloud catalog sync stage progress events.
+  static Stream<CatalogSyncProgress> get catalogSyncEvents => events
+      .where((e) => e.type == 'catalog_sync_progress')
+      .map(
+        (e) => CatalogSyncProgress(
+          stage: e.reason ?? 'listing',
+          completed: e.uploadedBytes,
+          total: e.totalBytes,
+        ),
+      );
 
   static Future<int> enqueueUpload(List<DriveUploadRequestItem> files) async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('enqueueUpload', {
@@ -492,13 +529,24 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
-  /// Read-only snapshot of Drive `posts/*.json` and `kind=media` files for the
-  /// v1.15 restore dry-run in Developer Options. Never mutates local or remote state.
-  static Future<Map<String, dynamic>> fetchRestoreDryRunSnapshot() async {
+  /// v1.15 P2-1: syncs Drive `posts/*.json` & `kind=media` into the local SQLite
+  /// cache (`drive_post_cache` + `drive_remote_media_cache`) using incremental
+  /// Changes API when available, and returns the cached snapshot.
+  static Future<Map<String, dynamic>> syncRestoreCatalog({
+    bool forceFull = false,
+  }) async {
     final res = await _channel.invokeMapMethod<Object?, Object?>(
-      'fetchRestoreDryRunSnapshot',
+      'syncRestoreCatalog',
+      {'forceFull': forceFull},
     );
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
+
+  /// Read-only snapshot of Drive `posts/*.json` and `kind=media` files for the
+  /// v1.15 restore dry-run in Developer Options. Reuses [syncRestoreCatalog].
+  static Future<Map<String, dynamic>> fetchRestoreDryRunSnapshot({
+    bool forceFull = false,
+  }) =>
+      syncRestoreCatalog(forceFull: forceFull);
 }
 

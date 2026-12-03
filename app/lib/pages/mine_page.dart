@@ -63,6 +63,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   Set<String> _lastExpired = const {};
   bool _pendingBubbleEnable = false;
   bool _runningRestoreDryRun = false;
+  CatalogSyncProgress? _restoreDryRunProgress;
   RestoreDryRunResult? _restoreDryRunResult;
   String? _restoreDryRunError;
 
@@ -1262,7 +1263,11 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   ListTile(
                     key: const Key('restore_dryrun_tile'),
                     title: const Text('恢复预演（只读）'),
-                    subtitle: const Text('读取 Drive posts/*.json 与媒体清单，与本地历史和相册对比（不写入任何数据）'),
+                    subtitle: Text(
+                      _runningRestoreDryRun && _restoreDryRunProgress != null
+                          ? _restoreDryRunProgress!.displayLabel
+                          : '读取 Drive posts/*.json 与媒体清单，与本地历史和相册对比（不写入任何数据）',
+                    ),
                     trailing: _runningRestoreDryRun
                         ? const SizedBox(
                             width: 20,
@@ -1305,17 +1310,32 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   Future<void> _runRestoreDryRun() async {
     setState(() {
       _runningRestoreDryRun = true;
+      _restoreDryRunProgress = const CatalogSyncProgress(stage: 'listing');
       _restoreDryRunError = null;
     });
     try {
-      final result = await DriveRestoreDryRunService.run();
-      if (!mounted) return;
+      final result = await DriveRestoreDryRunService.run(
+        onProgress: (progress) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _restoreDryRunProgress = progress;
+          });
+        },
+      );
+      if (!mounted) {
+        return;
+      }
       setState(() {
         _restoreDryRunResult = result;
+        _restoreDryRunProgress = null;
         _runningRestoreDryRun = false;
       });
     } on PlatformException catch (e) {
-      if (!mounted) return;
+      if (!mounted) {
+        return;
+      }
       final message = switch (e.code) {
         'not_signed_in' => '请先在「我的 → 云备份」连接 Google Drive',
         'missing_scope' || 'needs_auth' => 'Google Drive 授权已失效，请重新授权后再试',
@@ -1323,12 +1343,16 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
       };
       setState(() {
         _restoreDryRunError = message;
+        _restoreDryRunProgress = null;
         _runningRestoreDryRun = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted) {
+        return;
+      }
       setState(() {
         _restoreDryRunError = '预演失败：$e';
+        _restoreDryRunProgress = null;
         _runningRestoreDryRun = false;
       });
     }
@@ -1387,7 +1411,9 @@ class _RestoreDryRunStatsPanel extends StatelessWidget {
             Row(
               children: [
                 Text(
-                  '预演结果（只读 · ${result.elapsedMs}ms）',
+                  result.syncMode.isNotEmpty
+                      ? '预演结果（${result.syncMode} · ${result.elapsedMs}ms · 拉取 ${result.fetchedCount} / 缓存 ${result.cachedCount}）'
+                      : '预演结果（只读 · ${result.elapsedMs}ms）',
                   style: theme.textTheme.labelMedium?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),

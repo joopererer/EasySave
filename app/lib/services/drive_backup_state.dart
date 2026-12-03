@@ -195,27 +195,28 @@ class DriveBackupCoordinator extends ChangeNotifier {
   /// not drag a post whose every other file is already done back to none —
   /// that is what erased the "排队/上传中" badge while a bubble download was
   /// auto-backing up. The post shows none only when it has no task at all.
+  static const List<DriveBackupState> _aggregatePriority = [
+    DriveBackupState.failed,
+    DriveBackupState.restoring,
+    DriveBackupState.uploading,
+    DriveBackupState.verifying,
+    DriveBackupState.waitingNetwork,
+    DriveBackupState.waitingWifi,
+    DriveBackupState.cloudMissing,
+    DriveBackupState.queued,
+    DriveBackupState.cloudOnly,
+  ];
+
   static DriveBackupState aggregateStates(Iterable<DriveBackupState> states) {
     final list = states.where((s) => s != DriveBackupState.none).toList();
-    if (list.isEmpty) return DriveBackupState.none;
-    if (list.any((s) => s == DriveBackupState.failed))
-      return DriveBackupState.failed;
-    if (list.any((s) => s == DriveBackupState.restoring))
-      return DriveBackupState.restoring;
-    if (list.any((s) => s == DriveBackupState.uploading))
-      return DriveBackupState.uploading;
-    if (list.any((s) => s == DriveBackupState.verifying))
-      return DriveBackupState.verifying;
-    if (list.any((s) => s == DriveBackupState.waitingNetwork))
-      return DriveBackupState.waitingNetwork;
-    if (list.any((s) => s == DriveBackupState.waitingWifi))
-      return DriveBackupState.waitingWifi;
-    if (list.any((s) => s == DriveBackupState.cloudMissing))
-      return DriveBackupState.cloudMissing;
-    if (list.any((s) => s == DriveBackupState.queued))
-      return DriveBackupState.queued;
-    if (list.any((s) => s == DriveBackupState.cloudOnly))
-      return DriveBackupState.cloudOnly;
+    if (list.isEmpty) {
+      return DriveBackupState.none;
+    }
+    for (final state in _aggregatePriority) {
+      if (list.any((s) => s == state)) {
+        return state;
+      }
+    }
     final activeOrDone = list
         .where(
           (s) =>
@@ -761,6 +762,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
         }
       }
       _queueProgressController.add(event);
+      return;
+    }
+
+    if (event.type == 'catalog_sync_progress') {
       return;
     }
 

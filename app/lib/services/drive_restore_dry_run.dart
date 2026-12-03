@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -208,6 +209,9 @@ class RestoreDryRunResult {
     this.elapsedMs = 0,
     this.galleryPermission = 'unknown',
     this.parseErrors = 0,
+    this.syncMode = '',
+    this.fetchedCount = 0,
+    this.cachedCount = 0,
   });
 
   final int postsCloud;
@@ -222,6 +226,9 @@ class RestoreDryRunResult {
   final int elapsedMs;
   final String galleryPermission;
   final int parseErrors;
+  final String syncMode;
+  final int fetchedCount;
+  final int cachedCount;
 
   String toLogLine() =>
       '[DRIVE] restore_dryrun '
@@ -510,13 +517,40 @@ class DriveRestoreDryRunService {
   @visibleForTesting
   static Future<String?> Function(DryRunGalleryAsset asset)? md5ReaderForTesting;
 
-  static Future<RestoreDryRunResult> run() async {
+  static Future<RestoreDryRunResult> run({
+    void Function(CatalogSyncProgress progress)? onProgress,
+  }) async {
     final sw = Stopwatch()..start();
+    onProgress?.call(const CatalogSyncProgress(stage: 'listing'));
 
-    // 1. Fetch Drive posts/*.json and media file list (read-only).
-    final snapshot = await (snapshotFetcherForTesting?.call() ??
-        DriveUploadService.fetchRestoreDryRunSnapshot());
+    StreamSubscription<CatalogSyncProgress>? progressSub;
+    if (onProgress != null && snapshotFetcherForTesting == null) {
+      try {
+        if (await DriveUploadService.nativeAvailable()) {
+          progressSub = DriveUploadService.catalogSyncEvents.listen(
+            onProgress,
+            onError: (_) {},
+          );
+        }
+      } catch (_) {
+        // Ignore in headless/test environments without the Drive EventChannel.
+      }
+    }
 
+    // 1. Sync Drive posts/*.json and media file list via native cache channel.
+    final Map<String, dynamic> snapshot;
+    try {
+      snapshot = await (snapshotFetcherForTesting?.call() ??
+          DriveUploadService.syncRestoreCatalog());
+    } finally {
+      await progressSub?.cancel();
+    }
+
+    onProgress?.call(const CatalogSyncProgress(stage: 'comparing_local'));
+
+    final syncMode = snapshot['mode']?.toString() ?? '';
+    final fetchedCount = (snapshot['fetched'] as num?)?.toInt() ?? 0;
+    final cachedCount = (snapshot['cached'] as num?)?.toInt() ?? 0;
     final rawPosts = snapshot['postJsons'] as List? ?? const [];
     final rawMedia = snapshot['mediaFiles'] as List? ?? const [];
 
@@ -549,7 +583,7 @@ class DriveRestoreDryRunService {
     // 3. Read local gallery index & sidecars (read-only).
     final gallery = await (galleryLoaderForTesting?.call() ?? _loadGalleryReadOnly());
 
-    final result = await computeRestoreDryRun(
+    final computed = await computeRestoreDryRun(
       cloudPosts: cloudPosts,
       cloudMedia: cloudMedia,
       localRecords: localRecords,
@@ -560,6 +594,23 @@ class DriveRestoreDryRunService {
       elapsedMs: sw.elapsedMilliseconds,
       galleryPermission: gallery.permission,
       parseErrors: parseErrors,
+    );
+    final result = RestoreDryRunResult(
+      postsCloud: computed.postsCloud,
+      postsLocal: computed.postsLocal,
+      postsNew: computed.postsNew,
+      postsLocalDeleted: computed.postsLocalDeleted,
+      filesCloud: computed.filesCloud,
+      filesInGallery: computed.filesInGallery,
+      filesCloudOnly: computed.filesCloudOnly,
+      filesOrphan: computed.filesOrphan,
+      bytesToDownload: computed.bytesToDownload,
+      elapsedMs: computed.elapsedMs,
+      galleryPermission: computed.galleryPermission,
+      parseErrors: computed.parseErrors,
+      syncMode: syncMode,
+      fetchedCount: fetchedCount,
+      cachedCount: cachedCount,
     );
 
     await DevLog.write('DRIVE', result.toLogLine());

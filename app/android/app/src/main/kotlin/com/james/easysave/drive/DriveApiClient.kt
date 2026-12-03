@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.delay
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -119,21 +120,31 @@ class DriveApiClient(
     private val apiBaseUrl: HttpUrl = "https://www.googleapis.com".toHttpUrl(),
     private val uploadBaseUrl: HttpUrl = "https://www.googleapis.com/upload".toHttpUrl(),
     private val chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES,
+    private val rateLimitBackoffMs: List<Long> = DEFAULT_RATE_LIMIT_BACKOFF_MS,
+    private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
 ) {
     companion object {
         const val DEFAULT_CHUNK_SIZE_BYTES = 8L * 1024L * 1024L // 8 MiB (multiple of 256 KiB)
         const val SLOW_CHUNK_SIZE_BYTES = 256L * 1024L // 256 KiB
         const val FOLDER_MIME = "application/vnd.google-apps.folder"
         val DEFAULT_BACKOFF_SECONDS = listOf(5L, 15L, 30L, 60L, 120L)
+        val DEFAULT_RATE_LIMIT_BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L)
         private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null, 0, 0)
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .retryOnConnectionFailure(false)
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .build()
+        fun defaultClient(): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .retryOnConnectionFailure(false)
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
+                .build()
+        }
 
         fun computeFileMd5(file: File): String {
             val md = MessageDigest.getInstance("MD5")
@@ -284,6 +295,7 @@ class DriveApiClient(
         val trashed: Boolean,
         val kind: String = "media",
         val props: Map<String, String> = emptyMap(),
+        val modifiedTime: String? = null,
     )
 
     /**
@@ -359,7 +371,10 @@ class DriveApiClient(
                     "q",
                     "appProperties has { key='kind' and value='$kind' } and trashed=false",
                 )
-                .addQueryParameter("fields", "nextPageToken,files(id,appProperties,size,md5Checksum,trashed)")
+                .addQueryParameter(
+                    "fields",
+                    "nextPageToken,files(id,appProperties,size,md5Checksum,trashed,modifiedTime)",
+                )
                 .addQueryParameter("spaces", "drive")
                 .addQueryParameter("pageSize", "1000")
             if (pageToken != null) builder.addQueryParameter("pageToken", pageToken)
@@ -448,7 +463,7 @@ class DriveApiClient(
                 .addQueryParameter(
                     "fields",
                     "nextPageToken,newStartPageToken," +
-                        "changes(removed,fileId,file(id,trashed,size,md5Checksum,appProperties))",
+                        "changes(removed,fileId,file(id,trashed,size,md5Checksum,modifiedTime,appProperties))",
                 )
                 .addQueryParameter("spaces", "drive")
                 .addQueryParameter("pageSize", "1000")
@@ -506,6 +521,7 @@ class DriveApiClient(
         if (fileId.isBlank()) return null
         val size = obj.optString("size", "0").toLongOrNull() ?: 0L
         val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
+        val modifiedTime = obj.optString("modifiedTime", "").takeIf { it.isNotBlank() }
         val propMap = LinkedHashMap<String, String>()
         val names = props.keys()
         while (names.hasNext()) {
@@ -520,6 +536,7 @@ class DriveApiClient(
             trashed = obj.optBoolean("trashed", false),
             kind = kind.ifBlank { if (assetId.isNotBlank()) "media" else "post" },
             props = propMap,
+            modifiedTime = modifiedTime,
         )
     }
 
@@ -1394,6 +1411,18 @@ class DriveApiClient(
         )
     }
 
+    private fun isRateLimitResponse(resp: Response): Boolean {
+        if (resp.code == 429) return true
+        if (resp.code != 403) return false
+        val preview = try {
+            resp.peekBody(4096).string()
+        } catch (_: Throwable) {
+            ""
+        }
+        return preview.contains("rateLimitExceeded", ignoreCase = true) ||
+            preview.contains("userRateLimitExceeded", ignoreCase = true)
+    }
+
     private suspend fun executeWithAuthRetry(
         op: String,
         tokenProvider: DriveTokenProvider,
@@ -1401,7 +1430,8 @@ class DriveApiClient(
         requestBuilder: (token: String) -> Request,
     ): Response {
         var token = tokenProvider.getAccessToken()
-        var attempt = 0
+        var authAttempt = 0
+        var rateAttempt = 0
         while (true) {
             val req = requestBuilder(token)
             val startMs = System.currentTimeMillis()
@@ -1409,15 +1439,30 @@ class DriveApiClient(
             val elapsedMs = System.currentTimeMillis() - startMs
             DriveLog.http(op, DriveLog.hostOf(req.url), resp.code, bytes, elapsedMs)
 
-            if (resp.code == 401 && attempt == 0) {
+            if (resp.code == 401 && authAttempt == 0) {
                 resp.close()
-                attempt++
+                authAttempt++
                 token = tokenProvider.refreshAccessToken(token)
                 continue
             }
             if (resp.code == 401) {
                 resp.close()
                 throw DriveApiException("needs_auth", "授权已过期，请重新授权", 401)
+            }
+            if (rateAttempt < rateLimitBackoffMs.size && isRateLimitResponse(resp)) {
+                val retryAfterMs = resp.header("Retry-After")
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.let { it.coerceAtLeast(1L) * 1000L }
+                val waitMs = maxOf(rateLimitBackoffMs[rateAttempt], retryAfterMs ?: 0L)
+                    .coerceAtMost(60_000L)
+                DriveLog.w(
+                    "[DRIVE] rate_limit op=$op status=${resp.code} attempt=${rateAttempt + 1} wait_ms=$waitMs",
+                )
+                resp.close()
+                rateAttempt++
+                delayFn(waitMs)
+                continue
             }
             return resp
         }

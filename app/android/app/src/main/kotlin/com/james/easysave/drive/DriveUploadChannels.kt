@@ -18,12 +18,7 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -550,6 +545,7 @@ object DriveUploadChannels {
                 if (queued > 0) TransferService.startService(appContext)
                 queued
             },
+            catalogCache = store,
         )
         val res = reconciler.reconcile(force = force)
         if (res.adopted > 0 || res.mode == "baseline") {
@@ -1069,7 +1065,7 @@ object DriveUploadChannels {
                     ),
                 )
             }
-            "fetchRestoreDryRunSnapshot" -> {
+            "syncRestoreCatalog", "fetchRestoreDryRunSnapshot" -> {
                 val appContext = context.applicationContext
                 val auth = DriveAuthManager.getInstance(appContext)
                 if (!auth.isSignedIn()) {
@@ -1084,53 +1080,61 @@ object DriveUploadChannels {
                     result.error("needs_auth", "需要重新授权 Google Drive", null)
                     return
                 }
+                val forceFull = call.argument<Boolean>("forceFull") ?: false
                 scope.launch(Dispatchers.IO) {
-                    val startMs = System.currentTimeMillis()
                     try {
-                        val api = DriveApiClient()
-                        val tp = auth.tokenProvider(appContext)
-                        val (postFiles, mediaFiles) = coroutineScope {
-                            val postsDeferred = async { api.listPostFiles(tp) }
-                            val mediaDeferred = async { api.listMediaFilesBaseline(tp) }
-                            postsDeferred.await() to mediaDeferred.await()
+                        val store = DriveUploadStore(appContext)
+                        val prefs = SharedPreferencesReconcilePrefs(
+                            appContext.getSharedPreferences(
+                                "FlutterSharedPreferences",
+                                Context.MODE_PRIVATE,
+                            ),
+                        )
+                        val syncer = DriveCatalogSyncer(
+                            api = DriveApiClient(),
+                            tokenProvider = auth.tokenProvider(appContext),
+                            cacheStore = store,
+                            prefs = prefs,
+                        )
+                        val syncRes = syncer.sync(forceFull = forceFull) { progress ->
+                            broadcastCatalogProgress(
+                                stage = progress.stage,
+                                completed = progress.completed,
+                                total = progress.total,
+                            )
                         }
-                        val sem = Semaphore(4)
-                        val postJsons = coroutineScope {
-                            postFiles.map { pf ->
-                                async {
-                                    sem.withPermit {
-                                        val json = api.downloadFileText(pf.fileId, tp)
-                                        mapOf(
-                                            "driveFileId" to pf.fileId,
-                                            "postKey" to pf.assetId,
-                                            "json" to json,
-                                        )
-                                    }
-                                }
-                            }.awaitAll()
+                        val postJsons = syncRes.posts.map { cp ->
+                            mapOf(
+                                "driveFileId" to cp.driveFileId,
+                                "postKey" to cp.postKey,
+                                "modifiedTime" to cp.modifiedTime,
+                                "md5Checksum" to cp.md5Checksum,
+                                "fetchedAt" to cp.fetchedAt,
+                                "json" to cp.jsonContent,
+                            )
                         }
-                        val mediaList = mediaFiles
-                            .filter { it.kind == DriveUploadJob.KIND_MEDIA && !it.trashed }
-                            .map { mf ->
-                                mapOf(
-                                    "assetId" to mf.assetId,
-                                    "fileId" to mf.fileId,
-                                    "size" to mf.size,
-                                    "md5Checksum" to mf.md5Checksum,
-                                    "platform" to mf.props["platform"].orEmpty(),
-                                    "postId" to mf.props["postId"].orEmpty(),
-                                    "itemIndex" to (mf.props["itemIndex"]?.toIntOrNull() ?: 1),
-                                    "role" to mf.props["role"].orEmpty().ifBlank { "main" },
-                                )
-                            }
-                        val elapsedMs = System.currentTimeMillis() - startMs
-                        DriveLog.d("[DRIVE] restore_dryrun_fetch posts=${postJsons.size} media=${mediaList.size} ms=$elapsedMs")
+                        val mediaList = syncRes.media.map { mf ->
+                            mapOf(
+                                "assetId" to mf.assetId,
+                                "fileId" to mf.driveFileId,
+                                "size" to mf.size,
+                                "md5Checksum" to mf.md5,
+                                "modifiedTime" to mf.modifiedTime,
+                                "platform" to mf.platform,
+                                "postId" to mf.postId,
+                                "itemIndex" to mf.itemIndex,
+                                "role" to mf.role,
+                            )
+                        }
                         mainHandler.post {
                             result.success(
                                 mapOf(
+                                    "mode" to syncRes.mode,
+                                    "fetched" to syncRes.fetched,
+                                    "cached" to syncRes.cached,
                                     "postJsons" to postJsons,
                                     "mediaFiles" to mediaList,
-                                    "elapsedMs" to elapsedMs,
+                                    "elapsedMs" to syncRes.elapsedMs,
                                 ),
                             )
                         }
@@ -1169,6 +1173,25 @@ object DriveUploadChannels {
         "md5" to job.md5,
     )
 
+    private fun broadcastCatalogProgress(stage: String, completed: Int, total: Int) {
+        val payload = mapOf(
+            "type" to "catalog_sync_progress",
+            "assetId" to "",
+            "state" to DriveJobState.DONE.value,
+            "uploadedBytes" to completed.toLong(),
+            "totalBytes" to total.toLong(),
+            "reason" to stage,
+            "driveFileId" to null,
+            "pausedReason" to null,
+            "nativeMs" to System.currentTimeMillis(),
+            "kind" to "catalog",
+            "stage" to stage,
+            "completed" to completed,
+            "total" to total,
+        )
+        broadcastPayload(payload, eventLabel = "catalog_sync_progress")
+    }
+
     private fun broadcastEvent(event: DriveUploadProgressEvent) {
         val payload = mapOf(
             "type" to event.type,
@@ -1182,6 +1205,10 @@ object DriveUploadChannels {
             "nativeMs" to event.nativeMs,
             "kind" to event.kind,
         )
+        broadcastPayload(payload, eventLabel = event.type)
+    }
+
+    private fun broadcastPayload(payload: Map<String, Any?>, eventLabel: String) {
         mainHandler.post {
             // build 113: a sink that throws is a dead engine connection. Remove
             // it from the process-level registry so a later Dart re-subscribe
@@ -1193,7 +1220,7 @@ object DriveUploadChannels {
                     sink.success(payload)
                 } catch (t: Throwable) {
                     eventSinks.remove(sink)
-                    DriveLog.w("[DRIVE] event_bridge state=sink_dropped event=${event.type} error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
+                    DriveLog.w("[DRIVE] event_bridge state=sink_dropped event=$eventLabel error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
                 }
             }
         }

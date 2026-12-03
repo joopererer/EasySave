@@ -214,7 +214,7 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
   void _syncAnimation() {
     if (!mounted) return;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    final tickerEnabled = TickerMode.of(context);
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
     final shouldAnimate = _isSpinningState &&
         !reduceMotion &&
         tickerEnabled &&

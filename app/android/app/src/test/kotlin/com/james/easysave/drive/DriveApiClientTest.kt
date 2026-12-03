@@ -836,7 +836,7 @@ class DriveApiClientTest {
         val fields = first.url.queryParameter("fields") ?: ""
         assertTrue(fields.contains("removed"))
         assertTrue(fields.contains("fileId"))
-        assertTrue(fields.contains("file(id,trashed,size,md5Checksum,appProperties)"))
+        assertTrue(fields.contains("file(id,trashed,size,md5Checksum,modifiedTime,appProperties)"))
         assertTrue(fields.contains("nextPageToken"))
         assertTrue(fields.contains("newStartPageToken"))
         assertEquals("p1", first.url.queryParameter("pageToken"))
@@ -1022,6 +1022,7 @@ class DriveApiClientTest {
                           "id": "post_drv_1",
                           "size": "120",
                           "md5Checksum": "aaa",
+                          "modifiedTime": "2026-12-01T10:00:00.000Z",
                           "trashed": false,
                           "appProperties": {"kind": "post", "postKey": "xhs:111", "schema": "1"}
                         }
@@ -1077,10 +1078,12 @@ class DriveApiClientTest {
         assertEquals(2, posts.size)
         assertEquals("xhs:111", posts[0].assetId)
         assertEquals("post_drv_1", posts[0].fileId)
+        assertEquals("2026-12-01T10:00:00.000Z", posts[0].modifiedTime)
         assertEquals("instagram:222", posts[1].assetId)
 
         val req1 = server.takeRequest()
         assertTrue(req1.url.queryParameter("q")?.contains("kind' and value='post'") == true)
+        assertTrue(req1.url.queryParameter("fields")?.contains("modifiedTime") == true)
         val req2 = server.takeRequest()
         assertEquals("page_2", req2.url.queryParameter("pageToken"))
 

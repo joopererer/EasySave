@@ -159,6 +159,11 @@ object DriveLog {
         d("[DRIVE] backfill posts=$posts")
     }
 
+    /// v1.15 P2-1 catalog sync summary line.
+    fun catalogSync(mode: String, posts: Int, fetched: Int, cached: Int, media: Int, ms: Long) {
+        d("[DRIVE] catalog_sync mode=$mode posts=$posts fetched=$fetched cached=$cached media=$media ms=$ms")
+    }
+
     fun shortHash(value: String): String {        val md = java.security.MessageDigest.getInstance("SHA-256")
         val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
         return bytes.take(4).joinToString("") { "%02x".format(it) }

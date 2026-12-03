@@ -2,7 +2,9 @@ import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/metadata/metadata_service.dart';
 import 'package:easysave/pages/mine_page.dart';
 import 'package:easysave/services/auth.dart';
+import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/drive_restore_dry_run.dart';
+import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/settings.dart';
 import 'package:flutter/material.dart';
@@ -483,5 +485,149 @@ void main() {
     );
 
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('DriveRestoreDryRunService invokes syncRestoreCatalog and forwards progress stages', () async {
+    const driveChannel = MethodChannel('easysave/drive');
+    const driveEventChannel = MethodChannel('easysave/drive/events');
+    const devLogChannel = MethodChannel('easysave/dev_log');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    DriveUploadService.resetNativeAvailableForTesting();
+    final calledMethods = <String>[];
+
+    messenger.setMockMethodCallHandler(devLogChannel, (_) async => null);
+    messenger.setMockMethodCallHandler(driveEventChannel, (call) async {
+      if (call.method == 'listen' || call.method == 'cancel') {
+        return null;
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(driveChannel, (call) async {
+      calledMethods.add(call.method);
+      if (call.method == 'ping') {
+        return true;
+      }
+      if (call.method == 'syncRestoreCatalog') {
+        const codec = StandardMethodCodec();
+        for (final evt in [
+          <String, Object?>{
+            'type': 'catalog_sync_progress',
+            'assetId': '',
+            'state': 'done',
+            'uploadedBytes': 0,
+            'totalBytes': 0,
+            'reason': 'listing',
+          },
+          <String, Object?>{
+            'type': 'catalog_sync_progress',
+            'assetId': '',
+            'state': 'done',
+            'uploadedBytes': 1,
+            'totalBytes': 2,
+            'reason': 'fetching_json',
+          },
+          <String, Object?>{
+            'type': 'catalog_sync_progress',
+            'assetId': '',
+            'state': 'done',
+            'uploadedBytes': 2,
+            'totalBytes': 2,
+            'reason': 'fetching_json',
+          },
+        ]) {
+          await messenger.handlePlatformMessage(
+            driveEventChannel.name,
+            codec.encodeSuccessEnvelope(evt),
+            (_) {},
+          );
+        }
+        return <String, Object?>{
+          'mode': 'incremental',
+          'fetched': 2,
+          'cached': 10,
+          'postJsons': <Map<String, Object?>>[
+            {
+              'driveFileId': 'pj1',
+              'postKey': 'xhs:p1',
+              'json':
+                  '{"schema":1,"platform":"xhs","postId":"p1","files":[{"itemIndex":1,"role":"main","assetId":"xhs:p1#1:main","driveFileId":"m1","fileName":"p1_1.jpg","mime":"image/jpeg","size":1024,"md5":"abc"}]}',
+            },
+          ],
+          'mediaFiles': <Map<String, Object?>>[
+            {
+              'assetId': 'xhs:p1#1:main',
+              'fileId': 'm1',
+              'size': 1024,
+              'md5Checksum': 'abc',
+              'platform': 'xhs',
+              'postId': 'p1',
+              'itemIndex': 1,
+              'role': 'main',
+            },
+          ],
+          'elapsedMs': 42,
+        };
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(driveChannel, null);
+      messenger.setMockMethodCallHandler(driveEventChannel, null);
+      messenger.setMockMethodCallHandler(devLogChannel, null);
+      DriveUploadService.resetNativeAvailableForTesting();
+    });
+
+    DriveRestoreDryRunService.localRecordsLoaderForTesting = () async => const [];
+    DriveRestoreDryRunService.galleryLoaderForTesting = () async => (
+          permission: 'granted',
+          assets: const <DryRunGalleryAsset>[],
+          sidecars: const <String>{},
+        );
+
+    final stages = <String>[];
+    final result = await DriveRestoreDryRunService.run(
+      onProgress: (p) => stages.add('${p.stage}:${p.completed}/${p.total}'),
+    );
+
+    expect(calledMethods, contains('syncRestoreCatalog'));
+    expect(stages.first, 'listing:0/0');
+    expect(stages, contains('fetching_json:1/2'));
+    expect(stages, contains('fetching_json:2/2'));
+    expect(stages.last, 'comparing_local:0/0');
+    expect(result.syncMode, 'incremental');
+    expect(result.fetchedCount, 2);
+    expect(result.cachedCount, 10);
+    expect(result.postsCloud, 1);
+    expect(result.filesCloudOnly, 1);
+  });
+
+  test('DriveBackupCoordinator ignores catalog_sync_progress without extra refresh', () async {
+    var snapshots = 0;
+    final coordinator = DriveBackupCoordinator.forTest(
+      eventStream: Stream.fromIterable([
+        DriveUploadEvent(
+          type: 'catalog_sync_progress',
+          assetId: '',
+          state: DriveBackupState.done,
+          uploadedBytes: 1,
+          totalBytes: 5,
+          reason: 'fetching_json',
+        ),
+      ]),
+      snapshotLoader: () async {
+        snapshots++;
+        return const [];
+      },
+      queueStatusLoader: () async =>
+          DriveQueueStatus(pausedReason: null, wifiOnly: true),
+      enqueueFn: (_) async => 0,
+    );
+
+    await coordinator.ensureInitialized();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(snapshots, 1);
+    coordinator.dispose();
   });
 }
