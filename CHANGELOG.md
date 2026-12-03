@@ -44,11 +44,17 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 - 修复后台服务空闲停止或重启、以及引擎连接失效后事件通道订阅静默中断导致传输与备份状态停止刷新的问题（自动退避重连并在重连与切回前台时拉取快照补齐）。
 - 修复上传队列执行「清除已完成」后历史卡片角标丢失、以及部分历史记录与云端任务匹配键不一致的问题。
 - 修复单条实况图或边车文件在部分场景下配对、重传及从 Drive 恢复匹配异常的问题。
+- 修复 TikTok 图文帖下载时误判需要 Cookie 导致的「cookie missing」重解析死循环问题；并为链接重解析增加次数上限（最多 2 次）与明确失败原因提示（需要登录 / 链接失效 / 网络问题）。
+- 将历史页与大图页「上传中 / 校验中」云备份角标进度环改为持续旋转的不确定进度弧（覆盖 A/B/C 三套角标，支持离开屏幕停止与系统「减少动画」设置）。
+- 优化历史页创作者筛选栏布局，将筛选标签移至分段按钮下方独立行（「创作者：<名称> · N 个帖子 ✕」，长名称省略号截断），避免与顶部按钮挤压。
 - **Fixed**:
   - Fixed backup badges failing to update or jumping straight from none to done after floating-bubble downloads.
   - Fixed event-bridge subscriptions silently dropping across service restarts or dead sinks (now drops dead sinks, resubscribes with backoff, and backfills state snapshots on resume).
   - Fixed "Clear completed" erasing history backup badges and unified asset-id badge keys across platforms.
   - Fixed Live Photo / sidecar pairing and Drive-to-local restoration matching edge cases.
+  - Fixed TikTok photo posts wrongly requiring cookies and looping in reresolve, and capped transfer reresolves at 2 attempts with explicit login/expired/network failure reasons.
+  - Switched "uploading / verifying" cloud-backup badge rings across all A/B/C styles to an indeterminate spinning arc that pauses off-screen and respects system reduce-motion settings.
+  - Moved active creator/platform filter tags into a dedicated full-width bar below the view switcher with ellipsis truncation for long creator names.
 
 ### 已知限制与隐私 / Known Limitations & Privacy
 

@@ -111,9 +111,12 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           debugShowCheckedModeBanner: false,
-          home: Scaffold(
-            backgroundColor: const Color(0xFFEDEDED),
-            body: SingleChildScrollView(child: sheet(style)),
+          home: MediaQuery(
+            data: const MediaQueryData(disableAnimations: true),
+            child: Scaffold(
+              backgroundColor: const Color(0xFFEDEDED),
+              body: SingleChildScrollView(child: sheet(style)),
+            ),
           ),
         ),
       );

@@ -65,6 +65,7 @@ data class TransferJob(
     val postId: String? = null,
     val itemIndex: Int = 1,
     val mime: String? = null,
+    var reresolveCount: Int = 0,
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "jobId" to jobId,
@@ -156,11 +157,13 @@ sealed class TransferEvent {
 
     data class ReresolveRequired(
         val jobId: String,
+        val reason: String? = null,
     ) : TransferEvent() {
-        fun toMap(): Map<String, Any?> = mapOf(
-            "type" to "reresolve_required",
-            "jobId" to jobId,
-        )
+        fun toMap(): Map<String, Any?> = buildMap {
+            put("type", "reresolve_required")
+            put("jobId", jobId)
+            if (reason != null) put("reason", reason)
+        }
     }
 }
 

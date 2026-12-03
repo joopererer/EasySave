@@ -108,6 +108,17 @@ class TransferChannelContractTest {
     fun tearDown() {
         com.james.easysave.drive.DriveUploadChannels.autoEnqueueHooksForTesting = null
         messenger.handlers.clear()
+        val transferField = TransferService::class.java.getDeclaredField("sharedScheduler").apply {
+            isAccessible = true
+        }
+        (transferField.get(TransferService) as? TransferScheduler)?.shutdown()
+        transferField.set(TransferService, null)
+        val driveField = com.james.easysave.drive.DriveUploadChannels::class.java
+            .getDeclaredField("sharedScheduler").apply { isAccessible = true }
+        driveField.set(com.james.easysave.drive.DriveUploadChannels, null)
+        com.james.easysave.drive.DriveUploadChannels::class.java
+            .getDeclaredField("startupReconcileStarted").apply { isAccessible = true }
+            .setBoolean(com.james.easysave.drive.DriveUploadChannels, false)
     }
 
     private fun loadSpec(): JSONObject {
@@ -259,6 +270,49 @@ class TransferChannelContractTest {
         assertEquals(expect.getString("role"), job.role)
         assertEquals(expect.getString("mediaId"), job.mediaId)
         assertEquals(seed.getLong("fileSize"), job.expectedSize)
+    }
+
+    @Test
+    fun cookieLessEnqueueDoesNotMarkRequiresCookieAndUpdateCanClearIt() {
+        val context = RuntimeEnvironment.getApplication()
+        val scheduler = TransferService.getOrCreateScheduler(context)
+        val jobId = "contract_tiktok_photo_nocookie"
+        val args = mapOf(
+            "jobId" to jobId,
+            "direction" to "download",
+            "category" to "image",
+            "batchId" to "batch_tiktok_photo",
+            "fakePlan" to "success",
+            "url" to "https://p16-common-sign.tiktokcdn-eu.com/photo.jpg",
+            "headers" to mapOf("Referer" to "https://www.tiktok.com/"),
+            "allowedCookieDomains" to listOf("tiktok.com"),
+            "policyKey" to "tiktok",
+        )
+        assertEquals(jobId, messenger.call("enqueue", args))
+
+        val metaFile = File(context.filesDir, "transfers/$jobId.meta")
+        val initialMeta = TransferMeta.read(metaFile)
+        assertNotNull(initialMeta)
+        assertEquals(false, initialMeta!!.requiresCookie)
+
+        val cookieArgs = mapOf(
+            "jobId" to jobId,
+            "url" to "https://v16-webapp-prime.tiktok.com/video.mp4",
+            "cookie" to "sessionid=abc",
+            "allowedCookieDomains" to listOf("tiktok.com"),
+        )
+        assertEquals(true, messenger.call("updateUrlAndResume", cookieArgs))
+        assertEquals(true, TransferMeta.read(metaFile)!!.requiresCookie)
+
+        val clearArgs = mapOf(
+            "jobId" to jobId,
+            "url" to "https://p16-common-sign.tiktokcdn-eu.com/photo.jpg",
+            "allowedCookieDomains" to emptyList<String>(),
+        )
+        assertEquals(true, messenger.call("updateUrlAndResume", clearArgs))
+        assertEquals(false, TransferMeta.read(metaFile)!!.requiresCookie)
+
+        scheduler.send(SchedulerEvent.Cancel(jobId))
     }
 
     private fun JSONArray.asStrings(): List<String> =

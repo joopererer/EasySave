@@ -74,6 +74,7 @@ sealed class SchedulerEvent {
     data class Resume(val jobId: String) : SchedulerEvent()
     data class Cancel(val jobId: String) : SchedulerEvent()
     data class Retry(val jobId: String) : SchedulerEvent()
+    data class MarkFailed(val jobId: String, val reason: String = "reresolve_failed") : SchedulerEvent()
     data class NetworkChanged(val isAvailable: Boolean, val wasOffline: Boolean = true) : SchedulerEvent()
     object NetworkStabilized : SchedulerEvent()
     data class WorkerResultEvent(val jobId: String, val result: WorkerResult) : SchedulerEvent()
@@ -148,6 +149,7 @@ class TransferScheduler(
         const val NETWORK_GRACE_RETRY_DELAY_MS = 5_000L
         val RETRY_DELAYS_MS = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
         const val MAX_RETRIES = 5
+        const val MAX_RERESOLVE_ATTEMPTS = 2
     }
 
     val clock: TransferClock = clock ?: CoroutineTransferClock(scope)
@@ -234,6 +236,7 @@ class TransferScheduler(
             is SchedulerEvent.Resume -> handleResume(event.jobId)
             is SchedulerEvent.Cancel -> handleCancel(event.jobId)
             is SchedulerEvent.Retry -> handleRetry(event.jobId)
+            is SchedulerEvent.MarkFailed -> handleMarkFailed(event.jobId, event.reason)
             is SchedulerEvent.NetworkChanged -> handleNetworkChanged(event.isAvailable, event.wasOffline)
             is SchedulerEvent.NetworkStabilized -> handleNetworkStabilized()
             is SchedulerEvent.WorkerResultEvent -> handleWorkerResult(event.jobId, event.result)
@@ -341,12 +344,33 @@ class TransferScheduler(
         val fromState = job.state
         if (fromState == JobState.INTERRUPTED || fromState == JobState.STORAGE_FULL || fromState == JobState.FAILED) {
             job.retryCount = 0
+            job.reresolveCount = 0
             val targetState = JobState.QUEUED
             if (JobState.validateAndLog(jobId, fromState, targetState, "user_retry", 0)) {
                 job.state = targetState
                 job.updatedAt = clock.currentTimeMillis()
                 store.updateJobState(jobId, targetState, 0, job.updatedAt)
                 emitStateChange(jobId, fromState, targetState, "user_retry", 0)
+                dispatchNext()
+            }
+        }
+    }
+
+    private fun handleMarkFailed(jobId: String, reason: String) {
+        val job = jobs[jobId] ?: return
+        val fromState = job.state
+        if (fromState == JobState.INTERRUPTED || fromState == JobState.QUEUED || fromState == JobState.RUNNING) {
+            if (fromState == JobState.RUNNING) {
+                cancelWorker(jobId)
+            }
+            if (JobState.validateAndLog(jobId, fromState, JobState.FAILED, reason, job.retryCount)) {
+                job.state = JobState.FAILED
+                job.updatedAt = clock.currentTimeMillis()
+                store.updateJobState(jobId, JobState.FAILED, job.retryCount, job.updatedAt)
+                emitStateChange(jobId, fromState, JobState.FAILED, reason, job.retryCount)
+                if (!job.pairId.isNullOrBlank()) {
+                    failPairPartners(job, "pair_partner_failed")
+                }
                 dispatchNext()
             }
         }
@@ -501,12 +525,30 @@ class TransferScheduler(
                 }
             }
             is WorkerResult.UrlExpired -> {
-                if (JobState.validateAndLog(jobId, JobState.RUNNING, JobState.INTERRUPTED, result.error, job.retryCount)) {
-                    job.state = JobState.INTERRUPTED
-                    job.updatedAt = clock.currentTimeMillis()
-                    store.updateJobState(jobId, JobState.INTERRUPTED, job.retryCount, job.updatedAt)
-                    emitStateChange(jobId, JobState.RUNNING, JobState.INTERRUPTED, result.error, job.retryCount)
-                    eventListener?.invoke(TransferEvent.ReresolveRequired(jobId))
+                if (job.reresolveCount >= MAX_RERESOLVE_ATTEMPTS) {
+                    val failReason = if (result.error == "cookie_missing_after_restart") {
+                        "cookie_missing_reresolve_limit"
+                    } else {
+                        "url_expired_reresolve_limit"
+                    }
+                    if (JobState.validateAndLog(jobId, JobState.RUNNING, JobState.FAILED, failReason, job.retryCount)) {
+                        job.state = JobState.FAILED
+                        job.updatedAt = clock.currentTimeMillis()
+                        store.updateJobState(jobId, JobState.FAILED, job.retryCount, job.updatedAt)
+                        emitStateChange(jobId, JobState.RUNNING, JobState.FAILED, failReason, job.retryCount)
+                        if (!job.pairId.isNullOrBlank()) {
+                            failPairPartners(job, "pair_partner_failed")
+                        }
+                    }
+                } else {
+                    job.reresolveCount++
+                    if (JobState.validateAndLog(jobId, JobState.RUNNING, JobState.INTERRUPTED, result.error, job.retryCount)) {
+                        job.state = JobState.INTERRUPTED
+                        job.updatedAt = clock.currentTimeMillis()
+                        store.updateJobState(jobId, JobState.INTERRUPTED, job.retryCount, job.updatedAt)
+                        emitStateChange(jobId, JobState.RUNNING, JobState.INTERRUPTED, result.error, job.retryCount)
+                        eventListener?.invoke(TransferEvent.ReresolveRequired(jobId, result.error))
+                    }
                 }
             }
             is WorkerResult.OtherError -> {

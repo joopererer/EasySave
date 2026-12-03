@@ -140,7 +140,8 @@ class TransferCompletedEvent extends TransferEvent {
 
 /// 需要重新解析地址事件 (HTTP 403/410)
 class TransferReresolveRequiredEvent extends TransferEvent {
-  const TransferReresolveRequiredEvent({required super.jobId});
+  const TransferReresolveRequiredEvent({required super.jobId, this.reason});
+  final String? reason;
 }
 
 /// 传输客户端（薄封装）
@@ -185,7 +186,10 @@ class TransferClient {
           relativePath: map['relativePath'] as String?,
         );
       } else if (type == 'reresolve_required') {
-        return TransferReresolveRequiredEvent(jobId: jobId);
+        return TransferReresolveRequiredEvent(
+          jobId: jobId,
+          reason: map['reason'] as String?,
+        );
       } else {
         return TransferStateChangeEvent(
           jobId: jobId,
@@ -272,6 +276,18 @@ class TransferClient {
   Future<bool> retry(String jobId) async {
     final res = await _methodChannel.invokeMethod<bool>('retry', {'jobId': jobId});
     return res ?? false;
+  }
+
+  Future<bool> markFailed(String jobId, {String reason = 'reresolve_failed'}) async {
+    try {
+      final res = await _methodChannel.invokeMethod<bool>('markFailed', {
+        'jobId': jobId,
+        'reason': reason,
+      });
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<List<TransferJobSnapshot>> snapshot() async {

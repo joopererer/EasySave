@@ -128,11 +128,11 @@ class TransferSchedulerTest {
             JobState.PAUSED to setOf(JobState.QUEUED, JobState.CANCELED),
             JobState.WAITING_NETWORK to setOf(JobState.QUEUED, JobState.CANCELED),
             JobState.WAITING_PAIR to setOf(JobState.FINISHING, JobState.FAILED, JobState.CANCELED),
-            JobState.INTERRUPTED to setOf(JobState.QUEUED, JobState.CANCELED),
+            JobState.INTERRUPTED to setOf(JobState.QUEUED, JobState.FAILED, JobState.CANCELED),
             JobState.STORAGE_FULL to setOf(JobState.QUEUED, JobState.CANCELED),
             JobState.FINISHING to setOf(JobState.DONE, JobState.FAILED, JobState.CANCELED),
             JobState.DONE to emptySet(),
-            JobState.FAILED to emptySet(),
+            JobState.FAILED to setOf(JobState.QUEUED),
             JobState.CANCELED to emptySet(),
         )
 
@@ -166,11 +166,11 @@ class TransferSchedulerTest {
             JobState.PAUSED to setOf(JobState.QUEUED, JobState.CANCELED),
             JobState.WAITING_NETWORK to setOf(JobState.QUEUED, JobState.CANCELED),
             JobState.WAITING_PAIR to setOf(JobState.FINISHING, JobState.FAILED, JobState.CANCELED),
-            JobState.INTERRUPTED to setOf(JobState.QUEUED, JobState.CANCELED),
+            JobState.INTERRUPTED to setOf(JobState.QUEUED, JobState.FAILED, JobState.CANCELED),
             JobState.STORAGE_FULL to setOf(JobState.QUEUED, JobState.CANCELED),
             JobState.FINISHING to setOf(JobState.DONE, JobState.FAILED, JobState.CANCELED),
             JobState.DONE to emptySet(),
-            JobState.FAILED to emptySet(),
+            JobState.FAILED to setOf(JobState.QUEUED),
             JobState.CANCELED to emptySet(),
         )
 
@@ -1113,6 +1113,54 @@ class TransferSchedulerTest {
         pollUntil { scheduler.notificationSnapshot.isIdle && scheduler.notificationSnapshot.totalCount == 1 && scheduler.notificationSnapshot.doneCount == 1 }
         assertEquals(1, scheduler.notificationSnapshot.totalCount)
         assertEquals(1, scheduler.notificationSnapshot.postCount)
+        scheduler.shutdown()
+    }
+
+    @Test
+    fun testUrlExpiredReresolveCappedAtMaxAttemptsAndResetByRetry() = runBlocking {
+        val events = CopyOnWriteArrayList<TransferEvent>()
+        val expiredWorker = object : TransferWorker {
+            override suspend fun execute(
+                job: TransferJob,
+                onProgress: suspend (bytesRead: Long, totalBytes: Long) -> Unit,
+            ): WorkerResult = WorkerResult.UrlExpired(403, "url_expired")
+        }
+        val scheduler = TransferScheduler(
+            store = store,
+            workerFactory = { _ -> expiredWorker },
+            networkChecker = TestNetworkChecker(isValidated = true),
+            scope = testScope,
+            eventListener = { events.add(it) },
+        )
+
+        val jobId = "reresolve_cap_job"
+        scheduler.send(SchedulerEvent.Enqueue(TransferJob(jobId = jobId, category = JobCategory.IMAGE)))
+
+        // 1st UrlExpired -> ReresolveRequired #1
+        pollUntil { events.count { it is TransferEvent.ReresolveRequired } == 1 }
+        assertEquals(JobState.INTERRUPTED, store.getJob(jobId)?.state)
+
+        // 2nd UrlExpired -> ReresolveRequired #2
+        scheduler.send(SchedulerEvent.Resume(jobId))
+        pollUntil { events.count { it is TransferEvent.ReresolveRequired } == 2 }
+        assertEquals(JobState.INTERRUPTED, store.getJob(jobId)?.state)
+
+        // 3rd UrlExpired -> exceeds MAX_RERESOLVE_ATTEMPTS -> FAILED without 3rd ReresolveRequired
+        scheduler.send(SchedulerEvent.Resume(jobId))
+        pollUntil { store.getJob(jobId)?.state == JobState.FAILED }
+        assertEquals(2, events.count { it is TransferEvent.ReresolveRequired })
+        val failedEvent = events.filterIsInstance<TransferEvent.StateChanged>()
+            .lastOrNull { it.to == JobState.FAILED }
+        assertEquals("url_expired_reresolve_limit", failedEvent?.reason)
+
+        // Explicit manual Retry resets reresolveCount
+        scheduler.send(SchedulerEvent.Retry(jobId))
+        pollUntil { events.count { it is TransferEvent.ReresolveRequired } == 3 }
+        assertEquals(JobState.INTERRUPTED, store.getJob(jobId)?.state)
+
+        // MarkFailed transitions INTERRUPTED -> FAILED
+        scheduler.send(SchedulerEvent.MarkFailed(jobId, "LOGIN_REQUIRED"))
+        pollUntil { store.getJob(jobId)?.state == JobState.FAILED }
         scheduler.shutdown()
     }
 }

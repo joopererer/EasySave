@@ -163,7 +163,7 @@ object TransferChannels {
                             mime = mime,
                             policyKey = policyKey,
                             provenance = provenance,
-                            requiresCookie = !cookie.isNullOrBlank() || allowedCookieDomains.isNotEmpty(),
+                            requiresCookie = !cookie.isNullOrBlank(),
                         )
                     )
                 }
@@ -251,12 +251,14 @@ object TransferChannels {
                 }
 
                 val existingParams = TransferParamsRegistry.get(jobId)
+                val hasCookieArg = args.containsKey("cookie") || allowedCookieDomains != null
+                val resolvedCookie = if (hasCookieArg) cookie else existingParams?.cookie
                 TransferParamsRegistry.set(
                     jobId,
                     TransferDownloadParams(
                         url = newUrl,
                         headers = if (headers.isNotEmpty()) headers else (existingParams?.headers ?: emptyMap()),
-                        cookie = cookie ?: existingParams?.cookie,
+                        cookie = resolvedCookie,
                         allowedCookieDomains = allowedCookieDomains ?: (existingParams?.allowedCookieDomains ?: emptyList()),
                         policyHosts = policyHosts ?: (existingParams?.policyHosts ?: emptyList()),
                         mime = (args["mime"] as? String) ?: existingParams?.mime,
@@ -271,14 +273,23 @@ object TransferChannels {
                     metaFile,
                     (oldMeta ?: TransferMeta(url = newUrl)).copy(
                         url = newUrl,
-                        requiresCookie = !cookie.isNullOrBlank() ||
-                            !allowedCookieDomains.isNullOrEmpty() ||
-                            (oldMeta?.requiresCookie == true),
+                        requiresCookie = !resolvedCookie.isNullOrBlank(),
                     )
                 )
                 TransferService.startService(context)
                 scheduler.send(SchedulerEvent.Resume(jobId))
                 result.success(true)
+            }
+            "markFailed" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                val jobId = args["jobId"] as? String
+                val reason = (args["reason"] as? String)?.takeIf { it.isNotBlank() } ?: "reresolve_failed"
+                if (jobId != null) {
+                    scheduler.send(SchedulerEvent.MarkFailed(jobId, reason))
+                    result.success(true)
+                } else {
+                    result.error("INVALID_ARGUMENT", "Missing jobId", null)
+                }
             }
             "queryHistoryPending" -> {
                 channelScope.launch(Dispatchers.IO) {

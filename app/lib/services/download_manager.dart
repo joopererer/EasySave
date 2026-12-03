@@ -43,6 +43,7 @@ import 'media_content_type.dart';
 import 'mp4_audio_probe.dart';
 import 'transfer_headers.dart';
 import 'storage_guard.dart';
+import 'auth.dart';
 import 'parse_service.dart';
 import 'saver.dart';
 import 'download_provenance.dart';
@@ -86,6 +87,10 @@ const List<Duration> kCandidateRetryBackoffs = [
 
 /// How many times one candidate may be retried on reset/timeout.
 const int kCandidateRetryLimit = 3;
+
+/// Maximum automatic reresolve attempts for a native transfer job before
+/// failing cleanly instead of looping infinitely.
+const int kMaxTransferReresolveAttempts = 2;
 
 /// First backoff, kept as the documented short wait of a reset retry.
 const Duration kResetRetryBackoff = Duration(milliseconds: 600);
@@ -624,6 +629,9 @@ class DownloadJob {
   /// Number of auto-resume retries attempted so far (0..5).
   int autoResumeRetry = 0;
 
+  /// Number of native-transfer reresolve attempts used (0..[kMaxTransferReresolveAttempts]).
+  int reresolveAttempts = 0;
+
   /// Task IDs of previous rounds for this job (v1.12 build 74).
   /// Used to ensure only one native task is active at any time.
   List<String> previousTaskIds = <String>[];
@@ -691,6 +699,7 @@ class DownloadJob {
     if (userCancelRequested) 'userCancelRequested': true,
     if (userPaused) 'userPaused': true,
     if (autoResumeRetry > 0) 'autoResumeRetry': autoResumeRetry,
+    if (reresolveAttempts > 0) 'reresolveAttempts': reresolveAttempts,
     if (previousTaskIds.isNotEmpty) 'previousTaskIds': previousTaskIds,
     if (provenanceItemCount != null) 'provenanceItemCount': provenanceItemCount,
     if (provenanceCapturedBy != null)
@@ -767,6 +776,7 @@ class DownloadJob {
     job.userCancelRequested = map['userCancelRequested'] as bool? ?? false;
     job.userPaused = map['userPaused'] as bool? ?? false;
     job.autoResumeRetry = (map['autoResumeRetry'] as num?)?.toInt() ?? 0;
+    job.reresolveAttempts = (map['reresolveAttempts'] as num?)?.toInt() ?? 0;
     job.previousTaskIds =
         (map['previousTaskIds'] as List?)?.cast<String>().toList() ??
         <String>[];
@@ -6665,6 +6675,7 @@ class DownloadManager extends ChangeNotifier {
       }
       job.state = JobState.queued;
       job.transferState = 'queued';
+      job.reresolveAttempts = 0;
       job.error = null;
       job.errorCode = null;
       batch.historyWritten = false;
@@ -7218,6 +7229,7 @@ class DownloadManager extends ChangeNotifier {
               job.transferJobId != null) {
             job.state = JobState.queued;
             job.transferState = 'queued';
+            job.reresolveAttempts = 0;
             job.error = null;
             job.errorCode = null;
             batch.historyWritten = false;
@@ -7232,6 +7244,7 @@ class DownloadManager extends ChangeNotifier {
             job.transferJobId != null) {
           job.userPaused = false;
           job.userCancelRequested = false;
+          job.reresolveAttempts = 0;
           job.error = null;
           job.errorCode = null;
           job.state = JobState.queued;
@@ -8429,9 +8442,7 @@ class DownloadManager extends ChangeNotifier {
         .whereType<Map>()
         .map((m) => m.cast<String, dynamic>())
         .toList();
-    final cookieDomains = ((downloadConfig['cookieDomains'] as List?) ?? [])
-        .whereType<String>()
-        .toList();
+    final cookieDomains = resource.request.cookieDomains;
 
     final provenancePairId = job.isLivePhoto
         ? '${batch.postId}#${job.itemIndex}'
@@ -8548,7 +8559,7 @@ class DownloadManager extends ChangeNotifier {
     }
 
     if (event is TransferReresolveRequiredEvent) {
-      await _reresolveTransferJob(batch, job);
+      await _reresolveTransferJob(batch, job, reason: event.reason);
       return;
     }
 
@@ -8645,7 +8656,18 @@ class DownloadManager extends ChangeNotifier {
           } else {
             job.state = JobState.failed;
             job.isFinishing = false;
-            job.error = event.reason ?? '下载失败';
+            if (event.reason == 'cookie_missing_reresolve_limit') {
+              final siteName =
+                  SiteRegistry.current.byId(batch.platform)?.displayName ??
+                  batch.platform;
+              job.errorCode = ParseErrorCode.loginRequired;
+              LoginExpiredBus.markParseLoginRequired(batch.platform);
+              job.error = '该内容需要登录 $siteName 才能下载';
+            } else if (event.reason == 'url_expired_reresolve_limit') {
+              job.error = '链接已失效，请重新解析后重试';
+            } else {
+              job.error = event.reason ?? '下载失败';
+            }
           }
         case 'done':
           job.transferState = 'done';
@@ -8664,14 +8686,139 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  ({String message, String? errorCode}) _classifyReresolveError(
+    String platform,
+    Object error, {
+    String? triggerReason,
+  }) {
+    final siteName = SiteRegistry.current.byId(platform)?.displayName ?? platform;
+    if (error is ParseFailure) {
+      if (const {
+        ParseErrorCode.loginRequired,
+        ParseErrorCode.tokenRequired,
+        ParseErrorCode.mediaUnavailable,
+        ParseErrorCode.ageNotSet,
+        ParseErrorCode.ageRestricted,
+        ParseErrorCode.protectedAccount,
+      }.contains(error.code)) {
+        LoginExpiredBus.markParseLoginRequired(platform);
+        return (
+          message: '该内容需要登录 $siteName 才能下载',
+          errorCode: error.code,
+        );
+      }
+      if (const {
+        ParseErrorCode.postNotFound,
+        ParseErrorCode.privateOrUnavailable,
+        ParseErrorCode.regionRestricted,
+        ParseErrorCode.blocked,
+        ParseErrorCode.unsupportedUrl,
+        'DELETED',
+        'PRIVATE',
+      }.contains(error.code)) {
+        return (
+          message: error.message.isNotEmpty ? error.message : '链接已失效，请重新解析',
+          errorCode: error.code,
+        );
+      }
+      if (error.code == ParseErrorCode.timeout ||
+          error.message.contains('超时') ||
+          error.message.contains('网络')) {
+        return (
+          message: '网络问题，请检查网络后重试',
+          errorCode: networkFailureCode,
+        );
+      }
+    }
+    if (error is TimeoutException ||
+        error is SocketException ||
+        error is HttpException ||
+        error is http.ClientException) {
+      return (
+        message: '网络问题，请检查网络后重试',
+        errorCode: networkFailureCode,
+      );
+    }
+    if (triggerReason == 'cookie_missing_after_restart') {
+      LoginExpiredBus.markParseLoginRequired(platform);
+      return (
+        message: '该内容需要登录 $siteName 才能下载',
+        errorCode: ParseErrorCode.loginRequired,
+      );
+    }
+    return (
+      message: error is ParseFailure && error.message.isNotEmpty
+          ? error.message
+          : '链接已失效，请重新解析后重试',
+      errorCode: error is ParseFailure ? error.code : null,
+    );
+  }
+
+  Future<void> _failReresolveJob(
+    DownloadBatch batch,
+    DownloadJob job, {
+    required String transferJobId,
+    required String message,
+    required String nativeReason,
+    String? errorCode,
+  }) async {
+    job.state = JobState.failed;
+    job.transferState = 'failed';
+    job.isFinishing = false;
+    job.errorCode = errorCode;
+    job.error = message;
+    await _transferClient.markFailed(transferJobId, reason: nativeReason);
+    await _persist(batch);
+    notifyListeners();
+    if (batch.isTerminal) {
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: true,
+      );
+    }
+  }
+
   Future<void> _reresolveTransferJob(
     DownloadBatch batch,
-    DownloadJob job,
-  ) async {
+    DownloadJob job, {
+    String? reason,
+  }) async {
     final transferJobId = job.transferJobId;
     if (transferJobId == null) return;
     if (!_reresolvingTransferJobs.add(transferJobId)) return;
     try {
+      if (job.reresolveAttempts >= kMaxTransferReresolveAttempts) {
+        final siteName =
+            SiteRegistry.current.byId(batch.platform)?.displayName ??
+            batch.platform;
+        final needsLogin = reason == 'cookie_missing_after_restart';
+        if (needsLogin) {
+          LoginExpiredBus.markParseLoginRequired(batch.platform);
+        }
+        await DevLog.write(
+          'V16DL',
+          'transfer_reresolve_limit batch=${batch.batchId} job=$transferJobId '
+              'attempts=${job.reresolveAttempts} reason=${reason ?? "-"}',
+        );
+        await _failReresolveJob(
+          batch,
+          job,
+          transferJobId: transferJobId,
+          message: needsLogin
+              ? '该内容需要登录 $siteName 才能下载'
+              : '链接已失效，请重新解析后重试',
+          errorCode: needsLogin ? ParseErrorCode.loginRequired : null,
+          nativeReason: needsLogin
+              ? 'cookie_missing_reresolve_limit'
+              : 'url_expired_reresolve_limit',
+        );
+        return;
+      }
+
+      job.reresolveAttempts++;
+      await _persist(batch);
+
       final outcome =
           await (reparseForTesting?.call(batch.postUrl) ??
               parsePostOutcome(
@@ -8680,14 +8827,18 @@ class DownloadManager extends ChangeNotifier {
                 forceRefresh: true,
               ));
       final postIdx = job.itemIndex > 0 ? job.itemIndex - 1 : job.itemIndex;
-      if (postIdx < 0 || postIdx >= outcome.data.items.length) return;
+      if (postIdx < 0 || postIdx >= outcome.data.items.length) {
+        throw ParseFailure(ParseErrorCode.postNotFound, '链接已失效，请重新解析');
+      }
       final item = outcome.data.items[postIdx];
       final freshUrls = planFilesForItem(
         outcome.data,
         postIdx,
         formatPref: batch.formatPref,
       );
-      if (freshUrls == null || freshUrls.isEmpty) return;
+      if (freshUrls == null || freshUrls.isEmpty) {
+        throw ParseFailure(ParseErrorCode.postNotFound, '链接已失效，请重新解析');
+      }
 
       final String freshUrl;
       if (job.isLivePhoto && !job.isImage && freshUrls.length >= 2) {
@@ -8707,9 +8858,7 @@ class DownloadManager extends ChangeNotifier {
           .whereType<Map>()
           .map((m) => m.cast<String, dynamic>())
           .toList();
-      final cookieDomains = ((downloadConfig['cookieDomains'] as List?) ?? [])
-          .whereType<String>()
-          .toList();
+      final cookieDomains = resource.request.cookieDomains;
 
       final updated = await _transferClient.updateUrlAndResume(
         jobId: transferJobId,
@@ -8729,19 +8878,19 @@ class DownloadManager extends ChangeNotifier {
         'V16DL',
         'transfer_enqueue_failed batch=${batch.batchId} job=$transferJobId reason=$e',
       );
-      job.state = JobState.failed;
-      job.transferState = 'failed';
-      job.isFinishing = false;
-      job.error = '启动失败，点重试';
-      await _persist(batch);
-      notifyListeners();
-      if (batch.isTerminal) {
-        await _afterTerminal(
-          batch,
-          recovered: false,
-          fromTransferPipeline: true,
-        );
-      }
+      final classified = _classifyReresolveError(
+        batch.platform,
+        e,
+        triggerReason: reason,
+      );
+      await _failReresolveJob(
+        batch,
+        job,
+        transferJobId: transferJobId,
+        message: classified.message,
+        errorCode: classified.errorCode,
+        nativeReason: classified.errorCode ?? 'reresolve_failed',
+      );
     } finally {
       _reresolvingTransferJobs.remove(transferJobId);
     }
