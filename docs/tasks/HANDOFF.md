@@ -121,6 +121,7 @@
 2. `app/lib/services/download_manager.dart` 中的旧链路轮次与并发补丁代码：`round`、轮次抢占（`round_preempt`）、过期任务采纳（`adopt_stale_complete`）、僵尸任务二次取消（`zombie_task`）、`auto_resume` 退避定时器、`ResumableDownloadStore` 临时文件接管与 `_cleanupTransferOrphanLegacyTasks`；
 3. `app/lib/services/download_manager.dart` 中的 `_migrateLegacyBatchIfNeeded` 一次性迁移逻辑；
 4. `app/lib/pages/mine_page.dart`（开发者选项）与 `app/lib/services/settings.dart` 中的「使用旧下载链路（回退用）」（`useLegacyPipeline`）与「断网不自动续传（停在『点继续』）」（`manualResumeOnlyOnDisconnect`）开关及相关分支。
+5. `app/lib/pages/history_page.dart` 中的 `_confirmClearAll`（原「清空历史记录」菜单入口已于 v1.15 收尾移除：按 catalog 原则整库清空风险过大，入口已下线但保留实现待统一评估清理）。
 
 ### 6.4 v1.14 之后的演进计划
 

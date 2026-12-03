@@ -2052,7 +2052,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const Text('历史'),
+          const Text('已保存'),
           Text(
             '${filtered.length} 个帖子 · $itemCount 项',
             style: const TextStyle(
@@ -2109,16 +2109,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 anchorDelta: anchor?.top ?? 0,
               );
             },
-          ),
-        if (_records.isNotEmpty)
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert, size: 20),
-            onSelected: (v) {
-              if (v == 'clear') _confirmClearAll();
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'clear', child: Text('清空历史记录')),
-            ],
           ),
         const SizedBox(width: 4),
       ],
@@ -3184,6 +3174,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  // Entry removed from the app bar menu (see docs/tasks/HANDOFF.md); kept
+  // until full catalog cleanup is scheduled.
+  // ignore: unused_element
   Future<void> _confirmClearAll() async {
     final confirmed = await showDialog<bool>(
       context: context,

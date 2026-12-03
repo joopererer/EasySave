@@ -236,17 +236,48 @@ class HistoryThumb extends StatelessWidget {
     final coverMissing =
         asset == null && matched != null && isMissingHistoryFile(matched);
 
+    final allNotFound =
+        visible.isNotEmpty && visible.every((f) => f.status == FileStatus.notFound);
+    final missing =
+        coverMissing ||
+        (locator.isFullyAuthorized && locator.scanned && allNotFound);
+
+    final isVideo = remote?.type == 'video' || matched?.isImage == false;
+    final neutralPlaceholder = ColoredBox(
+      color: missing
+          ? (Theme.of(context).brightness == Brightness.dark
+                ? Colors.white10
+                : Colors.grey.shade200)
+          : SecondaryBg.beige(context),
+      child: Center(
+        child: Icon(
+          isVideo ? Icons.videocam_outlined : Icons.photo_outlined,
+          size: brokenIconSize,
+          color: AppTokens.textSecondary,
+        ),
+      ),
+    );
+
+    final hasRemoteCover =
+        remote != null &&
+        (urlsFor(remote).isNotEmpty || (remote.thumbnailUrl?.isNotEmpty ?? false));
+    final fallbackCover = (!coverMissing && hasRemoteCover)
+        ? CoverImage(
+            item: remote,
+            platform: record.platform,
+            fit: fit,
+            width: width,
+            height: height,
+            placeholder: neutralPlaceholder,
+            errorPlaceholder: neutralPlaceholder,
+          )
+        : neutralPlaceholder;
+
     if (asset != null && !undecodable) {
       return _withDecodeWarning(
         VerifiedAssetImage(
           asset,
-          fallback: CoverImage(
-            item: remote ?? MediaItem(type: 'image', url: ''),
-            platform: (record.platform),
-            fit: fit,
-            width: width,
-            height: height,
-          ),
+          fallback: fallbackCover,
           isOriginal: false,
           thumbnailSize: thumbnailSize,
           fit: fit,
@@ -260,15 +291,9 @@ class HistoryThumb extends StatelessWidget {
       );
     }
 
-    if (!coverMissing && remote != null && remote.url.startsWith('http')) {
+    if (!coverMissing && hasRemoteCover) {
       return _withDecodeWarning(
-        CoverImage(
-          item: remote,
-          platform: (record.platform),
-          fit: fit,
-          width: width,
-          height: height,
-        ),
+        fallbackCover,
         record: record,
         itemIndex: itemIndex,
         width: width,
@@ -285,27 +310,8 @@ class HistoryThumb extends StatelessWidget {
       return ShimmerBox(width: width, height: height);
     }
 
-    final allNotFound =
-        visible.isNotEmpty && visible.every((f) => f.status == FileStatus.notFound);
-    final missing =
-        coverMissing ||
-        (locator.isFullyAuthorized && locator.scanned && allNotFound);
-
     return _withDecodeWarning(
-      ColoredBox(
-        color: missing
-            ? (Theme.of(context).brightness == Brightness.dark
-                  ? Colors.white10
-                  : Colors.grey.shade200)
-            : SecondaryBg.beige(context),
-        child: Center(
-          child: Icon(
-            missing ? Icons.broken_image : Icons.photo_outlined,
-            size: brokenIconSize,
-            color: AppTokens.textSecondary,
-          ),
-        ),
-      ),
+      neutralPlaceholder,
       record: record,
       itemIndex: itemIndex,
       width: width,
@@ -1047,6 +1053,7 @@ class WaterfallPostCard extends StatelessWidget {
                                 AiLabelBadge(
                                   text: record.aiLabel,
                                   source: record.aiLabelSource,
+                                  onMedia: true,
                                 ),
                               ],
                             ),
@@ -1519,6 +1526,7 @@ class AllMediaCard extends StatelessWidget {
                   child: AiLabelBadge(
                     text: record.aiLabel,
                     source: record.aiLabelSource,
+                    onMedia: true,
                   ),
                 ),
               if (selectionMode)

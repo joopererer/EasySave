@@ -1,4 +1,4 @@
-// Bottom-navigation shell: 解析 / 历史 / 我的.
+// Bottom-navigation shell: 解析 / 已保存 / 我的.
 
 import 'dart:async';
 
@@ -229,7 +229,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               onTap: _select,
               items: const [
                 BottomNavigationBarItem(icon: Icon(Icons.search), label: '解析'),
-                BottomNavigationBarItem(icon: Icon(Icons.history), label: '历史'),
+                BottomNavigationBarItem(icon: Icon(Icons.history), label: '已保存'),
                 BottomNavigationBarItem(icon: Icon(Icons.person), label: '我的'),
               ],
             ),

@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/dev_log.dart';
-import '../services/gallery_locator_service.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/verified_media.dart';
@@ -54,6 +57,162 @@ class VerifiedAssetImage extends StatefulWidget {
   @visibleForTesting
   static Duration lateRetryDelay = const Duration(seconds: 20);
 
+  /// How long a local thumbnail decode failure is remembered per `(mediaId, modified)`
+  /// so cards fall back directly to cached/network covers without flickering or
+  /// retrying native thumbnail decode on every rebuild.
+  @visibleForTesting
+  static Duration thumbFailureTtl = const Duration(hours: 24);
+
+  /// Clock seam for local thumbnail failure TTL tests.
+  @visibleForTesting
+  static DateTime Function() clockForTesting = DateTime.now;
+
+  /// Test seam for native `MediaMetadataRetriever` video frame extraction.
+  @visibleForTesting
+  static Future<String?> Function(
+    AssetEntity asset,
+    int maxSize,
+  )?
+  extractVideoThumbForTesting;
+
+  static const _mediaChannel = MethodChannel('easysave/media');
+  static const _thumbFailPrefsKey = 'local_thumb_failed_v1';
+  static final Map<String, DateTime> _localThumbFailures = {};
+  static final Map<String, String> _extractedVideoThumbs = {};
+  static final Map<String, Future<String?>> _inFlightVideoExtracts = {};
+  static bool _prefsHydrated = false;
+
+  /// Cache key binding a thumbnail decision to both MediaStore ID and
+  /// modification time so replacing or re-downloading the asset invalidates it.
+  static String thumbCacheKey(AssetEntity asset) =>
+      '${asset.id}|${asset.modifiedDateSecond ?? 0}';
+
+  static void _ensurePrefsHydrated() {
+    if (_prefsHydrated) return;
+    _prefsHydrated = true;
+    unawaited(_hydrateThumbFailuresFromPrefs());
+  }
+
+  static Future<void> _hydrateThumbFailuresFromPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_thumbFailPrefsKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final now = clockForTesting();
+      for (final entry in decoded.entries) {
+        final key = entry.key?.toString() ?? '';
+        final ms = entry.value is num ? (entry.value as num).toInt() : 0;
+        if (key.isEmpty || ms <= 0) continue;
+        final ts = DateTime.fromMillisecondsSinceEpoch(ms);
+        if (now.difference(ts) < thumbFailureTtl) {
+          _localThumbFailures.putIfAbsent(key, () => ts);
+        }
+      }
+    } catch (_) {
+      // Best-effort persistence only.
+    }
+  }
+
+  static Future<void> _persistThumbFailures() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final now = clockForTesting();
+      final trimmed = <String, int>{};
+      for (final entry in _localThumbFailures.entries) {
+        if (now.difference(entry.value) < thumbFailureTtl) {
+          trimmed[entry.key] = entry.value.millisecondsSinceEpoch;
+        }
+      }
+      if (trimmed.length > 500) {
+        final keep = trimmed.entries.toList()
+          ..sort((a, b) => a.value.compareTo(b.value));
+        final cut = keep.sublist(keep.length - 500);
+        trimmed
+          ..clear()
+          ..addEntries(cut);
+      }
+      await prefs.setString(_thumbFailPrefsKey, jsonEncode(trimmed));
+    } catch (_) {
+      // Best-effort persistence only.
+    }
+  }
+
+  /// Returns true if local thumbnail decoding for [asset] already failed
+  /// within [thumbFailureTtl].
+  static bool isLocalThumbFailed(AssetEntity asset) {
+    _ensurePrefsHydrated();
+    final key = thumbCacheKey(asset);
+    final ts = _localThumbFailures[key];
+    if (ts == null) return false;
+    if (clockForTesting().difference(ts) >= thumbFailureTtl) {
+      _localThumbFailures.remove(key);
+      return false;
+    }
+    return true;
+  }
+
+  /// Records that local thumbnail decoding (and video fallback, if applicable)
+  /// failed for [asset] so subsequent builds immediately render fallback.
+  static void recordLocalThumbFailure(AssetEntity asset) {
+    final key = thumbCacheKey(asset);
+    _localThumbFailures[key] = clockForTesting();
+    unawaited(_persistThumbFailures());
+  }
+
+  /// Clears remembered local thumbnail failures for [mediaId].
+  static void clearLocalThumbFailureForMediaId(String mediaId) {
+    final prefix = '$mediaId|';
+    _localThumbFailures.removeWhere((k, _) => k.startsWith(prefix));
+    _extractedVideoThumbs.removeWhere((k, _) => k.startsWith(prefix));
+  }
+
+  static String? extractedVideoThumbPath(AssetEntity asset) {
+    final path = _extractedVideoThumbs[thumbCacheKey(asset)];
+    if (path == null || path.isEmpty) return null;
+    if (extractVideoThumbForTesting == null && !File(path).existsSync()) {
+      _extractedVideoThumbs.remove(thumbCacheKey(asset));
+      return null;
+    }
+    return path;
+  }
+
+  static Future<String?> _extractVideoThumbOnce(
+    AssetEntity asset,
+    int maxSize,
+  ) {
+    final key = thumbCacheKey(asset);
+    final cached = extractedVideoThumbPath(asset);
+    if (cached != null) return Future.value(cached);
+    final existing = _inFlightVideoExtracts[key];
+    if (existing != null) return existing;
+    final future = () async {
+      try {
+        final path = await (extractVideoThumbForTesting != null
+            ? extractVideoThumbForTesting!(asset, maxSize)
+            : _mediaChannel
+                .invokeMethod<String>('extractVideoThumb', {
+                  'mediaId': asset.id,
+                  'maxSize': maxSize,
+                  'modifiedSec': asset.modifiedDateSecond ?? 0,
+                })
+                .timeout(const Duration(seconds: 6)));
+        if (path != null && path.isNotEmpty) {
+          _extractedVideoThumbs[key] = path;
+          return path;
+        }
+      } catch (_) {
+        // Extraction unavailable or failed; caller falls back to cover.
+      } finally {
+        _inFlightVideoExtracts.remove(key);
+      }
+      return null;
+    }();
+    _inFlightVideoExtracts[key] = future;
+    return future;
+  }
+
   /// The image provider this widget shows; the gallery keeps the same
   /// provider alive so a revisited page reuses the decoded image.
   static ImageProvider providerFor(
@@ -69,19 +228,31 @@ class VerifiedAssetImage extends StatefulWidget {
   static final Set<String> _knownPresent = {};
 
   @visibleForTesting
-  static void resetKnownPresentForTesting() => _knownPresent.clear();
+  static void resetKnownPresentForTesting() {
+    _knownPresent.clear();
+    _localThumbFailures.clear();
+    _extractedVideoThumbs.clear();
+    _inFlightVideoExtracts.clear();
+    _prefsHydrated = false;
+    thumbFailureTtl = const Duration(hours: 24);
+    clockForTesting = DateTime.now;
+    extractVideoThumbForTesting = null;
+  }
 
   @override
   State<VerifiedAssetImage> createState() => _VerifiedAssetImageState();
 }
 
 class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBindingObserver {
-  late Future<bool> _exists = _verify();
+  Future<bool>? _exists;
+  bool _verifiedPresent = false;
   bool _failed = false;
   bool _frameSeen = false;
   bool _timedOut = false;
   bool _lateArrived = false;
   bool _retryAttempted = false;
+  bool _videoExtractAttempted = false;
+  String? _extractedVideoPath;
   Timer? _watchdog;
   Timer? _retryTimer;
   DateTime? _requestStartTime;
@@ -97,20 +268,72 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
       '${widget.asset.id}/${widget.isOriginal ? 'original' : 'thumb'}/'
       '${widget.thumbnailSize.width}x${widget.thumbnailSize.height}';
 
-  ImageProvider get _provider => VerifiedAssetImage.providerFor(widget.asset,
-      isOriginal: widget.isOriginal, thumbnailSize: widget.thumbnailSize);
+  ImageProvider? _cachedProvider;
+  ImageProvider get _provider => _cachedProvider ??= VerifiedAssetImage.providerFor(
+        widget.asset,
+        isOriginal: widget.isOriginal,
+        thumbnailSize: widget.thumbnailSize,
+      );
 
   Future<bool> _verify() async {
     final id = widget.asset.id;
     final present = await (widget.verifyExistence ??
         VerifiedAssetImage.existenceForTesting ??
         mediaExists)(id);
+    _verifiedPresent = present;
     if (present) {
       VerifiedAssetImage._knownPresent.add(id);
     } else {
       VerifiedAssetImage._knownPresent.remove(id);
     }
     return present;
+  }
+
+  bool get _hasTerminalLocalThumbState =>
+      !widget.isOriginal &&
+      (VerifiedAssetImage.isLocalThumbFailed(widget.asset) ||
+          _extractedVideoPath != null);
+
+  void _initLoadState({bool clearVideoExtract = false}) {
+    if (clearVideoExtract) {
+      _videoExtractAttempted = false;
+    }
+    _extractedVideoPath = widget.isOriginal
+        ? null
+        : VerifiedAssetImage.extractedVideoThumbPath(widget.asset);
+    _verifiedPresent = false;
+    _failed =
+        !widget.isOriginal && VerifiedAssetImage.isLocalThumbFailed(widget.asset);
+    _timedOut = false;
+    _frameSeen = false;
+    _imageInfo = null;
+    _lateArrived = false;
+    _retryAttempted = false;
+    if (_failed) {
+      _cachedProvider = null;
+      _exists = Future.value(true);
+      _watchdog?.cancel();
+      _retryTimer?.cancel();
+      _cleanupStream();
+      ThumbnailDiagnostics.instance.abandon(_request);
+      _request = null;
+      return;
+    }
+    _exists = _verify();
+    if (_extractedVideoPath != null) {
+      _cachedProvider = null;
+      _watchdog?.cancel();
+      _retryTimer?.cancel();
+      _cleanupStream();
+      return;
+    }
+    _cachedProvider = VerifiedAssetImage.providerFor(
+      widget.asset,
+      isOriginal: widget.isOriginal,
+      thumbnailSize: widget.thumbnailSize,
+    );
+    _startWatchdog();
+    _listenToStream();
   }
 
   void _listenToStream() {
@@ -188,12 +411,23 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
         'event=late_retry key=$_thumbKey result=fail',
       ));
     }
+    if (_verifiedPresent) {
+      _invalidate();
+    }
   }
 
   void _scheduleRetry() {
+    if (_hasTerminalLocalThumbState || _failed) return;
     _retryTimer?.cancel();
     _retryTimer = Timer(VerifiedAssetImage.lateRetryDelay, () {
-      if (!mounted || _frameSeen || _imageInfo != null || _retryAttempted) return;
+      if (!mounted ||
+          _frameSeen ||
+          _imageInfo != null ||
+          _retryAttempted ||
+          _hasTerminalLocalThumbState ||
+          _failed) {
+        return;
+      }
       _retryAttempted = true;
       _listenToStream();
     });
@@ -238,8 +472,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _startWatchdog();
-    _listenToStream();
+    _initLoadState(clearVideoExtract: true);
   }
 
   @override
@@ -255,6 +488,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      if (_hasTerminalLocalThumbState || _failed) return;
       _startWatchdog();
       _listenToStream();
       final exists = _verify();
@@ -267,30 +501,62 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   @override
   void didUpdateWidget(VerifiedAssetImage old) {
     super.didUpdateWidget(old);
-    if (old.asset.id != widget.asset.id) {
-      _exists = _verify();
-      _failed = false;
-      _imageInfo = null;
-      _lateArrived = false;
-      _retryAttempted = false;
+    if (old.asset.id != widget.asset.id ||
+        old.asset.modifiedDateSecond != widget.asset.modifiedDateSecond ||
+        old.isOriginal != widget.isOriginal) {
       _retryTimer?.cancel();
-      _startWatchdog();
-      _listenToStream();
+      _initLoadState(clearVideoExtract: true);
     }
   }
 
   void _invalidate() {
     if (_failed) return;
+    final asset = widget.asset;
+    if (!widget.isOriginal &&
+        asset.type == AssetType.video &&
+        !_videoExtractAttempted) {
+      _videoExtractAttempted = true;
+      _watchdog?.cancel();
+      _retryTimer?.cancel();
+      _cleanupStream();
+      ThumbnailDiagnostics.instance.failed(_request);
+      _request = null;
+      final maxSize = widget.thumbnailSize.width > widget.thumbnailSize.height
+          ? widget.thumbnailSize.width
+          : widget.thumbnailSize.height;
+      unawaited(
+        VerifiedAssetImage._extractVideoThumbOnce(asset, maxSize).then((path) {
+          if (!mounted || VerifiedAssetImage.thumbCacheKey(widget.asset) != VerifiedAssetImage.thumbCacheKey(asset)) {
+            return;
+          }
+          if (path != null && path.isNotEmpty) {
+            setState(() {
+              _extractedVideoPath = path;
+            });
+            return;
+          }
+          VerifiedAssetImage.recordLocalThumbFailure(asset);
+          setState(() {
+            _failed = true;
+          });
+          widget.onFailed?.call();
+        }),
+      );
+      return;
+    }
     _failed = true;
     _watchdog?.cancel();
     _retryTimer?.cancel();
-    final id = widget.asset.id;
-    VerifiedAssetImage._knownPresent.remove(id);
+    _cleanupStream();
     ThumbnailDiagnostics.instance.failed(_request);
     _request = null;
+    if (!widget.isOriginal) {
+      VerifiedAssetImage.recordLocalThumbFailure(asset);
+    } else {
+      VerifiedAssetImage._knownPresent.remove(asset.id);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      GalleryLocatorService.instance.markUnreadable(id);
-      if (mounted && widget.asset.id == id) setState(() {});
+      if (mounted && widget.asset.id == asset.id) setState(() {});
       widget.onFailed?.call();
     });
   }
@@ -304,12 +570,39 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<bool>(
-    future: _exists,
-    initialData: VerifiedAssetImage._knownPresent.contains(widget.asset.id) ? true : null,
-    builder: (context, snapshot) {
-      if (_failed) return widget.fallback;
-      if (_timedOut && _imageInfo == null) return widget.fallback;
+  Widget build(BuildContext context) {
+    if (_failed ||
+        (!widget.isOriginal &&
+            VerifiedAssetImage.isLocalThumbFailed(widget.asset))) {
+      return widget.fallback;
+    }
+    if (_extractedVideoPath != null) {
+      return Image.file(
+        File(_extractedVideoPath!),
+        key: ValueKey('vthumb-${widget.asset.id}'),
+        fit: widget.fit,
+        gaplessPlayback: true,
+        width: widget.width,
+        height: widget.height,
+        frameBuilder: (context, child, frame, wasSync) {
+          if (frame != null && !_frameSeen) {
+            _frameSeen = true;
+            widget.onFrame?.call();
+          }
+          return child;
+        },
+        errorBuilder: (_, _, _) {
+          VerifiedAssetImage.recordLocalThumbFailure(widget.asset);
+          return widget.fallback;
+        },
+      );
+    }
+    return FutureBuilder<bool>(
+      future: _exists,
+      initialData: VerifiedAssetImage._knownPresent.contains(widget.asset.id) ? true : null,
+      builder: (context, snapshot) {
+        if (_failed) return widget.fallback;
+        if (_timedOut && _imageInfo == null) return widget.fallback;
       if (snapshot.connectionState == ConnectionState.done && snapshot.data != true) {
         PaintingBinding.instance.imageCache.evict(_provider);
         ThumbnailDiagnostics.instance.abandon(_request);
@@ -363,7 +656,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
           ),
         );
       }
-      return imageWidget;
-    },
-  );
+        return imageWidget;
+      },
+    );
+  }
 }

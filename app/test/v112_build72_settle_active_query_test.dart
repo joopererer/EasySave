@@ -483,7 +483,7 @@ void main() {
 
       // Deletion prompt for records is shown
       expect(find.text('删除 1 条记录？'), findsOneWidget);
-      expect(find.text('记录会从历史中移除，可以撤销。'), findsOneWidget);
+      expect(find.text('记录会从已保存中移除，可以撤销。'), findsOneWidget);
 
       // "0 项" or "同时删除相册中的" MUST NEVER appear!
       expect(find.textContaining('0 项'), findsNothing);

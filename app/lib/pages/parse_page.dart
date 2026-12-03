@@ -7,8 +7,6 @@ import 'package:flutter/material.dart';
 import '../widgets/ai_label_badge.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:photo_manager/photo_manager.dart';
-import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -36,6 +34,7 @@ import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/history_browser_flow.dart';
+import '../widgets/history_cards.dart';
 import '../widgets/parse_feedback.dart';
 import '../widgets/shared.dart';
 import 'batch_page.dart';
@@ -1598,77 +1597,22 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     }
   }
 
-  /// 48px leading thumbnail; reads local album asset without CDN requests.
+  /// 48px leading thumbnail sharing the unified fallback chain:
+  /// local thumbnail (with video frame fallback & failure TTL) -> cached cover ->
+  /// network cover -> neutral placeholder (never broken_image).
   Widget? _thumbOf(BuildContext context, HistoryRecord record) {
-    final locator = GalleryLocatorService.instance;
-
-    AssetEntity? asset;
-    for (final f in record.files) {
-      asset =
-          locator.getAssetById(f.mediaId) ??
-          locator.locateAsset(f, record.postId);
-      if (asset != null) break;
-    }
-
-    if (asset != null) {
-      return ClipRRect(
-        borderRadius: const BorderRadius.all(Radius.circular(8)),
-        child: Container(
-          width: 48,
-          height: 48,
-          color: SecondaryBg.beige(context),
-          child: Image(
-            image: AssetEntityImageProvider(
-              asset,
-              isOriginal: false,
-              thumbnailSize: LocalThumbnailTiers.small,
-            ),
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-              if (wasSynchronouslyLoaded) return child;
-              return AnimatedOpacity(
-                opacity: frame == null ? 0.0 : 1.0,
-                duration: const Duration(milliseconds: 200),
-                curve: Curves.easeOut,
-                child: child,
-              );
-            },
-            errorBuilder: (_, __, ___) => const Center(
-              child: Icon(Icons.broken_image, size: 24, color: Colors.grey),
-            ),
-          ),
-        ),
-      );
-    }
-
-    final allNotFound =
-        record.files.isNotEmpty &&
-        record.files.every((f) => f.status == FileStatus.notFound);
-
-    if (locator.isFullyAuthorized && locator.scanned && allNotFound) {
-      return Container(
+    return ClipRRect(
+      borderRadius: const BorderRadius.all(Radius.circular(8)),
+      child: SizedBox(
         width: 48,
         height: 48,
-        decoration: BoxDecoration(
-          color: Colors.grey.shade200,
-          borderRadius: const BorderRadius.all(Radius.circular(8)),
+        child: HistoryThumb(
+          record: record,
+          width: 48,
+          height: 48,
+          thumbnailSize: LocalThumbnailTiers.small,
+          fit: BoxFit.cover,
         ),
-        child: const Icon(Icons.broken_image, size: 24, color: Colors.grey),
-      );
-    }
-
-    return Container(
-      width: 48,
-      height: 48,
-      decoration: BoxDecoration(
-        color: SecondaryBg.beige(context),
-        borderRadius: const BorderRadius.all(Radius.circular(8)),
-      ),
-      child: const Icon(
-        Icons.photo_outlined,
-        size: 24,
-        color: AppTokens.textSecondary,
       ),
     );
   }

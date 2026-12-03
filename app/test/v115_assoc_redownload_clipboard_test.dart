@@ -469,7 +469,7 @@ void main() {
 
       await tester.pumpWidget(const MaterialApp(home: MainShell()));
       await settleUi(tester);
-      await tester.tap(find.text('历史'), warnIfMissed: false);
+      await tester.tap(find.text('已保存'), warnIfMissed: false);
       await settleUi(tester);
 
       // Now place the bubble-downloading short link into the clipboard and return to app.

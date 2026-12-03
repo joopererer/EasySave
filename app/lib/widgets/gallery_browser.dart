@@ -2081,6 +2081,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                         AiLabelBadge(
                           text: widget.aiLabel,
                           source: widget.aiLabelSource,
+                          onMedia: true,
                         ),
                         // Selection tools: 全选 and 取消选择 only make sense once
                         // something is selected, and they belong next to the
@@ -2823,31 +2824,35 @@ class _ThumbnailImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final placeholder = Container(
+      color: Colors.grey.shade800,
+      child: Icon(
+        item.type == 'video' ? Icons.videocam_outlined : Icons.photo_outlined,
+        size: 18,
+        color: Colors.white54,
+      ),
+    );
     if (item.missing || item.status == FileStatus.notFound) {
-      return Container(
-        color: Colors.grey.shade800,
-        child: const Icon(Icons.broken_image, size: 18, color: Colors.white54),
-      );
+      return placeholder;
     }
+    final cover = CoverImage(
+      item: item.toMediaItem(),
+      platform: (platform),
+      fit: BoxFit.cover,
+      cacheWidth: 400,
+      placeholder: placeholder,
+      errorPlaceholder: placeholder,
+    );
     if (item.asset != null) {
       return VerifiedAssetImage(
         item.asset!,
-        fallback: CoverImage(
-          item: item.toMediaItem(),
-          platform: (platform),
-          fit: BoxFit.contain,
-        ),
+        fallback: cover,
         isOriginal: false,
         thumbnailSize: LocalThumbnailTiers.small,
         fit: BoxFit.cover,
       );
     }
-    return CoverImage(
-      item: item.toMediaItem(),
-      platform: (platform),
-      fit: BoxFit.cover,
-      cacheWidth: 400,
-    );
+    return cover;
   }
 }
 
@@ -3824,6 +3829,7 @@ Widget viewerStillPlaceholder({
     platform: platform,
     fit: fit,
     cacheWidth: 400,
+    errorPlaceholder: const SizedBox.shrink(),
     onFrame: onFrame,
   );
 }
@@ -3848,6 +3854,7 @@ Widget viewerFullStill({
         platform: platform,
         fit: fit,
         fullResolution: true,
+        errorPlaceholder: const SizedBox.shrink(),
       ),
       isOriginal: true,
       fit: fit,
@@ -3866,6 +3873,7 @@ Widget viewerFullStill({
     platform: platform,
     fit: fit,
     fullResolution: true,
+    errorPlaceholder: const SizedBox.shrink(),
     onFrame: () {
       onFrame?.call();
       signals.onFrame();

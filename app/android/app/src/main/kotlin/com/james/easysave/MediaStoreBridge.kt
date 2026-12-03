@@ -5,6 +5,8 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -20,6 +22,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
@@ -236,6 +239,7 @@ class MediaStoreBridge(private val context: Context) {
             "diagnoseMediaDup" -> diagnoseMediaDup(call, result)
             "mediaMd5" -> mediaMd5(call, result)
             "listSidecars" -> listSidecars(result)
+            "extractVideoThumb" -> extractVideoThumb(call, result)
             else -> return false
         }
         return true
@@ -846,6 +850,104 @@ class MediaStoreBridge(private val context: Context) {
                 }
             }
             main.post { result.success(out) }
+        }
+    }
+
+    /**
+     * Fallback thumbnail extraction for videos when MediaStore / photo_manager
+     * thumbnail decoding fails. Decodes one sync frame via [MediaMetadataRetriever]
+     * and caches the JPEG under `cacheDir/easysave_video_thumbs/`.
+     */
+    private fun extractVideoThumb(call: MethodCall, result: MethodChannel.Result) {
+        val idStr = call.argument<String>("mediaId")?.trim()
+        val mediaId = idStr?.toLongOrNull()
+        val maxSize = (call.argument<Number>("maxSize")?.toInt() ?: 400).coerceIn(96, 800)
+        val modifiedSec = call.argument<Number>("modifiedSec")?.toLong() ?: 0L
+        if (mediaId == null) {
+            result.success(null)
+            return
+        }
+        val main = Handler(Looper.getMainLooper())
+        headerPool.execute {
+            val cacheDir = File(context.cacheDir, "easysave_video_thumbs")
+            val outFile = File(cacheDir, "${mediaId}_${modifiedSec}_$maxSize.jpg")
+            if (outFile.exists() && outFile.length() > 0L) {
+                main.post { result.success(outFile.absolutePath) }
+                return@execute
+            }
+            val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, mediaId)
+            val retriever = MediaMetadataRetriever()
+            var frame: Bitmap? = null
+            var scaled: Bitmap? = null
+            val path: String? = try {
+                retriever.setDataSource(context, uri)
+                frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        -1L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        maxSize,
+                        maxSize,
+                    )
+                } else {
+                    retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+                if (frame == null) {
+                    null
+                } else {
+                    val bitmapToWrite = if (frame.width > maxSize || frame.height > maxSize) {
+                        val ratio = minOf(maxSize.toFloat() / frame.width, maxSize.toFloat() / frame.height)
+                        val w = (frame.width * ratio).toInt().coerceAtLeast(1)
+                        val h = (frame.height * ratio).toInt().coerceAtLeast(1)
+                        scaled = Bitmap.createScaledBitmap(frame, w, h, true)
+                        scaled
+                    } else {
+                        frame
+                    }
+                    cacheDir.mkdirs()
+                    val tmp = File(cacheDir, "${outFile.name}.tmp")
+                    try {
+                        FileOutputStream(tmp).use { fos ->
+                            if (!bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, 82, fos)) {
+                                return@use
+                            }
+                            fos.flush()
+                        }
+                        if (tmp.exists() && tmp.length() > 0L && tmp.renameTo(outFile)) {
+                            trimVideoThumbCache(cacheDir, keepName = outFile.name)
+                            outFile.absolutePath
+                        } else {
+                            tmp.delete()
+                            null
+                        }
+                    } catch (_: Throwable) {
+                        tmp.delete()
+                        null
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Throwable) {
+                }
+                if (scaled != null && scaled !== frame) {
+                    scaled.recycle()
+                }
+                frame?.recycle()
+            }
+            main.post { result.success(path) }
+        }
+    }
+
+    private fun trimVideoThumbCache(dir: File, keepName: String, maxBytes: Long = 32L * 1024 * 1024) {
+        val files = dir.listFiles()?.filter { it.isFile && it.name != keepName } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= maxBytes) return
+        for (old in files.sortedBy { it.lastModified() }) {
+            if (total <= maxBytes) break
+            total -= old.length()
+            old.delete()
         }
     }
 }

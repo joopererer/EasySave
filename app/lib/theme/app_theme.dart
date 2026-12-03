@@ -84,3 +84,23 @@ class SecondaryBg {
       ? AppTokens.darkBeigeBg
       : AppTokens.beigeBg;
 }
+
+/// Dark/light aware colors for [AiLabelBadge] on card surfaces vs photo overlays.
+abstract final class AiBadgePalette {
+  static Color text(BuildContext context, {bool onMedia = false}) {
+    if (onMedia) return Colors.white;
+    return Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFFFFB4AB)
+        : const Color(0xFFB71C1C);
+  }
+
+  static Color border(BuildContext context) =>
+      Theme.of(context).colorScheme.primary;
+
+  static Color background(BuildContext context, {bool onMedia = false}) {
+    if (onMedia) return Colors.black.withValues(alpha: 0.48);
+    return Theme.of(context).brightness == Brightness.dark
+        ? const Color(0x2EF26A75)
+        : const Color(0x1FEA3B48);
+  }
+}

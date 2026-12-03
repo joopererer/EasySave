@@ -89,6 +89,7 @@ class CoverImage extends StatefulWidget {
     this.width,
     this.height,
     this.placeholder,
+    this.errorPlaceholder,
     this.fullResolution = false,
     this.onFrame,
     this.onError,
@@ -101,6 +102,11 @@ class CoverImage extends StatefulWidget {
   final double? width;
   final double? height;
   final Widget? placeholder;
+
+  /// Optional neutral placeholder shown instead of retry text or broken icon
+  /// when no cover URL is declared or network + cache both fail (used by
+  /// thumbnails across history cards, 最近保存, and viewer strip).
+  final Widget? errorPlaceholder;
   final bool fullResolution;
 
   /// Called once, when the first frame of this image has painted (v1.11 batch
@@ -135,11 +141,14 @@ class _CoverImageState extends State<CoverImage> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.item.url.isEmpty && (widget.item.posterUrl?.isEmpty ?? true)) {
-      return const ColoredBox(
-        color: Colors.black12,
-        child: Center(child: Icon(Icons.broken_image)),
-      );
+    final hasAnyUrl = urlsFor(widget.item).any((u) => u.isNotEmpty) ||
+        (widget.item.thumbnailUrl?.isNotEmpty == true);
+    if (!hasAnyUrl) {
+      return widget.errorPlaceholder ??
+          const ColoredBox(
+            color: Colors.black12,
+            child: Center(child: Icon(Icons.broken_image)),
+          );
     }
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -168,6 +177,9 @@ class _CoverImageState extends State<CoverImage> {
           },
           errorBuilder: (context, error, _) {
             _reportError();
+            if (widget.errorPlaceholder != null) {
+              return widget.errorPlaceholder!;
+            }
             return ColoredBox(
               color: Colors.black12,
               child: InkWell(
@@ -303,7 +315,7 @@ class CdnImage extends ImageProvider<CdnImage> {
     final resources = _imageResources(policy);
     final ordered = <MediaRequestResource>[];
     for (final url in [
-      if (cacheWidth != null && item.thumbnailUrl != null) item.thumbnailUrl!,
+      if (item.thumbnailUrl != null) item.thumbnailUrl!,
       ...urlsFor(item),
     ]) {
       final resource = resources.where((r) => r.url == url).firstOrNull;
