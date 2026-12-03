@@ -6,7 +6,9 @@ import com.james.easysave.transfer.JobCategory
 import com.james.easysave.transfer.JobState
 import com.james.easysave.transfer.TransferJob
 import com.james.easysave.transfer.TransferStore
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -155,6 +157,116 @@ class DriveAutoEnqueueTest {
                 ),
                 enqueued.map { it.assetId },
             )
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `post localDeleted mark and ack clear`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = DriveUploadStore(context, "post_del_ack_${System.nanoTime()}.db")
+        try {
+            val deletedJob = DriveUploadJob(
+                assetId = "xhs:post_del#1:main",
+                mediaId = "501",
+                platform = "xhs",
+                postId = "post_del",
+                itemIndex = 1,
+                role = "main",
+                fileName = "f1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_501",
+                md5 = "md5_501",
+                localDeletedAt = 1_700_050_000_000L,
+            )
+            store.upsertJob(deletedJob)
+            store.upsertPostMeta(
+                DrivePostMeta(
+                    postKey = "xhs:post_del",
+                    platform = "xhs",
+                    postId = "post_del",
+                    title = "orig",
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+
+            val enqueuedReasons = mutableListOf<Triple<String, String, String>>()
+            val (marked, enqDel) = DriveUploadChannels.markPostsLocalDeleted(
+                context = context,
+                posts = listOf("xhs" to "post_del", "xhs" to "never_backed_up"),
+                nowMs = 1_700_100_000_000L,
+                storeOverride = store,
+                checkAuth = { true },
+                startServiceFn = {},
+                enqueuePostJsonFn = { platform, postId, reason ->
+                    enqueuedReasons.add(Triple(platform, postId, reason))
+                    true
+                },
+            )
+            assertEquals(1, marked)
+            assertEquals(1, enqDel)
+            assertEquals(1_700_100_000_000L, store.getPostMeta("xhs:post_del")?.localDeletedAt)
+            assertNull(store.getPostMeta("xhs:never_backed_up"))
+            assertEquals(listOf(Triple("xhs", "post_del", "content_changed")), enqueuedReasons)
+
+            // Verify generated JSON before re-download carries post-level localDeleted.
+            val deletedJson = NativePostJsonBuilder(store, store).build("xhs", "post_del")!!
+            assertTrue(deletedJson.contains("\"localDeleted\":true"))
+
+            // Re-download occurs -> ackHistoryWritten updates metadata and calls clearLocalDeletedOnAck.
+            // Even when autoBackup is OFF, localDeleted on post & job is cleared and JSON rewrite queues.
+            store.upsertPostMeta(
+                DrivePostMeta(
+                    postKey = "xhs:post_del",
+                    platform = "xhs",
+                    postId = "post_del",
+                    title = "orig",
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+            enqueuedReasons.clear()
+            val ackFiles = listOf(
+                com.james.easysave.transfer.TransferChannels.AckHistoryFile(
+                    jobId = "re_dl_1",
+                    mediaId = "502",
+                    platform = "xhs",
+                    postId = "post_del",
+                    itemIndex = 1,
+                    role = "main",
+                ),
+            )
+            val (clearedCount, enqClear) = DriveUploadChannels.clearLocalDeletedOnAck(
+                context = context,
+                postMetas = listOf(
+                    DrivePostMeta(
+                        postKey = "xhs:post_del",
+                        platform = "xhs",
+                        postId = "post_del",
+                        title = "orig",
+                        downloadedAt = 1_700_000_000_000L,
+                    ),
+                ),
+                ackFiles = ackFiles,
+                storeOverride = store,
+                checkAuth = { true },
+                startServiceFn = {},
+                enqueuePostJsonFn = { platform, postId, reason ->
+                    enqueuedReasons.add(Triple(platform, postId, reason))
+                    true
+                },
+            )
+            assertEquals(1, clearedCount)
+            assertEquals(1, enqClear)
+            assertNull(store.getPostMeta("xhs:post_del")?.localDeletedAt)
+            assertNull(store.getJob("xhs:post_del#1:main")?.localDeletedAt)
+            assertEquals(listOf(Triple("xhs", "post_del", "content_changed")), enqueuedReasons)
+
+            val clearedJson = NativePostJsonBuilder(store, store).build("xhs", "post_del")!!
+            assertTrue(!clearedJson.contains("localDeleted"))
         } finally {
             store.close()
         }

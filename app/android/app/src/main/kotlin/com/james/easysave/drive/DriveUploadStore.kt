@@ -129,11 +129,18 @@ data class DrivePostMeta(
     val aiLabelSource: String? = null,
     val downloadedAt: Long = 0L,
     val updatedAt: Long = System.currentTimeMillis(),
+    /**
+     * v1.15 P2-0a: set when the whole post was deleted locally without deleting
+     * its Drive backup; cleared on SnackBar undo or re-download (`ackHistoryWritten`).
+     */
+    val localDeletedAt: Long? = null,
 )
 
 interface DrivePostMetaStore {
     fun upsertPostMeta(meta: DrivePostMeta)
     fun getPostMeta(postKey: String): DrivePostMeta?
+    fun markPostLocalDeleted(postKey: String, platform: String, postId: String, deletedAt: Long): Boolean = false
+    fun clearPostLocalDeleted(postKey: String): Boolean = false
 }
 
 data class DriveUploadSession(
@@ -183,6 +190,9 @@ interface DriveJobStore {
     /// scheduler state migrations never lose the marker. Returns the number of
     /// rows actually marked.
     fun markLocalDeleted(assetIds: Collection<String>, deletedAt: Long): Int = 0
+
+    /// v1.15 P2-0a: clears file-level local_deleted_at on re-download/undo.
+    fun clearLocalDeleted(assetIds: Collection<String>): Int = 0
 }
 
 /**
@@ -199,7 +209,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -245,7 +255,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 ai_label TEXT,
                 ai_label_source TEXT,
                 downloaded_at INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                local_deleted_at INTEGER
             )
             """.trimIndent(),
         )
@@ -308,7 +319,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 5) {
             // build 110: post JSON jobs + the MD5 needed to rebuild a post file's
             // entry after "清除已完成" dropped the local record.
-            val columns = jobColumns(db)
+            val columns = tableColumns(db, TABLE_JOBS)
             if ("kind" !in columns) {
                 db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN kind TEXT NOT NULL DEFAULT 'media'")
             }
@@ -320,17 +331,26 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 6) {
             // build 111 fix 4: local-deleted marker for items whose Drive copy
             // was kept while the local record was removed (NULL = present).
-            val columns = jobColumns(db)
+            val columns = tableColumns(db, TABLE_JOBS)
             if ("local_deleted_at" !in columns) {
                 db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN local_deleted_at INTEGER")
             }
         }
+        if (oldVersion < 7) {
+            // v1.15 P2-0a: post-level local_deleted_at when a whole post is
+            // deleted locally while keeping Drive backups.
+            createPostsTable(db)
+            val postColumns = tableColumns(db, TABLE_POSTS)
+            if ("local_deleted_at" !in postColumns) {
+                db.execSQL("ALTER TABLE $TABLE_POSTS ADD COLUMN local_deleted_at INTEGER")
+            }
+        }
     }
 
-    private fun jobColumns(db: SQLiteDatabase): Set<String> {
+    private fun tableColumns(db: SQLiteDatabase, table: String): Set<String> {
         val out = mutableSetOf<String>()
         try {
-            db.rawQuery("PRAGMA table_info($TABLE_JOBS)", null).use { c ->
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
                 while (c.moveToNext()) {
                     out.add(c.getString(c.getColumnIndexOrThrow("name")))
                 }
@@ -487,6 +507,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
     }
 
     override fun upsertPostMeta(meta: DrivePostMeta) {
+        val existingDeletedAt = if (meta.localDeletedAt == null) {
+            getPostMeta(meta.postKey)?.localDeletedAt
+        } else {
+            meta.localDeletedAt
+        }
         val cv = ContentValues().apply {
             put("post_key", meta.postKey)
             put("platform", meta.platform)
@@ -498,6 +523,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("ai_label_source", meta.aiLabelSource)
             put("downloaded_at", meta.downloadedAt)
             put("updated_at", meta.updatedAt)
+            if (existingDeletedAt != null) {
+                put("local_deleted_at", existingDeletedAt)
+            } else {
+                putNull("local_deleted_at")
+            }
         }
         writableDatabase.insertWithOnConflict(TABLE_POSTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -513,6 +543,12 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             null,
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
+            val delIdx = cursor.getColumnIndex("local_deleted_at")
+            val localDeletedAt = if (delIdx >= 0 && !cursor.isNull(delIdx)) {
+                cursor.getLong(delIdx)
+            } else {
+                null
+            }
             return DrivePostMeta(
                 postKey = cursor.getString(cursor.getColumnIndexOrThrow("post_key")),
                 platform = cursor.getString(cursor.getColumnIndexOrThrow("platform")),
@@ -524,8 +560,51 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 aiLabelSource = cursor.getString(cursor.getColumnIndexOrThrow("ai_label_source")),
                 downloadedAt = cursor.getLong(cursor.getColumnIndexOrThrow("downloaded_at")),
                 updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+                localDeletedAt = localDeletedAt,
             )
         }
+    }
+
+    override fun markPostLocalDeleted(
+        postKey: String,
+        platform: String,
+        postId: String,
+        deletedAt: Long,
+    ): Boolean {
+        val cv = ContentValues().apply {
+            put("local_deleted_at", deletedAt)
+            put("updated_at", deletedAt)
+        }
+        val updated = writableDatabase.update(
+            TABLE_POSTS,
+            cv,
+            "post_key = ?",
+            arrayOf(postKey),
+        )
+        if (updated > 0) return true
+        val insertCv = ContentValues().apply {
+            put("post_key", postKey)
+            put("platform", platform)
+            put("post_id", postId)
+            put("downloaded_at", 0L)
+            put("updated_at", deletedAt)
+            put("local_deleted_at", deletedAt)
+        }
+        writableDatabase.insertWithOnConflict(TABLE_POSTS, null, insertCv, SQLiteDatabase.CONFLICT_IGNORE)
+        return true
+    }
+
+    override fun clearPostLocalDeleted(postKey: String): Boolean {
+        val cv = ContentValues().apply {
+            putNull("local_deleted_at")
+            put("updated_at", System.currentTimeMillis())
+        }
+        return writableDatabase.update(
+            TABLE_POSTS,
+            cv,
+            "post_key = ? AND local_deleted_at IS NOT NULL",
+            arrayOf(postKey),
+        ) > 0
     }
 
     override fun getJob(assetId: String): DriveUploadJob? {
@@ -615,6 +694,21 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             TABLE_JOBS,
             cv,
             "asset_id IN ($placeholders)",
+            assetIds.toTypedArray(),
+        )
+    }
+
+    override fun clearLocalDeleted(assetIds: Collection<String>): Int {
+        if (assetIds.isEmpty()) return 0
+        val cv = ContentValues().apply {
+            putNull("local_deleted_at")
+            put("updated_at", System.currentTimeMillis())
+        }
+        val placeholders = assetIds.joinToString(",") { "?" }
+        return writableDatabase.update(
+            TABLE_JOBS,
+            cv,
+            "asset_id IN ($placeholders) AND local_deleted_at IS NOT NULL",
             assetIds.toTypedArray(),
         )
     }

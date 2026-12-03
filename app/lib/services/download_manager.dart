@@ -6551,12 +6551,19 @@ class DownloadManager extends ChangeNotifier {
       // (discardEmptyPlaceholder is not called on terminal batches).
       final db = await HistoryDb.instance();
       final locator = GalleryLocatorService.instance;
+      final publishedIds = <String>[
+        for (final j in batch.jobs)
+          if (j.state == JobState.done &&
+              j.mediaId != null &&
+              j.mediaId!.trim().isNotEmpty)
+            j.mediaId!.trim(),
+      ];
+      if (publishedIds.isNotEmpty) {
+        locator.markPublished(publishedIds);
+      }
       if (batch.usesNewTransferPipeline) {
-        for (final j in batch.jobs) {
-          final mid = j.mediaId;
-          if (j.state == JobState.done && mid != null && mid.isNotEmpty) {
-            unawaited(locator.getAssetByIdAsync(mid));
-          }
+        for (final mid in publishedIds) {
+          unawaited(locator.getAssetByIdAsync(mid));
         }
       }
       if (locator.hasAccess) {
@@ -8579,12 +8586,13 @@ class DownloadManager extends ChangeNotifier {
         ..error = null
         ..errorCode = null
         ..lastProgressAt = now;
-      if (event.mediaId != null &&
-          event.mediaId!.isNotEmpty &&
-          GalleryLocatorService.instance.hasAccess) {
-        unawaited(
-          GalleryLocatorService.instance.getAssetByIdAsync(event.mediaId),
-        );
+      if (event.mediaId != null && event.mediaId!.trim().isNotEmpty) {
+        GalleryLocatorService.instance.markPublished([event.mediaId!.trim()]);
+        if (GalleryLocatorService.instance.hasAccess) {
+          unawaited(
+            GalleryLocatorService.instance.getAssetByIdAsync(event.mediaId),
+          );
+        }
       }
       await _persist(batch);
       notifyListeners();
@@ -9182,12 +9190,17 @@ class DownloadManager extends ChangeNotifier {
         record = await db.getByPostId(batch.postId, platform: batch.platform);
       }
       final locator = GalleryLocatorService.instance;
+      final claimedIds = <String>[
+        for (final j in batch.jobs)
+          if (j.mediaId != null && j.mediaId!.trim().isNotEmpty)
+            j.mediaId!.trim(),
+      ];
+      if (claimedIds.isNotEmpty) {
+        locator.markPublished(claimedIds);
+      }
       if (locator.hasAccess) {
-        for (final j in batch.jobs) {
-          final mId = j.mediaId;
-          if (mId != null && mId.isNotEmpty) {
-            await locator.getAssetByIdAsync(mId);
-          }
+        for (final mId in claimedIds) {
+          await locator.getAssetByIdAsync(mId);
         }
         if (record != null) {
           await locator.preloadMediaIds([record]);

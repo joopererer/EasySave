@@ -925,6 +925,10 @@ class HistoryDb {
   /// in-memory cache entries when DB file rows are rewritten or cleared.
   static void Function(Iterable<String> mediaIds)? onFilesRewritten;
 
+  /// Optional hook registered by [GalleryLocatorService] to clear unreadable
+  /// blacklist entries for media IDs written or rewritten to DB rows.
+  static void Function(Iterable<String> mediaIds)? onFileMediaIdsWritten;
+
   static int _refreshSeq = 0;
 
   static void logRefreshTrigger(String postId, String cause) {
@@ -974,6 +978,34 @@ class HistoryDb {
           'type_changed=${typeChanged ? 'y' : 'n'} '
           'old_type=$oldType new_type=$newType',
     );
+  }
+
+  static Set<String> _writtenMediaIds(Iterable<HistoryFile> files) {
+    final ids = <String>{};
+    for (final f in files) {
+      if (f.status == FileStatus.notFound || f.status == FileStatus.deleted) {
+        continue;
+      }
+      final id = f.mediaId?.trim();
+      if (id != null && id.isNotEmpty) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  static void _notifyFileMediaIdsRewritten({
+    required List<HistoryFile> oldFiles,
+    required List<HistoryFile> newFiles,
+  }) {
+    final evictIds = _replacedOrMissingMediaIds(oldFiles, newFiles);
+    if (evictIds.isNotEmpty) {
+      onFilesRewritten?.call(evictIds);
+    }
+    final writtenIds = _writtenMediaIds(newFiles);
+    if (writtenIds.isNotEmpty) {
+      onFileMediaIdsWritten?.call(writtenIds);
+    }
   }
 
   static Set<String> _replacedOrMissingMediaIds(
@@ -1423,24 +1455,21 @@ class HistoryDb {
     });
     if (writtenCount != null) {
       if (committedRecord != null) _remember(committedRecord!);
-      if (existingSnapshot != null) {
-        final evictIds = _replacedOrMissingMediaIds(
-          existingSnapshot!.files,
-          committedRecord?.files ?? record.files,
+      final writtenFiles = committedRecord?.files ?? record.files;
+      _notifyFileMediaIdsRewritten(
+        oldFiles: existingSnapshot?.files ?? const [],
+        newFiles: writtenFiles,
+      );
+      if (existingSnapshot != null &&
+          existingSnapshot!.files.isNotEmpty &&
+          mergedKept == 0 &&
+          (source == 'gallery-scan' || source == 'settle_repair')) {
+        _logRowReplacedIfNeeded(
+          postId: record.postId,
+          source: source,
+          oldFiles: existingSnapshot!.files,
+          newFiles: writtenFiles,
         );
-        if (evictIds.isNotEmpty) {
-          onFilesRewritten?.call(evictIds);
-        }
-        if (existingSnapshot!.files.isNotEmpty &&
-            mergedKept == 0 &&
-            (source == 'gallery-scan' || source == 'settle_repair')) {
-          _logRowReplacedIfNeeded(
-            postId: record.postId,
-            source: source,
-            oldFiles: existingSnapshot!.files,
-            newFiles: committedRecord?.files ?? record.files,
-          );
-        }
       }
       DevLog.write(
         'HIST',
@@ -1544,10 +1573,7 @@ class HistoryDb {
         whereArgs: [id],
       );
       if (rows > 0) {
-        final evictIds = _replacedOrMissingMediaIds(oldFiles, normalized);
-        if (evictIds.isNotEmpty) {
-          onFilesRewritten?.call(evictIds);
-        }
+        _notifyFileMediaIdsRewritten(oldFiles: oldFiles, newFiles: normalized);
         final postId = '${records.first['post_id']}';
         DevLog.write(
           'HIST',
@@ -1664,10 +1690,10 @@ class HistoryDb {
       });
       if (result.changed) {
         _knownRecords.removeWhere((_, record) => record.id == id);
-        final evictIds = _replacedOrMissingMediaIds(result.oldFiles, result.files);
-        if (evictIds.isNotEmpty) {
-          onFilesRewritten?.call(evictIds);
-        }
+        _notifyFileMediaIdsRewritten(
+          oldFiles: result.oldFiles,
+          newFiles: result.files,
+        );
         if (result.kept == 0 && result.oldFiles.isNotEmpty) {
           _logRowReplacedIfNeeded(
             postId: result.postId,
@@ -1769,6 +1795,10 @@ class HistoryDb {
         );
       });
       if (result.verified) {
+        final repairedIds = _writtenMediaIds(result.record.files);
+        if (repairedIds.isNotEmpty) {
+          onFileMediaIdsWritten?.call(repairedIds);
+        }
         DevLog.write(
           'HIST',
           'file rows repaired post=${record.postId} kept=${result.record.files.length} deleted=${result.deleted} updated=${result.updated} committed=1 verified=1',

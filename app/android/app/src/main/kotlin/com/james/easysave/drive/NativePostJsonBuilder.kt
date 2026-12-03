@@ -90,6 +90,10 @@ class NativePostJsonBuilder(
         root.put("downloadedAt", downloadedAt)
         meta?.aiLabel?.takeIf { it.isNotBlank() }?.let { root.put("aiLabel", it) }
         meta?.aiLabelSource?.takeIf { it.isNotBlank() }?.let { root.put("aiLabelSource", it) }
+        meta?.localDeletedAt?.let { deletedAt ->
+            root.put("localDeleted", true)
+            root.put("localDeletedAt", deletedAt)
+        }
 
         val files = JSONArray()
         for (job in media) {

@@ -20,19 +20,100 @@ import 'provenance_pair.dart';
 import 'settings.dart';
 
 class GalleryLocatorService extends ChangeNotifier {
-  final Set<String> _unreadableIds = {};
+  final Map<String, DateTime> _unreadableIds = {};
+  final Map<String, DateTime> _recentlyPublishedIds = {};
   final Set<String> _diagnosedPrefixes = {};
   final Map<String, String> _lastIsPresentFalseReason = {};
   bool _injectedForTesting = false;
   bool _albumsLoadedFromSettings = false;
   List<String> _effectiveAlbumsCache = const ['EasySave'];
 
+  @visibleForTesting
+  Duration unreadableTtl = const Duration(seconds: 120);
+
+  @visibleForTesting
+  Duration publishGraceWindow = const Duration(seconds: 15);
+
+  @visibleForTesting
+  DateTime Function() clockForTesting = DateTime.now;
+
+  DateTime _now() => clockForTesting();
+
+  void _pruneExpiredPublishGrace(DateTime now) {
+    _recentlyPublishedIds.removeWhere(
+      (_, ts) => now.difference(ts) >= publishGraceWindow,
+    );
+  }
+
+  bool _isWithinPublishGrace(String id) {
+    final ts = _recentlyPublishedIds[id];
+    if (ts == null) return false;
+    final now = _now();
+    if (now.difference(ts) >= publishGraceWindow) {
+      _recentlyPublishedIds.remove(id);
+      return false;
+    }
+    return true;
+  }
+
+  bool _isCurrentlyUnreadable(String id) {
+    final ts = _unreadableIds[id];
+    if (ts == null) return false;
+    final now = _now();
+    if (now.difference(ts) >= unreadableTtl) {
+      _unreadableIds.remove(id);
+      _lastIsPresentFalseReason.remove(id);
+      return false;
+    }
+    return true;
+  }
+
+  @visibleForTesting
+  bool isMarkedUnreadable(String id) => _isCurrentlyUnreadable(id);
+
   String? lastIsPresentFalseReason(String? id) =>
       id == null ? null : _lastIsPresentFalseReason[id];
 
+  /// Marks [ids] as freshly published to the album: removes any prior
+  /// unreadable mark and opens a short grace window so transient thumbnail
+  /// decode lag does not immediately re-blacklist them.
+  void markPublished(Iterable<String> ids) {
+    final now = _now();
+    _pruneExpiredPublishGrace(now);
+    var changed = false;
+    for (final raw in ids) {
+      final id = raw.trim();
+      if (id.isEmpty) continue;
+      if (_unreadableIds.remove(id) != null) changed = true;
+      _lastIsPresentFalseReason.remove(id);
+      _recentlyPublishedIds[id] = now;
+    }
+    if (changed) notifyListeners();
+  }
+
+  /// Clears unreadable blacklist marks for [ids] without evicting cached assets.
+  void clearUnreadableIds(Iterable<String> ids) {
+    var changed = false;
+    for (final raw in ids) {
+      final id = raw.trim();
+      if (id.isEmpty) continue;
+      if (_unreadableIds.remove(id) != null) changed = true;
+      _lastIsPresentFalseReason.remove(id);
+    }
+    if (changed) notifyListeners();
+  }
+
   void markUnreadable(String id) {
-    _unreadableIds.add(id);
-    evictMediaIds([id]);
+    final clean = id.trim();
+    if (clean.isEmpty) return;
+    if (_isWithinPublishGrace(clean)) {
+      unawaited(
+        DevLog.write('HIST', 'mark_unreadable_skipped reason=publish_grace'),
+      );
+      return;
+    }
+    _unreadableIds[clean] = _now();
+    _evictCachesOnly([clean]);
     notifyListeners();
   }
 
@@ -167,7 +248,36 @@ class GalleryLocatorService extends ChangeNotifier {
   }
 
   Future<bool> isPresent(String id) async {
-    if (_unreadableIds.contains(id)) {
+    if (_isCurrentlyUnreadable(id)) {
+      final probe = presenceProbeForTesting;
+      if (probe != null) {
+        try {
+          final ok = await probe(id);
+          if (ok) {
+            _unreadableIds.remove(id);
+            _lastIsPresentFalseReason.remove(id);
+            return true;
+          }
+        } catch (e) {
+          _logIsPresentFalse(id, 'open_failed:${e.runtimeType}');
+          return false;
+        }
+        _logIsPresentFalse(id, 'unreadable_ids');
+        return false;
+      }
+      final nativeCheck = await _checkNativeMediaPresent(id);
+      if (nativeCheck != null) {
+        if (nativeCheck.present) {
+          _unreadableIds.remove(id);
+          _lastIsPresentFalseReason.remove(id);
+          unawaited(
+            DevLog.write('HIST', 'unreadable_cleared reason=checkMediaPresent'),
+          );
+          return true;
+        }
+        _logIsPresentFalse(id, nativeCheck.reason ?? 'unreadable_ids');
+        return false;
+      }
       _logIsPresentFalse(id, 'unreadable_ids');
       return false;
     }
@@ -242,6 +352,7 @@ class GalleryLocatorService extends ChangeNotifier {
 
   GalleryLocatorService._() {
     HistoryDb.onFilesRewritten = evictMediaIds;
+    HistoryDb.onFileMediaIdsWritten = clearUnreadableIds;
   }
 
   static final GalleryLocatorService instance = GalleryLocatorService._();
@@ -300,7 +411,7 @@ class GalleryLocatorService extends ChangeNotifier {
 
   AssetEntity? getAssetById(String? mediaId) {
     if (mediaId == null || mediaId.isEmpty) return null;
-    if (_unreadableIds.contains(mediaId)) return null;
+    if (_isCurrentlyUnreadable(mediaId)) return null;
     return _idMap[mediaId];
   }
 
@@ -310,6 +421,10 @@ class GalleryLocatorService extends ChangeNotifier {
   /// Asynchronously retrieve AssetEntity by mediaId, querying MediaStore if not cached.
   Future<AssetEntity?> getAssetByIdAsync(String? mediaId) async {
     if (mediaId == null || mediaId.isEmpty) return null;
+    if (_isCurrentlyUnreadable(mediaId)) {
+      final ok = await isPresent(mediaId);
+      if (!ok) return null;
+    }
     if (_idMap.containsKey(mediaId)) return _idMap[mediaId];
     final hook = assetByIdForTesting;
     if (hook != null) {
@@ -372,8 +487,7 @@ class GalleryLocatorService extends ChangeNotifier {
     if (changed) notifyListeners();
   }
 
-  /// Evict deleted media IDs from in-memory caches.
-  void evictMediaIds(Iterable<String> ids) {
+  bool _evictCachesOnly(Iterable<String> ids) {
     var removedAny = false;
     for (final id in ids) {
       final asset = _idMap.remove(id);
@@ -392,6 +506,18 @@ class GalleryLocatorService extends ChangeNotifier {
       if (_stemMap.length != stemBefore) removedAny = true;
       if (_relPathMap.remove(id) != null) removedAny = true;
       if (_xmpCache.remove(id) != null) removedAny = true;
+    }
+    return removedAny;
+  }
+
+  /// Evict deleted or rewritten media IDs from in-memory caches and clear any
+  /// stale unreadable blacklist marks for those IDs.
+  void evictMediaIds(Iterable<String> ids) {
+    final idList = ids.toList();
+    var removedAny = _evictCachesOnly(idList);
+    for (final id in idList) {
+      if (_unreadableIds.remove(id) != null) removedAny = true;
+      _lastIsPresentFalseReason.remove(id);
     }
     if (removedAny) {
       notifyListeners();
@@ -584,7 +710,7 @@ class GalleryLocatorService extends ChangeNotifier {
     _relPathMap.clear();
     _xmpCache.clear();
     for (final asset in assets) {
-      if (_unreadableIds.contains(asset.id)) continue;
+      if (_isCurrentlyUnreadable(asset.id)) continue;
       final rel = asset.relativePath;
       if (rel != null && rel.isNotEmpty && !isAllowedPublishPath(rel, _effectiveAlbumsCache)) {
         continue;
@@ -767,6 +893,10 @@ class GalleryLocatorService extends ChangeNotifier {
     _albumsLoadedFromSettings = false;
     _effectiveAlbumsCache = const ['EasySave'];
     _unreadableIds.clear();
+    _recentlyPublishedIds.clear();
+    unreadableTtl = const Duration(seconds: 120);
+    publishGraceWindow = const Duration(seconds: 15);
+    clockForTesting = DateTime.now;
     _diagnosedPrefixes.clear();
     _lastIsPresentFalseReason.clear();
     permissionReaderForTesting = null;
@@ -892,17 +1022,18 @@ class GalleryLocatorService extends ChangeNotifier {
   }
 
   Future<bool> _isCandidateUsable(AssetEntity asset) async {
-    if (_unreadableIds.contains(asset.id)) return false;
     final rel = await getRelativePath(asset);
     if (rel != null &&
         rel.isNotEmpty &&
         !isAllowedPublishPath(rel, _effectiveAlbumsCache)) {
       return false;
     }
-    if (!_injectedForTesting || presenceProbeForTesting != null) {
+    if (!_injectedForTesting ||
+        presenceProbeForTesting != null ||
+        _isCurrentlyUnreadable(asset.id)) {
       final ok = await isPresent(asset.id);
       if (!ok) {
-        evictMediaIds([asset.id]);
+        _evictCachesOnly([asset.id]);
         return false;
       }
     }

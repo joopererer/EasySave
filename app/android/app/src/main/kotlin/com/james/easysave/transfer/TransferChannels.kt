@@ -365,6 +365,11 @@ object TransferChannels {
                         scheduler.store,
                         ackFiles = ackFiles,
                     )
+                    com.james.easysave.drive.DriveUploadChannels.clearLocalDeletedOnAck(
+                        context,
+                        postMetas = postMetas,
+                        ackFiles = ackFiles,
+                    )
                     mainHandler.post { result.success(true) }
                 }
             }

@@ -92,6 +92,183 @@ object DriveUploadChannels {
     }
 
     /**
+     * v1.15 P2-0a: marks whole-post local deletion in `drive_posts` (when the
+     * user deletes local records without deleting Drive backups) and queues
+     * `kind=post` (`content_changed`) to write `"localDeleted": true` into the
+     * cloud post JSON.
+     */
+    suspend fun markPostsLocalDeleted(
+        context: Context,
+        posts: List<Pair<String, String>>,
+        nowMs: Long = System.currentTimeMillis(),
+        enqueuePostJson: Boolean = true,
+        storeOverride: DriveUploadStore? = null,
+        schedulerOverride: DriveUploadScheduler? = null,
+        checkAuth: (() -> Boolean)? = null,
+        startServiceFn: ((Context) -> Unit)? = null,
+        enqueuePostJsonFn: ((String, String, String) -> Boolean)? = null,
+    ): Pair<Int, Int> {
+        if (posts.isEmpty()) return 0 to 0
+        val appContext = context.applicationContext
+        val store = storeOverride ?: DriveUploadStore(appContext)
+        val sched = if (enqueuePostJsonFn == null) {
+            (schedulerOverride ?: getOrCreateScheduler(appContext)).also { it.awaitActorIdle() }
+        } else {
+            schedulerOverride
+        }
+        val jobsByPost = (sched?.jobs?.values?.toList() ?: store.getAllJobs())
+            .filter {
+                it.kind == DriveUploadJob.KIND_MEDIA &&
+                    it.state == DriveJobState.DONE &&
+                    !it.driveFileId.isNullOrBlank()
+            }
+            .groupBy { "${it.platform.trim().lowercase()}:${it.postId.trim()}" }
+        val authOk = checkAuth?.invoke() ?: run {
+            val auth = DriveAuthManager.getInstance(appContext)
+            auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        }
+
+        var marked = 0
+        var enqueued = 0
+        val seen = HashSet<String>()
+        for ((rawPlatform, rawPostId) in posts) {
+            val platform = rawPlatform.trim().lowercase()
+            val postId = rawPostId.trim()
+            if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS || postId.isEmpty()) continue
+            val postKey = NativePostJsonBuilder.postKey(platform, postId)
+            if (!seen.add(postKey)) continue
+            val hasMedia = jobsByPost[postKey]?.isNotEmpty() == true
+            val hasMeta = store.getPostMeta(postKey) != null
+            if (!hasMedia && !hasMeta) continue
+            if (store.markPostLocalDeleted(postKey, platform, postId, nowMs)) {
+                marked++
+                if (enqueuePostJson && authOk) {
+                    val q = enqueuePostJsonFn?.invoke(platform, postId, "content_changed")
+                        ?: sched?.enqueuePostJson(platform, postId, "content_changed")
+                        ?: false
+                    if (q) enqueued++
+                }
+            }
+        }
+        if (enqueued > 0) {
+            (startServiceFn ?: { ctx -> TransferService.startService(ctx) })(appContext)
+        }
+        DriveLog.d("[DRIVE] post_local_deleted marked=$marked enqueued=$enqueued")
+        return marked to enqueued
+    }
+
+    /**
+     * v1.15 P2-0a: clears `localDeleted` markers on whole posts (e.g. SnackBar undo)
+     * and queues `content_changed` post JSON rewrites for any affected posts.
+     */
+    suspend fun clearPostsLocalDeleted(
+        context: Context,
+        posts: List<Pair<String, String>>,
+        assetIds: Collection<String> = emptyList(),
+        storeOverride: DriveUploadStore? = null,
+        schedulerOverride: DriveUploadScheduler? = null,
+        checkAuth: (() -> Boolean)? = null,
+        startServiceFn: ((Context) -> Unit)? = null,
+        enqueuePostJsonFn: ((String, String, String) -> Boolean)? = null,
+    ): Pair<Int, Int> {
+        if (posts.isEmpty() && assetIds.isEmpty()) return 0 to 0
+        val appContext = context.applicationContext
+        val store = storeOverride ?: DriveUploadStore(appContext)
+        val sched = if (enqueuePostJsonFn == null) {
+            (schedulerOverride ?: getOrCreateScheduler(appContext)).also { it.awaitActorIdle() }
+        } else {
+            schedulerOverride
+        }
+        val clearedPosts = LinkedHashMap<String, Pair<String, String>>()
+        for ((rawPlatform, rawPostId) in posts) {
+            val platform = rawPlatform.trim().lowercase()
+            val postId = rawPostId.trim()
+            if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS || postId.isEmpty()) continue
+            val postKey = NativePostJsonBuilder.postKey(platform, postId)
+            if (store.clearPostLocalDeleted(postKey)) {
+                clearedPosts[postKey] = platform to postId
+            }
+        }
+        val cleanAssetIds = assetIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanAssetIds.isNotEmpty()) {
+            val jobsCleared = store.clearLocalDeleted(cleanAssetIds)
+            for (assetId in cleanAssetIds) {
+                val cur = sched?.jobs?.get(assetId) ?: store.getJob(assetId)
+                if (cur != null && (jobsCleared > 0 || cur.localDeletedAt != null)) {
+                    if (cur.localDeletedAt != null) {
+                        sched?.jobs?.set(assetId, cur.copy(localDeletedAt = null))
+                    }
+                    val postKey = NativePostJsonBuilder.postKey(cur.platform, cur.postId)
+                    clearedPosts[postKey] = cur.platform.trim().lowercase() to cur.postId.trim()
+                }
+            }
+        }
+        if (clearedPosts.isEmpty()) return 0 to 0
+
+        val authOk = checkAuth?.invoke() ?: run {
+            val auth = DriveAuthManager.getInstance(appContext)
+            auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        }
+        var enqueued = 0
+        if (authOk) {
+            for ((platform, postId) in clearedPosts.values) {
+                val q = enqueuePostJsonFn?.invoke(platform, postId, "content_changed")
+                    ?: sched?.enqueuePostJson(platform, postId, "content_changed")
+                    ?: false
+                if (q) enqueued++
+            }
+            if (enqueued > 0) {
+                (startServiceFn ?: { ctx -> TransferService.startService(ctx) })(appContext)
+            }
+        }
+        DriveLog.d("[DRIVE] post_local_deleted_cleared posts=${clearedPosts.size} enqueued=$enqueued")
+        return clearedPosts.size to enqueued
+    }
+
+    /**
+     * v1.15 P2-0a: clears any `localDeleted` marker when the same post is
+     * re-downloaded and acknowledged (`ackHistoryWritten`), and rewrites cloud JSON.
+     */
+    suspend fun clearLocalDeletedOnAck(
+        context: Context,
+        postMetas: List<DrivePostMeta>,
+        ackFiles: List<com.james.easysave.transfer.TransferChannels.AckHistoryFile> = emptyList(),
+        storeOverride: DriveUploadStore? = null,
+        schedulerOverride: DriveUploadScheduler? = null,
+        checkAuth: (() -> Boolean)? = null,
+        startServiceFn: ((Context) -> Unit)? = null,
+        enqueuePostJsonFn: ((String, String, String) -> Boolean)? = null,
+    ): Pair<Int, Int> {
+        val posts = LinkedHashSet<Pair<String, String>>()
+        for (meta in postMetas) {
+            val p = meta.platform.trim().lowercase()
+            val id = meta.postId.trim()
+            if (p.isNotBlank() && id.isNotBlank()) posts.add(p to id)
+        }
+        val assetIds = mutableListOf<String>()
+        for (f in ackFiles) {
+            val p = f.platform.trim().lowercase()
+            val id = f.postId.trim()
+            if (p.isNotBlank() && id.isNotBlank()) {
+                posts.add(p to id)
+                val role = f.role.trim().ifBlank { "main" }
+                assetIds.add(DriveApiClient.buildMediaAssetId(p, id, f.itemIndex, role))
+            }
+        }
+        if (posts.isEmpty() && assetIds.isEmpty()) return 0 to 0
+        return clearPostsLocalDeleted(
+            context = context,
+            posts = posts.toList(),
+            assetIds = assetIds,
+            storeOverride = storeOverride,
+            schedulerOverride = schedulerOverride,
+            checkAuth = checkAuth,
+            startServiceFn = startServiceFn,
+            enqueuePostJsonFn = enqueuePostJsonFn,
+        )
+    }
+
+    /**
      * Native auto-backup trigger called when TransferService history write is acknowledged
      * (works for both main UI and background bubble engines without depending on Dart channels).
      */
@@ -699,6 +876,52 @@ object DriveUploadChannels {
                     }
                     mainHandler.post {
                         result.success(mapOf("marked" to marked))
+                    }
+                }
+            }
+            "markPostsLocalDeleted" -> {
+                val postsRaw = (call.arguments as? Map<*, *>)?.get("posts") as? List<*> ?: emptyList<Any?>()
+                val posts = postsRaw.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val platform = (map["platform"] as? String)?.trim().orEmpty()
+                    val postId = (map["postId"] as? String)?.trim().orEmpty()
+                    if (platform.isBlank() || postId.isBlank()) null else platform to postId
+                }
+                if (posts.isEmpty()) {
+                    result.success(mapOf("marked" to 0, "enqueued" to 0))
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val (marked, enqueued) = markPostsLocalDeleted(
+                        context = context,
+                        posts = posts,
+                        schedulerOverride = scheduler,
+                    )
+                    mainHandler.post {
+                        result.success(mapOf("marked" to marked, "enqueued" to enqueued))
+                    }
+                }
+            }
+            "clearPostsLocalDeleted" -> {
+                val postsRaw = (call.arguments as? Map<*, *>)?.get("posts") as? List<*> ?: emptyList<Any?>()
+                val posts = postsRaw.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val platform = (map["platform"] as? String)?.trim().orEmpty()
+                    val postId = (map["postId"] as? String)?.trim().orEmpty()
+                    if (platform.isBlank() || postId.isBlank()) null else platform to postId
+                }
+                if (posts.isEmpty()) {
+                    result.success(mapOf("cleared" to 0, "enqueued" to 0))
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val (cleared, enqueued) = clearPostsLocalDeleted(
+                        context = context,
+                        posts = posts,
+                        schedulerOverride = scheduler,
+                    )
+                    mainHandler.post {
+                        result.success(mapOf("cleared" to cleared, "enqueued" to enqueued))
                     }
                 }
             }

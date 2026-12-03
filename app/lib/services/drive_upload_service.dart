@@ -373,6 +373,39 @@ class DriveUploadService {
     return (res?['marked'] as num?)?.toInt() ?? 0;
   }
 
+  /// v1.15 P2-0a: whole-post delete where the user kept the Drive backup.
+  /// Marks `drive_posts.local_deleted_at` and enqueues `kind=post`
+  /// (`content_changed`) so cloud `posts/*.json` records `localDeleted: true`.
+  static Future<Map<String, int>> markPostsLocalDeleted(
+    List<Map<String, String>> posts,
+  ) async {
+    if (posts.isEmpty) return const {'marked': 0, 'enqueued': 0};
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'markPostsLocalDeleted',
+      {'posts': posts},
+    );
+    return {
+      'marked': (res?['marked'] as num?)?.toInt() ?? 0,
+      'enqueued': (res?['enqueued'] as num?)?.toInt() ?? 0,
+    };
+  }
+
+  /// v1.15 P2-0a: clears post-level `localDeleted` markers (e.g. SnackBar undo)
+  /// and re-enqueues `kind=post` (`content_changed`) for affected posts.
+  static Future<Map<String, int>> clearPostsLocalDeleted(
+    List<Map<String, String>> posts,
+  ) async {
+    if (posts.isEmpty) return const {'cleared': 0, 'enqueued': 0};
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'clearPostsLocalDeleted',
+      {'posts': posts},
+    );
+    return {
+      'cleared': (res?['cleared'] as num?)?.toInt() ?? 0,
+      'enqueued': (res?['enqueued'] as num?)?.toInt() ?? 0,
+    };
+  }
+
   static Future<DriveQueueStatus> getQueueStatus() async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('getQueueStatus');
     return DriveQueueStatus(

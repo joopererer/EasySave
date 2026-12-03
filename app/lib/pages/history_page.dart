@@ -1418,12 +1418,51 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     },
   );
 
+  List<Map<String, String>> _drivePostRefsForRecords(List<HistoryRecord> records) {
+    final posts = <Map<String, String>>[];
+    final seen = <String>{};
+    for (final r in records) {
+      final platform = DriveBackupCoordinator.canonicalPlatform(r.platform);
+      final postId = r.postId.trim();
+      if (!DriveBackupCoordinator.allowedPlatforms.contains(platform) ||
+          postId.isEmpty) {
+        continue;
+      }
+      final key = '$platform:$postId';
+      if (seen.add(key)) {
+        posts.add({'platform': platform, 'postId': postId});
+      }
+    }
+    return posts;
+  }
+
+  Future<void> _markPostsLocalDeletedBestEffort(List<HistoryRecord> records) async {
+    final posts = _drivePostRefsForRecords(records);
+    if (posts.isEmpty) return;
+    try {
+      await DriveUploadService.markPostsLocalDeleted(posts);
+    } catch (_) {}
+  }
+
+  Future<void> _clearPostsLocalDeletedBestEffort(List<HistoryRecord> records) async {
+    final posts = _drivePostRefsForRecords(records);
+    if (posts.isEmpty) return;
+    try {
+      await DriveUploadService.clearPostsLocalDeleted(posts);
+    } catch (_) {}
+  }
+
   /// Every item of the post was deleted and the user agreed to drop the record.
   Future<void> _deleteWholeRecord(HistoryRecord record) async {
     final db = await HistoryDb.instance();
     await deleteRecordForGood(
       record,
-      delete: (fresh) => _deleteDatabaseRecords(db, [fresh]),
+      delete: (fresh) async {
+        final deleted = await _deleteDatabaseRecords(db, [fresh]);
+        if (deleted) {
+          await _markPostsLocalDeletedBestEffort([fresh]);
+        }
+      },
     );
   }
 
@@ -1520,8 +1559,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
     if (result == null || !mounted) return;
 
-    Future<String?> maybeDeleteDriveBackups() async {
-      if (!result.deleteDriveBackup) return null;
+    Future<String?> syncDriveAfterDelete() async {
+      if (!result.deleteDriveBackup) {
+        await _markPostsLocalDeletedBestEffort(records);
+        return null;
+      }
       final assetIds = <String>[
         for (final r in records) ...DriveBackupCoordinator.instance.assetIdsForRecord(r),
       ];
@@ -1540,7 +1582,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final db = await HistoryDb.instance();
     if (!result.deleteFiles) {
       if (!await _deleteDatabaseRecords(db, records)) return;
-      final driveProblem = await maybeDeleteDriveBackups();
+      final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1553,6 +1595,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   onPressed: () async {
                     for (final record in records) {
                       await db.reinsert(record, reason: 'undo');
+                    }
+                    if (!result.deleteDriveBackup) {
+                      await _clearPostsLocalDeletedBestEffort(records);
                     }
                     await _reload();
                   },
@@ -1571,7 +1616,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (!mounted) return;
     if (media.isEmpty) {
       if (!await _deleteDatabaseRecords(db, records)) return;
-      final driveProblem = await maybeDeleteDriveBackups();
+      final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1596,7 +1641,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       return;
     }
     if (!await _deleteDatabaseRecords(db, records)) return;
-    final driveProblem = await maybeDeleteDriveBackups();
+    final driveProblem = await syncDriveAfterDelete();
     if (!mounted) return;
     final problem = outcome.problem;
     final deletedItems = deletableItemCountFor(records, media);
