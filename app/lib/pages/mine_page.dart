@@ -1562,7 +1562,14 @@ class _ShadowRestoreDiffPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final summary = <(String, String)>[
-      ('shadow_posts', '${report.shadowPosts}'),
+      (
+        'shadow_posts',
+        '${report.shadowPosts}（正常 ${report.shadowActivePosts} / 隐藏 ${report.shadowDeletedPosts}）',
+      ),
+      (
+        'real_posts',
+        '${report.realActivePosts + report.realDeletedPosts}（正常 ${report.realActivePosts} / 隐藏 ${report.realDeletedPosts}）',
+      ),
       ('shadow_files', '${report.shadowFiles}'),
       ('新增 (added)', '${report.addedCount}'),
       ('缺失 (missing)', '${report.missingCount}'),

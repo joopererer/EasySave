@@ -6,6 +6,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../core/dev_log.dart';
 import '../metadata/metadata_service.dart';
+import 'drive_backup_state.dart';
 import 'drive_restore_dry_run.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
@@ -167,6 +168,7 @@ class ShadowDiffItem {
     required this.postId,
     required this.platform,
     this.itemIndex,
+    this.role,
     required this.realState,
     required this.shadowState,
     required this.diffFields,
@@ -175,12 +177,17 @@ class ShadowDiffItem {
   final String postId;
   final String platform;
   final int? itemIndex;
+  final String? role;
   final String realState;
   final String shadowState;
   final List<String> diffFields;
 
   String toDisplayLine() {
-    final idx = itemIndex != null ? ' #$itemIndex' : '';
+    final idx = itemIndex != null
+        ? (role != null && role!.isNotEmpty
+              ? ' #$itemIndex ($role)'
+              : ' #$itemIndex')
+        : '';
     final fields = diffFields.isEmpty ? '' : ' [${diffFields.join(', ')}]';
     return '$platform:$postId$idx: $realState → $shadowState$fields';
   }
@@ -190,6 +197,10 @@ class ShadowDiffItem {
 class ShadowRestoreDiffReport {
   const ShadowRestoreDiffReport({
     required this.shadowPosts,
+    required this.shadowActivePosts,
+    required this.shadowDeletedPosts,
+    required this.realActivePosts,
+    required this.realDeletedPosts,
     required this.shadowFiles,
     required this.addedCount,
     required this.missingCount,
@@ -207,6 +218,10 @@ class ShadowRestoreDiffReport {
   static const int maxDetailsPerCategory = 20;
 
   final int shadowPosts;
+  final int shadowActivePosts;
+  final int shadowDeletedPosts;
+  final int realActivePosts;
+  final int realDeletedPosts;
   final int shadowFiles;
   final int addedCount;
   final int missingCount;
@@ -223,6 +238,8 @@ class ShadowRestoreDiffReport {
   String toLogLine() =>
       '[DRIVE] restore_shadow '
       'posts=$shadowPosts '
+      'active=$shadowActivePosts '
+      'deleted=$shadowDeletedPosts '
       'files=$shadowFiles '
       'added=$addedCount '
       'missing=$missingCount '
@@ -529,6 +546,27 @@ class DriveRestoreCatalogService {
             driveFileId: resolvedDriveId.isNotEmpty ? resolvedDriveId : null,
             mimeType: resolvedMime,
           );
+        } else if (local != null && lf == null) {
+          // Post already exists locally, but this item is absent from local
+          // files (e.g. pre-build111 single-item delete): treat as deleted
+          // (hidden by default, recoverable via "显示已删除项"), never cloudOnly.
+          fileMap[fKey] = HistoryFile(
+            filename: resolvedFilename,
+            relativePath: null,
+            savedAt: cp.downloadedAt,
+            mediaId: null,
+            assetId: pf.assetId.isNotEmpty ? pf.assetId : null,
+            itemIndex: pf.itemIndex,
+            isImage: pf.isImage,
+            pairId: pf.role == 'live_video'
+                ? '${cp.postId}#${pf.itemIndex}'
+                : null,
+            size: resolvedSize,
+            md5: resolvedMd5,
+            status: FileStatus.deleted,
+            driveFileId: resolvedDriveId.isNotEmpty ? resolvedDriveId : null,
+            mimeType: resolvedMime,
+          );
         } else if (cm != null || resolvedDriveId.isNotEmpty) {
           fileMap[fKey] = HistoryFile(
             filename: resolvedFilename,
@@ -745,6 +783,7 @@ class DriveRestoreCatalogService {
       for (final fEntry in shadowFiles.entries) {
         final sf = fEntry.value;
         final rf = realFiles[fEntry.key];
+        final role = DriveBackupCoordinator.roleForFile(sf);
         if (rf == null) {
           addedCount++;
           pushDetail(
@@ -753,6 +792,7 @@ class DriveRestoreCatalogService {
               postId: sr.postId,
               platform: sr.platform,
               itemIndex: sf.itemIndex,
+              role: role,
               realState: 'absent',
               shadowState: sf.status.name,
               diffFields: const ['file'],
@@ -768,6 +808,7 @@ class DriveRestoreCatalogService {
               postId: sr.postId,
               platform: sr.platform,
               itemIndex: sf.itemIndex,
+              role: role,
               realState: rf.status.name,
               shadowState: sf.status.name,
               diffFields: const ['status'],
@@ -791,6 +832,7 @@ class DriveRestoreCatalogService {
                 postId: sr.postId,
                 platform: sr.platform,
                 itemIndex: sf.itemIndex,
+                role: role,
                 realState: rf.status.name,
                 shadowState: sf.status.name,
                 diffFields: fileMetaFields,
@@ -810,6 +852,7 @@ class DriveRestoreCatalogService {
               postId: rr.postId,
               platform: rr.platform,
               itemIndex: rf.itemIndex,
+              role: DriveBackupCoordinator.roleForFile(rf),
               realState: rf.status.name,
               shadowState: 'absent',
               diffFields: const ['file'],
@@ -840,9 +883,17 @@ class DriveRestoreCatalogService {
       0,
       (sum, r) => sum + r.files.length,
     );
+    final shadowActivePosts = shadowRecords.where((r) => !r.isDeleted).length;
+    final shadowDeletedPosts = shadowRecords.where((r) => r.isDeleted).length;
+    final realActivePosts = realRecords.where((r) => !r.isDeleted).length;
+    final realDeletedPosts = realRecords.where((r) => r.isDeleted).length;
 
     return ShadowRestoreDiffReport(
       shadowPosts: shadowRecords.length,
+      shadowActivePosts: shadowActivePosts,
+      shadowDeletedPosts: shadowDeletedPosts,
+      realActivePosts: realActivePosts,
+      realDeletedPosts: realDeletedPosts,
       shadowFiles: totalFiles,
       addedCount: addedCount,
       missingCount: missingCount,

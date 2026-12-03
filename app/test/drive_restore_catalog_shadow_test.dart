@@ -639,8 +639,126 @@ void main() {
 
     expect(find.byKey(const Key('restore_shadow_stats')), findsOneWidget);
     expect(
-      find.textContaining('restore_shadow posts=1 files=1'),
+      find.textContaining('restore_shadow posts=1 active=1 deleted=0 files=1'),
       findsOneWidget,
     );
+  });
+
+  test('missing file in existing local post becomes deleted (absent -> deleted) and diff includes role', () async {
+    // Local post exists with only item #1, while cloud JSON has #1 + #5 (live main & live_video)
+    // without localDeleted flags (e.g. pre-build111 single-item delete).
+    final realRecords = [
+      HistoryRecord(
+        id: 1,
+        platform: 'xhs',
+        postId: 'p_live_del',
+        postUrl: 'https://xhslink.com/p_live_del',
+        fileCount: 1,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(1700000000000),
+        files: [
+          HistoryFile(
+            filename: 'item1.jpg',
+            savedAt: 1700000000000,
+            mediaId: 'gal_1',
+            itemIndex: 1,
+            isImage: true,
+            status: FileStatus.found,
+          ),
+        ],
+      ),
+    ];
+
+    final cloudPosts = [
+      RestoreCloudPost.tryParse(
+        driveFileId: 'df_p_live_del',
+        rawJson: _makePostJson(
+          platform: 'xhs',
+          postId: 'p_live_del',
+          files: [
+            {
+              'itemIndex': 1,
+              'role': 'main',
+              'assetId': 'xhs:p_live_del#1:main',
+              'driveFileId': 'df_1',
+              'fileName': 'item1.jpg',
+              'mime': 'image/jpeg',
+              'size': 1000,
+            },
+            {
+              'itemIndex': 5,
+              'role': 'main',
+              'assetId': 'xhs:p_live_del#5:main',
+              'driveFileId': 'df_5_main',
+              'fileName': 'item5.jpg',
+              'mime': 'image/jpeg',
+              'size': 2000,
+            },
+            {
+              'itemIndex': 5,
+              'role': 'live_video',
+              'assetId': 'xhs:p_live_del#5:live_video',
+              'driveFileId': 'df_5_vid',
+              'fileName': 'item5.mp4',
+              'mime': 'video/mp4',
+              'size': 3000,
+            },
+          ],
+        ),
+      )!,
+    ];
+
+    final merged = await DriveRestoreCatalogService.buildMergedRecords(
+      cloudPosts: cloudPosts,
+      cloudMedia: const [
+        DryRunCloudMedia(
+          assetId: 'xhs:p_live_del#5:main',
+          fileId: 'df_5_main',
+          size: 2000,
+          platform: 'xhs',
+          postId: 'p_live_del',
+          itemIndex: 5,
+          role: 'main',
+        ),
+        DryRunCloudMedia(
+          assetId: 'xhs:p_live_del#5:live_video',
+          fileId: 'df_5_vid',
+          size: 3000,
+          platform: 'xhs',
+          postId: 'p_live_del',
+          itemIndex: 5,
+          role: 'live_video',
+        ),
+      ],
+      realRecords: realRecords,
+      galleryAssets: const [
+        DryRunGalleryAsset(
+          id: 'gal_1',
+          title: 'item1.jpg',
+          size: 1000,
+          isVideo: false,
+        ),
+      ],
+    );
+
+    final rec = merged.single;
+    expect(rec.files, hasLength(3));
+    expect(rec.files[1].itemIndex, 5);
+    expect(rec.files[1].isImage, isTrue);
+    expect(rec.files[1].status, FileStatus.deleted);
+    expect(rec.files[2].itemIndex, 5);
+    expect(rec.files[2].isImage, isFalse);
+    expect(rec.files[2].status, FileStatus.deleted);
+
+    final report = DriveRestoreCatalogService.computeDiffReport(
+      realRecords: realRecords,
+      shadowRecords: merged,
+      elapsedMs: 10,
+    );
+    expect(report.addedCount, 2);
+    expect(report.shadowActivePosts, 1);
+    expect(report.shadowDeletedPosts, 0);
+    final lines = report.addedDetails.map((d) => d.toDisplayLine()).toList();
+    expect(lines[0], contains('#5 (main): absent → deleted'));
+    expect(lines[1], contains('#5 (live_video): absent → deleted'));
   });
 }
