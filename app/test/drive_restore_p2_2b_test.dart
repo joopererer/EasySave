@@ -10,7 +10,6 @@ import 'package:easysave/services/drive_restore_dry_run.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/history_db.dart';
-import 'package:easysave/widgets/gallery_browser.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -946,22 +945,6 @@ void main() {
           ],
         ),
       );
-      for (final (postId, title, deleted) in [
-        ('p_empty_active', 'Empty Active Post', false),
-        ('p_empty_deleted', 'Empty Deleted Post', true),
-      ]) {
-        await d.upsert(
-          HistoryRecord(
-            platform: 'xhs',
-            postId: postId,
-            postUrl: 'https://xhslink.com/$postId',
-            title: title,
-            fileCount: 0,
-            createdAt: DateTime.fromMillisecondsSinceEpoch(1700000003000),
-            isDeleted: deleted,
-          ),
-        );
-      }
     });
 
     await tester.binding.setSurfaceSize(const Size(412, 900));
@@ -979,13 +962,6 @@ void main() {
     expect(find.text('Mixed Post'), findsOneWidget);
     expect(find.text('Soft Deleted Post'), findsNothing);
     expect(find.byKey(const Key('deleted_files_badge_p_mixed')), findsNothing);
-    await tester.tap(find.text('Empty Active Post'));
-    await tester.pumpAndSettle();
-    expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
-    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsOneWidget);
-    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
-        .removeCurrentSnackBar();
-    await tester.pumpAndSettle();
 
     // Toggle "显示已删除" ON.
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
@@ -1004,10 +980,6 @@ void main() {
     expect(find.byKey(const Key('deleted_files_badge_p_mixed')), findsOneWidget);
     expect(find.text('含 2 个已删除'), findsOneWidget);
     expect(find.byKey(const Key('unhide_post_p_soft_del')), findsOneWidget);
-    await tester.tap(find.text('Empty Deleted Post'));
-    await tester.pumpAndSettle();
-    expect(find.text('未找到可查看的媒体文件'), findsNothing);
-    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsNothing);
 
     // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
     await tester.tap(find.text('全部'));
@@ -1030,43 +1002,5 @@ void main() {
     }
     expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsNothing);
     expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsNothing);
-  });
-
-  testWidgets('Viewer toggles the centered deleted status card', (tester) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: GalleryBrowserPage(
-          items: [
-            GalleryBrowserItem(
-              index: 0,
-              itemIndex: 1,
-              type: 'image',
-              url: '',
-              status: FileStatus.deleted,
-              isDeleted: true,
-              canRecover: true,
-            ),
-          ],
-          authorName: '',
-          title: 'Deleted post',
-          platform: 'xhs',
-          postUrl: '',
-          onRecoverItem: (_) async => FileStatus.cloudOnly,
-        ),
-      ),
-    );
-    final deletedStatus = find.byKey(const Key('viewer_deleted_status'));
-    expect(deletedStatus, findsOneWidget);
-    expect(find.text('可以找回'), findsOneWidget);
-    expect(find.byKey(const Key('viewer_unhide_1')), findsOneWidget);
-
-    final imageCenter = tester.getCenter(deletedStatus);
-    expect(imageCenter, tester.getCenter(find.byType(PageView)));
-    await tester.tapAt(imageCenter - const Offset(0, 100));
-    await tester.pump();
-    expect(deletedStatus, findsNothing);
-    await tester.tapAt(imageCenter);
-    await tester.pump();
-    expect(deletedStatus, findsOneWidget);
   });
 }

@@ -972,25 +972,11 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                           ? null
                           : _backupAllUnbacked,
                       icon: const Icon(Icons.cloud_upload_outlined),
-                      label: (_unbacked?.postCount ?? 0) > 0
-                          ? Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text('备份全部未备份的帖子', maxLines: 1),
-                                  Text(
-                                    '${_unbacked!.postCount} 个帖子 · 约 ${_formatBytes(_unbacked!.totalBytes)}',
-                                    style: Theme.of(context).textTheme.labelSmall
-                                        ?.copyWith(
-                                          color: cs.onSecondaryContainer,
-                                        ),
-                                  ),
-                                ],
-                              ),
-                            )
-                          : const Text('所有本地帖子均已备份'),
+                      label: Text(
+                        (_unbacked?.postCount ?? 0) > 0
+                            ? '备份全部未备份的帖子（${_unbacked!.postCount} 个帖子，约 ${_formatBytes(_unbacked!.totalBytes)}）'
+                            : '所有本地帖子均已备份',
+                      ),
                     ),
                   ),
                 ],
