@@ -546,6 +546,10 @@ object DriveUploadChannels {
                 queued
             },
             catalogCache = store,
+            isLocalDeleted = { job ->
+                job.localDeletedAt != null ||
+                    historyCatalog.isLocallyDeleted(job.platform, job.postId, job.itemIndex, job.role)
+            },
         )
         val res = reconciler.reconcile(force = force)
         if (res.adopted > 0 || res.mode == "baseline") {
@@ -669,6 +673,12 @@ object DriveUploadChannels {
             },
             initialWifiOnly = initialWifiOnly,
             postJsonBuilder = { platform, postId -> postJsonBuilder.build(platform, postId) },
+            isLocalDeleted = { job ->
+                job.localDeletedAt != null ||
+                    DriveHistoryCatalog(
+                        sourceFactory = { SqliteHistoryCatalogSource(appContext) },
+                    ).isLocallyDeleted(job.platform, job.postId, job.itemIndex, job.role)
+            },
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler

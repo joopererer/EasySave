@@ -1140,10 +1140,15 @@ class DriveRestoreCatalogService {
     var filesCloudOnlyVisible = 0;
     var filesCloudOnlyAll = 0;
     var filesDeletedHidden = 0;
+    var deletedPostsFilesCount = 0;
+    var deletedFilesInActivePostsCount = 0;
     var filesFound = 0;
     final drivePayloads = <Map<String, Object?>>[];
 
     for (final r in persistedShadow) {
+      if (r.isDeleted) {
+        deletedPostsFilesCount += r.files.length;
+      }
       for (final f in r.files) {
         if (f.status == FileStatus.found) filesFound++;
         if (f.status == FileStatus.cloudOnly) {
@@ -1152,6 +1157,9 @@ class DriveRestoreCatalogService {
         }
         if (r.isDeleted || f.status == FileStatus.deleted) {
           filesDeletedHidden++;
+        }
+        if (!r.isDeleted && f.status == FileStatus.deleted) {
+          deletedFilesInActivePostsCount++;
         }
         final driveId = f.driveFileId?.trim();
         if (driveId != null && driveId.isNotEmpty) {
@@ -1192,6 +1200,8 @@ class DriveRestoreCatalogService {
       postsAddedHidden: postsAddedHidden,
       filesMeta: report.metaDiffCount,
       filesDeletedHidden: filesDeletedHidden,
+      deletedPostsFilesCount: deletedPostsFilesCount,
+      deletedFilesInActivePostsCount: deletedFilesInActivePostsCount,
       filesCloudOnlyVisible: filesCloudOnlyVisible,
       filesCloudOnlyAll: filesCloudOnlyAll,
       filesFound: filesFound,
@@ -1417,6 +1427,8 @@ class RestorePlan {
     required this.postsAddedHidden,
     required this.filesMeta,
     required this.filesDeletedHidden,
+    this.deletedPostsFilesCount = 0,
+    this.deletedFilesInActivePostsCount = 0,
     required this.filesCloudOnlyVisible,
     required this.filesCloudOnlyAll,
     required this.filesFound,
@@ -1436,6 +1448,8 @@ class RestorePlan {
   final int postsAddedHidden;
   final int filesMeta;
   final int filesDeletedHidden;
+  final int deletedPostsFilesCount;
+  final int deletedFilesInActivePostsCount;
   final int filesCloudOnlyVisible;
   final int filesCloudOnlyAll;
   final int filesFound;

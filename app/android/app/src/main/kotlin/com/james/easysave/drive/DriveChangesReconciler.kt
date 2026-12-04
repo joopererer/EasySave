@@ -144,6 +144,8 @@ class DriveChangesReconciler(
     private val postJsonEnqueue: ((List<Pair<String, String>>, String) -> Int)? = null,
     /** v1.15 P2-1: keeps drive_post_cache / drive_remote_media_cache coherent when changes.list consumes the shared cursor. */
     private val catalogCache: DriveCatalogCacheStore? = null,
+    /** Returns true when the job's item or post was already deleted locally. */
+    private val isLocalDeleted: ((DriveUploadJob) -> Boolean)? = null,
 ) {
     companion object {
         const val PREF_START_PAGE_TOKEN = "drive_reconcile_start_page_token"
@@ -467,6 +469,17 @@ class DriveChangesReconciler(
         var requeued = 0
         val auto = autoBackup()
         for (job in missing) {
+            if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) {
+                if (job.state != DriveJobState.CANCELLED) {
+                    scheduler.markJobState(
+                        job.assetId,
+                        DriveJobState.CANCELLED,
+                        reason = "local_deleted_cloud_missing",
+                        driveFileId = null,
+                    )
+                }
+                continue
+            }
             val localPresent = try {
                 mediaResolver(job.mediaId) != null
             } catch (_: Throwable) {

@@ -135,6 +135,10 @@ class GalleryBrowserItem {
     this.locateBy = 'none',
     this.typeSource = 'postItem',
     this.rowVer = 'unknown',
+    this.isDeleted = false,
+    this.canRecover = false,
+    this.itemIndex = 0,
+    this.isImage = true,
   });
 
   factory GalleryBrowserItem.fromMediaItem(
@@ -197,6 +201,10 @@ class GalleryBrowserItem {
   final String locateBy;
   final String typeSource;
   final String rowVer;
+  final bool isDeleted;
+  final bool canRecover;
+  final int itemIndex;
+  final bool isImage;
 
   /// This device cannot decode the saved still (a HEIC with an alpha
   /// auxiliary image on Android 12). The page then offers a replacement
@@ -270,22 +278,21 @@ class MediaInfoData {
     String? url,
     String? title,
     String? author,
-  }) =>
-      MediaInfoData(
-        width: width ?? this.width,
-        height: height ?? this.height,
-        format: format ?? this.format,
-        sizeBytes: sizeBytes ?? this.sizeBytes,
-        isEstimatedSize: isEstimatedSize ?? this.isEstimatedSize,
-        durationSeconds: durationSeconds ?? this.durationSeconds,
-        isLive: isLive ?? this.isLive,
-        isVideo: isVideo ?? this.isVideo,
-        filename: filename ?? this.filename,
-        path: path ?? this.path,
-        url: url ?? this.url,
-        title: title ?? this.title,
-        author: author ?? this.author,
-      );
+  }) => MediaInfoData(
+    width: width ?? this.width,
+    height: height ?? this.height,
+    format: format ?? this.format,
+    sizeBytes: sizeBytes ?? this.sizeBytes,
+    isEstimatedSize: isEstimatedSize ?? this.isEstimatedSize,
+    durationSeconds: durationSeconds ?? this.durationSeconds,
+    isLive: isLive ?? this.isLive,
+    isVideo: isVideo ?? this.isVideo,
+    filename: filename ?? this.filename,
+    path: path ?? this.path,
+    url: url ?? this.url,
+    title: title ?? this.title,
+    author: author ?? this.author,
+  );
 
   String formatSize() {
     if (sizeBytes == null || sizeBytes! <= 0) return '';
@@ -293,8 +300,8 @@ class MediaInfoData {
     final str = mb >= 100
         ? '${mb.toStringAsFixed(0)} MB'
         : (mb >= 1
-            ? '${mb.toStringAsFixed(1)} MB'
-            : '${(sizeBytes! / 1024).toStringAsFixed(0)} KB');
+              ? '${mb.toStringAsFixed(1)} MB'
+              : '${(sizeBytes! / 1024).toStringAsFixed(0)} KB');
     return isEstimatedSize ? '预计 $str' : str;
   }
 
@@ -342,19 +349,13 @@ class _MediaDetailsSheet extends StatelessWidget {
             width: 80,
             child: Text(
               label,
-              style: const TextStyle(
-                color: Colors.white54,
-                fontSize: 14,
-              ),
+              style: const TextStyle(color: Colors.white54, fontSize: 14),
             ),
           ),
           Expanded(
             child: SelectableText(
               value,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 14,
-              ),
+              style: const TextStyle(color: Colors.white, fontSize: 14),
             ),
           ),
         ],
@@ -365,11 +366,18 @@ class _MediaDetailsSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final typeText = info.isLive ? '实况照片' : (info.isVideo ? '视频' : '图片');
-    final resText = (info.width != null && info.height != null && info.width! > 0 && info.height! > 0)
+    final resText =
+        (info.width != null &&
+            info.height != null &&
+            info.width! > 0 &&
+            info.height! > 0)
         ? '${info.width} × ${info.height}'
         : '';
     final sizeText = info.formatSize();
-    final durText = (info.isVideo && info.durationSeconds != null && info.durationSeconds! > 0)
+    final durText =
+        (info.isVideo &&
+            info.durationSeconds != null &&
+            info.durationSeconds! > 0)
         ? info.formatDuration()
         : '';
 
@@ -406,14 +414,11 @@ class _MediaDetailsSheet extends StatelessWidget {
               if (info.author != null && info.author!.isNotEmpty)
                 _buildRow(context, '作者', info.author!),
               _buildRow(context, '类型', typeText),
-              if (resText.isNotEmpty)
-                _buildRow(context, '分辨率', resText),
+              if (resText.isNotEmpty) _buildRow(context, '分辨率', resText),
               if (info.format != null && info.format!.isNotEmpty)
                 _buildRow(context, '格式', info.format!.toUpperCase()),
-              if (sizeText.isNotEmpty)
-                _buildRow(context, '大小', sizeText),
-              if (durText.isNotEmpty)
-                _buildRow(context, '时长', durText),
+              if (sizeText.isNotEmpty) _buildRow(context, '大小', sizeText),
+              if (durText.isNotEmpty) _buildRow(context, '时长', durText),
               if (info.filename != null && info.filename!.isNotEmpty)
                 _buildRow(context, '文件名', info.filename!),
               if (info.path != null && info.path!.isNotEmpty)
@@ -493,7 +498,9 @@ BrowserPosition browserPositionFor({
   if (position > total) position = total;
 
   final origin = postTotal < 1 ? 1 : postTotal;
-  final postPosition = itemIndex >= 0 && itemIndex < origin ? itemIndex + 1 : null;
+  final postPosition = itemIndex >= 0 && itemIndex < origin
+      ? itemIndex + 1
+      : null;
   return BrowserPosition(
     position: position,
     total: total,
@@ -514,11 +521,7 @@ class GalleryBrowserRefresh {
 /// What deleting one item of a post did, so the viewer can say it and offer the
 /// undo that "仅删除记录" supports.
 class GalleryBrowserItemDeletion {
-  const GalleryBrowserItemDeletion({
-    required this.ok,
-    this.message,
-    this.undo,
-  });
+  const GalleryBrowserItemDeletion({required this.ok, this.message, this.undo});
 
   /// The change was written (or the album deletion was confirmed).
   final bool ok;
@@ -616,10 +619,9 @@ void logOpenNoViewable(HistoryRecord record) {
     } else if (isHidden ||
         (f.relativePath != null &&
             f.relativePath!.isNotEmpty &&
-            !GalleryLocatorService.isAllowedPublishPath(
-              f.relativePath,
-              const ['EasySave'],
-            ))) {
+            !GalleryLocatorService.isAllowedPublishPath(f.relativePath, const [
+              'EasySave',
+            ]))) {
       reason = 'not_allowed_path';
     } else if (presentReason != null) {
       reason = 'is_present_false:$presentReason';
@@ -737,9 +739,13 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
       postItem = post.items[rawIndex];
     }
 
-    final imageAsset = entry.image == null ? null : await resolver(entry.image!);
+    final imageAsset = entry.image == null
+        ? null
+        : await resolver(entry.image!);
     final imageBy = entry.image == null ? 'none' : lastLocateBy;
-    final videoAsset = entry.video == null ? null : await resolver(entry.video!);
+    final videoAsset = entry.video == null
+        ? null
+        : await resolver(entry.video!);
     final videoBy = entry.video == null ? 'none' : lastLocateBy;
 
     // "不在本机" is only ever read from a row the album already confirmed as
@@ -747,14 +753,14 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     // status, so an unanswered album never turns an item into a missing one.
     // A Live photo counts as missing when **either** half is: the pair cannot
     // be viewed or re-downloaded by halves.
-    final imageMissing = entry.image != null &&
+    final imageMissing =
+        entry.image != null &&
         imageAsset == null &&
-        (isMissingHistoryFile(entry.image!) ||
-            (scanned && locator.hasAccess));
-    final videoMissing = entry.video != null &&
+        (isMissingHistoryFile(entry.image!) || (scanned && locator.hasAccess));
+    final videoMissing =
+        entry.video != null &&
         videoAsset == null &&
-        (isMissingHistoryFile(entry.video!) ||
-            (scanned && locator.hasAccess));
+        (isMissingHistoryFile(entry.video!) || (scanned && locator.hasAccess));
     final missing = imageMissing || videoMissing;
 
     if (highlightItemIndex != null &&
@@ -762,9 +768,13 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
       initial = items.length;
     }
 
-    final coverAsset = entry.isLive ? imageAsset : (entry.image == null ? videoAsset : imageAsset);
+    final coverAsset = entry.isLive
+        ? imageAsset
+        : (entry.image == null ? videoAsset : imageAsset);
     final coverFile = entry.cover;
-    final coverBy = entry.isLive ? imageBy : (entry.image == null ? videoBy : imageBy);
+    final coverBy = entry.isLive
+        ? imageBy
+        : (entry.image == null ? videoBy : imageBy);
     final fallbackType = coverFile.isImage
         ? 'image'
         : (postItem?.isGif == true ? 'gif' : 'video');
@@ -800,6 +810,9 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
       );
     }
 
+    final deleted = isDeletedHistoryFile(coverFile);
+    final hasCloud =
+        coverFile.driveFileId != null && coverFile.driveFileId!.isNotEmpty;
     items.add(
       GalleryBrowserItem(
         index: zeroBased,
@@ -815,17 +828,23 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         isGif: postItem?.isGif ?? false,
         asset: coverAsset,
         liveVideoAsset: entry.isLive ? videoAsset : null,
-        status: missing
-            ? FileStatus.notFound
-            : (coverAsset != null
-                  ? FileStatus.found
-                  : (scanned ? coverFile.status : FileStatus.unknown)),
-        missing: missing,
+        status: deleted
+            ? FileStatus.deleted
+            : (missing
+                  ? FileStatus.notFound
+                  : (coverAsset != null
+                        ? FileStatus.found
+                        : (scanned ? coverFile.status : FileStatus.unknown))),
+        missing: deleted ? false : missing,
         filename: coverFile.filename,
         undecodable: coverFile.undecodable == true,
         locateBy: coverBy,
         typeSource: typeSource,
         rowVer: rowVer,
+        isDeleted: deleted,
+        canRecover: (coverAsset != null) || hasCloud,
+        itemIndex: rawIndex,
+        isImage: coverFile.isImage,
       ),
     );
   }
@@ -884,11 +903,7 @@ class _UndecodableView extends StatelessWidget {
       ]);
       if (!outcome.deletedAll && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '${outcome.problem ?? '未删除相册中的旧文件'}，仍会下载新文件',
-            ),
-          ),
+          SnackBar(content: Text('${outcome.problem ?? '未删除相册中的旧文件'}，仍会下载新文件')),
         );
       }
     }
@@ -990,6 +1005,7 @@ class GalleryBrowserPage extends StatefulWidget {
     this.hasDriveBackup = false,
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
+    this.onRecoverItem,
   });
 
   final List<GalleryBrowserItem> items;
@@ -1012,8 +1028,10 @@ class GalleryBrowserPage extends StatefulWidget {
   final Future<void> Function(
     List<GalleryBrowserItem> items, {
     required bool deleteDriveBackup,
-  })? onDeleteDriveItems;
+  })?
+  onDeleteDriveItems;
   final Future<void> Function()? onDeleteDrivePost;
+  final Future<FileStatus?> Function(GalleryBrowserItem item)? onRecoverItem;
 
   /// How many media items the post had when it was parsed. The counter reads
   /// "position / total" — the item's own place in the post, not its place in
@@ -1034,19 +1052,21 @@ class GalleryBrowserPage extends StatefulWidget {
   /// the selection panel with exactly these items preselected. Returning a new
   /// item list replaces what the viewer shows, so the state updates in place.
   final Future<GalleryBrowserRefresh?> Function(Set<int> indices)?
-      onRedownloadItems;
+  onRedownloadItems;
 
   /// Deletes one item of the post (v1.11 batch 4). Null hides the action.
   final Future<GalleryBrowserItemDeletion?> Function(
     GalleryBrowserItem item, {
     required bool deleteAlbumFiles,
-  })? onDeleteItem;
+  })?
+  onDeleteItem;
 
   /// Deletes multiple items of the post in a single batch.
   final Future<BatchGalleryBrowserItemDeletion> Function(
     List<GalleryBrowserItem> items, {
     required bool deleteAlbumFiles,
-  })? onDeleteItems;
+  })?
+  onDeleteItems;
 
   /// Called when every remaining item of the post has been deleted and the user
   /// agrees to drop the post record as well.
@@ -1090,7 +1110,12 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     if (urlOrTitle.isNotEmpty) {
       final dot = urlOrTitle.lastIndexOf('.');
       if (dot != -1 && dot < urlOrTitle.length - 1) {
-        final ext = urlOrTitle.substring(dot + 1).split('?').first.split('#').first;
+        final ext = urlOrTitle
+            .substring(dot + 1)
+            .split('?')
+            .first
+            .split('#')
+            .first;
         if (ext.length <= 5) format = ext;
       }
     }
@@ -1164,14 +1189,15 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
         if (uri != null) {
           final client = http.Client();
           try {
-            final headResp = await client.head(uri).timeout(const Duration(seconds: 3));
+            final headResp = await client
+                .head(uri)
+                .timeout(const Duration(seconds: 3));
             if (headResp.statusCode == 200 && headResp.contentLength != null) {
               size = headResp.contentLength;
             } else {
-              final rangeResp = await client.get(
-                uri,
-                headers: {'Range': 'bytes=0-0'},
-              ).timeout(const Duration(seconds: 3));
+              final rangeResp = await client
+                  .get(uri, headers: {'Range': 'bytes=0-0'})
+                  .timeout(const Duration(seconds: 3));
               final rangeHeader = rangeResp.headers['content-range'];
               if (rangeHeader != null) {
                 final match = RegExp(r'/(\d+)').firstMatch(rangeHeader);
@@ -1237,41 +1263,47 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     ),
   );
 
-  Widget _buildExpandedInfoStrip(String summary, MediaInfoData info) => Semantics(
-    button: true,
-    label: '媒体信息详情：$summary',
-    child: GestureDetector(
-      key: const Key('browser_info_strip'),
-      onTap: () => _showMediaDetailsSheet(context, info),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.5),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white24, width: 0.5),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Flexible(
-              child: Text(
-                summary,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white70,
-                  fontSize: 12,
-                  letterSpacing: 0.2,
-                ),
-              ),
+  Widget _buildExpandedInfoStrip(String summary, MediaInfoData info) =>
+      Semantics(
+        button: true,
+        label: '媒体信息详情：$summary',
+        child: GestureDetector(
+          key: const Key('browser_info_strip'),
+          onTap: () => _showMediaDetailsSheet(context, info),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.white24, width: 0.5),
             ),
-            const SizedBox(width: 4),
-            const Icon(Icons.chevron_right, color: Colors.white38, size: 14),
-          ],
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    summary,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                const Icon(
+                  Icons.chevron_right,
+                  color: Colors.white38,
+                  size: 14,
+                ),
+              ],
+            ),
+          ),
         ),
-      ),
-    ),
-  );
+      );
+
   /// The pages shown right now. A delete or a re-download replaces this, so the
   /// viewer updates in place instead of asking the user to open the post again.
   late List<GalleryBrowserItem> _items = List<GalleryBrowserItem>.of(
@@ -1370,7 +1402,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     String title,
   ) {
     var deleteDrive = false;
-    return showModalBottomSheet<({bool deleteAlbumFiles, bool deleteDriveBackup})>(
+    return showModalBottomSheet<
+      ({bool deleteAlbumFiles, bool deleteDriveBackup})
+    >(
       context: context,
       builder: (sheetContext) => StatefulBuilder(
         builder: (sheetContext, setSheetState) => SafeArea(
@@ -1382,15 +1416,22 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
                 child: Text(
                   '删除「$title」',
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
               if (widget.hasDriveBackup)
                 CheckboxListTile(
                   key: const Key('viewer_delete_drive_backup_checkbox'),
                   value: deleteDrive,
-                  onChanged: (v) => setSheetState(() => deleteDrive = v ?? false),
-                  title: const Text('同时删除 Google Drive 上的备份', style: TextStyle(fontSize: 14)),
+                  onChanged: (v) =>
+                      setSheetState(() => deleteDrive = v ?? false),
+                  title: const Text(
+                    '同时删除 Google Drive 上的备份',
+                    style: TextStyle(fontSize: 14),
+                  ),
                   controlAffinity: ListTileControlAffinity.leading,
                 ),
               ListTile(
@@ -1406,10 +1447,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                 leading: const Icon(Icons.delete_forever),
                 title: const Text('同时删除相册文件'),
                 subtitle: const Text('会先请求系统确认，删除后无法撤销'),
-                onTap: () => Navigator.of(sheetContext).pop((
-                  deleteAlbumFiles: true,
-                  deleteDriveBackup: deleteDrive,
-                )),
+                onTap: () => Navigator.of(
+                  sheetContext,
+                ).pop((deleteAlbumFiles: true, deleteDriveBackup: deleteDrive)),
               ),
               const SizedBox(height: 8),
             ],
@@ -1427,7 +1467,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   Future<void> _deleteTargets() async {
     final remove = widget.onDeleteItem;
     final removeBatch = widget.onDeleteItems;
-    if (_targets.isEmpty || (remove == null && removeBatch == null) || _busy) return;
+    if (_targets.isEmpty || (remove == null && removeBatch == null) || _busy)
+      return;
     // Remember where every item sits before the first one leaves, so an undo
     // can put each of them back exactly where it was.
     final items = [
@@ -1488,19 +1529,24 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 
         if (mounted) {
           setState(() {
-            _selected.removeWhere((idx) => result.succeededIndices.contains(idx));
+            _selected.removeWhere(
+              (idx) => result.succeededIndices.contains(idx),
+            );
           });
           widget.onSelectionChanged?.call(_selected);
 
           messenger.hideCurrentSnackBar();
           final String message;
           if (result.failedCount > 0) {
-            message = '已删除 ${result.succeededIndices.length} 项，${result.failedCount} 项失败';
+            message =
+                '已删除 ${result.succeededIndices.length} 项，${result.failedCount} 项失败';
           } else if (result.succeededIndices.length == 1) {
             final summary = counts.format(nonLiveFallback: '这张');
             message = withFile ? '已删除 $summary，并删除相册文件' : '已删除 $summary';
           } else {
-            final summary = counts.format(nonLiveFallback: '${result.succeededIndices.length} 项');
+            final summary = counts.format(
+              nonLiveFallback: '${result.succeededIndices.length} 项',
+            );
             message = withFile ? '已删除 $summary，并删除相册文件' : '已删除 $summary';
           }
           messenger.showSnackBar(
@@ -1520,16 +1566,19 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
         }
       } else if (remove != null) {
         final removed =
-            <({GalleryBrowserItem item, int at, GalleryBrowserItemDeletion result})>[];
+            <
+              ({
+                GalleryBrowserItem item,
+                int at,
+                GalleryBrowserItemDeletion result,
+              })
+            >[];
         var failed = 0;
         for (final entry in items) {
           if (!mounted) break;
           GalleryBrowserItemDeletion? result;
           try {
-            result = await remove(
-              entry.item,
-              deleteAlbumFiles: withFile,
-            );
+            result = await remove(entry.item, deleteAlbumFiles: withFile);
           } catch (_) {
             result = null;
           }
@@ -1567,7 +1616,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             : null;
         final message = removed.length == 1
             ? (removed.single.result.message ?? '已删除这张')
-            : (failed > 0 ? '已删除 ${removed.length} 项，$failed 项删除失败' : '已删除 ${removed.length} 项');
+            : (failed > 0
+                  ? '已删除 ${removed.length} 项，$failed 项删除失败'
+                  : '已删除 ${removed.length} 项');
         messenger.showSnackBar(
           SnackBar(
             content: Text(message),
@@ -1671,7 +1722,10 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       final item = _items[i];
       final asset = item.asset;
       if (asset == null || item.type == 'video' || item.isGif) continue;
-      _decoded.keep(VerifiedAssetImage.providerFor(asset, isOriginal: true), configuration);
+      _decoded.keep(
+        VerifiedAssetImage.providerFor(asset, isOriginal: true),
+        configuration,
+      );
     }
   }
 
@@ -1950,6 +2004,44 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           ? () => _redownload({item.index})
                           : null,
                       onToggleSelect: () => _toggleSelect(item.index),
+                      onRecover: widget.onRecoverItem == null
+                          ? null
+                          : () async {
+                              final nextStatus =
+                                  await widget.onRecoverItem!(item);
+                              if (!mounted || nextStatus == null) return;
+                              setState(() {
+                                _items[idx] = GalleryBrowserItem(
+                                  index: item.index,
+                                  type: item.type,
+                                  url: item.url,
+                                  videoUrl: item.videoUrl,
+                                  posterUrl: item.posterUrl,
+                                  thumbnailUrl: item.thumbnailUrl,
+                                  fallbacks: item.fallbacks,
+                                  requestResources: item.requestResources,
+                                  isGif: item.isGif,
+                                  asset: item.asset,
+                                  liveVideoAsset: item.liveVideoAsset,
+                                  status: nextStatus,
+                                  missing: false,
+                                  filename: item.filename,
+                                  cachePostId: item.cachePostId,
+                                  cacheItemIndex: item.cacheItemIndex,
+                                  mediaId: item.mediaId,
+                                  undecodable: item.undecodable,
+                                  width: item.width,
+                                  height: item.height,
+                                  locateBy: item.locateBy,
+                                  typeSource: item.typeSource,
+                                  rowVer: item.rowVer,
+                                  isDeleted: false,
+                                  canRecover: item.canRecover,
+                                  itemIndex: item.itemIndex,
+                                  isImage: item.isImage,
+                                );
+                              });
+                            },
                       selectionMode: _selectionMode,
                       // Only the page in view prepares a live photo's motion
                       // clip, so the viewer never fetches two clips at once
@@ -2171,23 +2263,33 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       children: [
                         // Media Info Strip (v1.12 build 75)
                         if (!_isZoomed && currentItem != null) ...[
-                          Builder(builder: (context) {
-                            final info = _getOrComputeInfo(currentItem);
-                            final summary = info.summaryText();
-                            if (summary.isEmpty) return const SizedBox.shrink();
-                            return Padding(
-                              padding: const EdgeInsets.only(left: 15, right: 15, bottom: 6),
-                              child: Align(
-                                alignment: Alignment.centerRight,
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  child: _infoCollapsed
-                                      ? _buildCollapsedInfoIcon()
-                                      : _buildExpandedInfoStrip(summary, info),
+                          Builder(
+                            builder: (context) {
+                              final info = _getOrComputeInfo(currentItem);
+                              final summary = info.summaryText();
+                              if (summary.isEmpty)
+                                return const SizedBox.shrink();
+                              return Padding(
+                                padding: const EdgeInsets.only(
+                                  left: 15,
+                                  right: 15,
+                                  bottom: 6,
                                 ),
-                              ),
-                            );
-                          }),
+                                child: Align(
+                                  alignment: Alignment.centerRight,
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: _infoCollapsed
+                                        ? _buildCollapsedInfoIcon()
+                                        : _buildExpandedInfoStrip(
+                                            summary,
+                                            info,
+                                          ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
                         ],
                         // Thumbnails strip
                         if (_items.length > 1)
@@ -2294,7 +2396,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                               ? _deleteTargets
                               : null,
                           onShare: widget.showSave ? null : _shareTargets,
-                          onOpenOriginal: widget.showSave ? null : _openOriginal,
+                          onOpenOriginal: widget.showSave
+                              ? null
+                              : _openOriginal,
                           // Close the viewer and let the preview page start the
                           // save with the synced selection.
                           onSave: widget.showSave
@@ -2318,7 +2422,12 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 }
 
 /// What the 「更多」 menu keeps once the bar cannot fit them all.
-enum _BrowserMoreAction { openOriginal, redownloadMissing, backupPost, rebackupMissing }
+enum _BrowserMoreAction {
+  openOriginal,
+  redownloadMissing,
+  backupPost,
+  rebackupMissing,
+}
 
 /// Bottom action bar of the fullscreen viewer.
 ///
@@ -2371,10 +2480,18 @@ class _BrowserActionBar extends StatelessWidget {
   /// room so a rounding difference can never turn into an overflow.
   static const double _reserve = 12;
 
-  static const TextStyle _hintStyle = TextStyle(color: Colors.white70, fontSize: 13);
+  static const TextStyle _hintStyle = TextStyle(
+    color: Colors.white70,
+    fontSize: 13,
+  );
   static const TextStyle _missingStyle = TextStyle(fontSize: 12);
-  static const TextStyle _saveStyle = TextStyle(color: Colors.white, fontSize: 13);
-  static const EdgeInsets _missingPadding = EdgeInsets.symmetric(horizontal: 10);
+  static const TextStyle _saveStyle = TextStyle(
+    color: Colors.white,
+    fontSize: 13,
+  );
+  static const EdgeInsets _missingPadding = EdgeInsets.symmetric(
+    horizontal: 10,
+  );
 
   static double _textWidth(BuildContext context, String text, TextStyle style) {
     final painter = TextPainter(
@@ -2387,6 +2504,7 @@ class _BrowserActionBar extends StatelessWidget {
     painter.dispose();
     return width;
   }
+
   @override
   Widget build(BuildContext context) {
     if (showSave) return _saveButtonRow();
@@ -2428,8 +2546,7 @@ class _BrowserActionBar extends StatelessWidget {
                   slot,
                 ),
               ];
-              return widths.reduce((a, b) => a + b) +
-                  gap * (widths.length - 1);
+              return widths.reduce((a, b) => a + b) + gap * (widths.length - 1);
             }
 
             bool fits(double width) => width <= available - _reserve;
@@ -2437,15 +2554,55 @@ class _BrowserActionBar extends StatelessWidget {
             // Retreat order: the hint, then the gaps, then the width of the
             // missing-items button, and only then its place in 「更多」.
             final tier =
-                fits(needed(hint: true, missingFull: true, missingOnlyText: false, slot: _extent, gap: _looseGap))
+                fits(
+                  needed(
+                    hint: true,
+                    missingFull: true,
+                    missingOnlyText: false,
+                    slot: _extent,
+                    gap: _looseGap,
+                  ),
+                )
                 ? 1
-                : fits(needed(hint: false, missingFull: true, missingOnlyText: false, slot: _extent, gap: _looseGap))
+                : fits(
+                    needed(
+                      hint: false,
+                      missingFull: true,
+                      missingOnlyText: false,
+                      slot: _extent,
+                      gap: _looseGap,
+                    ),
+                  )
                 ? 2
-                : fits(needed(hint: false, missingFull: true, missingOnlyText: false, slot: _extent, gap: _tightGap))
+                : fits(
+                    needed(
+                      hint: false,
+                      missingFull: true,
+                      missingOnlyText: false,
+                      slot: _extent,
+                      gap: _tightGap,
+                    ),
+                  )
                 ? 3
-                : fits(needed(hint: false, missingFull: true, missingOnlyText: false, slot: 44, gap: _tightGap))
+                : fits(
+                    needed(
+                      hint: false,
+                      missingFull: true,
+                      missingOnlyText: false,
+                      slot: 44,
+                      gap: _tightGap,
+                    ),
+                  )
                 ? 4
-                : fits(needed(hint: false, missingFull: false, missingOnlyText: true, slot: 44, gap: _tightGap))
+                : fits(
+                    needed(
+                      hint: false,
+                      missingFull: false,
+                      missingOnlyText: true,
+                      slot: 44,
+                      gap: _tightGap,
+                    ),
+                  )
                 ? 5
                 : 6;
             final showHint = tier == 1;
@@ -2512,6 +2669,7 @@ class _BrowserActionBar extends StatelessWidget {
       ),
     );
   }
+
   /// One round icon action, with the number of selected items in a corner badge
   /// once the button speaks for a selection.
   Widget _actionButton({
@@ -2606,7 +2764,9 @@ class _BrowserActionBar extends StatelessWidget {
     ),
   );
 
-  Widget _moreButton({required bool missingInMenu}) => PopupMenuButton<_BrowserMoreAction>(
+  Widget _moreButton({
+    required bool missingInMenu,
+  }) => PopupMenuButton<_BrowserMoreAction>(
     key: const Key('browser_more'),
     tooltip: '更多操作',
     padding: EdgeInsets.zero,
@@ -2641,7 +2801,8 @@ class _BrowserActionBar extends StatelessWidget {
               Icon(
                 Icons.cloud_outlined,
                 size: 16,
-                color: (driveBackupState == null ||
+                color:
+                    (driveBackupState == null ||
                         !DriveBackupBadge.isVisibleState(driveBackupState!))
                     ? Colors.white70
                     : DriveBackupBadge.colorFor(
@@ -2669,7 +2830,8 @@ class _BrowserActionBar extends StatelessWidget {
           Icons.cloud_upload_outlined,
           driveBackupState == DriveBackupState.failed ? '重试备份' : '备份此帖',
         ),
-      if (onRebackupMissing != null && driveBackupState == DriveBackupState.cloudMissing)
+      if (onRebackupMissing != null &&
+          driveBackupState == DriveBackupState.cloudMissing)
         _menuItem(
           _BrowserMoreAction.rebackupMissing,
           Icons.cloud_sync_outlined,
@@ -2685,7 +2847,7 @@ class _BrowserActionBar extends StatelessWidget {
     // A bare vertical ellipsis: the disc behind the icon goes, like the one
     // behind every other icon on the bar.
     child: SizedBox(
-      width: _extent/2,
+      width: _extent / 2,
       height: _extent,
       child: Stack(
         alignment: Alignment.center,
@@ -2864,10 +3026,13 @@ class _BrowserItemView extends StatefulWidget {
     this.onZoomChanged,
     this.onRedownload,
     this.onToggleSelect,
+    this.onRecover,
+
     /// The viewer is in multi-select mode: a short tap on the picture toggles
     /// selection instead of playback controls (a real life photo's long press
     /// still plays the motion clip).
     this.selectionMode = false,
+
     /// This page is the one in view. Only that page prepares a live photo's
     /// motion clip, so the viewer never loads two clips at once (v1.11 build
     /// 57).
@@ -2879,6 +3044,7 @@ class _BrowserItemView extends StatefulWidget {
   final ValueChanged<bool>? onZoomChanged;
   final Future<void> Function()? onRedownload;
   final VoidCallback? onToggleSelect;
+  final Future<void> Function()? onRecover;
   final bool selectionMode;
   final bool isCurrentPage;
 
@@ -2924,8 +3090,9 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   @override
   void initState() {
     super.initState();
-    if (widget.item.status == FileStatus.notFound ||
-        (widget.item.asset == null && !widget.item.url.startsWith('http'))) {
+    if (widget.item.status != FileStatus.deleted &&
+        (widget.item.status == FileStatus.notFound ||
+            (widget.item.asset == null && !widget.item.url.startsWith('http')))) {
       _isNotFound = true;
       if (!widget.item.missing) {
         _logViewerNotLocal(
@@ -2965,7 +3132,9 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
             reason: 'asset_not_present',
             by: widget.item.locateBy,
             hasMediaId: widget.item.mediaId?.isNotEmpty == true,
-            uriScheme: _viewerUriScheme(widget.item.videoUrl ?? widget.item.url),
+            uriScheme: _viewerUriScheme(
+              widget.item.videoUrl ?? widget.item.url,
+            ),
             type: widget.item.type,
             typeSource: widget.item.typeSource,
             rowVer: widget.item.rowVer,
@@ -2998,7 +3167,8 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   @override
   void didUpdateWidget(covariant _BrowserItemView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final replaced = oldWidget.item.index != widget.item.index ||
+    final replaced =
+        oldWidget.item.index != widget.item.index ||
         oldWidget.item.asset?.id != widget.item.asset?.id;
     if (replaced || oldWidget.isCurrentPage != widget.isCurrentPage) {
       _dropLiveClip();
@@ -3061,15 +3231,19 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
     } catch (error) {
       // A clip that cannot be prepared leaves the long press to the still, as
       // before: nothing is reported as a download failure here.
-      unawaited(DevLog.write(
-        'PreviewPlayer',
-        'event=live_preload_failed '
-            'source=${widget.item.asset == null ? 'network' : 'local'} '
-            'type=${playbackFailureType(error)}',
-      ));
+      unawaited(
+        DevLog.write(
+          'PreviewPlayer',
+          'event=live_preload_failed '
+              'source=${widget.item.asset == null ? 'network' : 'local'} '
+              'type=${playbackFailureType(error)}',
+        ),
+      );
       return null;
     }
-    if (!mounted || generation != _liveClipGeneration || !widget.isCurrentPage) {
+    if (!mounted ||
+        generation != _liveClipGeneration ||
+        !widget.isCurrentPage) {
       await clip.dispose();
       return null;
     }
@@ -3109,11 +3283,13 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
     if (c == null || !mounted) return;
     if (c.value.hasError) {
       if (_error == null) {
-        unawaited(DevLog.write(
-          'PreviewPlayer',
-          'event=failed source=local item_kind=${widget.item.type} '
-              'type=player_state',
-        ));
+        unawaited(
+          DevLog.write(
+            'PreviewPlayer',
+            'event=failed source=local item_kind=${widget.item.type} '
+                'type=player_state',
+          ),
+        );
       }
       setState(() => _error = previewPlaybackError(widget.platform));
       return;
@@ -3148,7 +3324,8 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
       // lookup (an `…_1.jpg` cover next to the new `…_1.mp4`), fall through to
       // the motion clip or the network instead of handing the still to the
       // decoder, which is what produced "播放失败".
-      final playableAsset = it.asset != null &&
+      final playableAsset =
+          it.asset != null &&
               (it.type == 'image' || it.asset!.type == AssetType.video)
           ? it.asset
           : null;
@@ -3197,17 +3374,19 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
     } catch (e) {
       final hasMediaId = it.mediaId != null && it.mediaId!.isNotEmpty;
       final hasUri = (it.videoUrl ?? it.url).isNotEmpty;
-      unawaited(DevLog.write(
-        'HIST',
-        'viewer_play_fail post=${it.cachePostId ?? '-'} '
-            'mediaId=${hasMediaId ? 'present' : 'absent'} '
-            'uri=${hasUri ? 'present' : 'absent'} '
-            'reason=${playbackFailureType(e)}',
-      ));
+      unawaited(
+        DevLog.write(
+          'HIST',
+          'viewer_play_fail post=${it.cachePostId ?? '-'} '
+              'mediaId=${hasMediaId ? 'present' : 'absent'} '
+              'uri=${hasUri ? 'present' : 'absent'} '
+              'reason=${playbackFailureType(e)}',
+        ),
+      );
       if (!retried && hasMediaId) {
         try {
-          final refreshed =
-              await GalleryLocatorService.instance.getAssetByIdAsync(it.mediaId);
+          final refreshed = await GalleryLocatorService.instance
+              .getAssetByIdAsync(it.mediaId);
           final f = (refreshed != null && refreshed.type == AssetType.video)
               ? await refreshed.file
               : null;
@@ -3234,12 +3413,14 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
           }
         } catch (_) {}
       }
-      unawaited(DevLog.write(
-        'PreviewPlayer',
-        'event=failed source=${it.asset == null ? 'network' : 'local'} '
-            'asset_kind=${it.asset == null ? '-' : (it.asset!.type == AssetType.image ? 'image' : 'video')} '
-            'item_kind=${it.type} type=${playbackFailureType(e)}',
-      ));
+      unawaited(
+        DevLog.write(
+          'PreviewPlayer',
+          'event=failed source=${it.asset == null ? 'network' : 'local'} '
+              'asset_kind=${it.asset == null ? '-' : (it.asset!.type == AssetType.image ? 'image' : 'video')} '
+              'item_kind=${it.type} type=${playbackFailureType(e)}',
+        ),
+      );
       if (mounted) {
         setState(() => _error = previewFailureMessage(e, widget.platform));
       }
@@ -3324,6 +3505,63 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   @override
   Widget build(BuildContext context) {
     final it = widget.item;
+    if (it.isDeleted || it.status == FileStatus.deleted) {
+      final hasVisual = it.asset != null || it.url.startsWith('http');
+      final body = hasVisual
+          ? Opacity(opacity: 0.55, child: _buildItemBody(context, it))
+          : Opacity(
+              opacity: 0.55,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      it.canRecover
+                          ? Icons.cloud_outlined
+                          : Icons.delete_outline,
+                      color: Colors.white70,
+                      size: 64,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      it.canRecover ? '已删除（云端可找回）' : '已删除（本机和云端均无文件）',
+                      style: const TextStyle(color: Colors.white70, fontSize: 14),
+                    ),
+                  ],
+                ),
+              ),
+            );
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          body,
+          Positioned(
+            left: 24,
+            right: 24,
+            bottom: 108,
+            child: Center(
+              child: FilledButton.tonalIcon(
+                key: Key('viewer_unhide_${it.itemIndex}'),
+                onPressed: it.canRecover && widget.onRecover != null
+                    ? () => widget.onRecover!()
+                    : null,
+                icon: Icon(
+                  it.canRecover ? Icons.restore : Icons.block,
+                  size: 18,
+                ),
+                label: Text(
+                  it.canRecover ? '找回' : '无法找回（本机和云端均无文件）',
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    return _buildItemBody(context, it);
+  }
+
+  Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
 
     // 0. Saved but undecodable on this device: a HEIC the platform decoders
     //    reject. Offer the replacement the new rules would have downloaded,
@@ -3420,211 +3658,218 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
     // 2. GIF playback: auto loop, muted, tap to pause/play, GIF badge
     if (it.isGif) {
       final c = _videoController;
-      return _withSelectionTap(GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        // Long-press toggles selection (tap still pauses/plays).
-        onLongPress: widget.onToggleSelect,
-        onTap: () {
-          if (c != null && c.value.isInitialized) {
-            setState(() {
-              if (c.value.isPlaying) {
-                c.pause();
-                _isPlaying = false;
-              } else {
-                c.play();
-                _isPlaying = true;
-              }
-            });
-          }
-        },
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            if (c != null && c.value.isInitialized)
-              Center(
-                child: AspectRatio(
-                  aspectRatio: c.value.aspectRatio,
-                  child: VideoPlayer(c),
+      return _withSelectionTap(
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // Long-press toggles selection (tap still pauses/plays).
+          onLongPress: widget.onToggleSelect,
+          onTap: () {
+            if (c != null && c.value.isInitialized) {
+              setState(() {
+                if (c.value.isPlaying) {
+                  c.pause();
+                  _isPlaying = false;
+                } else {
+                  c.play();
+                  _isPlaying = true;
+                }
+              });
+            }
+          },
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              if (c != null && c.value.isInitialized)
+                Center(
+                  child: AspectRatio(
+                    aspectRatio: c.value.aspectRatio,
+                    child: VideoPlayer(c),
+                  ),
+                )
+              else if (_error != null)
+                Center(
+                  child: Text(
+                    '播放失败：$_error',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                )
+              else
+                const Center(
+                  child: CircularProgressIndicator(color: Colors.white),
                 ),
-              )
-            else if (_error != null)
-              Center(
-                child: Text(
-                  '播放失败：$_error',
-                  style: const TextStyle(color: Colors.white),
-                ),
-              )
-            else
-              const Center(
-                child: CircularProgressIndicator(color: Colors.white),
-              ),
 
-            // "GIF" Badge top-left
-            Positioned(
-              top: 56,
-              left: 16,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: const Text(
-                  'GIF',
-                  style: TextStyle(
-                    color: Colors.black,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
+              // "GIF" Badge top-left
+              Positioned(
+                top: 56,
+                left: 16,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Text(
+                    'GIF',
+                    style: TextStyle(
+                      color: Colors.black,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
               ),
-            ),
 
-            // Paused indicator
-            if (c != null && c.value.isInitialized && !_isPlaying)
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.5),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.play_arrow,
-                  color: Colors.white,
-                  size: 36,
-                ),
-              ),
-          ],
-        ),
-      ));
-    }
-
-    // 3. Regular Video playback: starts paused, tap the play button to start
-    if (it.type == 'video') {
-      final c = _videoController;
-      return _withSelectionTap(GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        // Long-press toggles selection; tap shows/hides the controls bar.
-        onLongPress: widget.onToggleSelect,
-        // Tap the video itself toggles the controls bar, never playback.
-        onTap: () => setState(() {
-          _controlsVisible = !_controlsVisible;
-          if (_controlsVisible) {
-            _scheduleHide();
-          } else {
-            _hideTimer?.cancel();
-          }
-        }),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            if (c != null && c.value.isInitialized)
-              Center(
-                child: AspectRatio(
-                  aspectRatio: c.value.aspectRatio == 0
-                      ? 16 / 9
-                      : c.value.aspectRatio,
-                  child: VideoPlayer(c),
-                ),
-              )
-            else if (_error != null)
-              Center(
-                child: Text(
-                  '播放失败：$_error',
-                  style: const TextStyle(color: Colors.white),
-                ),
-              )
-            else
-              const Center(
-                child: CircularProgressIndicator(color: Colors.white),
-              ),
-
-            // Tap-to-play overlay: videos don't autoplay.
-            if (c != null && c.value.isInitialized && !_isPlaying)
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => c.play(),
-                child: Container(
-                  width: 72,
-                  height: 72,
+              // Paused indicator
+              if (c != null && c.value.isInitialized && !_isPlaying)
+                Container(
+                  width: 56,
+                  height: 56,
                   decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.45),
+                    color: Colors.black.withValues(alpha: 0.5),
                     shape: BoxShape.circle,
                   ),
                   child: const Icon(
                     Icons.play_arrow,
                     color: Colors.white,
-                    size: 44,
+                    size: 36,
                   ),
                 ),
-              ),
+            ],
+          ),
+        ),
+      );
+    }
 
-            // Video control overlay: auto-hides a few seconds after playback
-            // starts so it doesn't cover the picture.
-            if (c != null && c.value.isInitialized && _controlsVisible)
-              Positioned(
-                bottom: 100,
-                left: 16,
-                right: 16,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
+    // 3. Regular Video playback: starts paused, tap the play button to start
+    if (it.type == 'video') {
+      final c = _videoController;
+      return _withSelectionTap(
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // Long-press toggles selection; tap shows/hides the controls bar.
+          onLongPress: widget.onToggleSelect,
+          // Tap the video itself toggles the controls bar, never playback.
+          onTap: () => setState(() {
+            _controlsVisible = !_controlsVisible;
+            if (_controlsVisible) {
+              _scheduleHide();
+            } else {
+              _hideTimer?.cancel();
+            }
+          }),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              if (c != null && c.value.isInitialized)
+                Center(
+                  child: AspectRatio(
+                    aspectRatio: c.value.aspectRatio == 0
+                        ? 16 / 9
+                        : c.value.aspectRatio,
+                    child: VideoPlayer(c),
                   ),
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(20),
+                )
+              else if (_error != null)
+                Center(
+                  child: Text(
+                    '播放失败：$_error',
+                    style: const TextStyle(color: Colors.white),
                   ),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        icon: Icon(
-                          c.value.isPlaying ? Icons.pause : Icons.play_arrow,
-                          color: Colors.white,
-                        ),
-                        onPressed: () {
-                          if (c.value.isPlaying) {
-                            c.pause();
-                          } else {
-                            c.play();
-                          }
-                        },
-                      ),
-                      Expanded(
-                        child: VideoProgressIndicator(
-                          c,
-                          allowScrubbing: true,
-                          colors: const VideoProgressColors(
-                            playedColor: Color(0xFFFF2442),
-                            bufferedColor: Colors.white24,
-                            backgroundColor: Colors.white12,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ValueListenableBuilder<VideoPlayerValue>(
-                        valueListenable: c,
-                        builder: (context, value, _) => IconButton(
+                )
+              else
+                const Center(
+                  child: CircularProgressIndicator(color: Colors.white),
+                ),
+
+              // Tap-to-play overlay: videos don't autoplay.
+              if (c != null && c.value.isInitialized && !_isPlaying)
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => c.play(),
+                  child: Container(
+                    width: 72,
+                    height: 72,
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.45),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.play_arrow,
+                      color: Colors.white,
+                      size: 44,
+                    ),
+                  ),
+                ),
+
+              // Video control overlay: auto-hides a few seconds after playback
+              // starts so it doesn't cover the picture.
+              if (c != null && c.value.isInitialized && _controlsVisible)
+                Positioned(
+                  bottom: 100,
+                  left: 16,
+                  right: 16,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      children: [
+                        IconButton(
                           icon: Icon(
-                            value.volume == 0
-                                ? Icons.volume_off
-                                : Icons.volume_up,
+                            c.value.isPlaying ? Icons.pause : Icons.play_arrow,
                             color: Colors.white,
-                            size: 20,
                           ),
                           onPressed: () {
-                            c.setVolume(value.volume == 0 ? 1.0 : 0.0);
+                            if (c.value.isPlaying) {
+                              c.pause();
+                            } else {
+                              c.play();
+                            }
                           },
                         ),
-                      ),
-                    ],
+                        Expanded(
+                          child: VideoProgressIndicator(
+                            c,
+                            allowScrubbing: true,
+                            colors: const VideoProgressColors(
+                              playedColor: Color(0xFFFF2442),
+                              bufferedColor: Colors.white24,
+                              backgroundColor: Colors.white12,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ValueListenableBuilder<VideoPlayerValue>(
+                          valueListenable: c,
+                          builder: (context, value, _) => IconButton(
+                            icon: Icon(
+                              value.volume == 0
+                                  ? Icons.volume_off
+                                  : Icons.volume_up,
+                              color: Colors.white,
+                              size: 20,
+                            ),
+                            onPressed: () {
+                              c.setVolume(value.volume == 0 ? 1.0 : 0.0);
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
-      ));
+      );
     }
 
     // 4. Live Photo: static cover + "LIVE" badge + "长按播放实况" + press to play loop
@@ -3825,7 +4070,8 @@ Widget viewerStillPlaceholder({
     );
   }
   final mediaItem = item.toMediaItem();
-  final hasRemoteCover = urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
+  final hasRemoteCover =
+      urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
       (mediaItem.thumbnailUrl?.isNotEmpty == true);
   return CoverImage(
     item: mediaItem,
@@ -3849,7 +4095,8 @@ Widget viewerFullStill({
   VoidCallback? onFailed,
 }) {
   final mediaItem = item.toMediaItem();
-  final hasRemoteCover = urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
+  final hasRemoteCover =
+      urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
       (mediaItem.thumbnailUrl?.isNotEmpty == true);
   final fallbackPlaceholder = hasRemoteCover ? null : const SizedBox.shrink();
   final asset = item.asset;
@@ -3892,7 +4139,8 @@ Widget viewerFullStill({
   );
 }
 
-class _ZoomableImageView extends StatefulWidget {  const _ZoomableImageView({
+class _ZoomableImageView extends StatefulWidget {
+  const _ZoomableImageView({
     required this.item,
     required this.platform,
     this.onZoomChanged,
@@ -4025,6 +4273,10 @@ Widget previewMoreButton() {
         type: 'image',
         url: 'https://www.example.com/image.jpg',
       ),
-    ], authorName: '', title: '', platform: '', postUrl: '',
+    ],
+    authorName: '',
+    title: '',
+    platform: '',
+    postUrl: '',
   );
 }

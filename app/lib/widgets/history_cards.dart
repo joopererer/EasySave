@@ -951,6 +951,7 @@ class WaterfallPostCard extends StatelessWidget {
     this.onCancelDownload,
     this.driveBackupState,
     this.driveBackupProgress,
+    this.showDeleted = false,
   });
 
   final HistoryRecord record;
@@ -984,11 +985,14 @@ class WaterfallPostCard extends StatelessWidget {
   final VoidCallback? onCancelDownload;
   final DriveBackupState? driveBackupState;
   final double? driveBackupProgress;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
     final cover = coverItemFor(record);
-    final itemCount = savedMediaEntryCount(record.catalogFiles);
+    final itemCount = savedMediaEntryCount(
+      showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
+    );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final radius = BorderRadius.circular(20);
 
@@ -1230,6 +1234,7 @@ class ListPostRow extends StatelessWidget {
     this.onCancelDownload,
     this.driveBackupState,
     this.driveBackupProgress,
+    this.showDeleted = false,
   });
 
   final HistoryRecord record;
@@ -1257,13 +1262,16 @@ class ListPostRow extends StatelessWidget {
   final VoidCallback? onCancelDownload;
   final DriveBackupState? driveBackupState;
   final double? driveBackupProgress;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
     final cover = coverItemFor(record);
     // Items, never files: a Live photo's still and clip are one item, and this
     // number is what the row says (v1.11 build 59).
-    final itemCount = savedMediaEntryCount(record.catalogFiles);
+    final itemCount = savedMediaEntryCount(
+      showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
+    );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final badge = listTypeBadge(cover);
 
@@ -1474,6 +1482,9 @@ class AllMediaCard extends StatelessWidget {
     this.selected = false,
     this.onLongPress,
     this.onToggleSelect,
+    this.isDeleted = false,
+    this.canRecover = false,
+    this.onRecover,
   });
 
   final HistoryRecord record;
@@ -1483,6 +1494,9 @@ class AllMediaCard extends StatelessWidget {
   final bool selected;
   final VoidCallback? onLongPress;
   final VoidCallback? onToggleSelect;
+  final bool isDeleted;
+  final bool canRecover;
+  final VoidCallback? onRecover;
 
   @override
   Widget build(BuildContext context) {
@@ -1500,11 +1514,54 @@ class AllMediaCard extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              HistoryThumb(
-                record: record,
-                itemIndex: itemIndex,
-                fit: BoxFit.cover,
+              Opacity(
+                opacity: isDeleted ? 0.55 : 1.0,
+                child: HistoryThumb(
+                  record: record,
+                  itemIndex: itemIndex,
+                  fit: BoxFit.cover,
+                ),
               ),
+              if (isDeleted)
+                const Positioned(
+                  top: 6,
+                  right: 6,
+                  child: _TranslucentBadge(label: '已删除'),
+                ),
+              if (isDeleted && !selectionMode && onRecover != null)
+                Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: Material(
+                    color: canRecover
+                        ? Theme.of(context).colorScheme.primaryContainer
+                        : Theme.of(context).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      key: Key('unhide_media_${record.postId}_$itemIndex'),
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: canRecover ? onRecover : null,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          canRecover ? '找回' : '无法找回',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: canRecover
+                                ? Theme.of(context)
+                                    .colorScheme
+                                    .onPrimaryContainer
+                                : Theme.of(context).disabledColor,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (badge != null)
                 Positioned(
                   top: 6,

@@ -1367,4 +1367,54 @@ class DriveUploadSchedulerTest {
         // Queue is paused: no request went out.
         assertEquals(0, server.requestCount)
     }
+
+    @Test
+    fun `restoreFromStore cancels existing cloud_missing jobs that are locally deleted`() = runBlocking {
+        val sched = DriveUploadScheduler(
+            jobStore = jobStore,
+            folderCache = folderCache,
+            apiClient = DriveApiClient(
+                apiBaseUrl = server.url("/"),
+                uploadBaseUrl = server.url("/upload"),
+            ),
+            tokenProvider = object : DriveTokenProvider {
+                override suspend fun getAccessToken() = "tok"
+                override suspend fun refreshAccessToken(failedToken: String) = "tok"
+            },
+            mediaResolver = { null },
+            networkChecker = object : NetworkCapabilityChecker {
+                override fun isDefaultNetworkValidated() = true
+            },
+            scope = scope,
+            isLocalDeleted = { it.postId == "p_hist_deleted" },
+        )
+        sched.pauseQueue("user")
+        jobStore.upsertJob(
+            mediaJob("xhs:p_local_del#1:main", postId = "p_local_del").copy(
+                state = DriveJobState.CLOUD_MISSING,
+                reason = "cloud_missing",
+                localDeletedAt = 1_700_000_000_000L,
+            ),
+        )
+        jobStore.upsertJob(
+            mediaJob("xhs:p_hist_deleted#1:main", postId = "p_hist_deleted").copy(
+                state = DriveJobState.CLOUD_MISSING,
+                reason = "cloud_missing",
+            ),
+        )
+        jobStore.upsertJob(
+            mediaJob("xhs:p_keep#1:main", postId = "p_keep").copy(
+                state = DriveJobState.CLOUD_MISSING,
+                reason = "cloud_missing",
+            ),
+        )
+
+        sched.send(DriveSchedulerEvent.Restore)
+        sched.awaitActorIdle()
+
+        assertEquals(DriveJobState.CANCELLED, jobStore.getJob("xhs:p_local_del#1:main")?.state)
+        assertEquals(true, jobStore.getJob("xhs:p_local_del#1:main")?.queueHidden)
+        assertEquals(DriveJobState.CANCELLED, jobStore.getJob("xhs:p_hist_deleted#1:main")?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_keep#1:main")?.state)
+    }
 }

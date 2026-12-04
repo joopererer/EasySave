@@ -201,7 +201,14 @@ class _CloudRestorePageState extends State<CloudRestorePage> {
                 const SizedBox(height: 12),
                 _summaryRow('新增帖子', '$displayedPostsAdded'),
                 _summaryRow('补全文件信息', '${plan.filesMeta}'),
-                _summaryRow('隐藏的已删除项', '${plan.filesDeletedHidden}'),
+                _summaryRow(
+                  '已删除的帖子',
+                  '${plan.deletedPostsCount} 个（含 ${plan.deletedPostsFilesCount} 个文件）',
+                ),
+                _summaryRow(
+                  '帖子内已删除的文件',
+                  '${plan.deletedFilesInActivePostsCount} 个',
+                ),
                 _summaryRow('仅在云端的文件', '$displayedCloudOnly'),
                 _summaryRow('本机已有文件（免下载）', '${plan.filesFound}'),
               ],

@@ -1326,11 +1326,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
     try {
       final record0 = record;
+      final effectiveFiles =
+          _showDeleted ? record0.visibleFilesWithDeleted : record0.visibleFiles;
       final targetFiles = highlightItemIndex != null
-          ? record0.visibleFiles
+          ? effectiveFiles
                 .where((f) => f.itemIndex == highlightItemIndex)
                 .toList()
-          : record0.visibleFiles;
+          : effectiveFiles;
       if (targetFiles.isNotEmpty && targetFiles.every(isCloudOnlyHistoryFile)) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1347,7 +1349,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       final isDownloading = _downloadBatches.containsKey(record0.postId);
       final built = await savedBrowserItems(
         record: record0,
-        files: record0.visibleFiles,
+        files: effectiveFiles,
         post: post,
         highlightItemIndex: highlightItemIndex,
         allowRemoteFallback: isDownloading,
@@ -1433,6 +1435,64 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
             },
             hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
+            onRecoverItem: (item) async {
+              if (record0.id == null) return null;
+              final db = await HistoryDb.instance();
+              final locator = GalleryLocatorService.instance;
+              final targetFile = record0.files.cast<HistoryFile?>().firstWhere(
+                (f) =>
+                    f != null &&
+                    f.itemIndex == item.itemIndex &&
+                    f.isImage == item.isImage,
+                orElse: () => null,
+              );
+              bool? localPresent;
+              if (targetFile != null && locator.hasAccess) {
+                final asset = (targetFile.mediaId?.isNotEmpty == true
+                        ? await locator.getAssetByIdAsync(targetFile.mediaId)
+                        : null) ??
+                    await locator.locateAssetAsync(
+                      targetFile,
+                      record0.postId,
+                      platform: record0.platform,
+                    );
+                localPresent = asset != null;
+              }
+              final ok = await db.unhideRestoredFile(
+                record0.id!,
+                item.itemIndex,
+                item.isImage,
+                localPresent: localPresent,
+              );
+              if (!ok) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('本机和云端均无文件，无法找回')),
+                  );
+                }
+                return null;
+              }
+              final fresh = await db.getById(record0.id!);
+              final updatedFile = fresh?.files.cast<HistoryFile?>().firstWhere(
+                (f) =>
+                    f != null &&
+                    f.itemIndex == item.itemIndex &&
+                    f.isImage == item.isImage,
+                orElse: () => null,
+              );
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      updatedFile?.status == FileStatus.found
+                          ? '已找回（本机已有文件）'
+                          : '已找回（仅在云端）',
+                    ),
+                  ),
+                );
+              }
+              return updatedFile?.status ?? FileStatus.cloudOnly;
+            },
             onDeleteDriveItems: (deletedItems, {required bool deleteDriveBackup}) async {
               final assetIds = <String>[];
               for (final item in deletedItems) {
@@ -1661,9 +1721,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
     }
 
+    final preserveFiles = !result.deleteDriveBackup && hasDriveBackup;
     final db = await HistoryDb.instance();
     if (!result.deleteFiles) {
-      if (!await _deleteDatabaseRecords(db, records)) return;
+      if (!await _deleteDatabaseRecords(
+        db,
+        records,
+        preserveFilesAsDeleted: preserveFiles,
+      )) return;
       final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1741,9 +1806,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   // ------------------------------------------------------------- grouping
-  Future<bool> _deleteDatabaseRecords(HistoryDb db, List<HistoryRecord> records) async {
+  Future<bool> _deleteDatabaseRecords(
+    HistoryDb db,
+    List<HistoryRecord> records, {
+    bool preserveFilesAsDeleted = false,
+  }) async {
     try {
-      await deleteHistoryRecords(db, records);
+      await deleteHistoryRecords(
+        db,
+        records,
+        preserveFilesAsDeleted: preserveFilesAsDeleted,
+      );
       if (mounted) {
         final committedAt = DateTime.now();
         final ids = records.map((record) => record.id).whereType<int>().toSet();
@@ -1873,7 +1946,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   List<_MediaGroup> _groupMedia(List<HistoryRecord> records) {
     final all = <HistThumbRef>[];
     for (final r in records) {
-      for (final entry in pairSavedMedia(r.catalogFiles)) {
+      final sourceFiles =
+          _showDeleted ? r.catalogFilesWithDeleted : r.catalogFiles;
+      for (final entry in pairSavedMedia(sourceFiles)) {
         if (!_mediaEntryMatchesBackupFilter(r, entry)) continue;
         all.add(HistThumbRef(r, entry.itemIndex));
       }
@@ -2704,11 +2779,87 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  bool _canRecoverRecord(HistoryRecord record) {
+    final locator = GalleryLocatorService.instance;
+    if (record.files.isEmpty) return false;
+    return record.files.any((f) {
+      if (isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f)) return true;
+      final localPresent = locator.hasAccess
+          ? (locator.getAssetById(f.mediaId) != null ||
+              locator.locateAsset(f, record.postId) != null)
+          : null;
+      return HistoryDb.canRecoverFile(f, localPresent: localPresent);
+    });
+  }
+
+  Future<void> _recoverRecord(HistoryRecord record) async {
+    if (record.id == null) return;
+    final db = await HistoryDb.instance();
+    final locator = GalleryLocatorService.instance;
+    final localMap = <String, bool>{};
+    if (locator.hasAccess) {
+      for (final f in record.files) {
+        final asset = (f.mediaId?.isNotEmpty == true
+                ? await locator.getAssetByIdAsync(f.mediaId)
+                : null) ??
+            await locator.locateAssetAsync(
+              f,
+              record.postId,
+              platform: record.platform,
+            );
+        localMap['${f.itemIndex}:${f.isImage}:${f.filename}'] = asset != null;
+      }
+    }
+    final ok = await db.unhideRestoredRecord(
+      record.id!,
+      isLocalPresent: locator.hasAccess
+          ? (f) => localMap['${f.itemIndex}:${f.isImage}:${f.filename}'] == true
+          : null,
+    );
+    if (ok) {
+      unawaited(_clearPostsLocalDeletedBestEffort([record]));
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('本机和云端均无文件，无法找回')),
+      );
+    }
+  }
+
   Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
-    final hasDeletedFiles = record.files.any(isDeletedHistoryFile);
-    if (!_showDeleted || (!record.isDeleted && !hasDeletedFiles)) {
+    final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
+    if (!_showDeleted || (!record.isDeleted && deletedFileCount == 0)) {
       return card;
     }
+    if (!record.isDeleted) {
+      return Stack(
+        children: [
+          card,
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: IgnorePointer(
+              child: Container(
+                key: Key('deleted_files_badge_${record.postId}'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '含 $deletedFileCount 个已删除',
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    final canRecover = _canRecoverRecord(record);
     return Stack(
       children: [
         Opacity(opacity: 0.55, child: card),
@@ -2717,27 +2868,34 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             right: 8,
             bottom: 8,
             child: Material(
-              color: Theme.of(context).colorScheme.primaryContainer,
+              color: canRecover
+                  ? Theme.of(context).colorScheme.primaryContainer
+                  : Theme.of(context).colorScheme.surfaceContainerHighest,
               borderRadius: BorderRadius.circular(14),
               elevation: 2,
               child: InkWell(
                 key: Key('unhide_post_${record.postId}'),
                 borderRadius: BorderRadius.circular(14),
-                onTap: () async {
-                  final db = await HistoryDb.instance();
-                  await db.unhideRestoredRecord(record.id!);
-                },
+                onTap: canRecover
+                    ? () => _recoverRecord(record)
+                    : () {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('本机和云端均无文件，无法找回')),
+                        );
+                      },
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
                     vertical: 4,
                   ),
                   child: Text(
-                    '找回',
+                    canRecover ? '找回' : '无法找回',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
-                      color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      color: canRecover
+                          ? Theme.of(context).colorScheme.onPrimaryContainer
+                          : Theme.of(context).disabledColor,
                     ),
                   ),
                 ),
@@ -3098,6 +3256,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       WaterfallPostCard(
                         key: ValueKey('wf-${record.id}'),
                   record: record,
+                  showDeleted: _showDeleted,
                   selectionMode: _selectionMode,
                   selected: _selected.contains(key),
                   driveBackupState: effectiveDriveState,
@@ -3211,6 +3370,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                             record,
                             ListPostRow(
                               record: record,
+                              showDeleted: _showDeleted,
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
                         driveBackupState: effectiveDriveState,
@@ -3281,6 +3441,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 itemBuilder: (context, index) {
                   final ref = groups[gi].media[index];
                   final key = _mediaKey(ref.record, ref.itemIndex);
+                  final itemFiles = ref.record.files
+                      .where((f) => f.itemIndex == ref.itemIndex)
+                      .toList();
+                  final isDeletedItem =
+                      ref.record.isDeleted || itemFiles.any(isDeletedHistoryFile);
+                  final locator = GalleryLocatorService.instance;
+                  final canRecoverItem = itemFiles.any((f) {
+                    final localPresent = locator.hasAccess
+                        ? (locator.getAssetById(f.mediaId) != null ||
+                            locator.locateAsset(f, ref.record.postId) != null)
+                        : null;
+                    return HistoryDb.canRecoverFile(
+                      f,
+                      localPresent: localPresent,
+                    );
+                  });
                   return _wrapFirstRow(
                     gi == 0 && index == 0,
                     _anchored(
@@ -3293,6 +3469,37 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       itemIndex: ref.itemIndex,
                       selectionMode: _selectionMode,
                       selected: _selected.contains(key),
+                      isDeleted: _showDeleted && isDeletedItem,
+                      canRecover: canRecoverItem,
+                      onRecover: (_showDeleted && isDeletedItem && ref.record.id != null)
+                          ? () async {
+                              if (ref.record.isDeleted) {
+                                await _recoverRecord(ref.record);
+                                return;
+                              }
+                              final db = await HistoryDb.instance();
+                              for (final f in itemFiles.where(isDeletedHistoryFile)) {
+                                bool? localPresent;
+                                if (locator.hasAccess) {
+                                  final asset = (f.mediaId?.isNotEmpty == true
+                                          ? await locator.getAssetByIdAsync(f.mediaId)
+                                          : null) ??
+                                      await locator.locateAssetAsync(
+                                        f,
+                                        ref.record.postId,
+                                        platform: ref.record.platform,
+                                      );
+                                  localPresent = asset != null;
+                                }
+                                await db.unhideRestoredFile(
+                                  ref.record.id!,
+                                  f.itemIndex,
+                                  f.isImage,
+                                  localPresent: localPresent,
+                                );
+                              }
+                            }
+                          : null,
                       onTap: () =>
                           _openRecord(ref.record, highlightItemIndex: ref.itemIndex),
                       onLongPress: () => _enterSelection(key),

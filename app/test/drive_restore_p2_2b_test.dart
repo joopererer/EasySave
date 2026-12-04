@@ -559,7 +559,9 @@ void main() {
       postsAddedVisible: 1,
       postsAddedHidden: 1,
       filesMeta: 1,
-      filesDeletedHidden: 1,
+      filesDeletedHidden: 3,
+      deletedPostsFilesCount: 2,
+      deletedFilesInActivePostsCount: 1,
       filesCloudOnlyVisible: 1,
       filesCloudOnlyAll: 2,
       filesFound: 0,
@@ -590,6 +592,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('restore_ready_view')), findsOneWidget);
+    expect(find.text('已删除的帖子'), findsOneWidget);
+    expect(find.text('1 个（含 2 个文件）'), findsOneWidget);
+    expect(find.text('帖子内已删除的文件'), findsOneWidget);
+    expect(find.text('1 个'), findsOneWidget);
     expect(find.text('显示已删除的帖子（1 条）'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('restore_show_deleted_switch')));
@@ -703,5 +709,211 @@ void main() {
     await tester.tap(find.text('Hidden Post'));
     await tester.pump();
     expect(find.text('下载回手机的功能即将推出'), findsOneWidget);
+  });
+
+  test('unhide rules: local -> found, cloud-only -> cloudOnly, neither -> refused', () async {
+    SharedPreferences.setMockInitialValues({});
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    await db.upsert(
+      HistoryRecord(
+        platform: 'xhs',
+        postId: 'p_rules',
+        postUrl: 'https://xhslink.com/p_rules',
+        title: 'Rules Post',
+        fileCount: 0,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(1700000000000),
+        isDeleted: false,
+        files: [
+          HistoryFile(
+            filename: 'local.jpg',
+            savedAt: 1700000000000,
+            mediaId: 'm_local',
+            itemIndex: 1,
+            isImage: true,
+            status: FileStatus.deleted,
+          ),
+          HistoryFile(
+            filename: 'cloud.jpg',
+            savedAt: 1700000000000,
+            itemIndex: 2,
+            isImage: true,
+            status: FileStatus.deleted,
+            driveFileId: 'df_cloud',
+          ),
+          HistoryFile(
+            filename: 'none.jpg',
+            savedAt: 1700000000000,
+            itemIndex: 3,
+            isImage: true,
+            status: FileStatus.deleted,
+          ),
+        ],
+      ),
+    );
+    final rec = (await db.getAllIncludingDeletedReadOnly())
+        .firstWhere((r) => r.postId == 'p_rules');
+
+    expect(
+      await db.unhideRestoredFile(rec.id!, 1, true, localPresent: true),
+      isTrue,
+    );
+    expect(
+      await db.unhideRestoredFile(rec.id!, 2, true, localPresent: false),
+      isTrue,
+    );
+    expect(
+      await db.unhideRestoredFile(rec.id!, 3, true, localPresent: false),
+      isFalse,
+    );
+
+    final after = (await db.getAllIncludingDeletedReadOnly())
+        .firstWhere((r) => r.postId == 'p_rules');
+    expect(after.files[0].status, FileStatus.found);
+    expect(after.files[1].status, FileStatus.cloudOnly);
+    expect(after.files[2].status, FileStatus.deleted);
+  });
+
+  testWidgets('HistoryPage show-deleted works for both active post with deleted files and soft-deleted post', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const bubbleChannel = MethodChannel('easysave/bubble');
+    const devLogChannel = MethodChannel('easysave/dev_log');
+    const transferChannel = MethodChannel('easysave/transfer');
+    const driveChannel = MethodChannel('easysave/drive');
+    for (final ch in [bubbleChannel, devLogChannel, transferChannel, driveChannel]) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(ch, (call) async {
+            if (call.method == 'ping') return false;
+            if (call.method == 'queryHistoryPending' || call.method == 'snapshot') {
+              return <Object?>[];
+            }
+            return null;
+          });
+    }
+    addTearDown(() {
+      for (final ch in [bubbleChannel, devLogChannel, transferChannel, driveChannel]) {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(ch, null);
+      }
+    });
+
+    await tester.runAsync(() async {
+      final d = await HistoryDb.instance(dbPath: ':memory:');
+      HistoryDb.setInstanceForTesting(d);
+      // 1) Active post containing 1 found + 1 deleted (cloud) + 1 deleted (unrecoverable).
+      await d.upsert(
+        HistoryRecord(
+          platform: 'xhs',
+          postId: 'p_mixed',
+          postUrl: 'https://xhslink.com/p_mixed',
+          title: 'Mixed Post',
+          fileCount: 1,
+          createdAt: DateTime.fromMillisecondsSinceEpoch(1700000002000),
+          isDeleted: false,
+          files: [
+            HistoryFile(
+              filename: 'm1.jpg',
+              savedAt: 1700000002000,
+              mediaId: 'gal_m1',
+              itemIndex: 1,
+              isImage: true,
+              status: FileStatus.found,
+            ),
+            HistoryFile(
+              filename: 'm2.jpg',
+              savedAt: 1700000002000,
+              itemIndex: 2,
+              isImage: true,
+              status: FileStatus.deleted,
+              driveFileId: 'df_m2',
+            ),
+            HistoryFile(
+              filename: 'm3.jpg',
+              savedAt: 1700000002000,
+              itemIndex: 3,
+              isImage: true,
+              status: FileStatus.deleted,
+            ),
+          ],
+        ),
+      );
+      // 2) Soft-deleted post (isDeleted = 1) with cloud-backed file.
+      await d.upsert(
+        HistoryRecord(
+          platform: 'xhs',
+          postId: 'p_soft_del',
+          postUrl: 'https://xhslink.com/p_soft_del',
+          title: 'Soft Deleted Post',
+          fileCount: 0,
+          createdAt: DateTime.fromMillisecondsSinceEpoch(1700000001000),
+          isDeleted: true,
+          files: [
+            HistoryFile(
+              filename: 'sd1.jpg',
+              savedAt: 1700000001000,
+              itemIndex: 1,
+              isImage: true,
+              status: FileStatus.deleted,
+              driveFileId: 'df_sd1',
+            ),
+          ],
+        ),
+      );
+    });
+
+    await tester.binding.setSurfaceSize(const Size(412, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: HistoryPage())),
+    );
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+
+    // Switch OFF: active post visible, deleted post hidden, no deleted-files badge.
+    expect(find.text('Mixed Post'), findsOneWidget);
+    expect(find.text('Soft Deleted Post'), findsNothing);
+    expect(find.byKey(const Key('deleted_files_badge_p_mixed')), findsNothing);
+
+    // Toggle "显示已删除" ON.
+    await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
+    for (var i = 0; i < 12; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.text('Soft Deleted Post').evaluate().isNotEmpty) break;
+    }
+
+    // Switch ON: both posts visible, mixed post shows "含 2 个已删除", soft-deleted post has "找回".
+    expect(find.text('Soft Deleted Post'), findsOneWidget);
+    expect(find.byKey(const Key('deleted_files_badge_p_mixed')), findsOneWidget);
+    expect(find.text('含 2 个已删除'), findsOneWidget);
+    expect(find.byKey(const Key('unhide_post_p_soft_del')), findsOneWidget);
+
+    // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
+    await tester.tap(find.text('全部'));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsOneWidget);
+    expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsOneWidget);
+
+    // Toggle "显示已删除" OFF again: deleted media disappear from "全部".
+    await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsNothing);
+    expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsNothing);
   });
 }

@@ -75,12 +75,61 @@ class DriveHistoryCatalog(
             }
         }
     }
+
+    /**
+     * Returns true when the post is soft-deleted in `history_records` OR the
+     * specific `(itemIndex, role)` row is marked `status = "deleted"`.
+     */
+    fun isLocallyDeleted(
+        platform: String,
+        postId: String,
+        itemIndex: Int,
+        role: String,
+    ): Boolean {
+        val source = try {
+            sourceFactory()
+        } catch (_: Throwable) {
+            return false
+        }
+        try {
+            val records = try {
+                source.allRecordsForIncludingDeleted(postId.trim())
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (records.isEmpty()) return false
+            val normPlatform = platform.trim().lowercase()
+            val chosen = records.filter {
+                it.platform.trim().lowercase() == normPlatform
+            }.ifEmpty {
+                if (records.size == 1) records else return false
+            }
+            for (record in chosen) {
+                if (record.isDeleted) return true
+                if (HistoryCatalogMatcher.isItemDeleted(record.filesJson, itemIndex, role)) {
+                    return true
+                }
+            }
+            return false
+        } finally {
+            try {
+                source.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 }
 
 /** One non-deleted `history_records` row, reduced to what the matcher needs. */
 data class HistoryCatalogRecord(
     val platform: String,
     val filesJson: String?,
+)
+
+data class HistoryCatalogRecordWithDeleted(
+    val platform: String,
+    val filesJson: String?,
+    val isDeleted: Boolean,
 )
 
 /**
@@ -90,6 +139,12 @@ data class HistoryCatalogRecord(
 interface HistoryCatalogSource : AutoCloseable {
     /** Every non-deleted record stored for [postId] (any platform). */
     fun recordsFor(postId: String): List<HistoryCatalogRecord>
+
+    /** All records stored for [postId], including soft-deleted posts. */
+    fun allRecordsForIncludingDeleted(postId: String): List<HistoryCatalogRecordWithDeleted> =
+        recordsFor(postId).map {
+            HistoryCatalogRecordWithDeleted(it.platform, it.filesJson, isDeleted = false)
+        }
 }
 
 /** Production source: opens `easysave_history.db` read-only on each lookup. */
@@ -112,6 +167,31 @@ class SqliteHistoryCatalogSource(
                         HistoryCatalogRecord(
                             platform = cursor.getString(0) ?: "",
                             filesJson = cursor.getString(1),
+                        ),
+                    )
+                }
+                out
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    override fun allRecordsForIncludingDeleted(postId: String): List<HistoryCatalogRecordWithDeleted> {
+        val database = db ?: return emptyList()
+        return try {
+            database.rawQuery(
+                "SELECT platform, files_json, is_deleted FROM history_records " +
+                    "WHERE LOWER(post_id) = LOWER(?)",
+                arrayOf(postId),
+            ).use { cursor ->
+                val out = ArrayList<HistoryCatalogRecordWithDeleted>(cursor.count)
+                while (cursor.moveToNext()) {
+                    out.add(
+                        HistoryCatalogRecordWithDeleted(
+                            platform = cursor.getString(0) ?: "",
+                            filesJson = cursor.getString(1),
+                            isDeleted = cursor.getInt(2) == 1,
                         ),
                     )
                 }
@@ -196,6 +276,31 @@ object HistoryCatalogMatcher {
             isImage = chosen.optInt("is_image", 1) != 0,
             savedAt = chosen.optLong("saved_at", 0L),
         )
+    }
+
+    fun isItemDeleted(filesJson: String?, itemIndex: Int, role: String): Boolean {
+        if (filesJson.isNullOrBlank()) return false
+        val files: JSONArray = try {
+            JSONArray(filesJson)
+        } catch (_: Throwable) {
+            return false
+        }
+        var still: JSONObject? = null
+        var motion: JSONObject? = null
+        for (i in 0 until files.length()) {
+            val row = files.optJSONObject(i) ?: continue
+            if (row.optInt("item_index", 0) != itemIndex) continue
+            if (row.optInt("is_image", 1) == 0) {
+                if (motion == null) motion = row
+            } else if (still == null) {
+                still = row
+            }
+        }
+        val chosen = when (role) {
+            "live_video" -> motion
+            else -> still ?: motion
+        } ?: return false
+        return chosen.optString("status", "unknown") == "deleted"
     }
 }
 

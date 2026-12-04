@@ -657,6 +657,11 @@ class HistoryRecord {
   List<HistoryFile> get visibleFiles =>
       files.where(isShowableHistoryFile).toList();
 
+  /// [visibleFiles] plus `deleted` items (used when "显示已删除" is enabled).
+  List<HistoryFile> get visibleFilesWithDeleted => files
+      .where((f) => isShowableHistoryFile(f) || isDeletedHistoryFile(f))
+      .toList();
+
   /// Items the album answered as gone ("不在本机"). Deleted items are not part
   /// of this count, and neither are rows the album never confirmed.
   List<HistoryFile> get missingFiles =>
@@ -669,6 +674,16 @@ class HistoryRecord {
   /// Local album items plus cloud-only catalog items (used for card counts and "全部").
   List<HistoryFile> get catalogFiles => files
       .where((f) => isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f))
+      .toList();
+
+  /// [catalogFiles] plus `deleted` items (used when "显示已删除" is enabled).
+  List<HistoryFile> get catalogFilesWithDeleted => files
+      .where(
+        (f) =>
+            isSavedHistoryFile(f) ||
+            isCloudOnlyHistoryFile(f) ||
+            isDeletedHistoryFile(f),
+      )
       .toList();
 
   /// The post's media total as parsed, so the viewer can say "3 / 8" about an
@@ -2164,40 +2179,44 @@ class HistoryDb {
     return records;
   }
 
-  Future<void> delete(int id) async {
+  Future<void> delete(int id, {bool preserveFilesAsDeleted = false}) async {
     // Soft delete: mark as deleted instead of removing. The row count is logged
     // because a caller passing an id that does not exist silently changes
     // nothing — that used to look like "the list did not refresh".
     //
-    // The file rows are dropped in the same transaction. Keeping them meant the
-    // next download of the same post merged the old rows back
-    // (`restoreDeleted: true`), so the history listed more files than the album
-    // held and the viewer fell back to the network for files that no longer
-    // existed. Re-downloading now restores the post itself only; the album files
-    // are found again through MediaStore by name and provenance.
+    // The file rows are dropped in the same transaction unless
+    // [preserveFilesAsDeleted] is true (local-only deletion of a Drive-backed
+    // post keeps its files marked `deleted` so "显示已删除" -> "找回" can
+    // restore them to `found` or `cloudOnly`).
     var clearedFiles = 0;
     final rows = await _writeTransaction((txn) async {
       final records = await txn.query(
         'history_records',
-        columns: ['platform', 'post_id', 'files_json'],
         where: 'id = ?',
         whereArgs: [id],
       );
+      String nextFilesJson = '[]';
       if (records.isNotEmpty) {
         await txn.insert('download_delete_barriers', {
           'platform': records.first['platform'],
           'post_id': records.first['post_id'],
           'deleted_at': DateTime.now().microsecondsSinceEpoch,
         }, conflictAlgorithm: ConflictAlgorithm.replace);
-        clearedFiles = _countStoredFiles(
-          records.first['files_json'] as String?,
-        );
+        final rawFiles = records.first['files_json'] as String?;
+        clearedFiles = _countStoredFiles(rawFiles);
+        if (preserveFilesAsDeleted && rawFiles != null && rawFiles.isNotEmpty) {
+          final parsed = HistoryRecord.fromMap(records.first).files;
+          final marked = [
+            for (final f in parsed) f.copyWith(status: FileStatus.deleted),
+          ];
+          nextFilesJson = jsonEncode([for (final f in marked) f.toMap()]);
+        }
       }
       return txn.update(
         'history_records',
         {
           'is_deleted': 1,
-          'files_json': '[]',
+          'files_json': nextFilesJson,
           'file_count': 0,
           'download_error': null,
         },
@@ -2301,8 +2320,30 @@ class HistoryDb {
   /// P2-2b "找回": unhides a soft-deleted post and restores any `deleted`
   /// files that have a `driveFileId` back to `cloudOnly` (without touching the
   /// local album).
-  Future<void> unhideRestoredRecord(int recordId) async {
+  static bool canRecoverFile(
+    HistoryFile file, {
+    bool? localPresent,
+  }) {
+    final hasCloud = file.driveFileId != null && file.driveFileId!.isNotEmpty;
+    final hasLocal =
+        localPresent ?? (file.mediaId != null && file.mediaId!.isNotEmpty);
+    return hasLocal || hasCloud;
+  }
+
+  /// P2-2b "找回": unhides a deleted post.
+  ///
+  /// Each `deleted` file is restored to:
+  /// - [FileStatus.found] if present locally ([isLocalPresent]),
+  /// - [FileStatus.cloudOnly] if absent locally but backed up on Drive,
+  /// - left [FileStatus.deleted] if neither local nor cloud copy exists.
+  ///
+  /// Returns `true` if the post (or at least one file) was recovered.
+  Future<bool> unhideRestoredRecord(
+    int recordId, {
+    bool Function(HistoryFile file)? isLocalPresent,
+  }) async {
     HistoryRecord? updated;
+    var recoveredAny = false;
     await _writeTransaction<void>((txn) async {
       final rows = await txn.query(
         'history_records',
@@ -2312,15 +2353,30 @@ class HistoryDb {
       );
       if (rows.isEmpty) return;
       final existing = HistoryRecord.fromMap(rows.first);
-      final nextFiles = [
-        for (final f in existing.files)
-          if (f.status == FileStatus.deleted &&
-              f.driveFileId != null &&
-              f.driveFileId!.isNotEmpty)
-            f.copyWith(status: FileStatus.cloudOnly)
-          else
-            f,
-      ];
+      final nextFiles = <HistoryFile>[];
+      for (final f in existing.files) {
+        if (f.status == FileStatus.deleted) {
+          final hasLocal =
+              isLocalPresent?.call(f) ??
+              (f.mediaId != null && f.mediaId!.isNotEmpty);
+          final hasCloud = f.driveFileId != null && f.driveFileId!.isNotEmpty;
+          if (hasLocal) {
+            nextFiles.add(f.copyWith(status: FileStatus.found));
+            recoveredAny = true;
+          } else if (hasCloud) {
+            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly));
+            recoveredAny = true;
+          } else {
+            nextFiles.add(f);
+          }
+        } else {
+          if (isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f)) {
+            recoveredAny = true;
+          }
+          nextFiles.add(f);
+        }
+      }
+      if (!recoveredAny && existing.files.isNotEmpty) return;
       final nextItemsJson =
           buildItemsJsonFromFiles(nextFiles) ?? existing.itemsJson;
       updated = HistoryRecord(
@@ -2352,18 +2408,22 @@ class HistoryDb {
     if (updated != null) {
       _remember(updated!);
       notifyChanged('unhide restored post=${updated!.postId}');
+      return true;
     }
+    return false;
   }
 
   /// P2-2b "找回": unhides a single `deleted` file inside a post, restoring
-  /// it to `cloudOnly` (when `driveFileId` is present) and unhiding the parent
-  /// post if needed.
-  Future<void> unhideRestoredFile(
+  /// it to `found` (when present locally), `cloudOnly` (when `driveFileId` is
+  /// present), or refusing when neither exists (returns `false`).
+  Future<bool> unhideRestoredFile(
     int recordId,
     int itemIndex,
-    bool isImage,
-  ) async {
+    bool isImage, {
+    bool? localPresent,
+  }) async {
     HistoryRecord? updated;
+    var changed = false;
     await _writeTransaction<void>((txn) async {
       final rows = await txn.query(
         'history_records',
@@ -2373,19 +2433,28 @@ class HistoryDb {
       );
       if (rows.isEmpty) return;
       final existing = HistoryRecord.fromMap(rows.first);
-      final nextFiles = [
-        for (final f in existing.files)
-          if (f.itemIndex == itemIndex &&
-              f.isImage == isImage &&
-              f.status == FileStatus.deleted)
-            f.copyWith(
-              status: (f.driveFileId != null && f.driveFileId!.isNotEmpty)
-                  ? FileStatus.cloudOnly
-                  : FileStatus.notFound,
-            )
-          else
-            f,
-      ];
+      final nextFiles = <HistoryFile>[];
+      for (final f in existing.files) {
+        if (f.itemIndex == itemIndex &&
+            f.isImage == isImage &&
+            f.status == FileStatus.deleted) {
+          final hasLocal =
+              localPresent ?? (f.mediaId != null && f.mediaId!.isNotEmpty);
+          final hasCloud = f.driveFileId != null && f.driveFileId!.isNotEmpty;
+          if (hasLocal) {
+            nextFiles.add(f.copyWith(status: FileStatus.found));
+            changed = true;
+          } else if (hasCloud) {
+            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly));
+            changed = true;
+          } else {
+            nextFiles.add(f);
+          }
+        } else {
+          nextFiles.add(f);
+        }
+      }
+      if (!changed) return;
       final nextItemsJson =
           buildItemsJsonFromFiles(nextFiles) ?? existing.itemsJson;
       updated = HistoryRecord(
@@ -2417,7 +2486,9 @@ class HistoryDb {
     if (updated != null) {
       _remember(updated!);
       notifyChanged('unhide restored file=${updated!.postId}#$itemIndex');
+      return true;
     }
+    return false;
   }
 
   /// Strictly read-only read of all records (including soft-deleted rows),
@@ -2428,6 +2499,18 @@ class HistoryDb {
       orderBy: 'created_at DESC, id DESC',
     );
     return rows.map(HistoryRecord.fromMap).toList();
+  }
+
+  /// Fetch a single record by primary key [id], regardless of `is_deleted`.
+  Future<HistoryRecord?> getById(int id) async {
+    final rows = await _db.query(
+      'history_records',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return HistoryRecord.fromMap(rows.first);
   }
 
   /// Total count of non-deleted records.

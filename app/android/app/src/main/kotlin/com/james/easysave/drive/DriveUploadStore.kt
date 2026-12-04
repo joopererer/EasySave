@@ -63,7 +63,7 @@ enum class DriveJobState(val value: String) {
                     QUEUED, WAITING_NETWORK, UPLOADING, FAILED, CANCELLED
                 )
                 DONE, SKIPPED, CANCELLED -> to == QUEUED || to == CLOUD_MISSING
-                CLOUD_MISSING -> to == QUEUED
+                CLOUD_MISSING -> to == QUEUED || to == CANCELLED
                 FAILED -> to == QUEUED || to == CANCELLED
             }
         }
