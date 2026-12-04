@@ -1359,7 +1359,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
       if (items.isEmpty) {
         logOpenNoViewable(record0);
-        if (mounted) {
+        if (mounted && !(_showDeleted && record0.isDeleted)) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: const Text('未找到可查看的媒体文件'),
@@ -2765,11 +2765,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             child: Text(f == _backupFilter ? '${f.label}（当前）' : f.label),
           ),
         const PopupMenuDivider(),
-        CheckedPopupMenuItem<Object>(
+        PopupMenuItem<Object>(
           key: const ValueKey('toggle_show_deleted'),
           value: '__toggle_deleted__',
-          checked: _showDeleted,
-          child: const Text('显示已删除'),
+          child: Semantics(
+            checked: _showDeleted,
+            child: Row(
+              children: [
+                const Expanded(child: Text('显示已删除')),
+                if (_showDeleted) const Icon(Icons.check, size: 20),
+              ],
+            ),
+          ),
         ),
       ],
       child: _toolbarButtonInner(

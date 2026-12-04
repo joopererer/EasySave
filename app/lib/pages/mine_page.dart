@@ -1036,7 +1036,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   key: const Key('mine_cloud_backup_entry'),
                   leading: const Icon(Icons.backup_outlined),
                   title: const Text('云备份'),
-                  subtitle: const Text('备份到 Google Drive'),
+                  subtitle: const Text('自动备份到 Google Drive'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
                     await Navigator.of(context).push(
@@ -1048,14 +1048,12 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   },
                 ),
                 ListTile(
-                  leading: const Icon(Icons.import_export),
+                  leading: const Icon(Icons.inventory_2_outlined),
                   title: const Text('本地备份与恢复'),
                   subtitle: Text(
                     _settings.lastBackupTime != null
-                        ? '上次备份：${_formatBackupTime(_settings.lastBackupTime!)}'
-                        : (_settings.backupTreeUri != null
-                              ? '已设置备份目录'
-                              : '未设置备份目录'),
+                        ? '导出备份文件，或从文件恢复 · 上次：${_formatBackupTime(_settings.lastBackupTime!)}'
+                        : '导出备份文件，或从文件恢复',
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {

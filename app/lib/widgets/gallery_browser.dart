@@ -3060,6 +3060,7 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   bool _controlsVisible = true;
   Timer? _hideTimer;
   bool _isLiveHolding = false;
+  bool _deletedStatusVisible = true;
   bool _redownloading = false;
   bool _isNotFound = false;
   String? _error;
@@ -3508,36 +3509,83 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   Widget build(BuildContext context) {
     final it = widget.item;
     if (it.isDeleted || it.status == FileStatus.deleted) {
-      final hasVisual = it.asset != null || it.url.startsWith('http');
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          if (hasVisual)
-            Opacity(opacity: 0.55, child: _buildItemBody(context, it)),
-          Positioned(
-            left: 24,
-            right: 24,
-            top: 88,
-            child: Center(
-              child: FilledButton.tonalIcon(
-                key: Key('viewer_unhide_${it.itemIndex}'),
-                onPressed: it.canRecover && widget.onRecover != null
-                    ? () => widget.onRecover!()
-                    : null,
-                icon: Icon(
-                  it.canRecover ? Icons.restore : Icons.block,
-                  size: 18,
-                ),
-                label: Text(
-                  it.canRecover ? '已删除 · 找回' : '已删除 · 无法找回',
+      final hasVisual = it.asset != null ||
+          it.url.startsWith('http') ||
+          it.thumbnailUrl?.isNotEmpty == true ||
+          it.posterUrl?.isNotEmpty == true;
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.selectionMode
+            ? widget.onToggleSelect
+            : _toggleDeletedStatus,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (hasVisual)
+              Opacity(
+                opacity: _deletedStatusVisible ? 0.55 : 1,
+                child: _buildItemBody(context, it),
+              ),
+            if (_deletedStatusVisible)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: Card(
+                    key: const Key('viewer_deleted_status'),
+                    color: const Color(0xE6262626),
+                    surfaceTintColor: Colors.transparent,
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.delete_outline, color: Colors.white),
+                              SizedBox(width: 8),
+                              Text(
+                                '已删除',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            it.canRecover ? '可以找回' : '无法找回：本机和云端都没有文件',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 13,
+                            ),
+                          ),
+                          if (it.canRecover && widget.onRecover != null) ...[
+                            const SizedBox(height: 8),
+                            FilledButton.tonal(
+                              key: Key('viewer_unhide_${it.itemIndex}'),
+                              onPressed: widget.onRecover,
+                              child: const Text('找回'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-        ],
+          ],
+        ),
       );
     }
     return _buildItemBody(context, it);
+  }
+
+  void _toggleDeletedStatus() {
+    setState(() => _deletedStatusVisible = !_deletedStatusVisible);
   }
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
@@ -3643,6 +3691,10 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
           // Long-press toggles selection (tap still pauses/plays).
           onLongPress: widget.onToggleSelect,
           onTap: () {
+            if (it.isDeleted || it.status == FileStatus.deleted) {
+              _toggleDeletedStatus();
+              return;
+            }
             if (c != null && c.value.isInitialized) {
               setState(() {
                 if (c.value.isPlaying) {
@@ -3731,14 +3783,16 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
           // Long-press toggles selection; tap shows/hides the controls bar.
           onLongPress: widget.onToggleSelect,
           // Tap the video itself toggles the controls bar, never playback.
-          onTap: () => setState(() {
-            _controlsVisible = !_controlsVisible;
-            if (_controlsVisible) {
-              _scheduleHide();
-            } else {
-              _hideTimer?.cancel();
-            }
-          }),
+          onTap: it.isDeleted || it.status == FileStatus.deleted
+              ? _toggleDeletedStatus
+              : () => setState(() {
+                  _controlsVisible = !_controlsVisible;
+                  if (_controlsVisible) {
+                    _scheduleHide();
+                  } else {
+                    _hideTimer?.cancel();
+                  }
+                }),
           child: Stack(
             alignment: Alignment.center,
             children: [
