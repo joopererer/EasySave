@@ -13,6 +13,7 @@ import '../services/badge_style.dart';
 import '../services/drive_restore_catalog_service.dart';
 import '../services/drive_restore_dry_run.dart';
 import '../services/drive_upload_service.dart';
+import '../widgets/cloud_photo_backup_icon.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
@@ -1034,9 +1035,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
               children: [
                 ListTile(
                   key: const Key('mine_cloud_backup_entry'),
-                  leading: const Icon(Icons.backup_outlined),
+                  leading: const CloudPhotoBackupIcon(),
                   title: const Text('云备份'),
-                  subtitle: const Text('备份到 Google Drive'),
+                  subtitle: const Text('自动备份到 Google Drive'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
                     await Navigator.of(context).push(
@@ -1052,10 +1053,8 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   title: const Text('本地备份与恢复'),
                   subtitle: Text(
                     _settings.lastBackupTime != null
-                        ? '上次备份：${_formatBackupTime(_settings.lastBackupTime!)}'
-                        : (_settings.backupTreeUri != null
-                              ? '已设置备份目录'
-                              : '未设置备份目录'),
+                        ? '导出备份文件，或从文件恢复 · 上次：${_formatBackupTime(_settings.lastBackupTime!)}'
+                        : '导出备份文件，或从文件恢复',
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {

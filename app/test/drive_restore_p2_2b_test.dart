@@ -945,6 +945,22 @@ void main() {
           ],
         ),
       );
+      for (final (postId, title, deleted) in [
+        ('p_empty_active', 'Empty Active Post', false),
+        ('p_empty_deleted', 'Empty Deleted Post', true),
+      ]) {
+        await d.upsert(
+          HistoryRecord(
+            platform: 'xhs',
+            postId: postId,
+            postUrl: 'https://xhslink.com/$postId',
+            title: title,
+            fileCount: 0,
+            createdAt: DateTime.fromMillisecondsSinceEpoch(1700000003000),
+            isDeleted: deleted,
+          ),
+        );
+      }
     });
 
     await tester.binding.setSurfaceSize(const Size(412, 900));
@@ -962,13 +978,32 @@ void main() {
     expect(find.text('Mixed Post'), findsOneWidget);
     expect(find.text('Soft Deleted Post'), findsNothing);
     expect(find.byKey(const Key('deleted_files_badge_p_mixed')), findsNothing);
+    await tester.tap(find.text('Empty Active Post'));
+    await tester.pumpAndSettle();
+    expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
+    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsOneWidget);
+    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
+        .removeCurrentSnackBar();
+    await tester.pumpAndSettle();
 
     // Toggle "显示已删除" ON.
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
     for (var i = 0; i < 6; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
-    await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
+    final deletedOption = find.byKey(const ValueKey('toggle_show_deleted'));
+    final checkbox = find.descendant(
+      of: deletedOption,
+      matching: find.byType(Checkbox),
+    );
+    final uncheckedSize = tester.getSize(deletedOption);
+    expect(tester.widget<Checkbox>(checkbox).value, isFalse);
+    final otherOption = find.ancestor(
+      of: find.text('全部（当前）'),
+      matching: find.byType(PopupMenuItem<Object>),
+    );
+    expect(uncheckedSize.height, tester.getSize(otherOption).height);
+    await tester.tap(deletedOption);
     for (var i = 0; i < 12; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pump(const Duration(milliseconds: 50));
@@ -980,6 +1015,10 @@ void main() {
     expect(find.byKey(const Key('deleted_files_badge_p_mixed')), findsOneWidget);
     expect(find.text('含 2 个已删除'), findsOneWidget);
     expect(find.byKey(const Key('unhide_post_p_soft_del')), findsOneWidget);
+    await tester.tap(find.text('Empty Deleted Post'));
+    await tester.pumpAndSettle();
+    expect(find.text('未找到可查看的媒体文件'), findsNothing);
+    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsNothing);
 
     // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
     await tester.tap(find.text('全部'));
@@ -995,7 +1034,9 @@ void main() {
     for (var i = 0; i < 6; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
-    await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
+    expect(tester.widget<Checkbox>(checkbox).value, isTrue);
+    expect(tester.getSize(deletedOption), uncheckedSize);
+    await tester.tap(deletedOption);
     for (var i = 0; i < 10; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pump(const Duration(milliseconds: 50));

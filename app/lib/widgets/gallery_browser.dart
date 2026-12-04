@@ -3514,13 +3514,17 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
         children: [
           if (hasVisual)
             Opacity(opacity: 0.55, child: _buildItemBody(context, it)),
-          Positioned(
-            left: 24,
-            right: 24,
-            top: 88,
-            child: Center(
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
               child: FilledButton.tonalIcon(
                 key: Key('viewer_unhide_${it.itemIndex}'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.black54,
+                  disabledBackgroundColor: Colors.black54,
+                  foregroundColor: Colors.white,
+                  disabledForegroundColor: Colors.white70,
+                ),
                 onPressed: it.canRecover && widget.onRecover != null
                     ? () => widget.onRecover!()
                     : null,

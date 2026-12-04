@@ -12,6 +12,7 @@ import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
 import '../services/settings.dart';
+import '../widgets/cloud_photo_backup_icon.dart';
 import 'cloud_restore_page.dart';
 import 'upload_queue_page.dart';
 
@@ -672,6 +673,11 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final cardMargin = CardTheme.of(context).margin ?? const EdgeInsets.all(4);
+    const entryPadding = EdgeInsetsDirectional.fromSTEB(16, 0, 24, 0);
+    const entryTitleGap = 16.0;
+    const entryIconWidth = 24.0;
+    final unbackedCount = _unbacked?.postCount ?? 0;
     final auth = _auth;
     final isSignedIn = auth?.signedIn == true;
     final needsReauth =
@@ -718,7 +724,10 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                         children: [
                           Row(
                             children: [
-                              Icon(Icons.cloud_outlined, color: cs.primary),
+                              IconTheme(
+                                data: IconThemeData(color: cs.primary),
+                                child: const CloudPhotoBackupIcon(),
+                              ),
                               const SizedBox(width: 8),
                               const Text(
                                 'Google Drive 云备份',
@@ -964,18 +973,51 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                       ),
                     ),
                   if (activeCount > 0) const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.tonalIcon(
+                  Padding(
+                    padding: cardMargin,
+                    child: FilledButton.tonal(
                       key: const Key('cloud_backup_all_button'),
-                      onPressed: _busy || (_unbacked?.postCount ?? 0) == 0
+                      onPressed: _busy || unbackedCount == 0
                           ? null
                           : _backupAllUnbacked,
-                      icon: const Icon(Icons.cloud_upload_outlined),
-                      label: Text(
-                        (_unbacked?.postCount ?? 0) > 0
-                            ? '备份全部未备份的帖子（${_unbacked!.postCount} 个帖子，约 ${_formatBytes(_unbacked!.totalBytes)}）'
-                            : '所有本地帖子均已备份',
+                      style: FilledButton.styleFrom(
+                        padding: entryPadding.add(
+                          const EdgeInsets.symmetric(vertical: 12),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const SizedBox(
+                            width: entryIconWidth,
+                            child: CloudPhotoBackupIcon(),
+                          ),
+                          const SizedBox(width: entryTitleGap),
+                          Expanded(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  unbackedCount > 0
+                                      ? '备份全部未备份的帖子'
+                                      : '所有本地帖子均已备份',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                if (unbackedCount > 0)
+                                  Text(
+                                    '$unbackedCount 个帖子 · 约 ${_formatBytes(_unbacked!.totalBytes)}',
+                                    style: Theme.of(context).textTheme.labelSmall
+                                        ?.copyWith(
+                                          color: _busy
+                                              ? cs.onSurface.withValues(alpha: 0.38)
+                                              : cs.onSecondaryContainer,
+                                        ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -984,6 +1026,9 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                 Card(
                   child: ListTile(
                     key: const Key('cloud_restore_entry'),
+                    contentPadding: entryPadding,
+                    horizontalTitleGap: entryTitleGap,
+                    minLeadingWidth: entryIconWidth,
                     leading: const Icon(Icons.cloud_download_outlined),
                     title: const Text('从 Google Drive 恢复'),
                     subtitle: Text(
