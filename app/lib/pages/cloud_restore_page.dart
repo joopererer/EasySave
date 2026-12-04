@@ -138,28 +138,20 @@ class _CloudRestorePageState extends State<CloudRestorePage> {
     final frac = _progress.total > 0
         ? (_progress.completed / _progress.total).clamp(0.0, 1.0)
         : null;
+    final label = switch (_progress.stage) {
+      'comparing_local' || 'building_summary' => _progress.displayLabel,
+      _ when _progress.total > 0 =>
+        '同步目录（${_progress.completed}/${_progress.total}）',
+      _ => '同步目录…',
+    };
     return Center(
       key: const Key('restore_syncing_view'),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const SizedBox(width: 220, child: LinearProgressIndicator()),
-          if (frac != null) ...[
-            const SizedBox(height: 8),
-            SizedBox(
-              width: 220,
-              child: LinearProgressIndicator(value: frac),
-            ),
-          ],
+          SizedBox(width: 220, child: LinearProgressIndicator(value: frac)),
           const SizedBox(height: 16),
-          Text(_progress.displayLabel, style: theme.textTheme.bodyMedium),
-          const SizedBox(height: 6),
-          Text(
-            '正在同步云端目录并在影子库验证差异…',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
+          Text(label, style: theme.textTheme.bodyMedium),
         ],
       ),
     );

@@ -811,8 +811,6 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     }
 
     final deleted = isDeletedHistoryFile(coverFile);
-    final hasCloud =
-        coverFile.driveFileId != null && coverFile.driveFileId!.isNotEmpty;
     items.add(
       GalleryBrowserItem(
         index: zeroBased,
@@ -842,7 +840,11 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         typeSource: typeSource,
         rowVer: rowVer,
         isDeleted: deleted,
-        canRecover: (coverAsset != null) || hasCloud,
+        canRecover: HistoryDb.canRecoverFile(
+          record,
+          coverFile,
+          localPresent: coverAsset != null,
+        ),
         itemIndex: rawIndex,
         isImage: coverFile.isImage,
       ),
@@ -3507,38 +3509,15 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
     final it = widget.item;
     if (it.isDeleted || it.status == FileStatus.deleted) {
       final hasVisual = it.asset != null || it.url.startsWith('http');
-      final body = hasVisual
-          ? Opacity(opacity: 0.55, child: _buildItemBody(context, it))
-          : Opacity(
-              opacity: 0.55,
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      it.canRecover
-                          ? Icons.cloud_outlined
-                          : Icons.delete_outline,
-                      color: Colors.white70,
-                      size: 64,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      it.canRecover ? '已删除（云端可找回）' : '已删除（本机和云端均无文件）',
-                      style: const TextStyle(color: Colors.white70, fontSize: 14),
-                    ),
-                  ],
-                ),
-              ),
-            );
       return Stack(
         fit: StackFit.expand,
         children: [
-          body,
+          if (hasVisual)
+            Opacity(opacity: 0.55, child: _buildItemBody(context, it)),
           Positioned(
             left: 24,
             right: 24,
-            bottom: 108,
+            top: 88,
             child: Center(
               child: FilledButton.tonalIcon(
                 key: Key('viewer_unhide_${it.itemIndex}'),
@@ -3550,7 +3529,7 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
                   size: 18,
                 ),
                 label: Text(
-                  it.canRecover ? '找回' : '无法找回（本机和云端均无文件）',
+                  it.canRecover ? '已删除 · 找回' : '已删除 · 无法找回',
                 ),
               ),
             ),

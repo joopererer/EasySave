@@ -1063,6 +1063,7 @@ class DriveRestoreCatalogService {
     }
 
     final syncMode = (snapshot['mode'] as String?) ?? '';
+    onProgress?.call(const CatalogSyncProgress(stage: 'comparing_local'));
     final fetchedCount = (snapshot['fetched'] as num?)?.toInt() ?? 0;
     final cachedCount = (snapshot['cached'] as num?)?.toInt() ?? 0;
     final rawPostJsons = (snapshot['postJsons'] as List?) ?? const [];
@@ -1108,6 +1109,7 @@ class DriveRestoreCatalogService {
           DriveRestoreDryRunService.readMd5ReadOnly,
     );
 
+    onProgress?.call(const CatalogSyncProgress(stage: 'building_summary'));
     final List<HistoryRecord> persistedShadow;
     if (shadowWriterForTesting != null) {
       persistedShadow = await shadowWriterForTesting!(targetPath, merged);
@@ -1144,25 +1146,36 @@ class DriveRestoreCatalogService {
     var deletedFilesInActivePostsCount = 0;
     var filesFound = 0;
     final drivePayloads = <Map<String, Object?>>[];
+    final backup = DriveBackupCoordinator.instance;
+    final remoteMedia = {
+      for (final media in cloudMedia)
+        if (media.assetId.isNotEmpty) media.assetId: media.fileId,
+    };
+    final galleryIds = {for (final asset in gallery.assets) asset.id};
 
     for (final r in persistedShadow) {
       if (r.isDeleted) {
         deletedPostsFilesCount += r.files.length;
       }
       for (final f in r.files) {
+        final driveId = backup.cloudFileId(r, f, remoteMedia: remoteMedia);
+        final hidden = r.isDeleted || f.status == FileStatus.deleted;
         if (f.status == FileStatus.found) filesFound++;
-        if (f.status == FileStatus.cloudOnly) {
+        if (driveId != null &&
+            (f.status == FileStatus.cloudOnly ||
+                (hidden &&
+                    f.status != FileStatus.found &&
+                    !galleryIds.contains(f.mediaId)))) {
           filesCloudOnlyAll++;
-          if (!r.isDeleted) filesCloudOnlyVisible++;
+          if (!hidden) filesCloudOnlyVisible++;
         }
-        if (r.isDeleted || f.status == FileStatus.deleted) {
+        if (hidden) {
           filesDeletedHidden++;
         }
         if (!r.isDeleted && f.status == FileStatus.deleted) {
           deletedFilesInActivePostsCount++;
         }
-        final driveId = f.driveFileId?.trim();
-        if (driveId != null && driveId.isNotEmpty) {
+        if (driveId != null) {
           final role = DriveBackupCoordinator.roleForFile(f);
           final canonical = DriveBackupCoordinator.badgeKey(
             r.platform,

@@ -10,6 +10,7 @@ import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
 import 'clipboard_guard.dart';
+import 'drive_backup_state.dart';
 import 'media_header_service.dart';
 import 'site_registry.dart';
 
@@ -2321,10 +2322,12 @@ class HistoryDb {
   /// files that have a `driveFileId` back to `cloudOnly` (without touching the
   /// local album).
   static bool canRecoverFile(
+    HistoryRecord record,
     HistoryFile file, {
     bool? localPresent,
   }) {
-    final hasCloud = file.driveFileId != null && file.driveFileId!.isNotEmpty;
+    final hasCloud =
+        DriveBackupCoordinator.instance.cloudFileId(record, file) != null;
     final hasLocal =
         localPresent ?? (file.mediaId != null && file.mediaId!.isNotEmpty);
     return hasLocal || hasCloud;
@@ -2359,12 +2362,12 @@ class HistoryDb {
           final hasLocal =
               isLocalPresent?.call(f) ??
               (f.mediaId != null && f.mediaId!.isNotEmpty);
-          final hasCloud = f.driveFileId != null && f.driveFileId!.isNotEmpty;
+          final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
           if (hasLocal) {
             nextFiles.add(f.copyWith(status: FileStatus.found));
             recoveredAny = true;
-          } else if (hasCloud) {
-            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly));
+          } else if (driveId != null) {
+            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId));
             recoveredAny = true;
           } else {
             nextFiles.add(f);
@@ -2440,12 +2443,12 @@ class HistoryDb {
             f.status == FileStatus.deleted) {
           final hasLocal =
               localPresent ?? (f.mediaId != null && f.mediaId!.isNotEmpty);
-          final hasCloud = f.driveFileId != null && f.driveFileId!.isNotEmpty;
+          final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
           if (hasLocal) {
             nextFiles.add(f.copyWith(status: FileStatus.found));
             changed = true;
-          } else if (hasCloud) {
-            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly));
+          } else if (driveId != null) {
+            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId));
             changed = true;
           } else {
             nextFiles.add(f);

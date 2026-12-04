@@ -264,7 +264,7 @@ class CatalogSyncProgress {
     this.total = 0,
   });
 
-  /// `'listing'` | `'fetching_json'` | `'comparing_local'`
+  /// Native catalog sync stage or a restore-plan preparation stage.
   final String stage;
   final int completed;
   final int total;
@@ -277,6 +277,8 @@ class CatalogSyncProgress {
         return total > 0 ? '拉取 JSON（$completed/$total）' : '拉取 JSON…';
       case 'comparing_local':
         return '对比本地…';
+      case 'building_summary':
+        return '生成摘要…';
       default:
         return '同步中…';
     }
@@ -287,10 +289,12 @@ class DriveQueueStatus {
   DriveQueueStatus({
     required this.pausedReason,
     required this.wifiOnly,
+    this.remoteMedia = const {},
   });
 
   final String? pausedReason;
   final bool wifiOnly;
+  final Map<String, String> remoteMedia;
 }
 
 class DriveUploadService {
@@ -458,6 +462,9 @@ class DriveUploadService {
     return DriveQueueStatus(
       pausedReason: res?['pausedReason'] as String?,
       wifiOnly: res?['wifiOnly'] as bool? ?? true,
+      remoteMedia: Map<String, String>.from(
+        (res?['remoteMedia'] as Map?) ?? const {},
+      ),
     );
   }
 

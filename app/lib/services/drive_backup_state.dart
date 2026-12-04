@@ -69,6 +69,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   final Future<int> Function(List<DriveUploadRequestItem>)? _enqueueOverride;
 
   final Map<String, DriveUploadJobStatus> _jobsByAssetId = {};
+  Map<String, String> _remoteMedia = const {};
   final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
   final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
   final ValueNotifier<DriveQueueSummary> queueSummaryNotifier = ValueNotifier(
@@ -178,6 +179,31 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return badgeKey(record.platform, record.postId, file.itemIndex, role);
   }
 
+  String? cloudFileId(
+    HistoryRecord record,
+    HistoryFile file, {
+    Map<String, String>? remoteMedia,
+    bool includeHistoryId = true,
+  }) {
+    final assetId = assetIdForFile(record, file);
+    final job = _jobsByAssetId[assetId];
+    final catalogId = remoteMedia?[assetId];
+    if (catalogId != null && catalogId.isNotEmpty) return catalogId;
+    if (job?.state == DriveBackupState.cloudMissing ||
+        job?.state == DriveBackupState.cancelled) {
+      return null;
+    }
+    final cached = remoteMedia == null ? _remoteMedia[assetId] : null;
+    if (cached != null && cached.isNotEmpty) return cached;
+    if (job?.state == DriveBackupState.done &&
+        job?.driveFileId?.isNotEmpty == true) {
+      return job!.driveFileId;
+    }
+    if (!includeHistoryId) return null;
+    final id = file.driveFileId;
+    return id != null && id.isNotEmpty ? id : null;
+  }
+
   static String mimeTypeForFile(HistoryFile file) {
     if (!file.isImage) return 'video/mp4';
     final lower = file.filename.toLowerCase();
@@ -255,6 +281,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
     final job = _jobForFile(record, file);
+    if (cloudFileId(record, file, includeHistoryId: false) != null &&
+        (job == null || job.state == DriveBackupState.done)) {
+      return DriveBackupState.done;
+    }
     if (job != null) return job.state;
     if (file.status == FileStatus.cloudOnly) return DriveBackupState.cloudOnly;
     return DriveBackupState.none;
@@ -377,6 +407,14 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForRecord(HistoryRecord record) {
+    if (record.isDeleted) {
+      return aggregateStates([
+        for (final file in record.files)
+          cloudFileId(record, file) != null
+              ? DriveBackupState.done
+              : DriveBackupState.none,
+      ]);
+    }
     final visible = record.visibleFiles;
     if (visible.isNotEmpty && visible.every(isCloudOnlyHistoryFile)) {
       final postState = statusForPost(record.platform, record.postId);
@@ -660,6 +698,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
           ? _queueStatusLoaderOverride()
           : DriveUploadService.getQueueStatus());
       _replaceSnapshot(jobs, status.pausedReason, status.wifiOnly);
+      _remoteMedia = status.remoteMedia;
       _syncPostNotifiers();
       _updateQueueSummary();
       notifyListeners();

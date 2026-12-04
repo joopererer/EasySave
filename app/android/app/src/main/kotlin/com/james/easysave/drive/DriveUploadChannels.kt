@@ -1065,15 +1065,30 @@ object DriveUploadChannels {
             "snapshot" -> {
                 val list = scheduler.snapshot().map { jobToMap(it) }
                 result.success(list)
-            }            "getQueueStatus" -> {
-                val list = scheduler.snapshot().map { jobToMap(it) }
-                result.success(
-                    mapOf(
-                        "pausedReason" to scheduler.queuePausedReason,
-                        "wifiOnly" to scheduler.wifiOnly,
-                        "jobs" to list,
-                    ),
-                )
+            }
+            "getQueueStatus" -> {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val list = scheduler.snapshot().map { jobToMap(it) }
+                        val remoteMedia = DriveUploadStore(context.applicationContext).use { store ->
+                            store.getAllRemoteMediaCaches()
+                                .filter { it.assetId.isNotBlank() }
+                                .associate { it.assetId to it.driveFileId }
+                        }
+                        mainHandler.post {
+                            result.success(
+                                mapOf(
+                                    "pausedReason" to scheduler.queuePausedReason,
+                                    "wifiOnly" to scheduler.wifiOnly,
+                                    "jobs" to list,
+                                    "remoteMedia" to remoteMedia,
+                                ),
+                            )
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post { result.error("queue_status_failed", e.message, null) }
+                    }
+                }
             }
             "syncRestoreCatalog", "fetchRestoreDryRunSnapshot" -> {
                 val appContext = context.applicationContext

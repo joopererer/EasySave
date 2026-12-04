@@ -398,7 +398,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   void _onBackupStateChanged() {
     if (!mounted) return;
-    if (_backupFilter != BackupStatusFilter.all) {
+    if (_showDeleted || _backupFilter != BackupStatusFilter.all) {
       setState(() {});
     }
   }
@@ -2788,7 +2788,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           ? (locator.getAssetById(f.mediaId) != null ||
               locator.locateAsset(f, record.postId) != null)
           : null;
-      return HistoryDb.canRecoverFile(f, localPresent: localPresent);
+      return HistoryDb.canRecoverFile(record, f, localPresent: localPresent);
     });
   }
 
@@ -3240,8 +3240,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                   builder: (context, driveState, _) {
-                    final effectiveDriveState =
-                        (driveState == DriveBackupState.none &&
+                    final effectiveDriveState = record.isDeleted
+                        ? DriveBackupCoordinator.instance.statusForRecord(record)
+                        : (driveState == DriveBackupState.none &&
                                 record.visibleFiles.isNotEmpty &&
                                 record.visibleFiles.every(isCloudOnlyHistoryFile))
                             ? DriveBackupState.cloudOnly
@@ -3355,8 +3356,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       child: ValueListenableBuilder<DriveBackupState>(
                         valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                         builder: (context, driveState, _) {
-                          final effectiveDriveState =
-                              (driveState == DriveBackupState.none &&
+                          final effectiveDriveState = record.isDeleted
+                              ? DriveBackupCoordinator.instance.statusForRecord(record)
+                              : (driveState == DriveBackupState.none &&
                                       record.visibleFiles.isNotEmpty &&
                                       record.visibleFiles.every(isCloudOnlyHistoryFile))
                                   ? DriveBackupState.cloudOnly
@@ -3453,6 +3455,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                             locator.locateAsset(f, ref.record.postId) != null)
                         : null;
                     return HistoryDb.canRecoverFile(
+                      ref.record,
                       f,
                       localPresent: localPresent,
                     );

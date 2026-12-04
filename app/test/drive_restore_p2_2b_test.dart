@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +8,7 @@ import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/services/drive_restore_catalog_service.dart';
 import 'package:easysave/services/drive_restore_dry_run.dart';
 import 'package:easysave/services/drive_upload_service.dart';
+import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -37,17 +39,16 @@ class _FakeCloudRestoreGateway implements CloudRestoreGateway {
 
   final RestorePlan plan;
   final RestoreApplyResult result;
+  final ready = Completer<RestorePlan>();
+  void Function(CatalogSyncProgress progress)? reportProgress;
   int applyCalls = 0;
 
   @override
   Future<RestorePlan> preparePlan({
     void Function(CatalogSyncProgress progress)? onProgress,
-  }) async {
-    onProgress?.call(const CatalogSyncProgress(stage: 'listing'));
-    onProgress?.call(
-      const CatalogSyncProgress(stage: 'fetching_json', completed: 1, total: 1),
-    );
-    return plan;
+  }) {
+    reportProgress = onProgress;
+    return ready.future;
   }
 
   @override
@@ -589,6 +590,27 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(home: CloudRestorePage(gateway: gateway)),
     );
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('同步目录…'), findsOneWidget);
+    gateway.reportProgress!(
+      const CatalogSyncProgress(stage: 'fetching_json', completed: 1, total: 2),
+    );
+    await tester.pump();
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('同步目录（1/2）'), findsOneWidget);
+    gateway.reportProgress!(
+      const CatalogSyncProgress(stage: 'comparing_local'),
+    );
+    await tester.pump();
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('对比本地…'), findsOneWidget);
+    gateway.reportProgress!(
+      const CatalogSyncProgress(stage: 'building_summary'),
+    );
+    await tester.pump();
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('生成摘要…'), findsOneWidget);
+    gateway.ready.complete(gateway.plan);
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('restore_ready_view')), findsOneWidget);
@@ -709,6 +731,71 @@ void main() {
     await tester.tap(find.text('Hidden Post'));
     await tester.pump();
     expect(find.text('下载回手机的功能即将推出'), findsOneWidget);
+  });
+
+  test('unhide a deleted post using the DONE upload asset ID', () async {
+    SharedPreferences.setMockInitialValues({});
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    final backup = DriveBackupCoordinator.instance;
+    const channel = MethodChannel('easysave/drive');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'snapshot') return <String, Object?>{};
+      return [
+        {
+          'assetId': 'xhs:p_done#1:main',
+          'platform': 'xhs',
+          'postId': 'p_done',
+          'state': 'done',
+          'driveFileId': 'df_done',
+        },
+      ];
+    });
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(channel, (call) async =>
+          call.method == 'snapshot' ? <Object?>[] : <String, Object?>{});
+      await backup.refresh();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    expect(await backup.refresh(), isTrue);
+    await db.upsert(
+      HistoryRecord(
+        platform: 'xhs',
+        postId: 'p_done',
+        postUrl: 'https://xhslink.com/p_done',
+        title: 'Deleted post',
+        fileCount: 0,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(1700000000000),
+        isDeleted: true,
+        files: [
+          HistoryFile(
+            filename: 'cloud.jpg',
+            savedAt: 1700000000000,
+            itemIndex: 1,
+            isImage: true,
+            status: FileStatus.deleted,
+          ),
+        ],
+      ),
+    );
+    final before = (await db.getAllIncludingDeletedReadOnly())
+        .singleWhere((r) => r.postId == 'p_done');
+    expect(before.isDeleted, isTrue);
+    expect(before.files.single.driveFileId, isNull);
+    expect(backup.statusForRecord(before), DriveBackupState.done);
+    expect(
+      HistoryDb.canRecoverFile(before, before.files.single, localPresent: false),
+      isTrue,
+    );
+    expect(
+      await db.unhideRestoredRecord(before.id!, isLocalPresent: (_) => false),
+      isTrue,
+    );
+    final after = (await db.getAllIncludingDeletedReadOnly())
+        .singleWhere((r) => r.postId == 'p_done');
+    expect(after.isDeleted, isFalse);
+    expect(after.files.single.status, FileStatus.cloudOnly);
+    expect(after.files.single.driveFileId, 'df_done');
   });
 
   test('unhide rules: local -> found, cloud-only -> cloudOnly, neither -> refused', () async {
