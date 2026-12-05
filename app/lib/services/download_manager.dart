@@ -9602,6 +9602,9 @@ class DownloadManager extends ChangeNotifier {
           if (job.driveAssetId != null &&
               !const {'done', 'failed', 'canceled', 'interrupted'}.contains(job.state))
             job.driveAssetId!,
+      }, waitingWifi: {
+        for (final job in snapshots)
+          if (job.driveAssetId != null && job.waitingWifi) job.driveAssetId!,
       });
     } catch (_) {}
   }

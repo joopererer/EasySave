@@ -1003,6 +1003,10 @@ class TransferScheduler(
 
     private fun isRestore(job: TransferJob): Boolean = job.jobId.startsWith("drive-restore-")
 
+    fun isWaitingForRestoreWifi(job: TransferJob): Boolean =
+        isRestore(job) && job.state == JobState.WAITING_NETWORK && restoreWifiOnly() &&
+            networkChecker.isDefaultNetworkValidated() && !networkChecker.isDefaultNetworkUnmetered()
+
     private fun restoreCanUseNetwork(): Boolean = networkChecker.isDefaultNetworkValidated() &&
         (!restoreWifiOnly() || networkChecker.isDefaultNetworkUnmetered())
 

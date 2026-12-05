@@ -11,6 +11,7 @@ import '../core/models.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
+import 'drive_upload_service.dart' show DriveUploadJobStatus;
 import 'media_header_service.dart';
 import 'site_registry.dart';
 
@@ -2528,7 +2529,8 @@ class HistoryDb {
       for (final f in existing.files) {
         if (f.itemIndex == itemIndex &&
             f.isImage == isImage &&
-            f.status == FileStatus.deleted) {
+            (f.status == FileStatus.deleted ||
+                (localPresent == true && f.status != FileStatus.found))) {
           final hasLocal =
               localPresent ?? (f.mediaId != null && f.mediaId!.isNotEmpty);
           final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
@@ -2580,6 +2582,66 @@ class HistoryDb {
       return true;
     }
     return false;
+  }
+
+  /// Repairs only a uniquely identified history row with a different Drive index.
+  Future<({int checked, int fixed})> repairDriveItemIndexes(
+    Iterable<DriveUploadJobStatus> backups, {
+    required bool dryRun,
+  }) async {
+    final byDriveId = <String, List<DriveUploadJobStatus>>{};
+    for (final backup in backups) {
+      final id = backup.driveFileId;
+      if (id == null || id.isEmpty || backup.isPostJson || backup.itemIndex < 1) {
+        continue;
+      }
+      byDriveId.putIfAbsent(id, () => []).add(backup);
+    }
+
+    Future<({int checked, int fixed})> inspect(DatabaseExecutor database) async {
+      var checked = 0;
+      var fixed = 0;
+      for (final row in await database.query('history_records')) {
+        final record = HistoryRecord.fromMap(row);
+        final files = List<HistoryFile>.of(record.files);
+        var changed = false;
+        for (var index = 0; index < files.length; index++) {
+          final file = files[index];
+          checked++;
+          final matches = byDriveId[file.driveFileId];
+          if (matches == null || matches.length != 1) continue;
+          final backup = matches.single;
+          if (backup.platform != record.platform || backup.postId != record.postId ||
+              backup.role != DriveBackupCoordinator.roleForFile(file) ||
+              backup.itemIndex == file.itemIndex) {
+            continue;
+          }
+          if (files.any((other) =>
+              other.itemIndex == backup.itemIndex && other.isImage == file.isImage)) {
+            continue;
+          }
+          files[index] = file.copyWith(itemIndex: backup.itemIndex);
+          fixed++;
+          changed = true;
+        }
+        if (changed && !dryRun) {
+          await database.update(
+            'history_records',
+            {'files_json': jsonEncode(files.map((file) => file.toMap()).toList())},
+            where: 'id = ?',
+            whereArgs: [record.id],
+          );
+        }
+      }
+      return (checked: checked, fixed: fixed);
+    }
+
+    final result = dryRun ? await inspect(_db) : await _writeTransaction(inspect);
+    if (!dryRun && result.fixed != 0) {
+      _knownRecords.clear();
+      notifyChanged('Drive item indexes repaired');
+    }
+    return result;
   }
 
   /// Strictly read-only read of all records (including soft-deleted rows),

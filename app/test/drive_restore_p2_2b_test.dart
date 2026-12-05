@@ -680,17 +680,22 @@ void main() {
     expect(find.text('目录恢复完成'), findsOneWidget);
   });
 
-  testWidgets('HistoryPage show-deleted toggle unhides post to cloudOnly and opens the viewer', (tester) async {
+  testWidgets('Deleted post card queues Drive restore without unhiding missing files', (tester) async {
     SharedPreferences.setMockInitialValues({});
     const bubbleChannel = MethodChannel('easysave/bubble');
     const devLogChannel = MethodChannel('easysave/dev_log');
     const transferChannel = MethodChannel('easysave/transfer');
     const driveChannel = MethodChannel('easysave/drive');
     var driveState = 'done';
+    List<Object?> restoreRequests = [];
     for (final ch in [bubbleChannel, devLogChannel, transferChannel, driveChannel]) {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(ch, (call) async {
             if (call.method == 'ping') return false;
+            if (ch == transferChannel && call.method == 'enqueueDriveRestore') {
+              restoreRequests = (call.arguments as List).cast<Object?>();
+              return ['drive-restore-test'];
+            }
             if (ch == driveChannel && call.method == 'snapshot') {
               return [
                 {
@@ -794,20 +799,24 @@ void main() {
     for (var i = 0; i < 12; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pump(const Duration(milliseconds: 50));
-      final row = await tester.runAsync(() => db!.getByPostId('p_hidden', platform: 'xhs'));
-      if (row != null && !row.isDeleted) break;
+      if (restoreRequests.isNotEmpty) break;
     }
 
     final row = await tester.runAsync(() => db!.getByPostId('p_hidden', platform: 'xhs'));
-    expect(row!.isDeleted, isFalse);
-    expect(row.files.single.status, FileStatus.cloudOnly);
+    expect(row!.isDeleted, isTrue);
+    expect(row.files.single.status, FileStatus.deleted);
+    expect(restoreRequests.single, containsPair('postId', 'p_hidden'));
+    expect(restoreRequests.single, containsPair('itemIndex', 1));
 
-    // A cloud-only file opens its preview.
+    // Simulate a post already unhidden by build134.
+    await tester.runAsync(() => db!.unhideRestoredRecord(row.id!, isLocalPresent: (_) => false));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Hidden Post'));
     await tester.pump();
     await tester.tap(find.text('Hidden Post'));
     await tester.pumpAndSettle();
     expect(find.byType(GalleryBrowserPage), findsOneWidget);
+    expect(find.text('找回'), findsWidgets);
   });
 
   test('unhide a deleted post using the DONE upload asset ID', () async {

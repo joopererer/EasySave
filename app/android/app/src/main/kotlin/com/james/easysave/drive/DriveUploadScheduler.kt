@@ -109,7 +109,6 @@ class DriveUploadScheduler(
      */
     private val postJsonBuilder: ((platform: String, postId: String) -> String?)? = null,
     /** Returns true when a job's item or post is already deleted locally. */
-    private val isLocalDeleted: ((DriveUploadJob) -> Boolean)? = null,
 ) : ReconcileJobSink {
     companion object {
         val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
@@ -496,20 +495,7 @@ class DriveUploadScheduler(
                 jobStore.cleanupOldRecords()
                 val stored = jobStore.getAllJobs()
                 for (j in stored) {
-                    val restored = if (j.state == DriveJobState.CLOUD_MISSING &&
-                        j.reason != DriveRestoreLedger.MISSING_REASON &&
-                        (j.localDeletedAt != null || isLocalDeleted?.invoke(j) == true)
-                    ) {
-                        j.copy(
-                            state = DriveJobState.CANCELLED,
-                            reason = "local_deleted_cloud_missing",
-                            queueHidden = true,
-                            driveFileId = null,
-                            updatedAt = nextOrderTs(),
-                        ).also {
-                            jobStore.upsertJob(it)
-                        }
-                    } else if (!j.state.isTerminal && j.state != DriveJobState.QUEUED) {
+                    val restored = if (!j.state.isTerminal && j.state != DriveJobState.QUEUED) {
                         j.copy(state = DriveJobState.QUEUED, reason = null, updatedAt = nextOrderTs()).also {
                             jobStore.upsertJob(it)
                         }

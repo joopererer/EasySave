@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:easysave/services/download_manager.dart';
+import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/site_registry.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -79,6 +80,22 @@ void main() {
          ..mediaId = 'media-$index',
     ],
   );
+
+  test('Drive index repair previews and fixes only an exact Drive file identity', () async {
+    final post = record([fileRow(2).copyWith(driveFileId: 'drive-id')]);
+    await db.upsert(post);
+    final backup = DriveUploadJobStatus(
+      assetId: 'xhs:${post.postId}#1:main', mediaId: '', platform: 'xhs',
+      postId: post.postId, itemIndex: 1, role: 'main', fileName: 'different.jpg',
+      mimeType: 'image/jpeg', downloadedAt: 1, expectedSize: 1,
+      uploadedBytes: 1, state: DriveBackupState.done, driveFileId: 'drive-id',
+    );
+    expect(await db.repairDriveItemIndexes([backup], dryRun: true), (checked: 1, fixed: 1));
+    expect((await db.getByPostId(post.postId))!.files.single.itemIndex, 2);
+    expect(await db.repairDriveItemIndexes([backup], dryRun: false), (checked: 1, fixed: 1));
+    expect((await db.getByPostId(post.postId))!.files.single.itemIndex, 1);
+    expect(await db.repairDriveItemIndexes([backup], dryRun: false), (checked: 1, fixed: 0));
+  });
 
   test('clipboard completeness requires every original media item locally', () {
     HistoryRecord post(List<HistoryFile> files, {bool deleted = false}) =>

@@ -158,7 +158,7 @@ class TransferService : Service() {
         // receiving events across stopSelf() -> restart cycles. onDestroy must
         // never clear them.
         scheduler = getOrCreateScheduler(this)
-        com.james.easysave.drive.DriveUploadChannels.getOrCreateScheduler(this)
+        com.james.easysave.drive.DriveUploadChannels.startDriveMaintenance(this, serviceScope)
         com.james.easysave.drive.DriveUploadChannels.maybeRunStartupReconcile(this)
 
         val checker = sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(applicationContext).also {

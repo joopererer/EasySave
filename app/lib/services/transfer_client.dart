@@ -29,6 +29,7 @@ class TransferJobSnapshot {
     this.postId,
     this.driveAssetId,
     this.driveFileId,
+    this.waitingWifi = false,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -58,6 +59,7 @@ class TransferJobSnapshot {
       postId: map['postId'] as String?,
       driveAssetId: map['driveAssetId'] as String?,
       driveFileId: map['driveFileId'] as String?,
+      waitingWifi: map['waitingWifi'] == true,
     );
   }
 
@@ -86,6 +88,7 @@ class TransferJobSnapshot {
   final String? postId;
   final String? driveAssetId;
   final String? driveFileId;
+  final bool waitingWifi;
 }
 
 /// 传输事件基类

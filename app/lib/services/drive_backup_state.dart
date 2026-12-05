@@ -71,6 +71,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   final Map<String, DriveUploadJobStatus> _jobsByAssetId = {};
   Map<String, String> _remoteMedia = const {};
   Set<String> _restoringAssets = const {};
+  Set<String> _restoreWifiAssets = const {};
   final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
   final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
   final ValueNotifier<DriveQueueSummary> queueSummaryNotifier = ValueNotifier(
@@ -133,11 +134,13 @@ class DriveBackupCoordinator extends ChangeNotifier {
       _jobsByAssetId[assetId]?.state == DriveBackupState.cloudMissing;
 
   bool isRestoringAsset(String? assetId) => _restoringAssets.contains(assetId);
+  bool isRestoreWaitingWifi(String? assetId) => _restoreWifiAssets.contains(assetId);
 
-  void updateRestoringAssets(Set<String> assets) {
-    if (setEquals(_restoringAssets, assets)) return;
+  void updateRestoringAssets(Set<String> assets, {Set<String> waitingWifi = const {}}) {
+    if (setEquals(_restoringAssets, assets) && setEquals(_restoreWifiAssets, waitingWifi)) return;
     final affected = {..._restoringAssets, ...assets};
     _restoringAssets = assets;
+    _restoreWifiAssets = waitingWifi;
     for (final assetId in affected) {
       final parsed = parseAssetId(assetId);
       if (parsed == null) continue;
@@ -296,6 +299,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   DriveBackupState statusForPost(String platform, String postId) {
     final prefix = '${postKey(platform, postId)}#';
+    if (_restoreWifiAssets.any((id) => id.startsWith(prefix))) {
+      return DriveBackupState.waitingWifi;
+    }
     if (_restoringAssets.any((id) => id.startsWith(prefix))) {
       return DriveBackupState.restoring;
     }
@@ -309,6 +315,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
+    if (isRestoreWaitingWifi(assetIdForFile(record, file))) {
+      return DriveBackupState.waitingWifi;
+    }
     if (isRestoringAsset(assetIdForFile(record, file))) {
       return DriveBackupState.restoring;
     }
@@ -441,6 +450,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForRecord(HistoryRecord record) {
+    final prefix = '${postKey(record.platform, record.postId)}#';
+    if (_restoreWifiAssets.any((id) => id.startsWith(prefix))) {
+      return DriveBackupState.waitingWifi;
+    }
     if (statusForPost(record.platform, record.postId) == DriveBackupState.restoring) {
       return DriveBackupState.restoring;
     }

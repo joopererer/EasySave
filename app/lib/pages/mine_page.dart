@@ -26,6 +26,7 @@ import '../services/provenance_pair.dart';
 import '../services/backup/saf_service.dart';
 import '../services/dev_download_failure.dart';
 import '../services/settings.dart';
+import '../services/frame_timing_log.dart';
 import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
@@ -1143,6 +1144,15 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     title: const Text('开发者选项'),
                     subtitle: const Text('连点版本号七次可隐藏此分组'),
                     dense: true,
+                  ),
+                  SwitchListTile(
+                    title: const Text('记录帧耗时'),
+                    value: _settings.recordFrameTiming,
+                    onChanged: (enabled) async {
+                      setState(() => _settings.recordFrameTiming = enabled);
+                      FrameTimingLog.instance.setEnabled(enabled);
+                      await _saveSettings();
+                    },
                   ),
                   SwitchListTile(
                     key: const Key('simulate_download_failure'),

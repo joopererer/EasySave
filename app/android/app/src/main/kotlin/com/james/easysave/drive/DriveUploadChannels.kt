@@ -706,17 +706,20 @@ object DriveUploadChannels {
             },
             initialWifiOnly = initialWifiOnly,
             postJsonBuilder = { platform, postId -> postJsonBuilder.build(platform, postId) },
-            isLocalDeleted = { job ->
-                job.localDeletedAt != null ||
-                    DriveHistoryCatalog(
-                        sourceFactory = { SqliteHistoryCatalogSource(appContext) },
-                    ).isLocallyDeleted(job.platform, job.postId, job.itemIndex, job.role)
-            },
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
         sharedThumbnails = thumbnails
-        scope.launch(Dispatchers.IO) {
+        return scheduler
+    }
+
+    fun startDriveMaintenance(context: Context, owner: CoroutineScope) {
+        val appContext = context.applicationContext
+        val scheduler = getOrCreateScheduler(appContext)
+        val thumbnails = sharedThumbnails ?: return
+        val auth = DriveAuthManager.getInstance(appContext)
+        val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(appContext)
+        owner.launch(Dispatchers.IO) {
             var waitMs = 5_000L
             while (isActive) {
                 delay(waitMs)
@@ -729,17 +732,18 @@ object DriveUploadChannels {
                 if (!uploaded) waitMs = 60_000L
             }
         }
-        scope.launch(Dispatchers.IO) {
-            val migration = DriveLayoutMigration(DriveApiClient(), auth.tokenProvider(appContext), store)
-            while (isActive) {
-                val ready = auth.isSignedIn() && auth.hasDriveScopeCached() &&
-                    !auth.needsReauth() && checker.isDefaultNetworkValidated() &&
-                    (!scheduler.wifiOnly || checker.isDefaultNetworkUnmetered())
-                val clean = ready && migration.run()
-                delay(if (clean) 6 * 60 * 60 * 1000L else 60 * 1000L)
+        owner.launch(Dispatchers.IO) {
+            DriveUploadStore(appContext).use { store ->
+                val migration = DriveLayoutMigration(DriveApiClient(), auth.tokenProvider(appContext), store)
+                while (isActive) {
+                    val ready = auth.isSignedIn() && auth.hasDriveScopeCached() &&
+                        !auth.needsReauth() && checker.isDefaultNetworkValidated() &&
+                        (!scheduler.wifiOnly || checker.isDefaultNetworkUnmetered())
+                    val clean = ready && migration.run()
+                    delay(if (clean) 6 * 60 * 60 * 1000L else 60 * 1000L)
+                }
             }
         }
-        return scheduler
     }
 
     fun onNetworkChanged(isAvailable: Boolean) {

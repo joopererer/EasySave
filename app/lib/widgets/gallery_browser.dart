@@ -777,8 +777,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         (isMissingHistoryFile(entry.video!) || (scanned && locator.hasAccess));
     final missing = imageMissing || videoMissing;
 
-    if (highlightItemIndex != null &&
-        (rawIndex == highlightItemIndex || zeroBased == highlightItemIndex)) {
+    if (rawIndex == highlightItemIndex) {
       initial = items.length;
     }
 
@@ -826,7 +825,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
 
     final deleted = isDeletedHistoryFile(coverFile);
     final cloudId = coverAsset == null &&
-        (deleted || isCloudOnlyHistoryFile(coverFile))
+        (deleted || missing || isCloudOnlyHistoryFile(coverFile))
         ? DriveBackupCoordinator.instance.cloudFileId(record, coverFile)
         : null;
     items.add(
@@ -846,14 +845,14 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         liveVideoAsset: entry.isLive ? videoAsset : null,
         status: deleted
             ? FileStatus.deleted
-            : (isCloudOnlyHistoryFile(coverFile)
+            : (cloudId != null || isCloudOnlyHistoryFile(coverFile)
                 ? FileStatus.cloudOnly
                 : missing
                   ? FileStatus.notFound
                   : (coverAsset != null
                         ? FileStatus.found
                         : (scanned ? coverFile.status : FileStatus.unknown))),
-        missing: !deleted && !isCloudOnlyHistoryFile(coverFile) && missing,
+        missing: !deleted && cloudId == null && !isCloudOnlyHistoryFile(coverFile) && missing,
         filename: coverFile.filename,
         undecodable: coverFile.undecodable == true,
         locateBy: coverBy,
@@ -3165,7 +3164,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (widget.item.status != FileStatus.deleted &&
+    if (widget.item.cloudDriveFileId == null &&
+        widget.item.status != FileStatus.deleted &&
         (widget.item.status == FileStatus.notFound ||
             (widget.item.asset == null && !widget.item.url.startsWith('http')))) {
       _isNotFound = true;
@@ -3597,6 +3597,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                 ]),
                 builder: (context, _) {
                   final reason = _deletedSourceReason;
+                  final waitingWifi = DriveBackupCoordinator.instance
+                      .isRestoreWaitingWifi(it.cloudAssetId);
                   final canRecover = it.asset != null ||
                       (it.canRecover && !DriveBackupCoordinator.instance
                           .isCloudMissingForAsset(it.cloudAssetId));
@@ -3608,7 +3610,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                         batch.jobs.any((job) => job.itemIndex == it.index + 1 && !job.isTerminal),
                   );
                   final action = canRecover ? widget.onRecover : widget.onRedownloadDeleted;
-                  final status = reason ?? (it.asset != null
+                  final status = waitingWifi ? '等待 Wi-Fi' : reason ?? (it.asset != null
                       ? '本机有文件'
                       : canRecover ? '云端有备份' : '无法找回');
                   return Column(
@@ -3652,7 +3654,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                             }
                           },
                           child: Text(canRecover
-                              ? (_deletedBusy || downloading ? '找回中…' : '找回')
+                              ? (waitingWifi ? '等待 Wi-Fi' : _deletedBusy || downloading ? '找回中…' : '找回')
                               : (_checkingDeletedSource ? '检查中…'
                                   : _deletedBusy || downloading ? '下载中…' : '重新下载')),
                         ),
@@ -3705,13 +3707,45 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
     if (it.asset == null && it.cloudDriveFileId != null) {
-      return CloudThumbnail(
+      final preview = CloudThumbnail(
         assetId: it.cloudAssetId!,
         driveFileId: it.cloudDriveFileId!,
         fit: BoxFit.contain,
         placeholder: const Center(
           child: Icon(Icons.cloud_outlined, color: Colors.white54, size: 48),
         ),
+      );
+      if (it.status != FileStatus.cloudOnly || widget.onRecover == null) {
+        return preview;
+      }
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          preview,
+          Align(
+            alignment: Alignment.center,
+            child: ListenableBuilder(
+              listenable: DriveBackupCoordinator.instance,
+              builder: (context, _) {
+                final drive = DriveBackupCoordinator.instance;
+                final missing = drive.isCloudMissingForAsset(it.cloudAssetId);
+                final restoring = drive.isRestoringAsset(it.cloudAssetId);
+                return FilledButton(
+                  onPressed: missing || restoring || _deletedBusy ? null : () async {
+                    setState(() => _deletedBusy = true);
+                    try {
+                      await widget.onRecover!();
+                    } finally {
+                      if (mounted) setState(() => _deletedBusy = false);
+                    }
+                  },
+                  child: Text(missing ? '无法找回' : drive.isRestoreWaitingWifi(it.cloudAssetId)
+                      ? '等待 Wi-Fi' : restoring ? '找回中…' : '找回'),
+                );
+              },
+            ),
+          ),
+        ],
       );
     }
 

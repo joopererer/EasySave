@@ -650,7 +650,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         DriveBackupCoordinator.assetIdForFile(record, file),
       );
     }
-    if (!_showDeleted || !isDeletedHistoryFile(file)) return false;
+    if (!isMissingHistoryFile(file) &&
+        (!_showDeleted || !isDeletedHistoryFile(file))) {
+      return false;
+    }
     final locator = GalleryLocatorService.instance;
     return drive.cloudFileId(record, file) != null &&
         locator.getAssetById(file.mediaId) == null &&
@@ -1111,6 +1114,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     _enterSelection(key);
                   },
                 ),
+                ListTile(
+                  leading: const Icon(Icons.delete_outline),
+                  title: const Text('删除'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    unawaited(_deleteRecords([record]));
+                  },
+                ),
               ],
             ),
           ),
@@ -1568,70 +1579,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               );
               return GalleryBrowserRefresh(items: rebuilt.items);
             },
-            onRecoverItem: (item) async {
-              if (record0.id == null) return null;
-              final db = await HistoryDb.instance();
-              final locator = GalleryLocatorService.instance;
-              final targetFile = record0.files.cast<HistoryFile?>().firstWhere(
-                (f) =>
-                    f != null &&
-                    f.itemIndex == item.itemIndex &&
-                    f.isImage == item.isImage,
-                orElse: () => null,
-              );
-              if (item.asset != null && targetFile == null) return null;
-              bool? localPresent;
-              if (targetFile != null && locator.hasAccess) {
-                final asset = (targetFile.mediaId?.isNotEmpty == true
-                        ? await locator.getAssetByIdAsync(targetFile.mediaId)
-                        : null) ??
-                    await locator.locateAssetAsync(
-                      targetFile,
-                      record0.postId,
-                      platform: record0.platform,
-                    );
-                localPresent = asset != null;
-              }
-              if (targetFile != null && item.asset == null && localPresent != true &&
-                  DriveBackupCoordinator.instance.cloudFileId(record0, targetFile) != null) {
-                await _restoreCloudFiles([(record0, targetFile)]);
-                return null;
-              }
-              final ok = await db.unhideRestoredFile(
-                record0.id!,
-                item.itemIndex,
-                item.isImage,
-                localPresent: localPresent,
-              );
-              if (!ok) {
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('本机和云端均无文件，无法找回')),
-                  );
-                }
-                return null;
-              }
-              final fresh = await db.getById(record0.id!);
-              final updatedFile = fresh?.files.cast<HistoryFile?>().firstWhere(
-                (f) =>
-                    f != null &&
-                    f.itemIndex == item.itemIndex &&
-                    f.isImage == item.isImage,
-                orElse: () => null,
-              );
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      updatedFile?.status == FileStatus.found
-                          ? '已找回（本机已有文件）'
-                          : '已找回（仅在云端）',
-                    ),
-                  ),
-                );
-              }
-              return updatedFile?.status ?? FileStatus.cloudOnly;
-            },
+            onRecoverItem: (item) => _recoverFiles(
+              record0,
+              record0.files.where((file) => file.itemIndex == item.itemIndex &&
+                  (item.type == 'live' || file.isImage == item.isImage)),
+            ),
             onDeleteDriveItems: (deletedItems, {required bool deleteDriveBackup}) async {
               final assetIds = <String>[];
               for (final item in deletedItems) {
@@ -2459,7 +2411,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               Expanded(
                 child: OutlinedButton.icon(
                   icon: const Icon(Icons.cloud_download_outlined, size: 18),
-                  label: const Text('下载到本机'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                  ),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('下载', maxLines: 1, softWrap: false),
+                  ),
                   onPressed: _selected.isEmpty ? null : () {
                     final files = _view == HistoryView.all
                         ? [
@@ -2984,36 +2942,46 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Future<void> _recoverRecord(HistoryRecord record) async {
-    if (record.id == null) return;
+    await _recoverFiles(record, record.files);
+  }
+
+  Future<FileStatus?> _recoverFiles(
+    HistoryRecord record,
+    Iterable<HistoryFile> files,
+  ) async {
+    final id = record.id;
+    if (id == null) return null;
     final db = await HistoryDb.instance();
     final locator = GalleryLocatorService.instance;
-    final localMap = <String, bool>{};
-    if (locator.hasAccess) {
-      for (final f in record.files) {
-        final asset = (f.mediaId?.isNotEmpty == true
-                ? await locator.getAssetByIdAsync(f.mediaId)
-                : null) ??
-            await locator.locateAssetAsync(
-              f,
-              record.postId,
-              platform: record.platform,
-            );
-        localMap['${f.itemIndex}:${f.isImage}:${f.filename}'] = asset != null;
+    final cloud = <(HistoryRecord, HistoryFile)>[];
+    var local = false;
+    for (final file in files) {
+      final asset = locator.hasAccess
+          ? await locator.getAssetByIdAsync(file.mediaId) ??
+              await locator.locateAssetAsync(file, record.postId, platform: record.platform)
+          : null;
+      if (asset != null) {
+        local = await db.unhideRestoredFile(
+          id, file.itemIndex, file.isImage, localPresent: true,
+        ) || local;
+      } else if (DriveBackupCoordinator.instance.cloudFileId(record, file) != null &&
+          !DriveBackupCoordinator.instance.isRestoringAsset(
+            DriveBackupCoordinator.assetIdForFile(record, file),
+          )) {
+        cloud.add((record, file));
       }
     }
-    final ok = await db.unhideRestoredRecord(
-      record.id!,
-      isLocalPresent: locator.hasAccess
-          ? (f) => localMap['${f.itemIndex}:${f.isImage}:${f.filename}'] == true
-          : null,
-    );
-    if (ok) {
+    if (local) {
       unawaited(_clearPostsLocalDeletedBestEffort([record]));
-    } else if (mounted) {
+    }
+    if (cloud.isNotEmpty) {
+      await _restoreCloudFiles(cloud);
+    } else if (!local && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('本机和云端均无文件，无法找回')),
       );
     }
+    return local ? FileStatus.found : null;
   }
 
   Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
@@ -3666,33 +3634,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       isDeleted: _showDeleted && isDeletedItem,
                       canRecover: canRecoverItem,
                       onRecover: (_showDeleted && isDeletedItem && ref.record.id != null)
-                          ? () async {
-                              if (ref.record.isDeleted) {
-                                await _recoverRecord(ref.record);
-                                return;
-                              }
-                              final db = await HistoryDb.instance();
-                              for (final f in itemFiles.where(isDeletedHistoryFile)) {
-                                bool? localPresent;
-                                if (locator.hasAccess) {
-                                  final asset = (f.mediaId?.isNotEmpty == true
-                                          ? await locator.getAssetByIdAsync(f.mediaId)
-                                          : null) ??
-                                      await locator.locateAssetAsync(
-                                        f,
-                                        ref.record.postId,
-                                        platform: ref.record.platform,
-                                      );
-                                  localPresent = asset != null;
-                                }
-                                await db.unhideRestoredFile(
-                                  ref.record.id!,
-                                  f.itemIndex,
-                                  f.isImage,
-                                  localPresent: localPresent,
-                                );
-                              }
-                            }
+                          ? () async { await _recoverFiles(ref.record, itemFiles); }
                           : null,
                       onTap: () =>
                           _openRecord(ref.record, highlightItemIndex: ref.itemIndex),

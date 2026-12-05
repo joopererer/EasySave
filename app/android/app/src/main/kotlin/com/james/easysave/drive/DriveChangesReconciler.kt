@@ -471,10 +471,10 @@ class DriveChangesReconciler(
         val auto = autoBackup()
         for (job in missing) {
             if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) {
-                if (job.state != DriveJobState.CANCELLED) {
+                if (job.state != DriveJobState.CLOUD_MISSING) {
                     scheduler.markJobState(
                         job.assetId,
-                        DriveJobState.CANCELLED,
+                        DriveJobState.CLOUD_MISSING,
                         reason = "local_deleted_cloud_missing",
                         driveFileId = null,
                     )

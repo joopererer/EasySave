@@ -635,7 +635,7 @@ class DriveChangesReconcilerTest {
     }
 
     @Test
-    fun `baseline missing file with localDeletedAt becomes cancelled instead of cloud_missing`() = runBlocking {
+    fun `baseline missing file with localDeletedAt stays cloud missing`() = runBlocking {
         jobStore.upsertJob(
             DriveUploadJob(
                 assetId = "xhs:pdel#1:main",
@@ -660,12 +660,12 @@ class DriveChangesReconcilerTest {
         assertEquals("baseline", res.mode)
         assertEquals(0, res.requeued)
         val job = jobStore.getJob("xhs:pdel#1:main")
-        assertEquals(DriveJobState.CANCELLED, job?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, job?.state)
         assertEquals("local_deleted_cloud_missing", job?.reason)
     }
 
     @Test
-    fun `changes missing file detected as locally deleted by predicate becomes cancelled`() = runBlocking {
+    fun `changes missing file detected as locally deleted remains cloud missing`() = runBlocking {
         jobStore.upsertJob(
             DriveUploadJob(
                 assetId = "xhs:pdel2#1:main",
@@ -708,6 +708,6 @@ class DriveChangesReconcilerTest {
 
         assertEquals(0, res.requeued)
         val job = jobStore.getJob("xhs:pdel2#1:main")
-        assertEquals(DriveJobState.CANCELLED, job?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, job?.state)
     }
 }

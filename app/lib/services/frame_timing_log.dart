@@ -1,0 +1,46 @@
+import 'dart:async';
+
+import 'package:flutter/scheduler.dart';
+
+import '../core/dev_log.dart';
+
+class FrameTimingLog {
+  FrameTimingLog._();
+  static final instance = FrameTimingLog._();
+
+  final List<FrameTiming> _frames = [];
+  Timer? _timer;
+
+  void setEnabled(bool enabled) {
+    if (enabled == (_timer != null)) return;
+    final scheduler = SchedulerBinding.instance;
+    if (enabled) {
+      scheduler.addTimingsCallback(_collect);
+      _timer = Timer.periodic(const Duration(seconds: 5), (_) => _report());
+    } else {
+      scheduler.removeTimingsCallback(_collect);
+      _timer?.cancel();
+      _timer = null;
+      _frames.clear();
+    }
+  }
+
+  void _collect(List<FrameTiming> timings) => _frames.addAll(timings);
+
+  void _report() {
+    if (_frames.isEmpty) return;
+    final build = _frames.map((t) => t.buildDuration.inMicroseconds).toList()..sort();
+    final raster = _frames.map((t) => t.rasterDuration.inMicroseconds).toList()..sort();
+    final n = _frames.length;
+    final jank = _frames.where((t) => t.totalSpan.inMicroseconds > 16700).length;
+    _frames.clear();
+    String percentile(List<int> values, double p) =>
+        (values[(n * p).ceil() - 1] / 1000).toStringAsFixed(2);
+    unawaited(DevLog.write(
+      'PERF',
+      '[PERF] frames n=$n build_p50=${percentile(build, .5)} '
+      'build_p90=${percentile(build, .9)} raster_p50=${percentile(raster, .5)} '
+      'raster_p90=${percentile(raster, .9)} jank=$jank',
+    ));
+  }
+}

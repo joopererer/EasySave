@@ -113,6 +113,7 @@ class AppSettings {
   /// normal users and revealed by tapping the version number seven times
   /// (v1.11 batch 4); the state is persisted so it stays revealed.
   bool developerOptionsVisible = false;
+  bool recordFrameTiming = false;
 
   /// Fallback option in developer options (v1.12 build 73): when true, large files
   /// do not auto-resume on disconnect, but stop at "已中断，点继续" for manual resume.
@@ -195,6 +196,7 @@ class AppSettings {
       ..skipRestoreHint = prefs.getBool('skipRestoreHint') ?? false
       ..backupFolderHintDismissed = prefs.getBool('backupFolderHintDismissed') ?? false
       ..developerOptionsVisible = prefs.getBool('developerOptionsVisible') ?? false
+      ..recordFrameTiming = prefs.getBool('recordFrameTiming') ?? false
       ..manualResumeOnlyOnDisconnect = prefs.getBool('manualResumeOnlyOnDisconnect') ?? kDefaultManualResumeOnlyOnDisconnect
       ..useLegacyPipeline = prefs.getBool('useLegacyPipeline') ?? false
       ..videoBackfillHintDismissed = prefs.getBool('videoBackfillHintDismissed') ?? false
@@ -256,6 +258,7 @@ class AppSettings {
     await prefs.setBool('skipRestoreHint', skipRestoreHint);
     await prefs.setBool('backupFolderHintDismissed', backupFolderHintDismissed);
     await prefs.setBool('developerOptionsVisible', developerOptionsVisible);
+    await prefs.setBool('recordFrameTiming', recordFrameTiming);
     await prefs.setBool('manualResumeOnlyOnDisconnect', manualResumeOnlyOnDisconnect);
     await prefs.setBool('useLegacyPipeline', useLegacyPipeline);
     await prefs.remove('useNewTransferPipeline');

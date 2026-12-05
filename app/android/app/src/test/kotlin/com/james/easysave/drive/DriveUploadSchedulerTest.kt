@@ -1389,7 +1389,7 @@ class DriveUploadSchedulerTest {
     }
 
     @Test
-    fun `restoreFromStore cancels existing cloud_missing jobs that are locally deleted`() = runBlocking {
+    fun `restoreFromStore retains cloud missing jobs for locally deleted files`() = runBlocking {
         val sched = DriveUploadScheduler(
             jobStore = jobStore,
             folderCache = folderCache,
@@ -1406,7 +1406,6 @@ class DriveUploadSchedulerTest {
                 override fun isDefaultNetworkValidated() = true
             },
             scope = scope,
-            isLocalDeleted = { it.postId == "p_hist_deleted" },
         )
         sched.pauseQueue("user")
         jobStore.upsertJob(
@@ -1432,9 +1431,8 @@ class DriveUploadSchedulerTest {
         sched.send(DriveSchedulerEvent.Restore)
         sched.awaitActorIdle()
 
-        assertEquals(DriveJobState.CANCELLED, jobStore.getJob("xhs:p_local_del#1:main")?.state)
-        assertEquals(true, jobStore.getJob("xhs:p_local_del#1:main")?.queueHidden)
-        assertEquals(DriveJobState.CANCELLED, jobStore.getJob("xhs:p_hist_deleted#1:main")?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_local_del#1:main")?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_hist_deleted#1:main")?.state)
         assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_keep#1:main")?.state)
     }
 }

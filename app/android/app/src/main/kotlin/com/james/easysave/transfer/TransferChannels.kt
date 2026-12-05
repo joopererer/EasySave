@@ -252,7 +252,9 @@ object TransferChannels {
             "snapshot" -> {
                 scheduler.send(SchedulerEvent.GetSnapshot { list ->
                     channelScope.launch(Dispatchers.IO) {
-                        val data = list.map { historySnapshot(context, it) }
+                        val data = list.map {
+                            historySnapshot(context, it) + ("waitingWifi" to scheduler.isWaitingForRestoreWifi(it))
+                        }
                         mainHandler.post { result.success(data) }
                     }
                 })
