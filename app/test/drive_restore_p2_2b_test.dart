@@ -992,9 +992,8 @@ void main() {
     await tester.tap(find.text('Empty Active Post'));
     await tester.pumpAndSettle();
     expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
-    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsOneWidget);
-    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
-        .removeCurrentSnackBar();
+    expect(find.widgetWithText(FilledButton, '重新下载（0）'), findsOneWidget);
+    await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
 
     // Toggle "显示已删除" ON.
@@ -1029,18 +1028,16 @@ void main() {
     await tester.tap(find.text('Empty Deleted Post'));
     await tester.pumpAndSettle();
     expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
-    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsOneWidget);
-    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
-        .removeCurrentSnackBar();
+    expect(find.widgetWithText(FilledButton, '重新下载（0）'), findsOneWidget);
+    await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
 
     sourceReason = '需要登录';
     await tester.tap(find.text('Empty Deleted Post'));
     await tester.pumpAndSettle();
     expect(find.text('需要登录'), findsOneWidget);
-    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsNothing);
-    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
-        .removeCurrentSnackBar();
+    expect(find.textContaining('重新下载（'), findsNothing);
+    await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
 
     // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
@@ -1051,6 +1048,13 @@ void main() {
     }
     expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsOneWidget);
     expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('仅在云端').last);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsOneWidget);
+    expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsNothing);
 
     // Toggle "显示已删除" OFF again: deleted media disappear from "全部".
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));

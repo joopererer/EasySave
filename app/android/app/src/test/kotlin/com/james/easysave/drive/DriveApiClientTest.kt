@@ -2,9 +2,14 @@ package com.james.easysave.drive
 
 import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -85,6 +90,60 @@ class DriveApiClientTest {
         val data = ByteArray(sizeBytes) { i -> ((i * 31 + 7) and 0xFF).toByte() }
         file.writeBytes(data)
         return file
+    }
+
+    @Test
+    fun `new media uploads to the platform while a month move is in flight`() = runBlocking {
+        val token = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        val cache = InMemoryDriveFolderCache()
+        cache.putFolderId("root/EasySave", "root-id", "root", "EasySave")
+        cache.putFolderId("root-id/media", "media-id", "root-id", "media")
+        val moveStarted = CompletableDeferred<Unit>()
+        val uploadFinished = CompletableDeferred<Unit>()
+        val migrationApi = DriveApiClient(
+            apiBaseUrl = server.url("/"),
+            client = OkHttpClient.Builder().addInterceptor { chain ->
+                if (chain.request().method == "PATCH") {
+                    moveStarted.complete(Unit)
+                    runBlocking { withTimeout(10_000) { uploadFinished.await() } }
+                }
+                chain.proceed(chain.request())
+            }.build(),
+        )
+        for (body in listOf(
+            """{"files":[{"id":"root-id"}]}""", """{"files":[{"id":"media-id"}]}""",
+            """{"files":[{"id":"platform"}]}""", """{"files":[{"id":"month","name":"2026-11"}]}""",
+            """{"files":[{"id":"old"}]}""", "{}", """{"files":[]}""", """{"files":[]}""",
+        )) server.enqueue(MockResponse.Builder().code(200).body(body).build())
+        server.enqueue(MockResponse.Builder().code(204).build())
+        repeat(3) { server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build()) }
+        val migration = async(Dispatchers.IO) { DriveLayoutMigration(migrationApi, token, cache).run() }
+        withTimeout(10_000) { moveStarted.await() }
+        MockWebServer().use { upload ->
+            upload.start()
+            val file = writeTempFile("new.jpg", 32)
+            val md5 = DriveApiClient.computeFileMd5(file)
+            upload.enqueue(MockResponse.Builder().code(200)
+                .addHeader("Location", upload.url("/upload/session").toString()).build())
+            upload.enqueue(MockResponse.Builder().code(200)
+                .body("""{"id":"new","md5Checksum":"$md5","size":"32"}""").build())
+            val api = DriveApiClient(apiBaseUrl = upload.url("/"), uploadBaseUrl = upload.url("/upload"))
+            try {
+                val destination = api.ensureMediaFolderPath("xhs", token, cache)
+                assertEquals("platform", destination)
+                val result = api.uploadFileResumable(
+                    "new-upload", file, "new.jpg", "image/jpeg", destination, "xhs:new#1:main", token,
+                )
+                assertEquals("new", result.driveFileId)
+                assertTrue(upload.takeRequest().body?.utf8()?.contains("\"platform\"") == true)
+            } finally {
+                uploadFinished.complete(Unit)
+            }
+        }
+        assertTrue(migration.await())
     }
 
     @Test

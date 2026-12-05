@@ -612,17 +612,33 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   bool _matchesBackupFilter(HistoryRecord r) {
     if (_backupFilter == BackupStatusFilter.all) return true;
+    if (_backupFilter == BackupStatusFilter.cloudOnly) {
+      return r.files.any((file) => _inCloudOnlyFilter(r, file));
+    }
     final state = DriveBackupCoordinator.instance.statusForRecord(r);
     return _matchesBackupState(state, hasCloudOnly: r.cloudOnlyFiles.isNotEmpty);
   }
 
   bool _mediaEntryMatchesBackupFilter(HistoryRecord r, SavedMediaEntry entry) {
     if (_backupFilter == BackupStatusFilter.all) return true;
+    if (_backupFilter == BackupStatusFilter.cloudOnly) {
+      return [entry.image, entry.video].whereType<HistoryFile>()
+          .any((file) => _inCloudOnlyFilter(r, file));
+    }
     final state = DriveBackupCoordinator.instance.statusForFile(r, entry.cover);
     return _matchesBackupState(
       state,
       hasCloudOnly: isCloudOnlyHistoryFile(entry.cover),
     );
+  }
+
+  bool _inCloudOnlyFilter(HistoryRecord record, HistoryFile file) {
+    if (isCloudOnlyHistoryFile(file)) return true;
+    if (!_showDeleted || !isDeletedHistoryFile(file)) return false;
+    final locator = GalleryLocatorService.instance;
+    return DriveBackupCoordinator.instance.cloudFileId(record, file) != null &&
+        locator.getAssetById(file.mediaId) == null &&
+        locator.locateAsset(file, record.postId) == null;
   }
 
   List<HistoryRecord> get _filtered {
@@ -1352,48 +1368,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       );
       final items = built.items;
       final initial = built.initial;
-
-      Future<DeletedSource>? deletedSource;
-      Future<DeletedSource> checkSource() =>
-          deletedSource ??= widget.deletedSourceResolver(record0);
+      ParsedPost? checkedPost;
 
       final targetItems = highlightItemIndex == null
           ? items
           : items.where((item) => item.itemIndex == highlightItemIndex);
-      if (browsingDeleted && highlightItemIndex == null &&
+      if (items.isEmpty || (highlightItemIndex == null &&
           !targetItems.any((item) => item.canRecover ||
-              item.hasPreview || item.cloudDriveFileId != null)) {
-        final source = await checkSource();
+              (!item.isDeleted && !item.missing && item.hasPreview) ||
+              item.cloudDriveFileId != null))) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(source.reason ?? '未找到可查看的媒体文件'),
-            action: source.reason == null
-                ? SnackBarAction(
-                    label: '重新下载',
-                    onPressed: () => unawaited(downloadDeletedItems(
-                      context, record0, parsed: source.post,
-                    )),
-                  )
-                : null,
-          ),
+        final selection = await showPostRedownloadSelection(
+          context, record0, widget.deletedSourceResolver,
         );
-        return;
-      }
-
-      if (items.isEmpty) {
-        logOpenNoViewable(record0);
-        if (mounted && !(_showDeleted && record0.isDeleted)) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: const Text('未找到可查看的媒体文件'),
-              action: SnackBarAction(
-                label: '重新下载',
-                onPressed: () {
-                  unawaited(redownloadRecordItems(context, record0, const {0}));
-                },
-              ),
-            ),
+        if (mounted && selection != null) {
+          await downloadDeletedItems(
+            context, record0, indices: selection.indices, parsed: selection.post,
           );
         }
         return;
@@ -1419,7 +1409,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 redownloadRecordItems(browserContext, record0, indices),
             onCheckDeletedSource: browsingDeleted
                 ? (item) async {
-                    final source = await checkSource();
+                    final source = await widget.deletedSourceResolver(record0);
+                    checkedPost = source.post;
                     if (source.post case final post?
                         when !preselectableIndices(post, {item.index}).contains(item.index)) {
                       return '原帖中已找不到这项内容';
@@ -1429,10 +1420,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 : null,
             onRedownloadDeletedItem: browsingDeleted
                 ? (index) async {
-                    final source = await checkSource();
-                    if (!browserContext.mounted || source.reason != null) return null;
+                    if (!browserContext.mounted) return null;
                     return downloadDeletedItems(
-                      browserContext, record0, indices: {index}, parsed: source.post,
+                      browserContext, record0, indices: {index}, parsed: checkedPost,
                     );
                   }
                 : null,

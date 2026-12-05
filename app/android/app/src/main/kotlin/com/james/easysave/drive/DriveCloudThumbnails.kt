@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import com.james.easysave.MediaStoreBridge
+import com.james.easysave.PresentMediaInfo
 import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -24,6 +25,8 @@ internal class DriveCloudThumbnails(
     private val network: NetworkCapabilityChecker,
     private val account: () -> String?,
     private val wifiOnly: () -> Boolean,
+    private val resolveLocal: (String) -> PresentMediaInfo? =
+        { MediaStoreBridge.resolvePresentMedia(context, it) },
 ) {
     private val state = context.getSharedPreferences("drive_cloud_thumbnails", Context.MODE_PRIVATE)
     private val cache = CloudThumbCache(File(context.cacheDir, "cloud_thumbs"))
@@ -48,7 +51,7 @@ internal class DriveCloudThumbnails(
             val binding = key(accountId, job.assetId, mediaId)
             val catalogId = catalogThumbId(job.assetId, mediaId)
             if (state.contains(binding) || (catalogId != null && catalogId != rejectedId(binding))) continue
-            val local = MediaStoreBridge.resolvePresentMedia(context, job.mediaId) ?: continue
+            val local = resolveLocal(job.mediaId) ?: continue
             if (account() != accountId || !networkAllowed()) break
             val tmp = File.createTempFile("drive-thumb-", ".jpg", context.cacheDir)
             try {
@@ -153,12 +156,9 @@ internal class DriveCloudThumbnails(
             }
             else -> context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
         } ?: return false
-        val (width, height) = dimensions(source.width, source.height)
-        val jpeg = Bitmap.createScaledBitmap(source, width, height, true)
         return try {
-            out.outputStream().use { jpeg.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+            writeJpeg(source, out)
         } finally {
-            if (jpeg !== source) jpeg.recycle()
             source.recycle()
         }
     }
@@ -181,6 +181,16 @@ internal class DriveCloudThumbnails(
     }
 
     companion object {
+        internal fun writeJpeg(source: Bitmap, output: File): Boolean {
+            val (width, height) = dimensions(source.width, source.height)
+            val scaled = Bitmap.createScaledBitmap(source, width, height, true)
+            return try {
+                output.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+            } finally {
+                if (scaled !== source) scaled.recycle()
+            }
+        }
+
         internal fun dimensions(width: Int, height: Int): Pair<Int, Int> {
             val scale = 420.0 / maxOf(width, height)
             return (width * scale).roundToInt().coerceAtLeast(1) to

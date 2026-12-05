@@ -16,8 +16,10 @@ import 'package:video_player/video_player.dart';
 import '../core/models.dart';
 import '../core/dev_log.dart';
 import '../core/media_request.dart';
+import '../pages/login_page.dart';
 import '../services/drive_upload_service.dart';
 import '../services/drive_backup_state.dart';
+import '../services/download_manager.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/live_pairs.dart';
@@ -3102,14 +3104,16 @@ class _BrowserItemView extends StatefulWidget {
   State<_BrowserItemView> createState() => _BrowserItemViewState();
 }
 
-class _BrowserItemViewState extends State<_BrowserItemView> {
+class _BrowserItemViewState extends State<_BrowserItemView>
+    with WidgetsBindingObserver {
   VideoPlayerController? _videoController;
   bool _isPlaying = false;
   bool _controlsVisible = true;
   Timer? _hideTimer;
   bool _isLiveHolding = false;
   bool _deletedBusy = false;
-  Future<String?>? _deletedSource;
+  String? _deletedSourceReason;
+  bool _checkingDeletedSource = false;
   bool _redownloading = false;
   bool _isNotFound = false;
   String? _error;
@@ -3142,6 +3146,7 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.item.status != FileStatus.deleted &&
         (widget.item.status == FileStatus.notFound ||
             (widget.item.asset == null && !widget.item.url.startsWith('http')))) {
@@ -3200,6 +3205,7 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _trace.dispose();
     _hideTimer?.cancel();
     _livePreloadTimer?.cancel();
@@ -3558,9 +3564,6 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   Widget build(BuildContext context) {
     final it = widget.item;
     if (it.isDeleted || it.status == FileStatus.deleted) {
-      if (!it.canRecover && widget.isCurrentPage && _deletedSource == null) {
-        _deletedSource = widget.onCheckDeletedSource?.call();
-      }
       return Stack(
         fit: StackFit.expand,
         children: [
@@ -3569,10 +3572,15 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
           Center(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: FutureBuilder<String?>(
-                future: _deletedSource,
-                builder: (context, snapshot) {
-                  final reason = snapshot.data;
+              child: ListenableBuilder(
+                listenable: DownloadManager.instance,
+                builder: (context, _) {
+                  final reason = _deletedSourceReason;
+                  final downloading = DownloadManager.instance.unfinishedBatches.any(
+                    (batch) => batch.platform == widget.platform &&
+                        batch.postId == it.cachePostId &&
+                        batch.jobs.any((job) => job.itemIndex == it.index + 1 && !job.isTerminal),
+                  );
                   final action = it.canRecover ? widget.onRecover : widget.onRedownloadDeleted;
                   final status = reason ?? (it.asset != null
                       ? '本机有文件'
@@ -3597,8 +3605,7 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
                           ),
                         ),
                       ),
-                      if (action != null && reason == null &&
-                          snapshot.connectionState != ConnectionState.waiting)
+                      if (action != null && reason == null)
                         FilledButton(
                           key: Key('viewer_unhide_${it.itemIndex}'),
                           style: FilledButton.styleFrom(
@@ -3607,9 +3614,12 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
                             disabledBackgroundColor: Colors.white70,
                             disabledForegroundColor: Colors.black54,
                           ),
-                          onPressed: _deletedBusy ? null : () async {
+                          onPressed: _deletedBusy || downloading || _checkingDeletedSource ? null : () async {
+                            if (_deletedBusy || _checkingDeletedSource) return;
                             setState(() => _deletedBusy = true);
                             try {
+                              if (!it.canRecover && await _checkDeletedSource() != null) return;
+                              if (!mounted) return;
                               await action();
                             } finally {
                               if (mounted) setState(() => _deletedBusy = false);
@@ -3617,7 +3627,22 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
                           },
                           child: Text(it.canRecover
                               ? (_deletedBusy ? '找回中…' : '找回')
-                              : (_deletedBusy ? '下载中…' : '重新下载')),
+                              : (_checkingDeletedSource ? '检查中…'
+                                  : _deletedBusy || downloading ? '下载中…' : '重新下载')),
+                        ),
+                      if (reason == '需要登录')
+                        TextButton(
+                          onPressed: _checkingDeletedSource ? null : () async {
+                            final loggedIn = await Navigator.of(context).push<bool>(
+                              MaterialPageRoute(
+                                builder: (_) => LoginPage(platform: widget.platform),
+                              ),
+                            );
+                            if (mounted && loggedIn == true && !_checkingDeletedSource) {
+                              await _checkDeletedSource();
+                            }
+                          },
+                          child: const Text('登录'),
                         ),
                     ],
                   );
@@ -3629,6 +3654,27 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
       );
     }
     return _buildItemBody(context, it);
+  }
+
+  Future<String?> _checkDeletedSource() async {
+    final check = widget.onCheckDeletedSource;
+    if (check == null) return null;
+    setState(() => _checkingDeletedSource = true);
+    try {
+      final reason = await check();
+      if (mounted) setState(() => _deletedSourceReason = reason);
+      return reason;
+    } finally {
+      if (mounted) setState(() => _checkingDeletedSource = false);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && widget.isCurrentPage &&
+        _deletedSourceReason == '需要登录' && !_checkingDeletedSource) {
+      unawaited(_checkDeletedSource());
+    }
   }
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {

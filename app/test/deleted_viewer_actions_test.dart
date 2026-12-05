@@ -41,7 +41,7 @@ void main() {
       downloads.add(index);
       return pending.future;
     }));
-    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('viewer_unhide_5')), findsOneWidget);
     expect(downloads, isEmpty);
     expect(find.byType(SnackBar), findsNothing);
     final button = find.byKey(const Key('viewer_unhide_5'));
@@ -69,6 +69,7 @@ void main() {
         reason: unavailableDeletedSource(code),
         onDownload: (_) async => throw StateError('download unavailable'),
       ));
+      await tester.tap(find.byKey(const Key('viewer_unhide_5')));
       await tester.pumpAndSettle();
       expect(find.text('已删除 · $reason'), findsOneWidget);
       expect(find.byKey(const Key('viewer_unhide_5')), findsNothing);
