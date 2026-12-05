@@ -866,6 +866,14 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         }
     }
 
+    internal fun getPostCacheByKey(postKey: String): DriveCachedPost? =
+        readableDatabase.query(
+            TABLE_POST_CACHE, null, "post_key = ?", arrayOf(postKey),
+            null, null, "fetched_at DESC", "1",
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursorToCachedPost(cursor) else null
+        }
+
     override fun getAllPostCaches(): List<DriveCachedPost> {
         val list = mutableListOf<DriveCachedPost>()
         readableDatabase.query(

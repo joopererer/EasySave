@@ -340,6 +340,7 @@ class DriveChangesReconciler(
         val now = nowMs()
 
         for (change in page.changes) {
+            if (change.file?.kind == "thumb") continue
             if (cache != null) {
                 val rf = change.file
                 val isPost = rf?.kind == DriveUploadJob.KIND_POST ||

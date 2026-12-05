@@ -21,6 +21,7 @@ class NativePostJsonBuilder(
     private val jobStore: DriveJobStore,
     private val postMetaStore: DrivePostMetaStore,
     private val transferJobsProvider: () -> List<TransferJob> = { emptyList() },
+    private val thumbIdFor: (DriveUploadJob) -> String? = { null },
 ) {
     companion object {
         const val SCHEMA = 1
@@ -102,6 +103,7 @@ class NativePostJsonBuilder(
             file.put("role", job.role)
             file.put("assetId", job.assetId)
             file.put("driveFileId", job.driveFileId)
+            thumbIdFor(job)?.takeIf { it.isNotBlank() }?.let { file.put("thumbDriveFileId", it) }
             file.put("fileName", job.fileName)
             file.put("mime", job.mimeType)
             file.put("size", job.expectedSize)

@@ -86,6 +86,7 @@ class HistoryPage extends StatefulWidget {
     super.key,
     this.onGoParse,
     this.onSelectionModeChanged,
+    this.deletedSourceResolver = resolveDeletedSource,
   });
 
   final VoidCallback? onGoParse;
@@ -93,6 +94,7 @@ class HistoryPage extends StatefulWidget {
   /// Notifies the shell to hide its bottom navigation while multi-select is
   /// active (the page renders its own action bar in that state).
   final ValueChanged<bool>? onSelectionModeChanged;
+  final Future<DeletedSource> Function(HistoryRecord) deletedSourceResolver;
 
   @override
   State<HistoryPage> createState() => HistoryPageState();
@@ -1333,14 +1335,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 .where((f) => f.itemIndex == highlightItemIndex)
                 .toList()
           : effectiveFiles;
-      if (targetFiles.isNotEmpty && targetFiles.every(isCloudOnlyHistoryFile)) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('下载回手机的功能即将推出')),
-          );
-        }
-        return;
-      }
+      final browsingDeleted = _showDeleted &&
+          (record0.isDeleted || targetFiles.any(isDeletedHistoryFile));
       final post = record0.toPost();
       // Everything the browser may show: present files **and** the ones the
       // album confirmed as gone. A post whose files all left the device still
@@ -1356,6 +1352,34 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       );
       final items = built.items;
       final initial = built.initial;
+
+      Future<DeletedSource>? deletedSource;
+      Future<DeletedSource> checkSource() =>
+          deletedSource ??= widget.deletedSourceResolver(record0);
+
+      final targetItems = highlightItemIndex == null
+          ? items
+          : items.where((item) => item.itemIndex == highlightItemIndex);
+      if (browsingDeleted && highlightItemIndex == null &&
+          !targetItems.any((item) => item.canRecover ||
+              item.hasPreview || item.cloudDriveFileId != null)) {
+        final source = await checkSource();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(source.reason ?? '未找到可查看的媒体文件'),
+            action: source.reason == null
+                ? SnackBarAction(
+                    label: '重新下载',
+                    onPressed: () => unawaited(downloadDeletedItems(
+                      context, record0, parsed: source.post,
+                    )),
+                  )
+                : null,
+          ),
+        );
+        return;
+      }
 
       if (items.isEmpty) {
         logOpenNoViewable(record0);
@@ -1393,6 +1417,25 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             aiLabelSource: record0.aiLabelSource,
             onRedownloadItems: (indices) =>
                 redownloadRecordItems(browserContext, record0, indices),
+            onCheckDeletedSource: browsingDeleted
+                ? (item) async {
+                    final source = await checkSource();
+                    if (source.post case final post?
+                        when !preselectableIndices(post, {item.index}).contains(item.index)) {
+                      return '原帖中已找不到这项内容';
+                    }
+                    return source.reason;
+                  }
+                : null,
+            onRedownloadDeletedItem: browsingDeleted
+                ? (index) async {
+                    final source = await checkSource();
+                    if (!browserContext.mounted || source.reason != null) return null;
+                    return downloadDeletedItems(
+                      browserContext, record0, indices: {index}, parsed: source.post,
+                    );
+                  }
+                : null,
             onDeleteItem: (item, {required bool deleteAlbumFiles}) =>
                 _deleteBrowserItem(
                   record0,

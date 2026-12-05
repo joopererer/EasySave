@@ -118,6 +118,11 @@ class DriveAuthManager private constructor(context: Context) {
 
     fun isSignedIn(): Boolean = !getStoredEmail().isNullOrBlank()
 
+    internal fun thumbnailAccountKey(): String? = getStoredEmail()?.let { email ->
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(email.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
     fun getMaskedEmail(): String? = getStoredEmail()?.let { DriveLog.maskEmail(it) }
 
     fun getDisplayName(): String? = prefs.getString(KEY_DISPLAY_NAME, null)

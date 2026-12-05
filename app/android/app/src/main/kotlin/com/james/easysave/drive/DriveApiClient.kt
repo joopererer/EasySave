@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -220,13 +221,19 @@ class DriveApiClient(
     suspend fun findByAssetId(
         assetId: String,
         tokenProvider: DriveTokenProvider,
+        kind: String? = null,
     ): DriveExistingFile? {
         val escaped = assetId.replace("'", "\\'")
+        val kindQuery = if (kind == "thumb") {
+            "appProperties has { key='kind' and value='thumb' }"
+        } else {
+            "not appProperties has { key='kind' and value='thumb' }"
+        }
         val url = apiBaseUrl.newBuilder()
             .addPathSegments("drive/v3/files")
             .addQueryParameter(
                 "q",
-                "appProperties has { key='assetId' and value='$escaped' } and trashed=false",
+                "appProperties has { key='assetId' and value='$escaped' } and trashed=false and $kindQuery",
             )
             .addQueryParameter("fields", "files(id,size,md5Checksum)")
             .addQueryParameter("spaces", "drive")
@@ -811,6 +818,59 @@ class DriveApiClient(
     ): String {
         val rootId = ensureFolder("EasySave", tokenProvider, null, folderCache, verifyCached)
         return ensureFolder("posts", tokenProvider, rootId, folderCache, verifyCached)
+    }
+
+    internal suspend fun ensureThumbFolderPath(
+        platform: String,
+        tokenProvider: DriveTokenProvider,
+        cache: DriveFolderCache,
+    ): String {
+        val root = ensureFolder("EasySave", tokenProvider, folderCache = cache)
+        val thumbs = ensureFolder("thumbs", tokenProvider, root, cache)
+        return ensureFolder(platform, tokenProvider, thumbs, cache)
+    }
+
+    internal suspend fun downloadThumbFile(fileId: String, tokens: DriveTokenProvider): ByteArray? {
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files").addPathSegment(fileId)
+            .addQueryParameter("alt", "media").build()
+        return readThumbResponse(executeWithAuthRetry("thumb_download", tokens) { token ->
+            Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+        })
+    }
+
+    internal suspend fun downloadDriveThumbnailLink(
+        mediaId: String,
+        tokens: DriveTokenProvider,
+    ): ByteArray? {
+        val metadata = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files").addPathSegment(mediaId)
+            .addQueryParameter("fields", "thumbnailLink").build()
+        val raw = executeWithAuthRetry("thumb_link_metadata", tokens) { token ->
+            Request.Builder().url(metadata).header("Authorization", "Bearer $token").build()
+        }.use { response ->
+            if (!response.isSuccessful) return null
+            JSONObject(response.body.string()).optString("thumbnailLink")
+        }
+        val link = raw.toHttpUrlOrNull() ?: return null
+        val apiHost = link.host == "googleapis.com" || link.host.endsWith(".googleapis.com")
+        val imageHost = link.host == "googleusercontent.com" || link.host.endsWith(".googleusercontent.com")
+        if (!link.isHttps || (!apiHost && !imageHost)) return null
+        val request = Request.Builder().url(link)
+        if (apiHost) request.header("Authorization", "Bearer ${tokens.getAccessToken()}")
+        val noRedirect = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        return readThumbResponse(noRedirect.newCall(request.build()).execute())
+    }
+
+    private fun readThumbResponse(response: Response): ByteArray? = response.use {
+        if (!it.isSuccessful) {
+            throw DriveApiException("thumb_download_failed", "HTTP ${it.code}", it.code)
+        }
+        val source = it.body.source()
+        val maxBytes = 2L * 1024 * 1024
+        if (source.request(maxBytes + 1)) return null
+        val bytes = source.readByteArray()
+        bytes.takeIf { data -> data.isNotEmpty() && it.header("Content-Type")?.startsWith("image/") == true }
     }
 
     suspend fun listFolderFilesCount(

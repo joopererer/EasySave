@@ -10,6 +10,7 @@ import 'package:easysave/services/drive_restore_dry_run.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/widgets/gallery_browser.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -631,7 +632,7 @@ void main() {
     expect(find.text('目录恢复完成'), findsOneWidget);
   });
 
-  testWidgets('HistoryPage show-deleted toggle unhides post to cloudOnly and tapping cloudOnly shows prompt', (tester) async {
+  testWidgets('HistoryPage show-deleted toggle unhides post to cloudOnly and opens the viewer', (tester) async {
     SharedPreferences.setMockInitialValues({});
     const bubbleChannel = MethodChannel('easysave/bubble');
     const devLogChannel = MethodChannel('easysave/dev_log');
@@ -708,6 +709,13 @@ void main() {
     }
 
     expect(find.text('Hidden Post'), findsOneWidget);
+    await tester.tap(find.text('Hidden Post'));
+    await tester.pumpAndSettle();
+    expect(find.byType(GalleryBrowserPage), findsOneWidget);
+    expect(find.text('已删除 · 云端有备份'), findsOneWidget);
+    expect(find.text('未找到可查看的媒体文件'), findsNothing);
+    Navigator.of(tester.element(find.byType(GalleryBrowserPage))).pop();
+    await tester.pumpAndSettle();
     final unhideBtn = find.byKey(const Key('unhide_post_p_hidden'));
     expect(unhideBtn, findsOneWidget);
 
@@ -725,12 +733,12 @@ void main() {
     expect(rows!.single.isDeleted, isFalse);
     expect(rows.single.files.single.status, FileStatus.cloudOnly);
 
-    // Tapping the cloudOnly card shows "下载回手机的功能即将推出".
+    // A cloud-only file opens its preview.
     await tester.ensureVisible(find.text('Hidden Post'));
     await tester.pump();
     await tester.tap(find.text('Hidden Post'));
-    await tester.pump();
-    expect(find.text('下载回手机的功能即将推出'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.byType(GalleryBrowserPage), findsOneWidget);
   });
 
   test('unhide a deleted post using the DONE upload asset ID', () async {
@@ -966,9 +974,12 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(412, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    await tester.pumpWidget(
-      const MaterialApp(home: Scaffold(body: HistoryPage())),
-    );
+    String? sourceReason;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: HistoryPage(
+        deletedSourceResolver: (_) async => (post: null, reason: sourceReason),
+      )),
+    ));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 50));
@@ -1017,8 +1028,20 @@ void main() {
     expect(find.byKey(const Key('unhide_post_p_soft_del')), findsOneWidget);
     await tester.tap(find.text('Empty Deleted Post'));
     await tester.pumpAndSettle();
-    expect(find.text('未找到可查看的媒体文件'), findsNothing);
+    expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
+    expect(find.widgetWithText(SnackBarAction, '重新下载'), findsOneWidget);
+    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
+        .removeCurrentSnackBar();
+    await tester.pumpAndSettle();
+
+    sourceReason = '需要登录';
+    await tester.tap(find.text('Empty Deleted Post'));
+    await tester.pumpAndSettle();
+    expect(find.text('需要登录'), findsOneWidget);
     expect(find.widgetWithText(SnackBarAction, '重新下载'), findsNothing);
+    ScaffoldMessenger.of(tester.element(find.byType(HistoryPage)))
+        .removeCurrentSnackBar();
+    await tester.pumpAndSettle();
 
     // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
     await tester.tap(find.text('全部'));

@@ -6,6 +6,7 @@ import com.james.easysave.transfer.JobState
 import com.james.easysave.transfer.TransferJob
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -119,7 +120,10 @@ class NativePostJsonBuilderTest {
                 downloadedAt = 1_700_000_500_000L,
             ),
         )
-        val builder = NativePostJsonBuilder(FakeJobStore(jobs), meta)
+        val builder = NativePostJsonBuilder(
+            FakeJobStore(jobs), meta,
+            thumbIdFor = { job -> "thumb-1".takeIf { job.assetId == "xhs:p1#1:main" } },
+        )
 
         val json = JSONObject(builder.build("xhs", "p1")!!)
 
@@ -142,6 +146,8 @@ class NativePostJsonBuilderTest {
         assertEquals("main", files.getJSONObject(2).getString("role"))
         assertEquals(2, files.getJSONObject(2).getInt("itemIndex"))
         assertEquals("drv_xhs:p1#1:main", files.getJSONObject(0).getString("driveFileId"))
+        assertEquals("thumb-1", files.getJSONObject(0).getString("thumbDriveFileId"))
+        assertFalse(files.getJSONObject(1).has("thumbDriveFileId"))
         assertEquals("md5_xhs:p1#1:main", files.getJSONObject(0).getString("md5"))
         assertEquals(100L, files.getJSONObject(0).getLong("size"))
         assertEquals("image/jpeg", files.getJSONObject(0).getString("mime"))

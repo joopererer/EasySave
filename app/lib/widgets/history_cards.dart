@@ -12,6 +12,7 @@ import '../core/models.dart';
 import '../pages/download_queue_page.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
+import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
@@ -19,6 +20,7 @@ import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../theme/app_theme.dart';
 import 'ai_label_badge.dart';
+import 'cloud_thumbnail.dart';
 import 'drive_backup_badge.dart';
 import 'shared.dart';
 import 'verified_asset_image.dart';
@@ -186,6 +188,7 @@ class HistoryThumb extends StatelessWidget {
     this.height,
     this.brokenIconSize = 24,
     this.thumbnailSize = LocalThumbnailTiers.medium,
+    this.showDeleted = false,
   });
 
   final HistoryRecord record;
@@ -199,12 +202,14 @@ class HistoryThumb extends StatelessWidget {
   /// 3). The default is the history cover; a cell in the creator card's 2×2
   /// grid asks for [LocalThumbnailTiers.small].
   final ThumbnailSize thumbnailSize;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
     final locator = GalleryLocatorService.instance;
     final items = record.toPost().items;
     final visible = record.visibleFiles;
+    final candidates = showDeleted ? record.visibleFilesWithDeleted : visible;
     final index = itemIndex == null
         ? 0
         : (visible.every((f) => f.itemIndex > 0)
@@ -216,7 +221,7 @@ class HistoryThumb extends StatelessWidget {
 
     AssetEntity? asset;
     HistoryFile? matched;
-    for (final f in visible) {
+    for (final f in candidates) {
       if (itemIndex != null && f.itemIndex != itemIndex) continue;
       matched ??= f;
       asset =
@@ -272,6 +277,20 @@ class HistoryThumb extends StatelessWidget {
             errorPlaceholder: neutralPlaceholder,
           )
         : neutralPlaceholder;
+
+    if (asset == null && matched != null &&
+        (isCloudOnlyHistoryFile(matched) || isDeletedHistoryFile(matched))) {
+      final coordinator = DriveBackupCoordinator.instance;
+      final id = coordinator.cloudFileId(record, matched);
+      if (id != null) {
+        return CloudThumbnail(
+          assetId: DriveBackupCoordinator.assetIdForFile(record, matched),
+          driveFileId: id,
+          fit: fit,
+          placeholder: neutralPlaceholder,
+        );
+      }
+    }
 
     if (asset != null && !undecodable) {
       return _withDecodeWarning(
@@ -1028,7 +1047,7 @@ class WaterfallPostCard extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    HistoryThumb(record: record, fit: BoxFit.cover),
+                    HistoryThumb(record: record, fit: BoxFit.cover, showDeleted: showDeleted),
                     // Bottom dark gradient with platform tag + title.
                     Positioned(
                       left: 0,
@@ -1297,7 +1316,7 @@ class ListPostRow extends StatelessWidget {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      HistoryThumb(record: record, fit: BoxFit.cover),
+                      HistoryThumb(record: record, fit: BoxFit.cover, showDeleted: showDeleted),
                       if (downloadProgress != null)
                         Positioned(
                           left: 0,
@@ -1520,6 +1539,7 @@ class AllMediaCard extends StatelessWidget {
                   record: record,
                   itemIndex: itemIndex,
                   fit: BoxFit.cover,
+                  showDeleted: isDeleted,
                 ),
               ),
               if (isDeleted)

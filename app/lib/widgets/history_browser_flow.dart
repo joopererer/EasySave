@@ -16,6 +16,64 @@ import '../services/history_item_delete.dart';
 import '../services/media_delete_service.dart';
 import '../services/parse_service.dart';
 import 'gallery_browser.dart';
+import 'download_sheet.dart';
+
+typedef DeletedSource = ({ParsedPost? post, String? reason});
+
+String? unavailableDeletedSource(String code) => switch (code) {
+  ParseErrorCode.postNotFound => '原帖已删除',
+  ParseErrorCode.privateOrUnavailable || ParseErrorCode.protectedAccount =>
+    '原帖不可见',
+  ParseErrorCode.loginRequired => '需要登录',
+  _ => null,
+};
+
+Future<DeletedSource> resolveDeletedSource(HistoryRecord record) async {
+  try {
+    final outcome = await parsePostOutcome(
+      record.postUrl,
+      source: 'history_deleted_redownload',
+      forceRefresh: true,
+    );
+    return (post: outcome.data, reason: null);
+  } on ParseFailure catch (failure) {
+    return (post: null, reason: unavailableDeletedSource(failure.code));
+  } catch (_) {
+    return (post: null, reason: null);
+  }
+}
+
+Future<GalleryBrowserRefresh?> downloadDeletedItems(
+  BuildContext context,
+  HistoryRecord record, {
+  Set<int>? indices,
+  ParsedPost? parsed,
+}) async {
+  final preflight = await DownloadManager.instance.prepareRedownload(
+    record.platform,
+    record.postId,
+  );
+  if (!context.mounted || !preflight.proceed) return null;
+  final source = parsed == null ? await resolveDeletedSource(record) : null;
+  final post = parsed ?? source?.post;
+  if (!context.mounted || post == null) return null;
+  final selected = indices == null
+      ? [for (var index = 0; index < post.items.length; index++) index]
+      : preselectableIndices(post, indices).toList();
+  if (selected.isEmpty) return null;
+  final batch = await DownloadSheet.show(context, post, selected);
+  if (batch == null || !context.mounted) return null;
+  final fresh = await reloadRecord(record);
+  final result = await savedBrowserItems(
+    record: fresh,
+    files: fresh.visibleFilesWithDeleted,
+    post: fresh.toPost(),
+  );
+  return GalleryBrowserRefresh(
+    items: result.items,
+    postTotal: fresh.originalItemCount,
+  );
+}
 
 /// User-facing copy for a re-parse that could not deliver the post.
 String redownloadFailureMessage(ParseFailure failure) {

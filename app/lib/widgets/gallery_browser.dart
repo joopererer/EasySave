@@ -17,6 +17,7 @@ import '../core/models.dart';
 import '../core/dev_log.dart';
 import '../core/media_request.dart';
 import '../services/drive_upload_service.dart';
+import '../services/drive_backup_state.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/live_pairs.dart';
@@ -30,6 +31,7 @@ import 'staged_photo.dart';
 import 'verified_asset_image.dart';
 import 'ai_label_badge.dart';
 import 'drive_backup_badge.dart';
+import 'cloud_thumbnail.dart';
 
 /// How many live photos started their motion clip (v1.11 batch 3).
 ///
@@ -139,6 +141,8 @@ class GalleryBrowserItem {
     this.canRecover = false,
     this.itemIndex = 0,
     this.isImage = true,
+    this.cloudAssetId,
+    this.cloudDriveFileId,
   });
 
   factory GalleryBrowserItem.fromMediaItem(
@@ -203,6 +207,13 @@ class GalleryBrowserItem {
   final String rowVer;
   final bool isDeleted;
   final bool canRecover;
+  final String? cloudAssetId;
+  final String? cloudDriveFileId;
+  bool get hasPreview =>
+      asset != null ||
+      url.startsWith('http') ||
+      thumbnailUrl?.isNotEmpty == true ||
+      posterUrl?.isNotEmpty == true;
   final int itemIndex;
   final bool isImage;
 
@@ -811,6 +822,10 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     }
 
     final deleted = isDeletedHistoryFile(coverFile);
+    final cloudId = coverAsset == null &&
+        (deleted || isCloudOnlyHistoryFile(coverFile))
+        ? DriveBackupCoordinator.instance.cloudFileId(record, coverFile)
+        : null;
     items.add(
       GalleryBrowserItem(
         index: zeroBased,
@@ -828,12 +843,14 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         liveVideoAsset: entry.isLive ? videoAsset : null,
         status: deleted
             ? FileStatus.deleted
-            : (missing
+            : (isCloudOnlyHistoryFile(coverFile)
+                ? FileStatus.cloudOnly
+                : missing
                   ? FileStatus.notFound
                   : (coverAsset != null
                         ? FileStatus.found
                         : (scanned ? coverFile.status : FileStatus.unknown))),
-        missing: deleted ? false : missing,
+        missing: !deleted && !isCloudOnlyHistoryFile(coverFile) && missing,
         filename: coverFile.filename,
         undecodable: coverFile.undecodable == true,
         locateBy: coverBy,
@@ -847,6 +864,10 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         ),
         itemIndex: rawIndex,
         isImage: coverFile.isImage,
+        cloudAssetId: cloudId == null
+            ? null
+            : DriveBackupCoordinator.assetIdForFile(record, coverFile),
+        cloudDriveFileId: cloudId,
       ),
     );
   }
@@ -1008,6 +1029,8 @@ class GalleryBrowserPage extends StatefulWidget {
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
     this.onRecoverItem,
+    this.onCheckDeletedSource,
+    this.onRedownloadDeletedItem,
   });
 
   final List<GalleryBrowserItem> items;
@@ -1055,6 +1078,8 @@ class GalleryBrowserPage extends StatefulWidget {
   /// item list replaces what the viewer shows, so the state updates in place.
   final Future<GalleryBrowserRefresh?> Function(Set<int> indices)?
   onRedownloadItems;
+  final Future<String?> Function(GalleryBrowserItem)? onCheckDeletedSource;
+  final Future<GalleryBrowserRefresh?> Function(int)? onRedownloadDeletedItem;
 
   /// Deletes one item of the post (v1.11 batch 4). Null hides the action.
   final Future<GalleryBrowserItemDeletion?> Function(
@@ -2006,6 +2031,15 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           ? () => _redownload({item.index})
                           : null,
                       onToggleSelect: () => _toggleSelect(item.index),
+                      onCheckDeletedSource: widget.onCheckDeletedSource == null
+                          ? null
+                          : () => widget.onCheckDeletedSource!(item),
+                      onRedownloadDeleted: widget.onRedownloadDeletedItem == null
+                          ? null
+                          : () async {
+                              final result = await widget.onRedownloadDeletedItem!(item.index);
+                              if (mounted && result != null) _replaceItems(result);
+                            },
                       onRecover: widget.onRecoverItem == null
                           ? null
                           : () async {
@@ -2041,6 +2075,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                   canRecover: item.canRecover,
                                   itemIndex: item.itemIndex,
                                   isImage: item.isImage,
+                                  cloudAssetId: item.cloudAssetId,
+                                  cloudDriveFileId: item.cloudDriveFileId,
                                 );
                               });
                             },
@@ -2999,6 +3035,14 @@ class _ThumbnailImage extends StatelessWidget {
     if (item.missing || item.status == FileStatus.notFound) {
       return placeholder;
     }
+    if (item.asset == null && item.cloudDriveFileId != null) {
+      return CloudThumbnail(
+        assetId: item.cloudAssetId!,
+        driveFileId: item.cloudDriveFileId!,
+        fit: BoxFit.cover,
+        placeholder: placeholder,
+      );
+    }
     final cover = CoverImage(
       item: item.toMediaItem(),
       platform: (platform),
@@ -3029,6 +3073,8 @@ class _BrowserItemView extends StatefulWidget {
     this.onRedownload,
     this.onToggleSelect,
     this.onRecover,
+    this.onCheckDeletedSource,
+    this.onRedownloadDeleted,
 
     /// The viewer is in multi-select mode: a short tap on the picture toggles
     /// selection instead of playback controls (a real life photo's long press
@@ -3047,6 +3093,8 @@ class _BrowserItemView extends StatefulWidget {
   final Future<void> Function()? onRedownload;
   final VoidCallback? onToggleSelect;
   final Future<void> Function()? onRecover;
+  final Future<String?> Function()? onCheckDeletedSource;
+  final Future<void> Function()? onRedownloadDeleted;
   final bool selectionMode;
   final bool isCurrentPage;
 
@@ -3060,6 +3108,8 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   bool _controlsVisible = true;
   Timer? _hideTimer;
   bool _isLiveHolding = false;
+  bool _deletedBusy = false;
+  Future<String?>? _deletedSource;
   bool _redownloading = false;
   bool _isNotFound = false;
   String? _error;
@@ -3508,33 +3558,70 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   Widget build(BuildContext context) {
     final it = widget.item;
     if (it.isDeleted || it.status == FileStatus.deleted) {
-      final hasVisual = it.asset != null || it.url.startsWith('http');
+      if (!it.canRecover && widget.isCurrentPage && _deletedSource == null) {
+        _deletedSource = widget.onCheckDeletedSource?.call();
+      }
       return Stack(
         fit: StackFit.expand,
         children: [
-          if (hasVisual)
+          if (it.hasPreview || it.cloudDriveFileId != null)
             Opacity(opacity: 0.55, child: _buildItemBody(context, it)),
           Center(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: FilledButton.tonalIcon(
-                key: Key('viewer_unhide_${it.itemIndex}'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: Colors.black54,
-                  disabledBackgroundColor: Colors.black54,
-                  foregroundColor: Colors.white,
-                  disabledForegroundColor: Colors.white70,
-                ),
-                onPressed: it.canRecover && widget.onRecover != null
-                    ? () => widget.onRecover!()
-                    : null,
-                icon: Icon(
-                  it.canRecover ? Icons.restore : Icons.block,
-                  size: 18,
-                ),
-                label: Text(
-                  it.canRecover ? '已删除 · 找回' : '已删除 · 无法找回',
-                ),
+              child: FutureBuilder<String?>(
+                future: _deletedSource,
+                builder: (context, snapshot) {
+                  final reason = snapshot.data;
+                  final action = it.canRecover ? widget.onRecover : widget.onRedownloadDeleted;
+                  final status = reason ?? (it.asset != null
+                      ? '本机有文件'
+                      : it.canRecover ? '云端有备份' : '无法找回');
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.block, color: Colors.white, size: 18),
+                              const SizedBox(width: 8),
+                              Flexible(child: Text('已删除 · $status', style: const TextStyle(color: Colors.white))),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (action != null && reason == null &&
+                          snapshot.connectionState != ConnectionState.waiting)
+                        FilledButton(
+                          key: Key('viewer_unhide_${it.itemIndex}'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            foregroundColor: Colors.black,
+                            disabledBackgroundColor: Colors.white70,
+                            disabledForegroundColor: Colors.black54,
+                          ),
+                          onPressed: _deletedBusy ? null : () async {
+                            setState(() => _deletedBusy = true);
+                            try {
+                              await action();
+                            } finally {
+                              if (mounted) setState(() => _deletedBusy = false);
+                            }
+                          },
+                          child: Text(it.canRecover
+                              ? (_deletedBusy ? '找回中…' : '找回')
+                              : (_deletedBusy ? '下载中…' : '重新下载')),
+                        ),
+                    ],
+                  );
+                },
               ),
             ),
           ),
@@ -3545,6 +3632,16 @@ class _BrowserItemViewState extends State<_BrowserItemView> {
   }
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
+    if (it.asset == null && it.cloudDriveFileId != null) {
+      return CloudThumbnail(
+        assetId: it.cloudAssetId!,
+        driveFileId: it.cloudDriveFileId!,
+        fit: BoxFit.contain,
+        placeholder: const Center(
+          child: Icon(Icons.cloud_outlined, color: Colors.white54, size: 48),
+        ),
+      );
+    }
 
     // 0. Saved but undecodable on this device: a HEIC the platform decoders
     //    reject. Offer the replacement the new rules would have downloaded,

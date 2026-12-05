@@ -47,6 +47,7 @@ object DriveUploadChannels {
 
     @Volatile
     private var sharedScheduler: DriveUploadScheduler? = null
+    @Volatile private var sharedThumbnails: DriveCloudThumbnails? = null
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
@@ -645,10 +646,16 @@ object DriveUploadChannels {
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
+        val thumbnails = DriveCloudThumbnails(
+            appContext, store, DriveApiClient(), auth.tokenProvider(appContext), checker,
+            auth::thumbnailAccountKey,
+            { sharedScheduler?.wifiOnly ?: initialWifiOnly },
+        )
         val postJsonBuilder = NativePostJsonBuilder(
             jobStore = store,
             postMetaStore = store,
             transferJobsProvider = { transferStore.getAllJobs() },
+            thumbIdFor = thumbnails::uploadedThumbId,
         )
         val scheduler = DriveUploadScheduler(
             jobStore = store,
@@ -684,6 +691,20 @@ object DriveUploadChannels {
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
+        sharedThumbnails = thumbnails
+        scope.launch(Dispatchers.IO) {
+            var waitMs = 5_000L
+            while (isActive) {
+                delay(waitMs)
+                waitMs = 5_000L
+                if (!auth.hasDriveScopeCached() || auth.needsReauth()) continue
+                if (scheduler.snapshot().any { !it.state.isTerminal }) continue
+                val uploaded = thumbnails.backfillOne { job ->
+                    scheduler.enqueuePostJson(job.platform, job.postId, "cloud_thumb")
+                }
+                if (!uploaded) waitMs = 60_000L
+            }
+        }
         scope.launch(Dispatchers.IO) {
             val migration = DriveLayoutMigration(DriveApiClient(), auth.tokenProvider(appContext), store)
             while (isActive) {
@@ -759,6 +780,19 @@ object DriveUploadChannels {
             // Drive event channel when a native side actually exists (widget
             // tests have no plugin and would get a MissingPluginException).
             "ping" -> result.success(true)
+            "loadCloudThumbnail" -> {
+                val assetId = call.argument<String>("assetId").orEmpty()
+                val driveFileId = call.argument<String>("driveFileId").orEmpty()
+                val thumbnails = sharedThumbnails
+                if (assetId.isBlank() || driveFileId.isBlank() || thumbnails == null) {
+                    result.success(null)
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val bytes = runCatching { thumbnails.load(assetId, driveFileId) }.getOrNull()
+                    mainHandler.post { result.success(bytes) }
+                }
+            }
             "enqueueUpload" -> {
                 val filesRaw = (call.arguments as? Map<*, *>)?.get("files") as? List<*> ?: emptyList<Any?>()
                 scope.launch(Dispatchers.IO) {
