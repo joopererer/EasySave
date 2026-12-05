@@ -388,6 +388,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   final Map<String, DriveBackupState> _lastLoggedRebuild = {};
 
   void _logPostStateRebuilt(String postKeyValue, DriveBackupState state) {
+    if (!kDebugMode) return;
     final previous = _lastLoggedRebuild[postKeyValue];
     if (previous == state) return;
     _lastLoggedRebuild[postKeyValue] = state;
@@ -425,6 +426,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   /// `badge_event` this shows whether the delay sat in the channel hop or in
   /// the widget rebuild.
   void noteCardBuild(String platform, String postId, DriveBackupState state) {
+    if (!kDebugMode) return;
     final key = postKey(platform, postId);
     final previous = _lastCardBuildState[key];
     if (previous == state) return;

@@ -115,6 +115,37 @@ class HttpWorkerTest {
     }
 
     @Test
+    fun testDriveRestoreRejectsTrashedAndMissingFilesBeforeMediaRequest() = runBlocking {
+        for (code in listOf(200, 404, 410)) {
+            val id = "restore_missing_$code"
+            val source = DriveRestoreSource(
+                "file-id", "xhs:p#1:main", "account",
+                "d41d8cd98f00b204e9800998ecf8427e", 0, "original.jpg", 1700000000000L,
+            )
+            TransferMeta.write(File(testDir, "$id.meta"), TransferMeta(
+                url = source.url.toString(), driveRestore = source.toJson(),
+            ))
+            var requests = 0
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                requests++
+                assertEquals(source.metadataUrl, chain.request().url)
+                assertEquals("id,trashed,md5Checksum,size", chain.request().url.queryParameter("fields"))
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(code).message("metadata")
+                    .body("""{"id":"file-id","trashed":true}""".toResponseBody()).build()
+            }.build()
+            val tokens = object : DriveTokenProvider {
+                override suspend fun getAccessToken() = "initial"
+                override suspend fun refreshAccessToken(failedToken: String) = error("unexpected refresh")
+            }
+            val worker = HttpWorker(client = client, transfersDir = testDir, restoreTokenProvider = { tokens })
+            assertEquals(WorkerResult.OtherError("cloud_missing"), worker.execute(TransferJob(id)) { _, _ -> })
+            assertEquals(1, requests)
+            org.junit.Assert.assertFalse(File(testDir, "$id.part").exists())
+        }
+    }
+
+    @Test
     fun testDriveRestoreResumesBytesAcrossTokenRefresh() = runBlocking {
         val payload = ByteArray(1000) { it.toByte() }
         val original = File(testDir, "original.jpg").apply { writeBytes(payload) }
@@ -141,6 +172,12 @@ class HttpWorkerTest {
         var calls = 0
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
+            if (request.url == source.metadataUrl) {
+                val metadata = source.toJson()
+                    .put("id", source.fileId).put("trashed", false).put("md5Checksum", source.md5)
+                return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("metadata").body(metadata.toString().toResponseBody()).build()
+            }
             val first = ++calls == 1
             assertEquals(source.url, request.url)
             assertEquals("bytes=500-", request.header("Range"))

@@ -21,6 +21,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -488,7 +490,12 @@ object DriveUploadChannels {
         DriveLog.autoEnqueue(postLabel, "native", enqueued, "none")
     }
 
-    private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult {
+    private val reconcileMutex = Mutex()
+
+    private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult =
+        reconcileMutex.withLock { reconcileLocked(context, force) }
+
+    private suspend fun reconcileLocked(context: Context, force: Boolean): ReconcileResult {
         val appContext = context.applicationContext
         val store = DriveUploadStore(appContext)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
@@ -1315,6 +1322,9 @@ object DriveUploadChannels {
         "fileName" to job.fileName,
         "mimeType" to job.mimeType,
         "downloadedAt" to job.downloadedAt,
+        "updatedAt" to job.updatedAt,
+        "addedAt" to job.addedAt,
+        "completedAt" to job.completedAt,
         "expectedSize" to job.expectedSize,
         "uploadedBytes" to job.uploadedBytes,
         "state" to job.state.value,

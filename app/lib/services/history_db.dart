@@ -732,6 +732,27 @@ class HistoryRecord {
   /// Rebuild the parsed post from the stored `items_json`. Shared by the
   /// history cards and the preview page so both decode identically. Falls back
   /// to the stored thumbnail when no item list was persisted.
+  bool get hasCompleteLocalMedia {
+    if (isDeleted || files.isEmpty || !files.every(isSavedHistoryFile)) {
+      return false;
+    }
+    final items = toPost().items;
+    final byIndex = <int, List<HistoryFile>>{};
+    for (final file in files) {
+      byIndex.putIfAbsent(file.itemIndex, () => []).add(file);
+    }
+    for (var index = 0; index < items.length; index++) {
+      final local = byIndex[index + 1] ?? const <HistoryFile>[];
+      final image = local.any((file) => file.isImage);
+      final video = local.any((file) => !file.isImage);
+      final type = items[index].type;
+      if (type == 'live' ? !image || !video : type == 'video' ? !video : !image) {
+        return false;
+      }
+    }
+    return items.isNotEmpty;
+  }
+
   ParsedPost toPost() {
     final items = <MediaItem>[];
     String? remote(String? value) {

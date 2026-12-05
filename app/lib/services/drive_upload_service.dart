@@ -128,6 +128,9 @@ class DriveUploadJobStatus {
     this.queueHidden = false,
     this.kind = 'media',
     this.md5,
+    this.updatedAt = 0,
+    this.addedAt = 0,
+    this.completedAt,
   });
 
   final String assetId;
@@ -139,6 +142,9 @@ class DriveUploadJobStatus {
   final String fileName;
   final String mimeType;
   final int downloadedAt;
+  final int updatedAt;
+  final int addedAt;
+  final int? completedAt;
   final int expectedSize;
   final int uploadedBytes;
   final DriveBackupState state;
@@ -168,6 +174,9 @@ class DriveUploadJobStatus {
       fileName: map['fileName'] as String? ?? '',
       mimeType: map['mimeType'] as String? ?? 'application/octet-stream',
       downloadedAt: (map['downloadedAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (map['updatedAt'] as num?)?.toInt() ?? 0,
+      addedAt: (map['addedAt'] as num?)?.toInt() ?? 0,
+      completedAt: (map['completedAt'] as num?)?.toInt(),
       expectedSize: (map['expectedSize'] as num?)?.toInt() ?? 0,
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
       state: DriveBackupState.fromValue(map['state'] as String?),
@@ -196,6 +205,9 @@ class DriveUploadJobStatus {
       fileName: fileName,
       mimeType: mimeType,
       downloadedAt: downloadedAt,
+      updatedAt: updatedAt,
+      addedAt: addedAt,
+      completedAt: completedAt,
       expectedSize: expectedSize ?? this.expectedSize,
       uploadedBytes: uploadedBytes ?? this.uploadedBytes,
       state: state ?? this.state,

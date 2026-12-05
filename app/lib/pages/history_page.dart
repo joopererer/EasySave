@@ -419,6 +419,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Future<void> _init() async {
+    unawaited(_checkDriveChanges());
     final settings = await AppSettings.load();
     if (!mounted) return;
     setState(() {
@@ -486,7 +487,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Reload from DB; called by the shell every time the tab becomes visible.
   Future<void> reload() async {
     if (!mounted) return;
+    unawaited(_checkDriveChanges());
     await _reload();
+  }
+
+  Future<void> _checkDriveChanges() async {
+    try {
+      await DriveUploadService.reconcile();
+    } catch (_) {}
   }
 
   final _historyRefresh = HistoryRefreshController();
@@ -1852,14 +1860,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
     }
 
-    final preserveFiles = !result.deleteDriveBackup && hasDriveBackup;
+    final preserveFiles = !result.deleteDriveBackup;
     final db = await HistoryDb.instance();
     if (!result.deleteFiles) {
       if (!await _deleteDatabaseRecords(
         db,
         records,
         preserveFilesAsDeleted: preserveFiles,
-      )) return;
+      )) {
+        return;
+      }
       final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1893,7 +1903,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final media = await resolveDeletableMedia(records);
     if (!mounted) return;
     if (media.isEmpty) {
-      if (!await _deleteDatabaseRecords(db, records)) return;
+      if (!await _deleteDatabaseRecords(
+        db, records, preserveFilesAsDeleted: preserveFiles,
+      )) return;
       final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1918,7 +1930,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
       return;
     }
-    if (!await _deleteDatabaseRecords(db, records)) return;
+    if (!await _deleteDatabaseRecords(
+      db, records, preserveFilesAsDeleted: preserveFiles,
+    )) {
+      return;
+    }
     final driveProblem = await syncDriveAfterDelete();
     if (!mounted) return;
     final problem = outcome.problem;

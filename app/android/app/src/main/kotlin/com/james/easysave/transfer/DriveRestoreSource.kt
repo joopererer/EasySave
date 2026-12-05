@@ -26,6 +26,10 @@ internal data class DriveRestoreSource(
     val url: HttpUrl get() = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
         .newBuilder().addPathSegment(fileId).addQueryParameter("alt", "media").build()
 
+    val metadataUrl: HttpUrl get() = url.newBuilder()
+        .removeAllQueryParameters("alt")
+        .addQueryParameter("fields", "id,trashed,md5Checksum,size").build()
+
     fun toJson(): JSONObject = JSONObject()
         .put("fileId", fileId)
         .put("assetId", assetId)

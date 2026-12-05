@@ -80,6 +80,20 @@ void main() {
     ],
   );
 
+  test('clipboard completeness requires every original media item locally', () {
+    HistoryRecord post(List<HistoryFile> files, {bool deleted = false}) =>
+        HistoryRecord(
+          platform: 'xhs', postId: 'clip-post', postUrl: '',
+          fileCount: files.length, createdAt: DateTime(2026), isDeleted: deleted,
+          itemsJson: '[{"type":"image"},{"type":"image"}]', files: files,
+        );
+    expect(post([fileRow(1)]).hasCompleteLocalMedia, isFalse);
+    expect(post([fileRow(1), fileRow(2, status: FileStatus.cloudOnly)])
+        .hasCompleteLocalMedia, isFalse);
+    expect(post([fileRow(1), fileRow(2)], deleted: true).hasCompleteLocalMedia, isFalse);
+    expect(post([fileRow(1), fileRow(2)]).hasCompleteLocalMedia, isTrue);
+  });
+
   test('Drive restore updates only the matching asset on a deleted post', () async {
     final post = record([
       fileRow(1, status: FileStatus.cloudOnly),

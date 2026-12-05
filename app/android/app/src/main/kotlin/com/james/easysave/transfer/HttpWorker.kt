@@ -159,6 +159,16 @@ class HttpWorker(
             DriveLog.d("[DRIVE] restore_download asset=${DriveLog.shortHash(restore.assetId)} bytes=$bytes ms=${System.currentTimeMillis() - started} result=$result")
         }
         try {
+            if (restore != null && driveAuth != null) {
+                val rejection = checkRestoreMetadata(restore, driveAuth)
+                if (rejection != null) {
+                    if (rejection == "cloud_missing") {
+                        context?.let { com.james.easysave.drive.DriveUploadChannels.recordRestoreMissing(it, restore) }
+                    }
+                    logRestore(if (rejection == "cloud_missing") "missing" else "failed")
+                    return WorkerResult.OtherError(rejection)
+                }
+            }
             raf = RandomAccessFile(partFile, "rw")
             val channel = raf.channel
             fileLock = try {
@@ -251,6 +261,26 @@ class HttpWorker(
                 raf?.close()
             } catch (_: Throwable) {}
             activeCall = null
+        }
+    }
+
+    private suspend fun checkRestoreMetadata(source: DriveRestoreSource, auth: DriveRestoreAuthorization): String? {
+        while (true) {
+            val request = Request.Builder().url(source.metadataUrl)
+            auth.authorize(request, source.metadataUrl)
+            val call = client.newCall(request.build())
+            activeCall = call
+            call.execute().use { response ->
+                if (auth.refreshAfterUnauthorized(response)) return@use
+                if (response.code == 404 || response.code == 410) return "cloud_missing"
+                if (!response.isSuccessful) return "http_${response.code}"
+                val metadata = org.json.JSONObject(response.body.string())
+                if (metadata.optBoolean("trashed")) return "cloud_missing"
+                if (metadata.optString("id") != source.fileId ||
+                    !metadata.optString("md5Checksum").equals(source.md5, ignoreCase = true) ||
+                    metadata.optLong("size", -1) != source.size) return "restore_metadata_changed"
+                return null
+            }
         }
     }
 

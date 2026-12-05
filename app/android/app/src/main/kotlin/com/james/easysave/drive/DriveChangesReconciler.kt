@@ -118,7 +118,7 @@ class SharedPreferencesReconcilePrefs(
  * - Incremental changes honour `removed` (emptied trash sends no `file`), and
  *   a trashed file that is restored flips back to done.
  * - The first pass after an upgrade always runs a full baseline (epoch bump),
- *   ignoring the 6-hour throttle, and then re-queues the posts JSON backfill.
+ *   ignoring the normal throttle, and then re-queues the posts JSON backfill.
  *
  * Runs on the native side next to [DriveUploadScheduler] and obeys the same
  * network policy.
@@ -151,11 +151,11 @@ class DriveChangesReconciler(
         const val PREF_START_PAGE_TOKEN = "drive_reconcile_start_page_token"
         const val PREF_LAST_MS = "drive_reconcile_last_ms"
         const val PREF_EPOCH = "drive_reconcile_epoch"
-        const val MIN_INTERVAL_MS = 6L * 3600L * 1000L
+        const val MIN_INTERVAL_MS = 60_000L
 
         /**
          * Bump when reconciliation semantics change so the first pass after an
-         * upgrade runs one full baseline regardless of the 6-hour throttle.
+         * upgrade runs one full baseline regardless of the normal throttle.
          * 2 = build 110 (two-way baseline + `removed` handling).
          * 3 = build 111 (history_db-first matching + orphan reason split).
          */
@@ -165,7 +165,7 @@ class DriveChangesReconciler(
     }
 
     /**
-     * Runs one reconciliation pass. [force] bypasses the 6-hour throttle
+     * Runs one reconciliation pass. [force] bypasses the one-minute throttle
      * (manual "立即检查" on the cloud-backup page). An upgrade always forces a
      * full baseline once.
      */
@@ -173,7 +173,7 @@ class DriveChangesReconciler(
         val start = nowMs()
         val last = prefs.getLong(PREF_LAST_MS, 0L)
         val token = prefs.getString(PREF_START_PAGE_TOKEN)
-        // An upgrade must run one full baseline even inside the 6-hour window.
+        // An upgrade must run one full baseline even inside the throttle window.
         // A never-reconciled install (no timestamp) is not an upgrade: its first
         // pass is a baseline anyway, and a stale token there should still take
         // the changes.list -> 410 -> baseline path.

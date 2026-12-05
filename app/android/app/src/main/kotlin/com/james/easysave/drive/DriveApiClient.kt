@@ -1555,7 +1555,19 @@ class DriveApiClient(
         while (true) {
             val req = requestBuilder(token)
             val startMs = System.currentTimeMillis()
-            val resp = client.newCall(req).execute()
+            val resp = kotlinx.coroutines.suspendCancellableCoroutine<Response> { continuation ->
+                val call = client.newCall(req)
+                continuation.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : okhttp3.Callback {
+                    override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                        continuation.resumeWith(Result.failure(e))
+                    }
+
+                    override fun onResponse(call: okhttp3.Call, response: Response) {
+                        continuation.resume(response) { _, undelivered, _ -> undelivered.close() }
+                    }
+                })
+            }
             val elapsedMs = System.currentTimeMillis() - startMs
             DriveLog.http(op, DriveLog.hostOf(req.url), resp.code, bytes, elapsedMs)
 

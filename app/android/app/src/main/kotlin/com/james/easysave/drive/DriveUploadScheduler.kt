@@ -479,6 +479,7 @@ class DriveUploadScheduler(
             driveFileId = driveFileId,
             uploadedBytes = uploadedBytes,
             updatedAt = updatedAt,
+            completedAt = if (newState.isTerminal) cur.completedAt ?: updatedAt else null,
             md5 = md5,
             sessionUri = sessionUri,
         )
@@ -658,6 +659,7 @@ class DriveUploadScheduler(
             }
             is DriveSchedulerEvent.SetWifiOnly -> {
                 wifiOnly = event.enabled
+                pauseActiveForMeteredNetwork()
                 if (!wifiOnly) {
                     for (cur in jobs.values.toList()) {
                         if (cur.state == DriveJobState.WAITING_WIFI) {
@@ -690,6 +692,7 @@ class DriveUploadScheduler(
             }
             is DriveSchedulerEvent.NetworkChanged -> {
                 lastNetworkChangeAtMs = System.currentTimeMillis()
+                pauseActiveForMeteredNetwork()
                 val canProceed = if (wifiOnly) {
                     networkChecker.isDefaultNetworkUnmetered()
                 } else {
@@ -738,6 +741,18 @@ class DriveUploadScheduler(
                 dispatchNextIfIdle()
             }
         }
+    }
+
+    private fun pauseActiveForMeteredNetwork() {
+        if (!wifiOnly || networkChecker.isDefaultNetworkUnmetered()) return
+        val job = activeAssetId?.let(jobs::get) ?: return
+        activeCoroutineJob?.cancel()
+        activeCoroutineJob = null
+        activeAssetId = null
+        networkWaiter?.cancel()
+        networkWaiter = null
+        updateJobState(job, DriveJobState.WAITING_WIFI, reason = "waiting_wifi")
+        notifyIdleChanged()
     }
 
     private fun dispatchNextIfIdle() {

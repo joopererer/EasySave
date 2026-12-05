@@ -6,6 +6,19 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/drive_backup_badge.dart';
+import '../widgets/history_cards.dart' show formatSavedAt;
+
+String? _queueTime(DriveUploadJobStatus job) {
+  final time = job.state.isTerminal
+      ? job.completedAt ?? job.updatedAt
+      : job.addedAt;
+  if (time <= 0) return null;
+  final date = DateTime.fromMillisecondsSinceEpoch(time);
+  final minutes = DateTime.now().difference(date).inMinutes;
+  if (minutes <= 0) return '刚刚';
+  if (minutes < 60) return '$minutes 分钟前';
+  return formatSavedAt(date);
+}
 
 class UploadPostGroup {
   UploadPostGroup({
@@ -215,21 +228,9 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
       final idx = _jobs.indexWhere((j) => j.assetId == event.assetId);
       if (idx >= 0 && mounted) {
         final cur = _jobs[idx];
-        final updated = DriveUploadJobStatus(
-          assetId: cur.assetId,
-          mediaId: cur.mediaId,
-          platform: cur.platform,
-          postId: cur.postId,
-          itemIndex: cur.itemIndex,
-          role: cur.role,
-          fileName: cur.fileName,
-          mimeType: cur.mimeType,
-          downloadedAt: cur.downloadedAt,
+        final updated = cur.copyWith(
           expectedSize: event.totalBytes > 0 ? event.totalBytes : cur.expectedSize,
           uploadedBytes: event.uploadedBytes,
-          state: cur.state,
-          reason: cur.reason,
-          driveFileId: cur.driveFileId,
         );
         setState(() {
           _jobs = List.of(_jobs)..[idx] = updated;
@@ -532,8 +533,13 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                   ),
               ],
             ),
-            trailing: !job.state.isTerminal
-                ? IconButton(
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_queueTime(job) case final time?)
+                  Text(time, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+                if (!job.state.isTerminal)
+                  IconButton(
                     tooltip: '取消',
                     icon: const Icon(Icons.close, size: 18),
                     onPressed: () async {
@@ -541,8 +547,8 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                       await _load();
                     },
                   )
-                : (job.state == DriveBackupState.failed
-                    ? Row(
+                else if (job.state == DriveBackupState.failed)
+                  Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           IconButton(
@@ -562,8 +568,9 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                             },
                           ),
                         ],
-                      )
-                    : null),
+                      ),
+              ],
+            ),
           ),
         ],
       ],

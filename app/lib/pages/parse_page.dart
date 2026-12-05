@@ -415,24 +415,16 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// bubble). Matching is done by post id, so a short link (xhslink) still
   /// matches the record stored under its canonical url.
   Future<bool> _alreadyDownloaded(String link, {String? resolvedUrl}) async {
-    if (isLinkKnown(link, _knownPosts, resolvedUrl: resolvedUrl)) return true;
     try {
       final db = await HistoryDb.instance();
-      if (await db.findRecordByLink(link, resolvedUrl: resolvedUrl) != null) {
-        return true;
+      var record = await db.findRecordByLink(link, resolvedUrl: resolvedUrl);
+      if (record == null && resolvedUrl == null) {
+        final resolved = await _resolveShortLinkQuiet(link);
+        if (resolved != null) {
+          record = await db.findRecordByLink(link, resolvedUrl: resolved);
+        }
       }
-    } catch (_) {}
-    if (resolvedUrl != null) return false;
-    String? resolved;
-    try {
-      resolved = await _resolveShortLinkQuiet(link);
-      if (resolved == null) return false;
-      if (isLinkKnown(link, _knownPosts, resolvedUrl: resolved)) return true;
-    } catch (_) {}
-    try {
-      final db = await HistoryDb.instance();
-      final record = await db.findRecordByLink(link, resolvedUrl: resolved);
-      return record != null;
+      return record?.hasCompleteLocalMedia ?? false;
     } catch (_) {
       return false;
     }
@@ -547,10 +539,10 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
           _promptedClips.contains(clipKey) || yt == _lastLink;
       final inHistory = alreadyPrompted
           ? false
-          : (await _alreadyDownloaded(yt) || isLinkKnown(yt, _knownPosts));
+          : await _alreadyDownloaded(yt);
       final inQueue = alreadyPrompted
           ? false
-          : (yt == _linkController.text.trim() || await _isPostInQueue(yt));
+          : await _isPostInQueue(yt);
       final decision = clipPromptDecision(
         promptedKey: alreadyPrompted ? clipKey : null,
         inHistory: inHistory,
@@ -562,10 +554,6 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
         key: clipKey,
       );
       if (!decision.showPrompt) {
-        _lastLink = yt;
-        if (decision.reason != ClipPromptSkipReason.alreadyPrompted) {
-          await _rememberPromptedClip(clipKey);
-        }
         return;
       }
       _lastLink = yt;
@@ -600,17 +588,18 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
       var inHistory = false;
       var inQueue = false;
       if (!alreadyPrompted) {
+        var allHandled = true;
         inHistory = true;
         for (final itemLink in links) {
           final resolvedItem = await _resolveShortLinkQuiet(itemLink);
           final known =
-              await _alreadyDownloaded(itemLink, resolvedUrl: resolvedItem) ||
-              isLinkKnown(itemLink, _knownPosts, resolvedUrl: resolvedItem);
+              await _alreadyDownloaded(itemLink, resolvedUrl: resolvedItem);
           if (!known) inHistory = false;
-          if (await _isPostInQueue(itemLink, resolvedUrl: resolvedItem)) {
-            inQueue = true;
+          if (!known && !await _isPostInQueue(itemLink, resolvedUrl: resolvedItem)) {
+            allHandled = false;
           }
         }
+        inQueue = allHandled && !inHistory;
       }
       final decision = clipPromptDecision(
         promptedKey: alreadyPrompted ? key : null,
@@ -623,10 +612,6 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
         key: key,
       );
       if (!decision.showPrompt) {
-        _lastLink = key;
-        if (decision.reason != ClipPromptSkipReason.alreadyPrompted) {
-          await _rememberPromptedClip(key);
-        }
         return;
       }
       _lastLink = key;
@@ -665,27 +650,21 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
         alreadyPrompted ? null : await _resolveShortLinkQuiet(link);
     final inHistory = alreadyPrompted
         ? false
-        : (await _alreadyDownloaded(link, resolvedUrl: resolved) ||
-            isLinkKnown(link, _knownPosts, resolvedUrl: resolved));
+        : await _alreadyDownloaded(link, resolvedUrl: resolved);
     final inQueue = alreadyPrompted
         ? false
-        : (link == _linkController.text.trim() ||
-            await _isPostInQueue(link, resolvedUrl: resolved));
+        : await _isPostInQueue(link, resolvedUrl: resolved);
     final decision = clipPromptDecision(
       promptedKey: alreadyPrompted && clipKey.isNotEmpty ? clipKey : null,
       inHistory: inHistory,
       inQueue: inQueue,
     );
     if (!decision.showPrompt) {
-      _lastLink = link;
       _logClipDecision(
         showPrompt: false,
         reason: decision.reason!.name,
         key: clipKey,
       );
-      if (decision.reason != ClipPromptSkipReason.alreadyPrompted) {
-        await _rememberPromptedClip(clipKey);
-      }
       return;
     }
     // An external entry (bubble) may have claimed this link, or started a

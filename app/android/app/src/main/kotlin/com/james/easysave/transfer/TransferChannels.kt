@@ -338,8 +338,10 @@ object TransferChannels {
                     result.success(false)
                     return
                 }
-                val claimed = scheduler.store.claimHistoryWrite(batchId)
-                result.success(claimed)
+                channelScope.launch(Dispatchers.IO) {
+                    val claimed = scheduler.store.claimHistoryWrite(batchId)
+                    mainHandler.post { result.success(claimed) }
+                }
             }
             "claimMigration" -> {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()

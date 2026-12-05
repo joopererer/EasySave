@@ -819,6 +819,33 @@ class DriveUploadSchedulerTest {
     }
 
     @Test
+    fun `wifiOnly parks an active upload when the network becomes metered`() = runBlocking {
+        val unmetered = AtomicBoolean(true)
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated() = true
+            override fun isDefaultNetworkUnmetered() = unmetered.get()
+        }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""")
+            .headersDelay(5, java.util.concurrent.TimeUnit.SECONDS).build())
+        val bytes = ByteArray(128)
+        val sched = makeScheduler(
+            mapOf("50" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "wifi.jpg")),
+            networkChecker = checker,
+        )
+        val assetId = "xhs:wifi-switch#1:main"
+        sched.setWifiOnly(true)
+        sched.enqueue(listOf(DriveUploadJob(
+            assetId, "50", "xhs", "wifi-switch", 1, "main",
+            "wifi.jpg", "image/jpeg", 1700000000000L, 128L,
+        )))
+        waitUntil { jobStore.getJob(assetId)?.state == DriveJobState.UPLOADING }
+        unmetered.set(false)
+        sched.send(DriveSchedulerEvent.NetworkChanged(isAvailable = true))
+        waitUntil { jobStore.getJob(assetId)?.state == DriveJobState.WAITING_WIFI }
+        assertNull(jobStore.getJob(assetId)?.driveFileId)
+    }
+
+    @Test
     fun `storageQuotaExceeded pauses queue without retry loop`() = runBlocking {
         val bytes = ByteArray(128) { 5 }
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())

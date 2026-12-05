@@ -97,6 +97,17 @@ class DriveAutoEnqueueTest {
                 assertEquals(source.fileId, uploads.getJob(source.assetId)?.driveFileId)
                 assertNull(ledger.recordMissing(source.copy(fileId = "stale-file")))
                 assertEquals(DriveJobState.CLOUD_MISSING, ledger.recordMissing(source)?.state)
+                val redownload = ack.copy(jobId = "original-source-download", assetId = null, driveFileId = null)
+                DriveUploadChannels.maybeAutoEnqueueFromAck(
+                    context, listOf(redownload.jobId), transfers,
+                    ackFiles = listOf(redownload),
+                    driveStoreOverride = uploads,
+                    sidecarFinder = { _, _ -> null },
+                    startServiceFn = {},
+                    enqueueFn = { jobs -> enqueued.addAll(jobs); jobs.size },
+                )
+                assertEquals(source.assetId, enqueued.single().assetId)
+                assertNull(enqueued.single().driveFileId)
             }
         }
     }

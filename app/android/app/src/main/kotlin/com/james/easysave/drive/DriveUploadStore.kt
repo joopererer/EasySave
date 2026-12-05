@@ -104,6 +104,8 @@ data class DriveUploadJob(
     /// user's decision). A fresh upload of the same assetId replaces the row
     /// and clears the marker.
     val localDeletedAt: Long? = null,
+    val addedAt: Long = updatedAt,
+    val completedAt: Long? = if (state.isTerminal) updatedAt else null,
 ) {
     companion object {
         const val KIND_MEDIA = "media"
@@ -264,7 +266,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 8
+        const val DB_VERSION = 9
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -400,7 +402,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 queue_hidden INTEGER NOT NULL DEFAULT 0,
                 kind TEXT NOT NULL DEFAULT 'media',
                 md5 TEXT,
-                local_deleted_at INTEGER
+                local_deleted_at INTEGER,
+                added_at INTEGER,
+                completed_at INTEGER
             )
             """.trimIndent(),
         )
@@ -449,6 +453,10 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             // v1.15 P2-1: local cache for cloud post JSONs and remote media listings.
             createPostCacheTable(db)
             createRemoteMediaCacheTable(db)
+        }
+        if (oldVersion < 9 && "added_at" !in tableColumns(db, TABLE_JOBS)) {
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN added_at INTEGER")
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN completed_at INTEGER")
         }
     }
 
@@ -607,6 +615,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("kind", job.kind.ifBlank { DriveUploadJob.KIND_MEDIA })
             put("md5", job.md5)
             put("local_deleted_at", job.localDeletedAt)
+            put("added_at", job.addedAt)
+            put("completed_at", job.completedAt)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -837,6 +847,13 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             folderId = cursor.getString(cursor.getColumnIndexOrThrow("folder_id")),
             sessionUri = cursor.getString(cursor.getColumnIndexOrThrow("session_uri")),
             updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+            addedAt = cursor.getColumnIndexOrThrow("added_at").let { column ->
+                if (cursor.isNull(column)) cursor.getLong(cursor.getColumnIndexOrThrow("updated_at"))
+                else cursor.getLong(column)
+            },
+            completedAt = cursor.getColumnIndexOrThrow("completed_at").let { column ->
+                if (cursor.isNull(column)) null else cursor.getLong(column)
+            },
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,
             kind = cursor.getString(cursor.getColumnIndexOrThrow("kind"))
                 ?: DriveUploadJob.KIND_MEDIA,
