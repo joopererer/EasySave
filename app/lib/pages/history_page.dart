@@ -85,11 +85,13 @@ class HistoryPage extends StatefulWidget {
   const HistoryPage({
     super.key,
     this.onGoParse,
+    this.onRedownloadPost,
     this.onSelectionModeChanged,
     this.deletedSourceResolver = resolveDeletedSource,
   });
 
   final VoidCallback? onGoParse;
+  final ValueChanged<String>? onRedownloadPost;
 
   /// Notifies the shell to hide its bottom navigation while multi-select is
   /// active (the page renders its own action bar in that state).
@@ -1378,14 +1380,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               (!item.isDeleted && !item.missing && item.hasPreview) ||
               item.cloudDriveFileId != null))) {
         if (!mounted) return;
-        final selection = await showPostRedownloadSelection(
-          context, record0, widget.deletedSourceResolver,
+        logOpenNoViewable(record0);
+        final redownload = widget.onRedownloadPost;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('未找到可查看的媒体文件'),
+            action: redownload == null ? null : SnackBarAction(
+              label: '重新下载',
+              onPressed: () => redownload(record0.postUrl),
+            ),
+          ),
         );
-        if (mounted && selection != null) {
-          await downloadDeletedItems(
-            context, record0, indices: selection.indices, parsed: selection.post,
-          );
-        }
         return;
       }
 

@@ -885,6 +885,13 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// [entry] names the entry point (bubble / clipboard / share / input ...) and
   /// is what the DevLog line reports, so a device log shows which door the
   /// request came through. The dedup rule itself lives in [PreviewOpenGuard].
+  String? _historyRedownloadLink;
+
+  Future<void> redownloadHistoryPost(String link) async {
+    _historyRedownloadLink = link.trim();
+    await _resolve(link, entry: 'refresh');
+  }
+
   Future<void> _resolve(String link, {String entry = 'input'}) async {
     final tap = Stopwatch()..start();
     var waitMs = 0;
@@ -896,6 +903,8 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     }
     log('tap');
     final normalized = link.trim();
+    if (_historyRedownloadLink != normalized) _historyRedownloadLink = null;
+    final preferMissing = _historyRedownloadLink == normalized;
     final postId = postIdOfUrl(normalized);
     if (PreviewRouteObserver.instance.revealPreview(postId)) {
       log('previewShown', dedup: true);
@@ -995,6 +1004,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
       });
       final shown = PreviewPage.open(context,
         post: outcome.data, rawImages: outcome.rawImages,
+        preferMissing: preferMissing,
         onSaved: () { if (mounted) _linkController.clear(); },
       );
       log('previewShown');

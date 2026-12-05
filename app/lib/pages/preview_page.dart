@@ -58,6 +58,7 @@ class PreviewPage extends StatefulWidget {
     this.rawImages = const [],
     this.onSaved,
     this.initialSelection,
+    this.preferMissing = false,
   });
 
   final ParsedPost post;
@@ -72,6 +73,7 @@ class PreviewPage extends StatefulWidget {
   /// those, so the user can still adjust the selection before saving
   /// (v1.11 batch 4).
   final Set<int>? initialSelection;
+  final bool preferMissing;
 
   /// Rebuild a post from a stored history record (shared by the history
   /// list and the home "recent" cards).
@@ -85,6 +87,7 @@ class PreviewPage extends StatefulWidget {
     List<RawImageEntry> rawImages = const [],
     VoidCallback? onSaved,
     Set<int>? initialSelection,
+    bool preferMissing = false,
   }) {
     return MaterialPageRoute<void>(
       settings: RouteSettings(name: kPreviewRouteName, arguments: post.id),
@@ -93,6 +96,7 @@ class PreviewPage extends StatefulWidget {
         rawImages: rawImages,
         onSaved: onSaved,
         initialSelection: initialSelection,
+        preferMissing: preferMissing,
       ),
     );
   }
@@ -102,6 +106,7 @@ class PreviewPage extends StatefulWidget {
     List<RawImageEntry> rawImages = const [],
     VoidCallback? onSaved,
     Set<int>? initialSelection,
+    bool preferMissing = false,
   }) async {
     if (PreviewRouteObserver.instance.revealPreview(post.id)) return;
     await Navigator.of(context).push(route(
@@ -109,6 +114,7 @@ class PreviewPage extends StatefulWidget {
       rawImages: rawImages,
       onSaved: onSaved,
       initialSelection: initialSelection,
+      preferMissing: preferMissing,
     ));
   }
 
@@ -119,6 +125,7 @@ class PreviewPage extends StatefulWidget {
 class _PreviewPageState extends State<PreviewPage> {
   late ParsedPost _post = widget.post;
   late final List<int> _order = _initialOrder();
+  bool _selectionEdited = false;
 
   /// Everything is ticked by default; a re-download of missing items passes the
   /// indices to tick instead (v1.11 batch 4).
@@ -281,11 +288,14 @@ class _PreviewPageState extends State<PreviewPage> {
       setState(() => _post = merged);
     } catch (_) {}
 
-    final assets = await GalleryLocatorService.instance.matchPostItems(_post);
+    final assets = await GalleryLocatorService.instance.matchPostItems(
+      _post, includeDeleted: widget.preferMissing,
+    );
     final motions = _post.items.any((item) => item.type == 'live')
         ? await GalleryLocatorService.instance.matchPostItems(
             _post,
             liveVideoOnly: true,
+            includeDeleted: widget.preferMissing,
           )
         : <int, AssetEntity>{};
     if (!mounted) return;
@@ -293,6 +303,14 @@ class _PreviewPageState extends State<PreviewPage> {
       _localAssets = assets;
       _localMotions = motions;
       _downloaded = assets.keys.toSet();
+      if (widget.preferMissing && !_selectionEdited) {
+        _order
+          ..clear()
+          ..addAll([
+            for (var index = 0; index < _post.items.length; index++)
+              if (!_downloaded.contains(index)) index,
+          ]);
+      }
     });
   }
 
@@ -316,6 +334,7 @@ class _PreviewPageState extends State<PreviewPage> {
 
   void _toggle(int index) {
     setState(() {
+      _selectionEdited = true;
       if (_order.contains(index)) {
         _order.remove(index);
       } else {
@@ -351,6 +370,7 @@ class _PreviewPageState extends State<PreviewPage> {
           selectedIndices: _order.toSet(),
           onSelectionChanged: (set) {
             setState(() {
+              _selectionEdited = true;
               _order.removeWhere((i) => !set.contains(i));
               for (final i in set) {
                 if (!_order.contains(i)) _order.add(i);
@@ -408,7 +428,9 @@ class _PreviewPageState extends State<PreviewPage> {
     // saving: those are associated with the history record instead of being
     // downloaded again. The album scan happens once and the result is reused
     // for the association write, so the two steps cannot disagree.
-    final matches = await locator.matchPostItems(_post);
+    final matches = await locator.matchPostItems(
+      _post, includeDeleted: widget.preferMissing,
+    );
     unawaited(DevLog.write('V16DL', 'event=prepare stage=local-match ms=${watch.elapsedMilliseconds}'));
     final downloaded = matches.keys.toSet();
     final toAssociate = _order.where(downloaded.contains).toList();
@@ -519,6 +541,7 @@ class _PreviewPageState extends State<PreviewPage> {
             TextButton(
               onPressed: () {
                 setState(() {
+                  _selectionEdited = true;
                   if (_order.length == post.items.length) {
                     _order.clear();
                   } else {
@@ -675,18 +698,18 @@ class _PreviewPageState extends State<PreviewPage> {
                                   width: 1,
                                 ),
                               ),
-                              child: const Row(
+                              child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(
+                                  const Icon(
                                     Icons.check_circle,
                                     size: 11,
                                     color: Colors.greenAccent,
                                   ),
-                                  SizedBox(width: 3),
+                                  const SizedBox(width: 3),
                                   Text(
-                                    '本地已有',
-                                    style: TextStyle(
+                                    widget.preferMissing ? '已保存' : '本地已有',
+                                    style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 10,
                                       fontWeight: FontWeight.w600,

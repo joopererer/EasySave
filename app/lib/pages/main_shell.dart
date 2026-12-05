@@ -210,6 +210,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 HistoryPage(
                   key: _historyKey,
                   onGoParse: () => _select(0),
+                  onRedownloadPost: (link) {
+                    _select(0);
+                    unawaited(_parseKey.currentState?.redownloadHistoryPost(link));
+                  },
                   onSelectionModeChanged: (active) {
                     if (mounted) setState(() => _historySelectionMode = active);
                   },

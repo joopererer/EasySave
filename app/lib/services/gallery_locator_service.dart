@@ -1433,7 +1433,11 @@ class GalleryLocatorService extends ChangeNotifier {
 
   /// Locate the album asset behind each item of [post] (index -> asset) using
   /// the persisted history record first, then a postId + sequence scan.
-  Future<Map<int, AssetEntity>> matchPostItems(ParsedPost post, {bool liveVideoOnly = false}) async {
+  Future<Map<int, AssetEntity>> matchPostItems(
+    ParsedPost post, {
+    bool liveVideoOnly = false,
+    bool includeDeleted = false,
+  }) async {
     final result = <int, AssetEntity>{};
     try {
       // A secondary engine starts with an unknown permission state; without
@@ -1446,12 +1450,10 @@ class GalleryLocatorService extends ChangeNotifier {
       }
       final db = await HistoryDb.instance();
       final record = await db.getByPostId(post.id, platform: post.platform);
-      if (record != null && !record.isDeleted && record.files.isNotEmpty) {
+      if (record != null && (includeDeleted || !record.isDeleted) && record.files.isNotEmpty) {
         final is1Based = record.files.every((f) => f.itemIndex > 0);
         for (final file in record.files) {
-          // An item the user deleted in the app is not "already saved": the
-          // preview panel must not tick it as 本地已有.
-          if (isDeletedHistoryFile(file)) continue;
+          if (!includeDeleted && isDeletedHistoryFile(file)) continue;
           final zeroBased = is1Based ? file.itemIndex - 1 : file.itemIndex;
           if (zeroBased < 0 || zeroBased >= post.items.length) continue;
           if (liveVideoOnly && (file.isImage || post.items[zeroBased].type != 'live')) continue;

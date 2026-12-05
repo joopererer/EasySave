@@ -3,17 +3,21 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:easysave/core/dev_log.dart';
+import 'package:easysave/core/models.dart';
 import 'package:easysave/pages/cloud_restore_page.dart';
 import 'package:easysave/pages/history_page.dart';
+import 'package:easysave/pages/preview_page.dart';
 import 'package:easysave/services/drive_restore_catalog_service.dart';
 import 'package:easysave/services/drive_restore_dry_run.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -65,6 +69,50 @@ void main() {
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
+  });
+
+  testWidgets('History re-download preview marks local files and selects only missing items', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final gallery = GalleryLocatorService.instance;
+    gallery.resetForTesting();
+    addTearDown(gallery.resetForTesting);
+    gallery.setScannedForTesting(
+      scanned: true,
+      permission: PermissionState.authorized,
+      assets: [
+        AssetEntity(id: '3001', title: 'custom.jpg', typeInt: 1, width: 100, height: 100),
+      ],
+    );
+    gallery.presenceProbeForTesting = (_) async => true;
+    final post = ParsedPost(
+      platform: 'xhs', id: 'preview-missing', url: 'https://xhslink.com/preview-missing',
+      author: PostAuthor(),
+      items: [MediaItem(type: 'image', url: ''), MediaItem(type: 'image', url: '')],
+    );
+    await tester.runAsync(() async {
+      final db = await HistoryDb.instance(dbPath: ':memory:');
+      HistoryDb.setInstanceForTesting(db);
+      await db.upsert(HistoryRecord(
+        platform: post.platform, postId: post.id, postUrl: post.url,
+        fileCount: 0, createdAt: DateTime(2026), isDeleted: true,
+        files: [
+          HistoryFile(filename: 'custom.jpg', savedAt: 1, itemIndex: 1,
+              isImage: true, mediaId: '3001', status: FileStatus.deleted),
+        ],
+      ));
+    });
+    await tester.pumpWidget(MaterialApp(home: PreviewPage(post: post, preferMissing: true)));
+    for (var attempt = 0; attempt < 30 && find.text('已保存').evaluate().isEmpty; attempt++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(find.text('已保存'), findsOneWidget);
+    expect(find.text('保存到相册（1）'), findsOneWidget);
+    await tester.tap(find.text('全选'));
+    await tester.pump();
+    expect(find.text('保存到相册（2）'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 
   tearDown(() {
@@ -725,13 +773,13 @@ void main() {
     for (var i = 0; i < 12; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pump(const Duration(milliseconds: 50));
-      final rows = await tester.runAsync(() => db!.getAllIncludingDeletedReadOnly());
-      if (rows != null && rows.isNotEmpty && !rows.single.isDeleted) break;
+      final row = await tester.runAsync(() => db!.getByPostId('p_hidden', platform: 'xhs'));
+      if (row != null && !row.isDeleted) break;
     }
 
-    final rows = await tester.runAsync(() => db!.getAllIncludingDeletedReadOnly());
-    expect(rows!.single.isDeleted, isFalse);
-    expect(rows.single.files.single.status, FileStatus.cloudOnly);
+    final row = await tester.runAsync(() => db!.getByPostId('p_hidden', platform: 'xhs'));
+    expect(row!.isDeleted, isFalse);
+    expect(row.files.single.status, FileStatus.cloudOnly);
 
     // A cloud-only file opens its preview.
     await tester.ensureVisible(find.text('Hidden Post'));
@@ -974,10 +1022,10 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(412, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    String? sourceReason;
+    final redownloadLinks = <String>[];
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(body: HistoryPage(
-        deletedSourceResolver: (_) async => (post: null, reason: sourceReason),
+        onRedownloadPost: redownloadLinks.add,
       )),
     ));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
@@ -992,9 +1040,10 @@ void main() {
     await tester.tap(find.text('Empty Active Post'));
     await tester.pumpAndSettle();
     expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
-    expect(find.widgetWithText(FilledButton, '重新下载（0）'), findsOneWidget);
-    await tester.tap(find.text('取消'));
+    expect(redownloadLinks, isEmpty);
+    await tester.tap(find.widgetWithText(SnackBarAction, '重新下载'));
     await tester.pumpAndSettle();
+    expect(redownloadLinks, ['https://xhslink.com/p_empty_active']);
 
     // Toggle "显示已删除" ON.
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
@@ -1028,17 +1077,9 @@ void main() {
     await tester.tap(find.text('Empty Deleted Post'));
     await tester.pumpAndSettle();
     expect(find.text('未找到可查看的媒体文件'), findsOneWidget);
-    expect(find.widgetWithText(FilledButton, '重新下载（0）'), findsOneWidget);
-    await tester.tap(find.text('取消'));
+    await tester.tap(find.widgetWithText(SnackBarAction, '重新下载'));
     await tester.pumpAndSettle();
-
-    sourceReason = '需要登录';
-    await tester.tap(find.text('Empty Deleted Post'));
-    await tester.pumpAndSettle();
-    expect(find.text('需要登录'), findsOneWidget);
-    expect(find.textContaining('重新下载（'), findsNothing);
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
+    expect(redownloadLinks.last, 'https://xhslink.com/p_empty_deleted');
 
     // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
     await tester.tap(find.text('全部'));
