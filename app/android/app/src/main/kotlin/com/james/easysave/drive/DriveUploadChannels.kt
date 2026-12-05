@@ -18,6 +18,8 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -682,6 +684,16 @@ object DriveUploadChannels {
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
+        scope.launch(Dispatchers.IO) {
+            val migration = DriveLayoutMigration(DriveApiClient(), auth.tokenProvider(appContext), store)
+            while (isActive) {
+                val ready = auth.isSignedIn() && auth.hasDriveScopeCached() &&
+                    !auth.needsReauth() && checker.isDefaultNetworkValidated() &&
+                    (!scheduler.wifiOnly || checker.isDefaultNetworkUnmetered())
+                val clean = ready && migration.run()
+                delay(if (clean) 6 * 60 * 60 * 1000L else 60 * 1000L)
+            }
+        }
         return scheduler
     }
 

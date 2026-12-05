@@ -231,6 +231,27 @@ class DriveChangesReconcilerTest {
     }
 
     @Test
+    fun `incremental parent change keeps a tracked file backed up`() = runBlocking {
+        seedJob("xhs:p1#1:main", "101")
+        prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """{"changes":[{"removed":false,"file":{"id":"drv1","parents":["platform-folder"],"appProperties":{"assetId":"xhs:p1#1:main","kind":"media"},"size":"100","trashed":false}}],"newStartPageToken":"tok_1"}""",
+                )
+                .build(),
+        )
+
+        val result = reconciler().reconcile(force = false)
+
+        assertEquals(0, result.missing)
+        assertEquals(0, result.requeued)
+        assertEquals(DriveJobState.DONE, jobStore.getJob("xhs:p1#1:main")?.state)
+        assertEquals("tok_1", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+    }
+
+    @Test
     fun `incremental changes detects trashed file and requeues when present`() = runBlocking {
         seedJob("xhs:p1#1:main", "101")
         localPresent.add("101")

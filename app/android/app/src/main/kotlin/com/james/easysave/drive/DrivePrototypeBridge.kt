@@ -20,9 +20,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -518,7 +515,6 @@ object DrivePrototypeBridge {
                     val store = DriveUploadStore(service)
                     val tokenProvider = auth.tokenProvider(service)
                     val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(service)
-                    val ym = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
                     val platform = assetId?.substringBefore(':', "")?.trim().orEmpty()
                     if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS) {
                         DriveLog.enqueueRejected("no_platform")
@@ -540,7 +536,7 @@ object DrivePrototypeBridge {
                         emptyMap()
                     }
                     try {
-                        val folderId = api.ensureMediaFolderPath(platform, ym, tokenProvider, store, verifyCached = true)
+                        val folderId = api.ensureMediaFolderPath(platform, tokenProvider, store, verifyCached = true)
                         api.ensurePostsFolder(tokenProvider, store, verifyCached = true)
                         val res = api.uploadFileResumable(
                             uploadId = uploadId,
@@ -554,7 +550,7 @@ object DrivePrototypeBridge {
                             appProperties = props,
                             folderRecovery = {
                                 store.clearAllFolders()
-                                api.ensureMediaFolderPath(platform, ym, tokenProvider, store, verifyCached = true)
+                                api.ensureMediaFolderPath(platform, tokenProvider, store, verifyCached = true)
                             },
                             chunkSizeBytesOverride = if (slowMode) DriveApiClient.SLOW_CHUNK_SIZE_BYTES else null,
                             chunkDelayMs = if (slowMode) 2000L else 0L,

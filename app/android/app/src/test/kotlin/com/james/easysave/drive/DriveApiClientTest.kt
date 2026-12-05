@@ -731,9 +731,6 @@ class DriveApiClientTest {
         // 5. Search & create xhs under new_media
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_xhs"}""").build())
-        // 6. Search & create 2026-11 under new_xhs
-        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_ym"}""").build())
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
@@ -742,15 +739,74 @@ class DriveApiClientTest {
 
         val leafId = createClient().ensureMediaFolderPath(
             platform = "xhs",
-            yearMonth = "2026-11",
             tokenProvider = tokenProvider,
             folderCache = folderCache,
             verifyCached = true,
         )
 
-        assertEquals("new_ym", leafId)
+        assertEquals("new_xhs", leafId)
         assertEquals("new_root", folderCache.getFolderId("root/EasySave"))
-        assertEquals("new_ym", folderCache.getFolderId("new_xhs/2026-11"))
+        assertEquals("new_xhs", folderCache.getFolderId("new_media/xhs"))
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test
+    fun `layout migration resumes unmodified files and ignores files already at the platform level`() = runBlocking {
+        val cache = InMemoryDriveFolderCache()
+        cache.putFolderId("platform/2026-11", "month", "platform", "2026-11")
+        val tokens = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        fun reply(body: String, code: Int = 200) {
+            server.enqueue(MockResponse.Builder().code(code).body(body).build())
+        }
+        fun begin(month: String) {
+            reply("""{"files":[{"id":"root-id"}]}""")
+            reply("""{"files":[{"id":"media-id"}]}""")
+            reply("""{"files":[{"id":"platform"}]}""")
+            reply(month)
+        }
+        fun remainingPlatforms() = repeat(3) { reply("""{"files":[]}""") }
+        val month = """{"files":[{"id":"month","name":"2026-11"}]}"""
+        val empty = """{"files":[]}"""
+        val api = createClient()
+        val migration = DriveLayoutMigration(api, tokens, cache)
+
+        begin(month)
+        reply("""{"files":[{"id":"a"},{"id":"b"}]}""")
+        reply("{}")
+        reply("{}", 400)
+        remainingPlatforms()
+        assertEquals(false, migration.run())
+        assertEquals("month", cache.getFolderId("platform/2026-11"))
+
+        // A new upload now resolves to the same parent that receives the old files.
+        cache.putFolderId("root/EasySave", "root-id", "root", "EasySave")
+        cache.putFolderId("root-id/media", "media-id", "root-id", "media")
+        assertEquals("platform", api.ensureMediaFolderPath("xhs", tokens, cache))
+
+        begin(month)
+        reply("""{"files":[{"id":"b"}]}""")
+        reply("{}")
+        reply(empty)
+        reply(empty)
+        reply("", 204)
+        remainingPlatforms()
+        assertEquals(true, DriveLayoutMigration(api, tokens, cache).run())
+        assertEquals(null, cache.getFolderId("platform/2026-11"))
+
+        begin(empty)
+        remainingPlatforms()
+        assertEquals(true, migration.run())
+
+        val requests = List(server.requestCount) { server.takeRequest() }
+        val moves = requests.filter { it.method == "PATCH" }
+        assertEquals(listOf("a", "b", "b"), moves.map { it.url.encodedPath.substringAfterLast('/') })
+        assertEquals(listOf("platform"), moves.map { it.url.queryParameter("addParents") }.distinct())
+        assertEquals(listOf("month"), moves.map { it.url.queryParameter("removeParents") }.distinct())
+        assertEquals(listOf("{}"), moves.map { it.body?.utf8() }.distinct())
+        assertEquals(1, requests.count { it.method == "DELETE" })
     }
 
     @Test

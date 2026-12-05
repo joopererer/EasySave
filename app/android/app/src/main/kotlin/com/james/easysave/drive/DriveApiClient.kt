@@ -107,7 +107,7 @@ data class DriveStorageQuota(
 
 /**
  * OkHttp 5.5.1 based Google Drive REST v3 client implementing:
- * - Hierarchical folder lookup & creation (EasySave/media/<platform>/<YYYY-MM> & EasySave/posts)
+ * - Hierarchical folder lookup & creation (EasySave/media/<platform> & EasySave/posts)
  *   with SQLite folder ID cache and automatic 404/trashed recovery without duplicates
  * - Storage quota query (about.get?fields=storageQuota)
  * - appProperties assetId deduplication query + files.update on size change
@@ -733,15 +733,75 @@ class DriveApiClient(
 
     suspend fun ensureMediaFolderPath(
         platform: String,
-        yearMonth: String,
         tokenProvider: DriveTokenProvider,
         folderCache: DriveFolderCache? = null,
         verifyCached: Boolean = false,
     ): String {
         val rootId = ensureFolder("EasySave", tokenProvider, null, folderCache, verifyCached)
         val mediaId = ensureFolder("media", tokenProvider, rootId, folderCache, verifyCached)
-        val platformId = ensureFolder(platform, tokenProvider, mediaId, folderCache, verifyCached)
-        return ensureFolder(yearMonth, tokenProvider, platformId, folderCache, verifyCached)
+        return ensureFolder(platform, tokenProvider, mediaId, folderCache, verifyCached)
+    }
+
+    internal data class FolderChild(val id: String, val name: String, val mimeType: String)
+    internal data class FolderPage(val children: List<FolderChild>, val nextPageToken: String?)
+
+    internal suspend fun listFolderChildren(
+        folderId: String,
+        tokenProvider: DriveTokenProvider,
+        pageToken: String? = null,
+        filter: String? = null,
+    ): FolderPage {
+        val query = "'${folderId.replace("'", "\\'")}' in parents" +
+            (filter?.let { " and $it" } ?: "")
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addQueryParameter("q", query)
+            .addQueryParameter("fields", "nextPageToken,files(id,name,mimeType)")
+            .addQueryParameter("pageSize", "50")
+            .apply { pageToken?.let { addQueryParameter("pageToken", it) } }
+            .build()
+        return executeWithAuthRetry("layout_list", tokenProvider) { token ->
+            Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+        }.use { response ->
+            if (!response.isSuccessful) {
+                throw DriveApiException("layout_list_failed", "HTTP ${response.code}", response.code)
+            }
+            val body = JSONObject(response.body.string())
+            val files = body.optJSONArray("files") ?: JSONArray()
+            FolderPage(
+                (0 until files.length()).map { index ->
+                    val file = files.getJSONObject(index)
+                    FolderChild(file.getString("id"), file.optString("name"), file.optString("mimeType"))
+                },
+                body.optString("nextPageToken").takeIf { it.isNotBlank() },
+            )
+        }
+    }
+
+    internal suspend fun moveFile(
+        fileId: String,
+        oldParent: String,
+        newParent: String,
+        tokenProvider: DriveTokenProvider,
+    ) {
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addPathSegment(fileId)
+            .addQueryParameter("addParents", newParent)
+            .addQueryParameter("removeParents", oldParent)
+            .addQueryParameter("fields", "id,parents")
+            .build()
+        executeWithAuthRetry("layout_move", tokenProvider) { token ->
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .patch("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }.use { response ->
+            if (!response.isSuccessful) {
+                throw DriveApiException("layout_move_failed", "HTTP ${response.code}", response.code)
+            }
+        }
     }
 
     suspend fun ensurePostsFolder(

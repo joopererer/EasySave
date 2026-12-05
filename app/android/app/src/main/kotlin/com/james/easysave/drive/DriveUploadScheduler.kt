@@ -13,9 +13,6 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLException
 
@@ -847,11 +844,9 @@ class DriveUploadScheduler(
                     return
                 }
 
-                val ym = SimpleDateFormat("yyyy-MM", Locale.US).format(Date(job.downloadedAt))
                 val folderId = if (existing == null) {
                     apiClient.ensureMediaFolderPath(
                         platform = job.platform,
-                        yearMonth = ym,
                         tokenProvider = tokenProvider,
                         folderCache = folderCache,
                         verifyCached = true,
@@ -866,6 +861,8 @@ class DriveUploadScheduler(
                     itemIndex = job.itemIndex,
                     role = job.role,
                 )
+                val sessionJob = jobs[job.assetId] ?: job
+                val resumeSession = existing != null || sessionJob.folderId == folderId
 
                 val res = apiClient.uploadSourceResumable(
                     uploadId = job.assetId,
@@ -878,13 +875,12 @@ class DriveUploadScheduler(
                     tokenProvider = tokenProvider,
                     appProperties = props,
                     existingFileId = existing?.id,
-                    initialSessionUri = jobs[job.assetId]?.sessionUri ?: job.sessionUri,
+                    initialSessionUri = sessionJob.sessionUri.takeIf { resumeSession },
                     folderRecovery = if (existing == null) {
                         {
                             folderCache.clearAllFolders()
                             apiClient.ensureMediaFolderPath(
                                 platform = job.platform,
-                                yearMonth = ym,
                                 tokenProvider = tokenProvider,
                                 folderCache = folderCache,
                                 verifyCached = true,
