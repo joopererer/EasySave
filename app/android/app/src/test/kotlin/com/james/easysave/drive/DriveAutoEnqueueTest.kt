@@ -2,10 +2,18 @@ package com.james.easysave.drive
 
 import android.content.Context
 import com.james.easysave.transfer.Direction
+import com.james.easysave.transfer.DriveRestoreSource
+import com.james.easysave.transfer.DriveRestoreQueue
 import com.james.easysave.transfer.JobCategory
 import com.james.easysave.transfer.JobState
 import com.james.easysave.transfer.TransferJob
+import com.james.easysave.transfer.TransferChannels
 import com.james.easysave.transfer.TransferStore
+import com.james.easysave.transfer.TransferScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -19,6 +27,100 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class DriveAutoEnqueueTest {
+
+    @Test
+    fun insufficientSpaceDoesNotCreateRestoreJobs() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        TransferStore(context).use { transfers ->
+            val scheduler = TransferScheduler(transfers, scope = scope)
+            try {
+                DriveUploadStore(context).use { uploads ->
+                    uploads.upsertRemoteMediaCache(
+                        DriveCachedRemoteMedia(
+                            "space-file", "xhs:space-post#1:main", 2048,
+                            md5 = "d41d8cd98f00b204e9800998ecf8427e",
+                            platform = "xhs", postId = "space-post",
+                        )
+                    )
+                }
+                val queue = DriveRestoreQueue(context, scheduler, availableSpace = { 2048 })
+                val error = runCatching {
+                    queue.enqueue(listOf(mapOf(
+                        "platform" to "xhs", "postId" to "space-post", "itemIndex" to 1,
+                        "role" to "main", "filename" to "original.jpg", "savedAt" to 1L,
+                    )))
+                }.exceptionOrNull()
+                assertEquals("storage_full", (error as DriveRestoreQueue.Rejected).code)
+                assertTrue(transfers.getAllJobs().none { it.jobId.startsWith("drive-restore-") })
+            } finally {
+                scheduler.shutdown()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun restoredCloudOnlyAssetIsNotUploadedByHistoryAck() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        setAutoBackup(context, true)
+        val ack = TransferChannels.AckHistoryFile(
+            "restore-job", "new-media-id", "xhs", "restore-post", 1, "main",
+            mimeType = "image/jpeg",
+            assetId = "xhs:restore-post#1:main",
+            driveFileId = "drive-file",
+        )
+        val source = DriveRestoreSource(
+            "drive-file", "xhs:restore-post#1:main", "account",
+            "d41d8cd98f00b204e9800998ecf8427e", 0, "original.jpg", 1700000000000L,
+        )
+        TransferStore(context).use { transfers ->
+            DriveUploadStore(context).use { uploads ->
+                val ledger = DriveRestoreLedger(uploads)
+                assertNull(ledger.recordRestored(source, ack.copy(assetId = "different")))
+                assertNull(ledger.recordRestored(source, ack.copy(driveFileId = "different")))
+                assertNull(uploads.getJob(source.assetId))
+                assertEquals(DriveJobState.DONE, ledger.recordRestored(source, ack)?.state)
+                val enqueued = mutableListOf<DriveUploadJob>()
+                DriveUploadChannels.maybeAutoEnqueueFromAck(
+                    context, listOf(ack.jobId), transfers,
+                    ackFiles = listOf(ack),
+                    driveStoreOverride = uploads,
+                    sidecarFinder = { _, _ -> null },
+                    startServiceFn = {},
+                    enqueueFn = { jobs -> enqueued.addAll(jobs); jobs.size },
+                )
+                assertTrue(enqueued.isEmpty())
+                assertEquals(ack.mediaId, uploads.getJob(source.assetId)?.mediaId)
+                assertEquals(source.fileId, uploads.getJob(source.assetId)?.driveFileId)
+                assertNull(ledger.recordMissing(source.copy(fileId = "stale-file")))
+                assertEquals(DriveJobState.CLOUD_MISSING, ledger.recordMissing(source)?.state)
+            }
+        }
+    }
+
+    @Test
+    fun missingCloudOnlyAssetStopsUsingTheRemoteCache() {
+        val context = RuntimeEnvironment.getApplication()
+        val source = DriveRestoreSource(
+            "missing-file", "xhs:missing-post#2:main", "account",
+            "d41d8cd98f00b204e9800998ecf8427e", 0, "original.jpg", 1700000000000L,
+        )
+        DriveUploadStore(context).use { uploads ->
+            uploads.upsertRemoteMediaCache(
+                DriveCachedRemoteMedia(
+                    source.fileId, source.assetId, source.size,
+                    platform = "xhs", postId = "missing-post", itemIndex = 2,
+                )
+            )
+            val missing = DriveRestoreLedger(uploads).recordMissing(source)
+            assertEquals(DriveJobState.CLOUD_MISSING, missing?.state)
+            assertEquals(DriveJobState.CLOUD_MISSING, uploads.getJob(source.assetId)?.state)
+            assertTrue(uploads.getAllRemoteMediaCaches().none { it.driveFileId == source.fileId })
+        }
+    }
 
     private fun setupConnectedAuth(context: Context) {
         context.getSharedPreferences("drive_prototype_prefs", Context.MODE_PRIVATE).edit()

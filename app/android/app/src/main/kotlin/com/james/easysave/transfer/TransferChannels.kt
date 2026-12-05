@@ -44,7 +44,24 @@ object TransferChannels {
         val mimeType: String? = null,
         val expectedSize: Long? = null,
         val downloadedAt: Long? = null,
+        val assetId: String? = null,
+        val driveFileId: String? = null,
     )
+
+    private fun historySnapshot(context: Context, job: TransferJob): Map<String, Any?> {
+        val base = job.toMap()
+        if (!job.jobId.startsWith("drive-restore-")) return base
+        val file = java.io.File(context.filesDir, "transfers/${job.jobId}.meta")
+        val payload = TransferMeta.read(file)?.driveRestore ?: return base
+        return base + mapOf(
+            "driveAssetId" to payload.optString("assetId"),
+            "driveFileId" to payload.optString("fileId"),
+            "platform" to job.platform,
+            "postId" to job.postId,
+            "itemIndex" to job.itemIndex,
+            "title" to (job.title ?: payload.optString("originalName")),
+        )
+    }
 
     fun register(context: Context, messenger: BinaryMessenger) {
         val appContext = context.applicationContext
@@ -76,6 +93,19 @@ object TransferChannels {
         val scheduler = TransferService.getOrCreateScheduler(context)
 
         when (call.method) {
+            "enqueueDriveRestore" -> {
+                val requests = (call.arguments as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+                channelScope.launch(Dispatchers.IO) {
+                    try {
+                        val ids = DriveRestoreQueue(context, scheduler).enqueue(requests)
+                        mainHandler.post { result.success(ids) }
+                    } catch (rejected: DriveRestoreQueue.Rejected) {
+                        mainHandler.post { result.error(rejected.code, null, null) }
+                    } catch (_: Exception) {
+                        mainHandler.post { result.error("restore_enqueue_failed", null, null) }
+                    }
+                }
+            }
             "enqueue" -> {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
                 val jobId = (args["jobId"] as? String)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
@@ -221,9 +251,9 @@ object TransferChannels {
             }
             "snapshot" -> {
                 scheduler.send(SchedulerEvent.GetSnapshot { list ->
-                    val data = list.map { it.toMap() }
-                    mainHandler.post {
-                        result.success(data)
+                    channelScope.launch(Dispatchers.IO) {
+                        val data = list.map { historySnapshot(context, it) }
+                        mainHandler.post { result.success(data) }
                     }
                 })
             }
@@ -297,7 +327,7 @@ object TransferChannels {
             }
             "queryHistoryPending" -> {
                 channelScope.launch(Dispatchers.IO) {
-                    val pending = scheduler.store.getHistoryPendingJobs().map { it.toMap() }
+                    val pending = scheduler.store.getHistoryPendingJobs().map { historySnapshot(context, it) }
                     mainHandler.post { result.success(pending) }
                 }
             }
@@ -341,6 +371,8 @@ object TransferChannels {
                         mimeType = (map["mimeType"] as? String)?.trim()?.takeIf { it.isNotBlank() },
                         expectedSize = (map["expectedSize"] as? Number)?.toLong(),
                         downloadedAt = (map["downloadedAt"] as? Number)?.toLong(),
+                        assetId = map["assetId"] as? String,
+                        driveFileId = map["driveFileId"] as? String,
                     )
                 } ?: emptyList()
                 // build 110: post-level metadata (sourceUrl / title / author / AI
@@ -365,20 +397,39 @@ object TransferChannels {
                     )
                 } ?: emptyList()
                 channelScope.launch(Dispatchers.IO) {
-                    scheduler.store.clearHistoryPending(jobIds)
+                    val transfersDir = java.io.File(context.filesDir, "transfers")
+                    val restoreMetadata = jobIds.mapNotNull { jobId ->
+                        val file = java.io.File(transfersDir, "$jobId.meta")
+                        val payload = TransferMeta.read(file)?.driveRestore ?: return@mapNotNull null
+                        jobId to (file to runCatching { DriveRestoreSource.fromJson(payload) }.getOrNull())
+                    }.toMap()
+                    val restoredIds = ackFiles.mapNotNull { file ->
+                        val source = restoreMetadata[file.jobId]?.second ?: return@mapNotNull null
+                        file.jobId.takeIf {
+                            com.james.easysave.drive.DriveUploadChannels.recordRestoreAck(context, source, file)
+                        }
+                    }.toSet()
+                    val acknowledgedIds = jobIds.filter { it !in restoreMetadata || it in restoredIds }
+                    val acknowledgedFiles = ackFiles.filter { it.jobId in acknowledgedIds }
                     com.james.easysave.drive.DriveUploadChannels.recordPostMeta(context, postMetas)
                     com.james.easysave.drive.DriveUploadChannels.maybeAutoEnqueueFromAck(
                         context,
-                        jobIds,
+                        jobIds.filterNot(restoreMetadata::containsKey),
                         scheduler.store,
-                        ackFiles = ackFiles,
+                        ackFiles = acknowledgedFiles,
                     )
                     com.james.easysave.drive.DriveUploadChannels.clearLocalDeletedOnAck(
                         context,
                         postMetas = postMetas,
-                        ackFiles = ackFiles,
+                        ackFiles = acknowledgedFiles,
                     )
-                    mainHandler.post { result.success(true) }
+                    scheduler.store.clearHistoryPending(acknowledgedIds)
+                    for ((jobId, metadata) in restoreMetadata) {
+                        if (jobId !in restoredIds) continue
+                        java.io.File(transfersDir, "$jobId.part").delete()
+                        metadata.first.delete()
+                    }
+                    mainHandler.post { result.success(acknowledgedIds.size == jobIds.size) }
                 }
             }
             "simulateNetwork" -> {

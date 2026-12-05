@@ -82,6 +82,7 @@ class TransferNetworkMonitor(
     }
 
     fun checkAndDispatch(networkSwitched: Boolean = false) {
+        scheduler.send(SchedulerEvent.RestoreNetworkChanged)
         val isValidated = networkChecker.isDefaultNetworkValidated()
         if (!isValidated) {
             wasOffline = true

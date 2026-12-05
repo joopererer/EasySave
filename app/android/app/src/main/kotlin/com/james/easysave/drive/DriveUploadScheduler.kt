@@ -254,6 +254,11 @@ class DriveUploadScheduler(
     fun resumeQueue() = send(DriveSchedulerEvent.ResumeQueue)
     fun restoreFromStore() = send(DriveSchedulerEvent.Restore)
 
+    internal fun onRestoreBindingChanged(binding: DriveUploadJob) {
+        jobs[binding.assetId] = binding
+        emitState(binding)
+    }
+
     /** P1-4 reconciliation: mark a job's state (e.g. DONE -> CLOUD_MISSING) and persist it. */
     override fun markJobState(
         assetId: String,
@@ -491,6 +496,7 @@ class DriveUploadScheduler(
                 val stored = jobStore.getAllJobs()
                 for (j in stored) {
                     val restored = if (j.state == DriveJobState.CLOUD_MISSING &&
+                        j.reason != DriveRestoreLedger.MISSING_REASON &&
                         (j.localDeletedAt != null || isLocalDeleted?.invoke(j) == true)
                     ) {
                         j.copy(

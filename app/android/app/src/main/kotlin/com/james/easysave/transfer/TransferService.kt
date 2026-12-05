@@ -111,6 +111,10 @@ class TransferService : Service() {
                 },
                 transfersDir = java.io.File(appContext.filesDir, "transfers"),
                 publisher = MediaStorePublisher(appContext),
+                restoreWifiOnly = {
+                    appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        .getBoolean("flutter.driveWifiOnly", true)
+                },
             )
             // 启动时恢复
             scheduler.handleRestoreFromStore()
@@ -372,10 +376,13 @@ class TransferService : Service() {
 
             val activeParts = mutableListOf<String>()
             if (dlSnap.activeCount > 0) {
+                val operation = if (dlSnap.restoringCount > 0) "从云端恢复" else "下载"
                 activeParts.add(
-                    if (dlWaiting)
-                        "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
-                    else "正在下载 $dlDoneCount/$dlTotalCount",
+                    when {
+                        dlSnap.restoreWaitingWifi -> "等待 Wi-Fi · $operation $dlDoneCount/$dlTotalCount"
+                        dlWaiting -> "等待网络 · $operation $dlDoneCount/$dlTotalCount（联网后自动继续）"
+                        else -> "正在$operation $dlDoneCount/$dlTotalCount"
+                    },
                 )
             }
             if (ulSummary.activeCount > 0) {

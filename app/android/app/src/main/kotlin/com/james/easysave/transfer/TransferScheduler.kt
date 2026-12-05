@@ -42,6 +42,8 @@ data class TransferNotificationSnapshot(
     val runningCount: Int = 0,
     /** Jobs of this round currently FINISHING (finalizer writing to disk). */
     val finishingCount: Int = 0,
+    val restoringCount: Int = 0,
+    val restoreWaitingWifi: Boolean = false,
 )
 
 class CoroutineTransferClock(
@@ -70,6 +72,7 @@ class CoroutineTransferClock(
  */
 sealed class SchedulerEvent {
     data class Enqueue(val job: TransferJob) : SchedulerEvent()
+    data class EnqueueRestore(val jobs: List<TransferJob>) : SchedulerEvent()
     data class Pause(val jobId: String) : SchedulerEvent()
     data class Resume(val jobId: String) : SchedulerEvent()
     data class Cancel(val jobId: String) : SchedulerEvent()
@@ -77,6 +80,7 @@ sealed class SchedulerEvent {
     data class MarkFailed(val jobId: String, val reason: String = "reresolve_failed") : SchedulerEvent()
     data class NetworkChanged(val isAvailable: Boolean, val wasOffline: Boolean = true) : SchedulerEvent()
     object NetworkStabilized : SchedulerEvent()
+    object RestoreNetworkChanged : SchedulerEvent()
     data class WorkerResultEvent(val jobId: String, val result: WorkerResult) : SchedulerEvent()
     data class WorkerProgressEvent(val jobId: String, val bytesRead: Long, val totalBytes: Long) : SchedulerEvent()
     data class RetryTimerFired(val jobId: String, val attempt: Int) : SchedulerEvent()
@@ -134,6 +138,7 @@ class TransferScheduler(
     val transfersDir: java.io.File? = null,
     val publisher: MediaPublisher? = null,
     finalizer: TransferFinalizer? = null,
+    private val restoreWifiOnly: () -> Boolean = { false },
 ) {
     val finalizer: TransferFinalizer = finalizer ?: TransferFinalizer(
         transfersDir = transfersDir ?: java.io.File("."),
@@ -232,6 +237,18 @@ class TransferScheduler(
     private suspend fun handleEvent(event: SchedulerEvent) {
         when (event) {
             is SchedulerEvent.Enqueue -> handleEnqueue(event.job)
+            is SchedulerEvent.EnqueueRestore -> {
+                store.insertRestoreJobs(event.jobs)
+                for (job in event.jobs) {
+                    jobs[job.jobId] = job
+                    emitStateChange(job.jobId, JobState.QUEUED, JobState.QUEUED, "enqueue", job.retryCount)
+                }
+                dispatchNext()
+            }
+            SchedulerEvent.RestoreNetworkChanged -> {
+                updateRestoreNetwork()
+                dispatchNext()
+            }
             is SchedulerEvent.Pause -> handlePause(event.jobId)
             is SchedulerEvent.Resume -> handleResume(event.jobId)
             is SchedulerEvent.Cancel -> handleCancel(event.jobId)
@@ -341,6 +358,15 @@ class TransferScheduler(
 
     private fun handleRetry(jobId: String) {
         val job = jobs[jobId] ?: return
+        val group = if (isRestore(job) && job.pairId != null) {
+            listOf(job) + findPairPartners(job)
+        } else listOf(job)
+        group.forEach(::requeueFailedJob)
+        dispatchNext()
+    }
+
+    private fun requeueFailedJob(job: TransferJob) {
+        val jobId = job.jobId
         val fromState = job.state
         if (fromState == JobState.INTERRUPTED || fromState == JobState.STORAGE_FULL || fromState == JobState.FAILED) {
             job.retryCount = 0
@@ -351,7 +377,6 @@ class TransferScheduler(
                 job.updatedAt = clock.currentTimeMillis()
                 store.updateJobState(jobId, targetState, 0, job.updatedAt)
                 emitStateChange(jobId, fromState, targetState, "user_retry", 0)
-                dispatchNext()
             }
         }
     }
@@ -402,7 +427,7 @@ class TransferScheduler(
         networkStabilizeTimer = null
         var requeuedCount = 0
         for ((jobId, job) in jobs) {
-            if (job.state == JobState.WAITING_NETWORK) {
+            if (job.state == JobState.WAITING_NETWORK && (!isRestore(job) || restoreCanUseNetwork())) {
                 if (JobState.validateAndLog(jobId, JobState.WAITING_NETWORK, JobState.QUEUED, "network_restored", job.retryCount)) {
                     job.state = JobState.QUEUED
                     job.updatedAt = clock.currentTimeMillis()
@@ -440,7 +465,7 @@ class TransferScheduler(
                     val partners = findPairPartners(job)
                     val failedPartner = partners.firstOrNull { it.state == JobState.FAILED }
                     val canceledPartner = partners.firstOrNull { it.state == JobState.CANCELED }
-                    val waitingPartner = partners.firstOrNull { it.state == JobState.WAITING_PAIR }
+                    val waitingPartners = partners.filter { it.state == JobState.WAITING_PAIR }
 
                     when {
                         failedPartner != null -> {
@@ -459,13 +484,15 @@ class TransferScheduler(
                                 emitStateChange(jobId, JobState.RUNNING, JobState.CANCELED, "pair_partner_canceled", job.retryCount)
                             }
                         }
-                        waitingPartner != null -> {
+                        waitingPartners.size == expectedPairSize(job) - 1 -> {
                             val now = clock.currentTimeMillis()
-                            if (JobState.validateAndLog(waitingPartner.jobId, JobState.WAITING_PAIR, JobState.FINISHING, "pair_ready", waitingPartner.retryCount)) {
-                                waitingPartner.state = JobState.FINISHING
-                                waitingPartner.updatedAt = now
-                                store.updateJobState(waitingPartner.jobId, JobState.FINISHING, waitingPartner.retryCount, now)
-                                emitStateChange(waitingPartner.jobId, JobState.WAITING_PAIR, JobState.FINISHING, "pair_ready", waitingPartner.retryCount)
+                            for (partner in waitingPartners) {
+                                if (JobState.validateAndLog(partner.jobId, JobState.WAITING_PAIR, JobState.FINISHING, "pair_ready", partner.retryCount)) {
+                                    partner.state = JobState.FINISHING
+                                    partner.updatedAt = now
+                                    store.updateJobState(partner.jobId, JobState.FINISHING, partner.retryCount, now)
+                                    emitStateChange(partner.jobId, JobState.WAITING_PAIR, JobState.FINISHING, "pair_ready", partner.retryCount)
+                                }
                             }
                             if (JobState.validateAndLog(jobId, JobState.RUNNING, JobState.FINISHING, "pair_ready", job.retryCount)) {
                                 job.state = JobState.FINISHING
@@ -473,7 +500,7 @@ class TransferScheduler(
                                 store.updateJobState(jobId, JobState.FINISHING, job.retryCount, now)
                                 emitStateChange(jobId, JobState.RUNNING, JobState.FINISHING, "pair_ready", job.retryCount)
                             }
-                            val pairList = (listOf(waitingPartner, job)).sortedWith(compareBy({ it.category != JobCategory.IMAGE }, { it.createdAt }, { it.jobId }))
+                            val pairList = (waitingPartners + job).sortedWith(compareBy({ it.category != JobCategory.IMAGE }, { it.createdAt }, { it.jobId }))
                             launchPairFinalizer(pId, pairList)
                         }
                         else -> {
@@ -595,7 +622,15 @@ class TransferScheduler(
     }
 
     private fun handleOtherError(jobId: String, job: TransferJob, reason: String) {
-        if (job.retryCount < MAX_RETRIES) {
+        if (isRestore(job) && reason != "network_error") {
+            job.state = JobState.FAILED
+            job.updatedAt = clock.currentTimeMillis()
+            store.updateJobState(jobId, JobState.FAILED, job.retryCount, job.updatedAt)
+            emitStateChange(jobId, JobState.RUNNING, JobState.FAILED, reason, job.retryCount)
+            failPairPartners(job, "pair_partner_failed")
+            return
+        }
+        if (reason != "cloud_missing" && reason != "md5_mismatch" && job.retryCount < MAX_RETRIES) {
             val delayMs = RETRY_DELAYS_MS[job.retryCount]
             val attempt = job.retryCount + 1
             job.retryCount = attempt
@@ -675,7 +710,7 @@ class TransferScheduler(
                 }
                 val readyList = allInPair.filter { it.state == JobState.FINISHING }
                     .sortedWith(compareBy({ it.category != JobCategory.IMAGE }, { it.createdAt }, { it.jobId }))
-                if (readyList.size >= 2) {
+                if (readyList.size >= expectedPairSize(pairJobs.first())) {
                     TransferLog.i("pairId=$pairId recovered in FINISHING state -> resume pair finalizer")
                     launchPairFinalizer(pairId, readyList)
                 }
@@ -701,6 +736,12 @@ class TransferScheduler(
             val outcome = finalizer.execute(job, meta, partFile)
             send(SchedulerEvent.FinalizeResultEvent(job.jobId, outcome))
         }
+    }
+
+    private fun expectedPairSize(job: TransferJob): Int {
+        val dir = transfersDir ?: return 2
+        val source = TransferMeta.read(java.io.File(dir, "${job.jobId}.meta"))?.driveRestore
+        return source?.optInt("groupSize", 3)?.coerceAtLeast(3) ?: 2
     }
 
     private fun findPairPartners(job: TransferJob): List<TransferJob> {
@@ -922,6 +963,7 @@ class TransferScheduler(
     }
 
     fun dispatchNext() {
+        if (!restoreCanUseNetwork()) updateRestoreNetwork()
         var runningImages = jobs.values.count { it.state == JobState.RUNNING && it.category == JobCategory.IMAGE && runningWorkers.containsKey(it.jobId) }
         var runningLarge = jobs.values.count { it.state == JobState.RUNNING && it.category == JobCategory.LARGE_FILE && runningWorkers.containsKey(it.jobId) }
 
@@ -957,6 +999,36 @@ class TransferScheduler(
 
         val activeCount = jobs.values.count { it.state.isInFlight }
         onIdleChanged?.invoke(activeCount == 0)
+    }
+
+    private fun isRestore(job: TransferJob): Boolean = job.jobId.startsWith("drive-restore-")
+
+    private fun restoreCanUseNetwork(): Boolean = networkChecker.isDefaultNetworkValidated() &&
+        (!restoreWifiOnly() || networkChecker.isDefaultNetworkUnmetered())
+
+    private fun updateRestoreNetwork() {
+        val allowed = restoreCanUseNetwork()
+        val now = clock.currentTimeMillis()
+        for (job in jobs.values.filter(::isRestore)) {
+            val before = job.state
+            val next = when {
+                allowed && before == JobState.WAITING_NETWORK -> JobState.QUEUED
+                !allowed && before in setOf(JobState.QUEUED, JobState.RUNNING) -> JobState.WAITING_NETWORK
+                else -> continue
+            }
+            val reason = when {
+                allowed -> "network_restored"
+                networkChecker.isDefaultNetworkValidated() -> "waiting_wifi"
+                else -> "network_error"
+            }
+            cancelWorker(job.jobId)
+            pendingTimers.remove(job.jobId)?.cancel()
+            networkErrorTimers.remove(job.jobId)?.cancel()
+            job.state = next
+            job.updatedAt = now
+            store.updateJobState(job.jobId, next, job.retryCount, now)
+            emitStateChange(job.jobId, before, next, reason, job.retryCount)
+        }
     }
 
     private fun launchWorker(job: TransferJob) {
@@ -1029,6 +1101,9 @@ class TransferScheduler(
             failedCount = failedCount,
             runningCount = runningCount,
             finishingCount = finishingCount,
+            restoringCount = active.count(::isRestore),
+            restoreWaitingWifi = active.any { isRestore(it) && it.state == JobState.WAITING_NETWORK } &&
+                restoreWifiOnly() && networkChecker.isDefaultNetworkValidated() && !networkChecker.isDefaultNetworkUnmetered(),
         )
         jobsSnapshot = all.map { it.copy() }
     }

@@ -59,7 +59,7 @@ enum class JobState(val value: String) {
         }
 
         private val ALLOWED_TRANSITIONS: Map<JobState, Set<JobState>> = mapOf(
-            QUEUED to setOf(RUNNING, CANCELED),
+            QUEUED to setOf(RUNNING, WAITING_NETWORK, CANCELED),
             RUNNING to setOf(PAUSED, WAITING_NETWORK, WAITING_PAIR, INTERRUPTED, STORAGE_FULL, FINISHING, FAILED, CANCELED),
             PAUSED to setOf(QUEUED, CANCELED),
             WAITING_NETWORK to setOf(QUEUED, CANCELED),

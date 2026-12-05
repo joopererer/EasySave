@@ -70,6 +70,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   final Map<String, DriveUploadJobStatus> _jobsByAssetId = {};
   Map<String, String> _remoteMedia = const {};
+  Set<String> _restoringAssets = const {};
   final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
   final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
   final ValueNotifier<DriveQueueSummary> queueSummaryNotifier = ValueNotifier(
@@ -127,6 +128,26 @@ class DriveBackupCoordinator extends ChangeNotifier {
 
   String? driveFileIdForAsset(String assetId) =>
       _jobsByAssetId[assetId]?.driveFileId;
+
+  bool isCloudMissingForAsset(String? assetId) =>
+      _jobsByAssetId[assetId]?.state == DriveBackupState.cloudMissing;
+
+  bool isRestoringAsset(String? assetId) => _restoringAssets.contains(assetId);
+
+  void updateRestoringAssets(Set<String> assets) {
+    if (setEquals(_restoringAssets, assets)) return;
+    final affected = {..._restoringAssets, ...assets};
+    _restoringAssets = assets;
+    for (final assetId in affected) {
+      final parsed = parseAssetId(assetId);
+      if (parsed == null) continue;
+      final notifier = _postStateNotifiers[postKey(parsed.platform, parsed.postId)];
+      if (notifier != null) {
+        notifier.value = statusForPost(parsed.platform, parsed.postId);
+      }
+    }
+    notifyListeners();
+  }
 
   /// Builds this post's `posts/<platform>_<postId>.json` from the native queue.
   ///
@@ -188,7 +209,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final assetId = assetIdForFile(record, file);
     final job = _jobsByAssetId[assetId];
     final catalogId = remoteMedia?[assetId];
-    if (catalogId != null && catalogId.isNotEmpty) return catalogId;
+    if (catalogId != null && catalogId.isNotEmpty &&
+        (job?.state != DriveBackupState.cloudMissing ||
+            (job?.driveFileId != null && job?.driveFileId != catalogId))) {
+      return catalogId;
+    }
     if (job?.state == DriveBackupState.cloudMissing ||
         job?.state == DriveBackupState.cancelled) {
       return null;
@@ -270,6 +295,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForPost(String platform, String postId) {
+    final prefix = '${postKey(platform, postId)}#';
+    if (_restoringAssets.any((id) => id.startsWith(prefix))) {
+      return DriveBackupState.restoring;
+    }
     final jobs = _jobsByPostKey[postKey(platform, postId)];
     if (jobs == null || jobs.isEmpty) return DriveBackupState.none;
     // The `posts/….json` task mirrors the media it describes; it must never be
@@ -280,6 +309,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
+    if (isRestoringAsset(assetIdForFile(record, file))) {
+      return DriveBackupState.restoring;
+    }
     final job = _jobForFile(record, file);
     if (cloudFileId(record, file, includeHistoryId: false) != null &&
         (job == null || job.state == DriveBackupState.done)) {
@@ -407,10 +439,15 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForRecord(HistoryRecord record) {
+    if (statusForPost(record.platform, record.postId) == DriveBackupState.restoring) {
+      return DriveBackupState.restoring;
+    }
     if (record.isDeleted) {
       return aggregateStates([
         for (final file in record.files)
-          cloudFileId(record, file) != null
+          isCloudMissingForAsset(assetIdForFile(record, file))
+              ? DriveBackupState.cloudMissing
+              : cloudFileId(record, file) != null
               ? DriveBackupState.done
               : DriveBackupState.none,
       ]);
@@ -419,6 +456,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     if (visible.isNotEmpty && visible.every(isCloudOnlyHistoryFile)) {
       final postState = statusForPost(record.platform, record.postId);
       if (postState == DriveBackupState.restoring ||
+          postState == DriveBackupState.cloudMissing ||
           postState == DriveBackupState.failed) {
         return postState;
       }

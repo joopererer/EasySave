@@ -80,6 +80,39 @@ void main() {
     ],
   );
 
+  test('Drive restore updates only the matching asset on a deleted post', () async {
+    final post = record([
+      fileRow(1, status: FileStatus.cloudOnly),
+      fileRow(2, status: FileStatus.deleted),
+    ]);
+    await db.upsert(post);
+    final before = (await db.getByPostId(post.postId, platform: 'xhs'))!;
+    await db.delete(before.id!, preserveFilesAsDeleted: true);
+
+    Future<bool> restore(String assetId) => db.recordDriveRestore(
+      platform: post.platform,
+      postId: post.postId,
+      assetId: assetId,
+      driveFileId: 'drive-file',
+      mediaId: 'new-media-id',
+      filename: 'original-2.jpg',
+      startedAt: DateTime.now().millisecondsSinceEpoch + 1000,
+    );
+
+    expect(await restore('xhs:${post.postId}#9:main'), isFalse);
+    expect(await restore('xhs:${post.postId}#1:main'), isTrue);
+    expect(await restore('xhs:${post.postId}#1:main'), isTrue);
+    final after = (await db.getById(before.id!))!;
+    expect(after.isDeleted, isFalse);
+    expect(after.fileCount, 1);
+    expect(after.files, hasLength(2));
+    expect(after.files.first.status, FileStatus.found);
+    expect(after.files.first.mediaId, 'new-media-id');
+    expect(after.files.first.driveFileId, 'drive-file');
+    expect(after.files.first.savedAt, before.files.first.savedAt);
+    expect(after.files.last.status, FileStatus.deleted);
+  });
+
   test('deleting a post clears its file rows so nothing can be restored', () async {
     await db.upsert(record([fileRow(1), fileRow(2), fileRow(3)]));
     final stored = (await db.getByPostId('6ae36a66000000002a01e77e'))!;

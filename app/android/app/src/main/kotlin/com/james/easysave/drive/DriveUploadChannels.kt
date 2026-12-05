@@ -266,6 +266,23 @@ object DriveUploadChannels {
         )
     }
 
+    internal fun recordRestoreAck(context: Context, source: com.james.easysave.transfer.DriveRestoreSource, file: com.james.easysave.transfer.TransferChannels.AckHistoryFile): Boolean {
+        if (DriveAuthManager.getInstance(context).thumbnailAccountKey() != source.accountKey) return false
+        DriveUploadStore(context).use { store ->
+            val binding = DriveRestoreLedger(store).recordRestored(source, file) ?: return false
+            sharedScheduler?.onRestoreBindingChanged(binding)
+            return true
+        }
+    }
+
+    internal fun recordRestoreMissing(context: Context, source: com.james.easysave.transfer.DriveRestoreSource) {
+        if (DriveAuthManager.getInstance(context).thumbnailAccountKey() != source.accountKey) return
+        DriveUploadStore(context).use { store ->
+            val binding = DriveRestoreLedger(store).recordMissing(source) ?: return
+            getOrCreateScheduler(context).onRestoreBindingChanged(binding)
+        }
+    }
+
     /**
      * Native auto-backup trigger called when TransferService history write is acknowledged
      * (works for both main UI and background bubble engines without depending on Dart channels).

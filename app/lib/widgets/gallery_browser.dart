@@ -22,6 +22,7 @@ import '../services/drive_backup_state.dart';
 import '../services/download_manager.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
+import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
 import '../services/media_delete_service.dart';
 import '../services/preview_video.dart';
@@ -1031,6 +1032,7 @@ class GalleryBrowserPage extends StatefulWidget {
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
     this.onRecoverItem,
+    this.onRestoreRefresh,
     this.onCheckDeletedSource,
     this.onRedownloadDeletedItem,
   });
@@ -1059,6 +1061,7 @@ class GalleryBrowserPage extends StatefulWidget {
   onDeleteDriveItems;
   final Future<void> Function()? onDeleteDrivePost;
   final Future<FileStatus?> Function(GalleryBrowserItem item)? onRecoverItem;
+  final Future<GalleryBrowserRefresh?> Function()? onRestoreRefresh;
 
   /// How many media items the post had when it was parsed. The counter reads
   /// "position / total" — the item's own place in the post, not its place in
@@ -1761,11 +1764,26 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   @override
   void initState() {
     super.initState();
+    if (widget.onRestoreRefresh != null) {
+      HostBridge.historyRevision.addListener(_refreshRestoredItems);
+    }
     _resetCollapseTimer();
+  }
+
+  Future<void> _refreshRestoredItems() async {
+    try {
+      final refreshed = await widget.onRestoreRefresh?.call();
+      if (mounted && refreshed != null && refreshed.items.isNotEmpty) {
+        _replaceItems(refreshed);
+      }
+    } catch (error) {
+      debugPrint('Restore viewer refresh failed: ${error.runtimeType}');
+    }
   }
 
   @override
   void dispose() {
+    HostBridge.historyRevision.removeListener(_refreshRestoredItems);
     _collapseTimer?.cancel();
     _decoded.dispose();
     _pageController.dispose();
@@ -3573,18 +3591,26 @@ class _BrowserItemViewState extends State<_BrowserItemView>
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: ListenableBuilder(
-                listenable: DownloadManager.instance,
+                listenable: Listenable.merge([
+                  DownloadManager.instance,
+                  DriveBackupCoordinator.instance,
+                ]),
                 builder: (context, _) {
                   final reason = _deletedSourceReason;
-                  final downloading = DownloadManager.instance.unfinishedBatches.any(
+                  final canRecover = it.asset != null ||
+                      (it.canRecover && !DriveBackupCoordinator.instance
+                          .isCloudMissingForAsset(it.cloudAssetId));
+                  final downloading = DriveBackupCoordinator.instance
+                      .isRestoringAsset(it.cloudAssetId) ||
+                      DownloadManager.instance.unfinishedBatches.any(
                     (batch) => batch.platform == widget.platform &&
                         batch.postId == it.cachePostId &&
                         batch.jobs.any((job) => job.itemIndex == it.index + 1 && !job.isTerminal),
                   );
-                  final action = it.canRecover ? widget.onRecover : widget.onRedownloadDeleted;
+                  final action = canRecover ? widget.onRecover : widget.onRedownloadDeleted;
                   final status = reason ?? (it.asset != null
                       ? '本机有文件'
-                      : it.canRecover ? '云端有备份' : '无法找回');
+                      : canRecover ? '云端有备份' : '无法找回');
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -3618,15 +3644,15 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                             if (_deletedBusy || _checkingDeletedSource) return;
                             setState(() => _deletedBusy = true);
                             try {
-                              if (!it.canRecover && await _checkDeletedSource() != null) return;
+                              if (!canRecover && await _checkDeletedSource() != null) return;
                               if (!mounted) return;
                               await action();
                             } finally {
                               if (mounted) setState(() => _deletedBusy = false);
                             }
                           },
-                          child: Text(it.canRecover
-                              ? (_deletedBusy ? '找回中…' : '找回')
+                          child: Text(canRecover
+                              ? (_deletedBusy || downloading ? '找回中…' : '找回')
                               : (_checkingDeletedSource ? '检查中…'
                                   : _deletedBusy || downloading ? '下载中…' : '重新下载')),
                         ),

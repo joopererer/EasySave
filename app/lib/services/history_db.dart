@@ -1683,6 +1683,73 @@ class HistoryDb {
     return merged;
   }
 
+  Future<bool> recordDriveRestore({
+    required String platform,
+    required String postId,
+    required String assetId,
+    required String driveFileId,
+    required String mediaId,
+    required String filename,
+    required int startedAt,
+    String? relativePath,
+    String? md5,
+    int? size,
+  }) async {
+    final result = await _writeTransaction((txn) async {
+      final record = await _getByPostId(
+        txn,
+        postId,
+        includeDeleted: true,
+        platform: platform,
+      );
+      if (record == null) return null;
+      final barriers = await txn.query(
+        'download_delete_barriers',
+        where: 'platform = ? AND post_id = ? AND deleted_at >= ?',
+        whereArgs: [record.platform, postId, startedAt * 1000],
+        limit: 1,
+      );
+      if (barriers.isNotEmpty) return null;
+      final files = List<HistoryFile>.of(record.files);
+      final index = files.indexWhere(
+        (file) => DriveBackupCoordinator.assetIdForFile(record, file) == assetId,
+      );
+      if (index < 0) return null;
+      final original = files[index];
+      files[index] = original.copyWith(
+        status: FileStatus.found,
+        driveFileId: driveFileId,
+        filename: filename,
+        mediaId: mediaId,
+        relativePath: relativePath,
+        size: size,
+        md5: md5,
+        rowVer: 'download',
+      );
+      validateHistoryFiles(files);
+      await txn.update(
+        'history_records',
+        {
+          'files_json': jsonEncode([for (final file in files) file.toMap()]),
+          'file_count': files.where(isSavedHistoryFile).length,
+          'is_deleted': 0,
+          'download_error': null,
+        },
+        where: 'id = ?',
+        whereArgs: [record.id],
+      );
+      return (record: record, files: files);
+    });
+    if (result == null) return false;
+    _knownRecords.removeWhere((_, record) => record.id == result.record.id);
+    _notifyFileMediaIdsRewritten(
+      oldFiles: result.record.files,
+      newFiles: result.files,
+    );
+    notifyChanged('recordDriveRestore post=$postId');
+    return true;
+  }
+
   Future<void> updateFiles(
     int id,
     List<HistoryFile> files, {

@@ -75,6 +75,14 @@ class TransferFinalizer(
         val jobId = job.jobId
         val vStart = System.currentTimeMillis()
 
+        val restore = meta.driveRestore?.let {
+            runCatching { DriveRestoreSource.fromJson(it) }.getOrNull()
+                ?: return FinalizeOutcome.Failed("invalid_restore_source")
+        }
+        if (restore != null && !restore.matches(partFile)) {
+            partFile.delete()
+            return FinalizeOutcome.Failed("md5_mismatch")
+        }
         if (!partFile.exists()) {
             // 没有物理文件（例如 FakeWorker / 纯调度虚拟测试用例）
             val dummyMedia = PublishedMedia(
@@ -147,7 +155,7 @@ class TransferFinalizer(
         val publishedMedia: PublishedMedia
         val mimeToUse = sniffedMime ?: "image/jpeg"
         val isEmbeddable = MediaImportPolicy.provenanceEmbeddable(mimeToUse)
-        val hasC2pa = isEmbeddable && meta.provenance != null && C2paDetector.hasC2pa(partFile)
+        val hasC2pa = restore == null && isEmbeddable && meta.provenance != null && C2paDetector.hasC2pa(partFile)
         var provenanceStatus = job.provenanceStatus ?: when {
             !isEmbeddable -> "skipped_unsupported"
             hasC2pa -> "sidecar"
@@ -158,11 +166,14 @@ class TransferFinalizer(
 
         if (job.finalizeStep != "published") {
             val ext = extensionForMime(mimeToUse, partFile)
-            val relativePath = if (hasC2pa) C2paStoragePolicy.RELATIVE_PATH else ExportNames.albumPath("EasySave")
+            val relativePath = galleryDirectory(
+                downloads = hasC2pa || (restore != null && C2paDetector.hasC2pa(partFile)),
+            )
             val targetName = resolveTargetName(jobId, meta, ext, relativePath)
 
             val handle = try {
-                publisher.insertPending(relativePath, targetName, mimeToUse, partFile)
+                if (restore == null) publisher.insertPending(relativePath, targetName, mimeToUse, partFile)
+                else publisher.insertPendingRestored(relativePath, targetName, mimeToUse, partFile)
             } catch (t: Throwable) {
                 TransferLog.e("job=${TransferLog.shortId(jobId)} insertPending failed: ${t.message}", t)
                 return FinalizeOutcome.Failed("insert_failed", t)
@@ -203,7 +214,7 @@ class TransferFinalizer(
                     publisher.publish(sHandle, "", xmpBytes.size.toLong(), PairSavePolicy.SIDECAR_MIME)
                 } else {
                     publisher.openOutputStream(handle).use { outStream ->
-                        if (isEmbeddable && meta.provenance != null) {
+                        if (restore == null && isEmbeddable && meta.provenance != null) {
                             val record = ProvenanceRecord.fromMap(meta.provenance)
                             provenanceStatus = "embedded"
                             writeResult = ProvenanceEmbedder.embedToStream(partFile, outStream, record)
@@ -220,8 +231,21 @@ class TransferFinalizer(
                 return FinalizeOutcome.Failed("write_failed", t)
             }
 
+            if (restore != null && (writeResult.bytesWritten != restore.size ||
+                    !writeResult.md5Hex.equals(restore.md5, ignoreCase = true))) {
+                publisher.deletePending(handle.mediaId)
+                partFile.delete()
+                return FinalizeOutcome.Failed("md5_mismatch")
+            }
             publishedMedia = try {
-                publisher.publish(handle, writeResult.md5Hex, writeResult.bytesWritten, mimeToUse)
+                if (restore == null) {
+                    publisher.publish(handle, writeResult.md5Hex, writeResult.bytesWritten, mimeToUse)
+                } else {
+                    publisher.publishRestored(
+                        handle, writeResult.md5Hex, writeResult.bytesWritten,
+                        mimeToUse, restore.originalTime(partFile, mimeToUse),
+                    )
+                }
             } catch (t: Throwable) {
                 TransferLog.e("job=${TransferLog.shortId(jobId)} publish failed: ${t.message}", t)
                 publisher.deletePending(handle.mediaId)
@@ -311,9 +335,13 @@ class TransferFinalizer(
         val bytesRead = if (partFile.exists()) partFile.length() else publishedMedia.size
         val bytesWritten = publishedMedia.size
 
-        try { partFile.delete() } catch (_: Throwable) {}
+        if (restore == null) {
+            try { partFile.delete() } catch (_: Throwable) {}
+        }
         try { File(transfersDir, "$jobId.final").delete() } catch (_: Throwable) {}
-        try { File(transfersDir, "$jobId.meta").delete() } catch (_: Throwable) {}
+        if (restore == null) {
+            try { File(transfersDir, "$jobId.meta").delete() } catch (_: Throwable) {}
+        }
 
         // 6. 日志输出（包含 bytes_read、bytes_written、readback_bytes 字段）
         val md5Prefix = publishedMedia.md5.take(8)
@@ -346,11 +374,15 @@ class TransferFinalizer(
         else -> partFile.extension.ifEmpty { "jpg" }
     }
 
+    private fun galleryDirectory(downloads: Boolean): String =
+        if (downloads) C2paStoragePolicy.RELATIVE_PATH else ExportNames.albumPath("EasySave")
+
     private fun resolveTargetName(jobId: String, meta: TransferMeta, ext: String, relativePath: String): String {
+        val original = meta.driveRestore?.let { DriveRestoreSource.fromJson(it).originalName }
         val record = meta.provenance?.let { runCatching { ProvenanceRecord.fromMap(it) }.getOrNull() }
         val sourceId = record?.sourceId?.takeIf { it.isNotBlank() && Regex("^[A-Za-z0-9_-]+$").matches(it) }
         val itemIndex = record?.itemIndex?.takeIf { it >= 1 } ?: 1
-        val baseName = if (sourceId != null) {
+        val baseName = original ?: if (sourceId != null) {
             "${sourceId}_${itemIndex}.$ext"
         } else {
             val sanitizedId = jobId.replace(Regex("[^A-Za-z0-9_-]"), "_")
@@ -361,8 +393,9 @@ class TransferFinalizer(
         var attempt = 1
         while (publisher.exists(relativePath, targetName) && attempt <= 20) {
             attempt++
-            val dot = baseName.lastIndexOf('.')
-            val indexSep = baseName.lastIndexOf('_', dot)
+            val nameWithoutSidecar = baseName.removeSuffix(".xmp")
+            val dot = nameWithoutSidecar.lastIndexOf('.').takeIf { it > 0 } ?: nameWithoutSidecar.length
+            val indexSep = if (original != null) dot else baseName.lastIndexOf('_', dot)
             targetName = "${baseName.substring(0, indexSep)}-copy$attempt${baseName.substring(indexSep)}"
         }
         return targetName
@@ -375,6 +408,7 @@ class TransferFinalizer(
         val mimeToUse: String,
         val provenanceStatus: String,
         val importStartMs: Long,
+        val originalTime: Long?,
     )
 
     fun executePair(items: List<PairFinalizeItem>): PairFinalizeOutcome {
@@ -386,24 +420,60 @@ class TransferFinalizer(
         check(!isMain) { "TransferFinalizer must run on background thread" }
         require(items.isNotEmpty()) { "Pair items must not be empty" }
 
+        val restoreSources = items.mapNotNull { item ->
+            val payload = item.meta.driveRestore ?: return@mapNotNull null
+            val source = runCatching { DriveRestoreSource.fromJson(payload) }.getOrNull()
+                ?: return PairFinalizeOutcome.Failed("invalid_restore_source")
+            item.job.jobId to source
+        }.toMap()
+        if (restoreSources.isNotEmpty() && (
+                restoreSources.size != items.size ||
+                    restoreSources.values.any { it.groupSize != items.size } ||
+                    restoreSources.values.map { it.assetId.substringBeforeLast(':') to it.accountKey }.distinct().size != 1 ||
+                    restoreSources.values.map { it.role }.toSet() != setOf("main", "live_video", "xmp")
+                )) return PairFinalizeOutcome.Failed("invalid_restore_group")
+
         val relativePath = ExportNames.albumPath("EasySave")
         val sniffedMimes = mutableMapOf<String, String>()
         val verifyMsMap = mutableMapOf<String, Long>()
+        fun failValidation(reason: String): PairFinalizeOutcome.Failed {
+            if (restoreSources.isNotEmpty()) {
+                for (item in items) {
+                    val job = item.job
+                    if (job.finalizeStep == null) continue
+                    job.mediaId?.let(publisher::deleteRestored)
+                    job.finalizeStep = null
+                    job.mediaId = null
+                    job.title = null
+                    store.clearFinalizeProgress(job.jobId)
+                }
+            }
+            return PairFinalizeOutcome.Failed(reason)
+        }
 
         // 1. 校验全部成员（stat 长度 + 魔数）
         for (item in items) {
             val jobId = item.job.jobId
             val vStart = System.currentTimeMillis()
+            val restore = restoreSources[jobId]
+            if (restore != null && item.job.finalizeStep != "published" && !restore.matches(item.partFile)) {
+                item.partFile.delete()
+                return failValidation("md5_mismatch")
+            }
             if (item.partFile.exists()) {
+                if (restore?.role == "xmp") {
+                    sniffedMimes[jobId] = PairSavePolicy.SIDECAR_MIME
+                    continue
+                }
                 if (item.meta.total > 0 && item.partFile.length() != item.meta.total) {
                     TransferLog.e("job=${TransferLog.shortId(jobId)} pair length_mismatch expected=${item.meta.total} actual=${item.partFile.length()}")
-                    return PairFinalizeOutcome.Failed("length_mismatch")
+                    return failValidation("length_mismatch")
                 }
                 val sniffedMime = MediaSniffer.sniff(item.partFile)
                 val expectedMime = item.meta.mime ?: item.meta.sniff
                 if (!MediaSniffer.matches(expectedMime, sniffedMime)) {
                     TransferLog.e("job=${TransferLog.shortId(jobId)} pair sniff_mismatch expected=$expectedMime sniffed=$sniffedMime")
-                    return PairFinalizeOutcome.Failed("sniff_mismatch")
+                    return failValidation("sniff_mismatch")
                 }
                 sniffedMimes[jobId] = sniffedMime ?: "image/jpeg"
             } else {
@@ -461,7 +531,10 @@ class TransferFinalizer(
                 store.clearFinalizeProgress(jobId)
             }
             for ((jobId, pub) in publishedMap) {
-                runCatching { publisher.deletePending(pub.mediaId) }
+                runCatching {
+                    if (jobId in restoreSources) publisher.deleteRestored(pub.mediaId)
+                    else publisher.deletePending(pub.mediaId)
+                }
                 items.firstOrNull { it.job.jobId == jobId }?.job?.let {
                     it.finalizeStep = null
                     it.mediaId = null
@@ -472,18 +545,29 @@ class TransferFinalizer(
         }
 
         // 3. 对未发布成员执行 IS_PENDING 插入 + 一遍流式写入（全部写完前不 publish）
-        for (item in items) {
+        val writeOrder = items.sortedBy { restoreSources[it.job.jobId]?.role == "xmp" }
+        val main = writeOrder.firstOrNull { restoreSources[it.job.jobId]?.role == "main" }
+        for (item in writeOrder) {
             val job = item.job
             if (job.finalizeStep == "published") continue
 
             val mimeToUse = sniffedMimes[job.jobId] ?: "image/jpeg"
+            val restore = restoreSources[job.jobId]
+            val targetDirectory = if (restore == null) relativePath else galleryDirectory(
+                downloads = restore.role == "xmp" || C2paDetector.hasC2pa(item.partFile),
+            )
             val isEmbeddable = MediaImportPolicy.provenanceEmbeddable(mimeToUse)
             val importStartMs = System.currentTimeMillis()
             val ext = extensionForMime(mimeToUse, item.partFile)
-            val targetName = resolveTargetName(job.jobId, item.meta, ext, relativePath)
+            val pairedMainName = if (restore?.role == "xmp" && main != null &&
+                restore.originalName == "${restoreSources[main.job.jobId]?.originalName}.xmp" &&
+                C2paDetector.hasC2pa(main.partFile)) main.job.title else null
+            val targetName = pairedMainName?.let { "$it.xmp" }
+                ?: resolveTargetName(job.jobId, item.meta, ext, targetDirectory)
 
             val handle = try {
-                publisher.insertPending(relativePath, targetName, mimeToUse, item.partFile)
+                if (restore == null) publisher.insertPending(targetDirectory, targetName, mimeToUse, item.partFile)
+                else publisher.insertPendingRestored(targetDirectory, targetName, mimeToUse, item.partFile)
             } catch (t: Throwable) {
                 TransferLog.e("job=${TransferLog.shortId(job.jobId)} pair insertPending failed: ${t.message}", t)
                 rollbackAll()
@@ -509,7 +593,7 @@ class TransferFinalizer(
                     writeResult = StreamingFileRewriter.WriteResult(0L, "d41d8cd98f00b204e9800998ecf8427e")
                 } else {
                     publisher.openOutputStream(handle).use { outStream ->
-                        if (isEmbeddable && item.meta.provenance != null) {
+                        if (item.meta.driveRestore == null && isEmbeddable && item.meta.provenance != null) {
                             val record = ProvenanceRecord.fromMap(item.meta.provenance)
                             provStatus = "embedded"
                             writeResult = ProvenanceEmbedder.embedToStream(item.partFile, outStream, record)
@@ -540,7 +624,14 @@ class TransferFinalizer(
                 mimeToUse = mimeToUse,
                 provenanceStatus = provStatus,
                 importStartMs = importStartMs,
+                originalTime = restore?.originalTime(item.partFile, mimeToUse),
             )
+            if (restore != null && (!restore.md5.equals(writeResult.md5Hex, ignoreCase = true) ||
+                    restore.size != writeResult.bytesWritten)) {
+                rollbackAll()
+                item.partFile.delete()
+                return PairFinalizeOutcome.Failed("md5_mismatch")
+            }
         }
 
         // 4. 全部写完后，一起发布（IS_PENDING = 0）
@@ -550,7 +641,12 @@ class TransferFinalizer(
             val entry = pendingEntries.getValue(job.jobId)
 
             val published = try {
-                publisher.publish(entry.handle, entry.writeResult.md5Hex, entry.writeResult.bytesWritten, entry.mimeToUse)
+                val originalTime = entry.originalTime
+                if (originalTime == null) {
+                    publisher.publish(entry.handle, entry.writeResult.md5Hex, entry.writeResult.bytesWritten, entry.mimeToUse)
+                } else {
+                    publisher.publishRestored(entry.handle, entry.writeResult.md5Hex, entry.writeResult.bytesWritten, entry.mimeToUse, originalTime)
+                }
             } catch (t: SimulatedKillException) {
                 throw t
             } catch (t: Throwable) {
@@ -642,9 +738,13 @@ class TransferFinalizer(
         for (item in items) {
             val job = item.job
             val outcome = outcomes.getValue(job.jobId)
-            try { item.partFile.delete() } catch (_: Throwable) {}
+            if (job.jobId !in restoreSources) {
+                try { item.partFile.delete() } catch (_: Throwable) {}
+            }
             try { File(transfersDir, "${job.jobId}.final").delete() } catch (_: Throwable) {}
-            try { File(transfersDir, "${job.jobId}.meta").delete() } catch (_: Throwable) {}
+            if (job.jobId !in restoreSources) {
+                try { File(transfersDir, "${job.jobId}.meta").delete() } catch (_: Throwable) {}
+            }
             val md5Prefix = outcome.publishedMedia.md5.take(8)
             TransferLog.i("[XFER] finish_timing pairId=${job.pairId} job=${TransferLog.shortId(job.jobId)} verify_ms=${outcome.verifyMs} provenance_ms=0 import_ms=${outcome.importMs} readback_ms=${outcome.readbackMs} bytes_read=${outcome.bytesRead} bytes_written=${outcome.bytesWritten} readback_bytes=${outcome.readbackBytes} md5=$md5Prefix provenance=${outcome.provenanceStatus} thread=bg")
         }

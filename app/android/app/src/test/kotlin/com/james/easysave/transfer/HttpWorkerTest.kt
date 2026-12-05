@@ -1,5 +1,7 @@
 package com.james.easysave.transfer
 
+import com.james.easysave.drive.DriveApiClient
+import com.james.easysave.drive.DriveTokenProvider
 import com.james.easysave.policy.MediaPolicyRedirects
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -11,6 +13,9 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.After
@@ -107,6 +112,57 @@ class HttpWorkerTest {
             )
         )
         return job
+    }
+
+    @Test
+    fun testDriveRestoreResumesBytesAcrossTokenRefresh() = runBlocking {
+        val payload = ByteArray(1000) { it.toByte() }
+        val original = File(testDir, "original.jpg").apply { writeBytes(payload) }
+        val jobId = "drive_resume"
+        val part = File(testDir, "$jobId.part").apply { writeBytes(payload.copyOfRange(0, 500)) }
+        val source = DriveRestoreSource(
+            "file-id", "xhs:p#1:main", "account", DriveApiClient.computeFileMd5(original),
+            payload.size.toLong(), "original.jpg", 1700000000000L,
+        )
+        val meta = File(testDir, "$jobId.meta")
+        TransferMeta.write(meta, TransferMeta(
+            url = source.url.toString(), total = payload.size.toLong(),
+            mime = "image/jpeg", driveRestore = source.toJson(),
+        ))
+        var refreshes = 0
+        val tokens = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "initial"
+            override suspend fun refreshAccessToken(failedToken: String): String {
+                assertEquals("initial", failedToken)
+                refreshes++
+                return "new"
+            }
+        }
+        var calls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val first = ++calls == 1
+            assertEquals(source.url, request.url)
+            assertEquals("bytes=500-", request.header("Range"))
+            assertEquals(if (first) "Bearer initial" else "Bearer new", request.header("Authorization"))
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(if (first) 401 else 206).message("test")
+                .apply {
+                    if (!first) {
+                        header("Content-Range", "bytes 500-999/1000")
+                        header("Content-Length", "500")
+                    }
+                }
+                .body((if (first) byteArrayOf() else payload.copyOfRange(500, 1000)).toResponseBody())
+                .build()
+        }.build()
+        val worker = HttpWorker(client = client, transfersDir = testDir, restoreTokenProvider = { tokens })
+        val result = worker.execute(TransferJob(jobId)) { _, _ -> }
+        assertTrue("Unexpected result: $result", result is WorkerResult.Success)
+        assertEquals(2, calls)
+        assertEquals(1, refreshes)
+        assertEquals(payload.toList(), part.readBytes().toList())
+        assertTrue(!meta.readText().contains("Bearer"))
     }
 
     @Test

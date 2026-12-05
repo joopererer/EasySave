@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import '../core/models.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
+import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/shared.dart';
 
@@ -81,6 +82,8 @@ class DownloadQueuePage extends StatefulWidget {
 
 class _DownloadQueuePageState extends State<DownloadQueuePage> {
   List<DownloadBatch> _batches = const [];
+  final _transfer = TransferClient();
+  List<TransferJobSnapshot> _restores = const [];
   bool _loading = true;
   bool _busy = false;
   Timer? _poll;
@@ -113,6 +116,14 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       ];
       _loading = false;
     });
+    try {
+      final snapshots = await _transfer.snapshot();
+      if (!mounted) return;
+      setState(() {
+        _restores = snapshots.where((job) =>
+            job.driveAssetId != null && !const {'done', 'canceled'}.contains(job.state)).toList();
+      });
+    } catch (_) {}
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -223,7 +234,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : _batches.isEmpty
+          : _batches.isEmpty && _restores.isEmpty
           ? const Center(
               child: Text(
                 '没有正在下载的任务',
@@ -232,9 +243,41 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
             )
           : ListView.separated(
               padding: const EdgeInsets.all(12),
-              itemCount: _batches.length,
+              itemCount: _restores.length + _batches.length,
               separatorBuilder: (_, _) => const SizedBox(height: 10),
-              itemBuilder: (_, i) => _BatchCard(
+              itemBuilder: (_, index) {
+                if (index < _restores.length) {
+                  final job = _restores[index];
+                  final canRetry = job.state == 'failed' || job.state == 'interrupted';
+                  final details = switch (job.state) {
+                    'waiting_network' => '等待网络或 Wi-Fi',
+                    'finishing' => '正在写入相册',
+                    'waiting_pair' => '等待同组文件',
+                    'failed' || 'interrupted' => '恢复失败',
+                    _ => '从云端恢复',
+                  };
+                  return Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.cloud_download_outlined),
+                      title: Text(job.title ?? '从云端恢复'),
+                      subtitle: Text('从云端恢复 · $details'),
+                      trailing: IconButton(
+                        tooltip: canRetry ? '重试' : '取消',
+                        icon: Icon(canRetry ? Icons.refresh : Icons.close),
+                        onPressed: () async {
+                          if (canRetry) {
+                            await _transfer.retry(job.jobId);
+                          } else {
+                            await _transfer.cancel(job.jobId);
+                          }
+                          await _refresh();
+                        },
+                      ),
+                    ),
+                  );
+                }
+                final i = index - _restores.length;
+                return _BatchCard(
                 batch: _batches[i],
                 stalled: _batches[i].isStalledAt(now),
                 busy: _busy,
@@ -267,7 +310,8 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
                   }
                 }),
                 onRemove: () => _confirmRemove(_batches[i]),
-              ),
+                );
+              },
             ),
     );
   }

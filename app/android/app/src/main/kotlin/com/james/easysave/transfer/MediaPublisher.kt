@@ -42,6 +42,13 @@ interface MediaPublisher {
         sourceFile: File,
     ): PublishedHandle
 
+    fun insertPendingRestored(
+        relativePath: String,
+        displayName: String,
+        mime: String,
+        sourceFile: File,
+    ): PublishedHandle = insertPending(relativePath, displayName, mime, sourceFile)
+
     /**
      * Opens an OutputStream to the pending entry to write content.
      */
@@ -57,10 +64,20 @@ interface MediaPublisher {
         mime: String,
     ): PublishedMedia
 
+    fun publishRestored(
+        handle: PublishedHandle,
+        md5: String,
+        size: Long,
+        mime: String,
+        originalTime: Long,
+    ): PublishedMedia = publish(handle, md5, size, mime)
+
     /**
      * Deletes a pending entry by mediaId (used during kill recovery or cleanup).
      */
     fun deletePending(mediaId: String)
+
+    fun deleteRestored(mediaId: String) = deletePending(mediaId)
 
     /**
      * Opens a seekable input to the published media entry for readback verification.

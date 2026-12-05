@@ -686,10 +686,22 @@ void main() {
     const devLogChannel = MethodChannel('easysave/dev_log');
     const transferChannel = MethodChannel('easysave/transfer');
     const driveChannel = MethodChannel('easysave/drive');
+    var driveState = 'done';
     for (final ch in [bubbleChannel, devLogChannel, transferChannel, driveChannel]) {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(ch, (call) async {
             if (call.method == 'ping') return false;
+            if (ch == driveChannel && call.method == 'snapshot') {
+              return [
+                {
+                  'assetId': 'xhs:p_hidden#1:main',
+                  'platform': 'xhs',
+                  'postId': 'p_hidden',
+                  'state': driveState,
+                  'driveFileId': 'df_h1',
+                },
+              ];
+            }
             if (call.method == 'queryHistoryPending' || call.method == 'snapshot') {
               return <Object?>[];
             }
@@ -762,8 +774,17 @@ void main() {
     expect(find.byType(GalleryBrowserPage), findsOneWidget);
     expect(find.text('已删除 · 云端有备份'), findsOneWidget);
     expect(find.text('未找到可查看的媒体文件'), findsNothing);
+    driveState = 'cloud_missing';
+    await DriveBackupCoordinator.instance.refresh();
+    await tester.pump();
+    expect(find.text('已删除 · 无法找回'), findsOneWidget);
+    expect(find.text('已删除 · 云端有备份'), findsNothing);
     Navigator.of(tester.element(find.byType(GalleryBrowserPage))).pop();
     await tester.pumpAndSettle();
+    expect(find.text('无法找回'), findsOneWidget);
+    driveState = 'done';
+    await DriveBackupCoordinator.instance.refresh();
+    await tester.pump();
     final unhideBtn = find.byKey(const Key('unhide_post_p_hidden'));
     expect(unhideBtn, findsOneWidget);
 

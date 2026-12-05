@@ -38,6 +38,7 @@ import '../services/parse_service.dart';
 import '../services/perf_trace.dart';
 import '../services/settings.dart';
 import '../services/site_registry.dart';
+import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
@@ -635,10 +636,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   bool _inCloudOnlyFilter(HistoryRecord record, HistoryFile file) {
-    if (isCloudOnlyHistoryFile(file)) return true;
+    final drive = DriveBackupCoordinator.instance;
+    if (isCloudOnlyHistoryFile(file)) {
+      return !drive.isCloudMissingForAsset(
+        DriveBackupCoordinator.assetIdForFile(record, file),
+      );
+    }
     if (!_showDeleted || !isDeletedHistoryFile(file)) return false;
     final locator = GalleryLocatorService.instance;
-    return DriveBackupCoordinator.instance.cloudFileId(record, file) != null &&
+    return drive.cloudFileId(record, file) != null &&
         locator.getAssetById(file.mediaId) == null &&
         locator.locateAsset(file, record.postId) == null;
   }
@@ -1070,6 +1076,39 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final batch = _downloadBatches[record.postId];
     final isDownloading = batch != null && !batch.isTerminal;
     if (!isDownloading) {
+      if (_backupFilter != BackupStatusFilter.cloudOnly &&
+          record.files.any((file) => _inCloudOnlyFilter(record, file))) {
+        showModalBottomSheet<void>(
+          context: context,
+          builder: (sheetContext) => SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.cloud_download_outlined),
+                  title: const Text('全部下载到本机'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    unawaited(_restoreCloudFiles([
+                      for (final file in record.files)
+                        if (_inCloudOnlyFilter(record, file)) (record, file),
+                    ]));
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.checklist),
+                  title: const Text('多选'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _enterSelection(key);
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+        return;
+      }
       _enterSelection(key);
       return;
     }
@@ -1231,6 +1270,40 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   // ----------------------------------------------------------------- actions
+
+  Future<void> _restoreCloudFiles(List<(HistoryRecord, HistoryFile)> files) async {
+    if (files.isEmpty) return;
+    String message;
+    try {
+      final ids = await TransferClient().enqueueDriveRestore([
+        for (final (record, file) in files)
+          {
+            'platform': record.platform,
+            'postId': record.postId,
+            'itemIndex': file.itemIndex,
+            'role': DriveBackupCoordinator.roleForFile(file),
+            'live': file.pairId != null,
+            'filename': file.filename,
+            'savedAt': file.savedAt,
+            'mime': file.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(file),
+          },
+      ]);
+      message = ids.isEmpty ? '没有可恢复的文件' : '已加入从云端恢复队列';
+    } on PlatformException catch (error) {
+      message = switch (error.code) {
+        'storage_full' => '存储空间不足，恢复未开始',
+        'cloud_missing' => '云端文件缺失，无法找回',
+        'needs_auth' => '请重新连接 Google Drive',
+        'missing_metadata' => '恢复所需的云端文件信息不完整',
+        _ => '无法开始从云端恢复',
+      };
+    } catch (_) {
+      message = '无法开始从云端恢复';
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
 
   Future<void> _openOriginal(String url) async {
     final uri = Uri.tryParse(url);
@@ -1473,6 +1546,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
             },
             hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
+            onRestoreRefresh: () async {
+              final id = record0.id;
+              if (id == null) return null;
+              final db = await HistoryDb.instance();
+              final fresh = await db.getById(id);
+              if (fresh == null) return null;
+              final rebuilt = await savedBrowserItems(
+                record: fresh,
+                files: _showDeleted ? fresh.visibleFilesWithDeleted : fresh.visibleFiles,
+                post: fresh.toPost(),
+                allowRemoteFallback: false,
+              );
+              return GalleryBrowserRefresh(items: rebuilt.items);
+            },
             onRecoverItem: (item) async {
               if (record0.id == null) return null;
               final db = await HistoryDb.instance();
@@ -1484,6 +1571,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     f.isImage == item.isImage,
                 orElse: () => null,
               );
+              if (item.asset != null && targetFile == null) return null;
               bool? localPresent;
               if (targetFile != null && locator.hasAccess) {
                 final asset = (targetFile.mediaId?.isNotEmpty == true
@@ -1495,6 +1583,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       platform: record0.platform,
                     );
                 localPresent = asset != null;
+              }
+              if (targetFile != null && item.asset == null && localPresent != true &&
+                  DriveBackupCoordinator.instance.cloudFileId(record0, targetFile) != null) {
+                await _restoreCloudFiles([(record0, targetFile)]);
+                return null;
               }
               final ok = await db.unhideRestoredFile(
                 record0.id!,
@@ -2346,6 +2439,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ),
         child: Row(
           children: [
+            if (_backupFilter == BackupStatusFilter.cloudOnly)
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                  label: const Text('下载到本机'),
+                  onPressed: _selected.isEmpty ? null : () {
+                    final files = _view == HistoryView.all
+                        ? [
+                            for (final ref in _selectedMedia)
+                              for (final file in ref.record.files)
+                                if (file.itemIndex == ref.itemIndex && _inCloudOnlyFilter(ref.record, file))
+                                  (ref.record, file),
+                          ]
+                        : [
+                            for (final record in _selectedRecords)
+                              for (final file in record.files)
+                                if (_inCloudOnlyFilter(record, file)) (record, file),
+                          ];
+                    _exitSelection();
+                    unawaited(_restoreCloudFiles(files));
+                  },
+                ),
+              ),
             Expanded(
               child: OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(

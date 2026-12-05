@@ -25,6 +25,10 @@ class TransferJobSnapshot {
     this.historyPending = false,
     this.batchTotalCount = 0,
     this.itemIndex,
+    this.platform,
+    this.postId,
+    this.driveAssetId,
+    this.driveFileId,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -50,6 +54,10 @@ class TransferJobSnapshot {
       historyPending: (map['historyPending'] as bool?) ?? false,
       batchTotalCount: (map['batchTotalCount'] as num?)?.toInt() ?? 0,
       itemIndex: (map['itemIndex'] as num?)?.toInt(),
+      platform: map['platform'] as String?,
+      postId: map['postId'] as String?,
+      driveAssetId: map['driveAssetId'] as String?,
+      driveFileId: map['driveFileId'] as String?,
     );
   }
 
@@ -74,6 +82,10 @@ class TransferJobSnapshot {
   final bool historyPending;
   final int batchTotalCount;
   final int? itemIndex;
+  final String? platform;
+  final String? postId;
+  final String? driveAssetId;
+  final String? driveFileId;
 }
 
 /// 传输事件基类
@@ -146,6 +158,13 @@ class TransferReresolveRequiredEvent extends TransferEvent {
 
 /// 传输客户端（薄封装）
 class TransferClient {
+  Future<List<String>> enqueueDriveRestore(List<Map<String, Object?>> files) async {
+    final result = await _methodChannel.invokeListMethod<String>(
+      'enqueueDriveRestore',
+      files,
+    );
+    return result ?? const [];
+  }
   TransferClient({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
@@ -403,6 +422,8 @@ class TransferClient {
     String? mimeType,
     int? expectedSize,
     int? downloadedAt,
+    String? assetId,
+    String? driveFileId,
   }) => {
     'jobId': jobId,
     'mediaId': mediaId,
@@ -414,6 +435,8 @@ class TransferClient {
     if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
     if (expectedSize != null && expectedSize > 0) 'expectedSize': expectedSize,
     if (downloadedAt != null && downloadedAt > 0) 'downloadedAt': downloadedAt,
+    if (assetId != null) 'assetId': assetId,
+    if (driveFileId != null) 'driveFileId': driveFileId,
   };
 
   /// Post-level metadata for the native posts JSON task (build 110). The body

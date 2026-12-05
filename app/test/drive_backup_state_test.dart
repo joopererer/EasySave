@@ -416,6 +416,56 @@ void main() {
     expect(enqueued.single.assetId, 'xhs:p_auto#1:main');
   });
 
+  test('Drive restore missing event invalidates the displayed cloud copy', () async {
+    final controller = StreamController<DriveUploadEvent>.broadcast();
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: controller.stream,
+      snapshotLoader: () async => [],
+      queueStatusLoader: () async =>
+          DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    addTearDown(() async {
+      coord.dispose();
+      await controller.close();
+    });
+    await coord.ensureInitialized();
+    final file = HistoryFile(
+      filename: 'original.jpg',
+      savedAt: 1,
+      itemIndex: 1,
+      status: FileStatus.deleted,
+      driveFileId: 'stale-drive-id',
+    );
+    final record = HistoryRecord(
+      platform: 'xhs', postId: 'p1', postUrl: '', fileCount: 0,
+      createdAt: DateTime(2026), files: [file],
+    );
+    const assetId = 'xhs:p1#1:main';
+    const cached = {assetId: 'stale-drive-id'};
+    expect(coord.cloudFileId(record, file, remoteMedia: cached), cached[assetId]);
+    var changed = false;
+    coord.addListener(() => changed = true);
+    controller.add(DriveUploadEvent(
+      type: 'job_state',
+      assetId: assetId,
+      state: DriveBackupState.cloudMissing,
+      uploadedBytes: 0,
+      totalBytes: 0,
+      driveFileId: cached[assetId],
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(changed, isTrue);
+    expect(coord.isCloudMissingForAsset(assetId), isTrue);
+    expect(coord.cloudFileId(record, file, remoteMedia: cached), isNull);
+    expect(coord.statusForFile(record, file), DriveBackupState.cloudMissing);
+    final cloudOnly = HistoryRecord(
+      platform: 'xhs', postId: 'p1', postUrl: '', fileCount: 0,
+      createdAt: DateTime(2026),
+      files: [file.copyWith(status: FileStatus.cloudOnly)],
+    );
+    expect(coord.statusForRecord(cloudOnly), DriveBackupState.cloudMissing);
+  });
+
   test('job_progress does not trigger badge state notifications and cancelled maps to none', () async {
     final controller = StreamController<DriveUploadEvent>.broadcast();
     final coord = DriveBackupCoordinator.forTest(

@@ -116,6 +116,29 @@ class TransferFinalizerTest {
     }
 
     @Test
+    fun testDriveRestoreChecksumMismatchDoesNotPublish() {
+        val part = File(transfersDir, "restore-bad.part").apply {
+            writeBytes(byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte(), 0, 0))
+        }
+        val source = DriveRestoreSource(
+            "id", "xhs:restore#1:main", "account",
+            "00000000000000000000000000000000", part.length(), "original.jpg", 1700000000000L,
+        )
+        val job = TransferJob(jobId = "restore-bad", totalBytes = part.length())
+        store.insertOrReplace(job)
+        val outcome = runOnBg {
+            finalizer.execute(job, TransferMeta(
+                url = source.url.toString(), total = part.length(), mime = "image/jpeg",
+                driveRestore = source.toJson(),
+            ), part)
+        }
+        assertTrue(outcome is FinalizeOutcome.Failed)
+        assertEquals("md5_mismatch", (outcome as FinalizeOutcome.Failed).reason)
+        assertTrue(publisher.entries.isEmpty())
+        assertFalse(part.exists())
+    }
+
+    @Test
     fun testLengthMismatch_transitionsToFailed() {
         val partFile = File(transfersDir, "job1.part").apply {
             writeBytes(byteArrayOf(1, 2, 3, 4, 5))
@@ -428,6 +451,112 @@ class TransferFinalizerTest {
         val (photoItem, photoSha) = makeItem(photoDir, "${pairName}_photo_job", "image/jpeg", JobCategory.IMAGE)
         val (videoItem, videoSha) = makeItem(videoDir, "${pairName}_video_job", "video/mp4", JobCategory.LARGE_FILE)
         return listOf(photoItem, videoItem) to listOf(photoSha, videoSha)
+    }
+
+    @Test
+    fun testRestoredMediaStoreDatesUseOriginalTimeWithCorrectUnits() {
+        val originalTime = 1700000000123L
+        val values = MediaStorePublisher(context).publishValues(originalTime)
+        assertEquals(originalTime, values.getAsLong(android.provider.MediaStore.MediaColumns.DATE_TAKEN))
+        assertEquals(originalTime / 1000, values.getAsLong(android.provider.MediaStore.MediaColumns.DATE_MODIFIED))
+        assertEquals(0, values.getAsInteger(android.provider.MediaStore.MediaColumns.IS_PENDING))
+    }
+
+    private fun buildDriveRestoreGroup(c2pa: Boolean = false): List<PairFinalizeItem> {
+        val (originals, _) = buildLivePairItems("live_1")
+        if (c2pa) {
+            val photo = originals.first().partFile
+            val raw = photo.readBytes()
+            val segment = ByteArray(20).apply {
+                this[0] = 0xff.toByte()
+                this[1] = 0xeb.toByte()
+                this[3] = 18
+            }
+            photo.writeBytes(raw.copyOfRange(0, 2) + segment + raw.copyOfRange(2, raw.size))
+        }
+        val sidecar = File(transfersDir, "restore.xmp").apply { writeText("<xmpmeta/>") }
+        val sidecarJob = TransferJob("restore-xmp")
+        store.insertOrReplace(sidecarJob)
+        val inputs = originals + PairFinalizeItem(
+            sidecarJob, TransferMeta("", sidecar.length(), mime = "application/rdf+xml"), sidecar,
+        )
+        val roles = listOf("main", "live_video", "xmp")
+        val names = listOf("original.jpg", "original.mp4", "original.jpg.xmp")
+        return inputs.mapIndexed { index, item ->
+            val source = DriveRestoreSource(
+                "drive-$index", "xhs:post#1:${roles[index]}", "account",
+                com.james.easysave.drive.DriveApiClient.computeFileMd5(item.partFile),
+                item.partFile.length(), names[index], 1700000000000L, groupSize = 3,
+            )
+            item.copy(meta = item.meta.copy(total = source.size, driveRestore = source.toJson()))
+        }
+    }
+
+    @Test
+    fun testDriveRestoreLiveGroupVerifiesEveryMemberBeforePublishing() {
+        val restore = buildDriveRestoreGroup()
+        val sidecar = restore.last().partFile
+        val names = listOf("original.jpg", "original.mp4", "original.jpg.xmp")
+        val missing = runOnBg { finalizer.executePair(restore.take(2)) }
+        assertTrue(missing is PairFinalizeOutcome.Failed)
+        assertTrue(publisher.entries.isEmpty())
+        val expectedBytes = restore.map { it.partFile.readBytes() }
+        sidecar.writeText("<corrupt/>")
+        val corrupt = runOnBg { finalizer.executePair(restore) }
+        assertTrue(corrupt is PairFinalizeOutcome.Failed)
+        assertTrue(publisher.entries.isEmpty())
+        sidecar.writeBytes(expectedBytes.last())
+        val complete = runOnBg { finalizer.executePair(restore) }
+        assertTrue("Unexpected outcome: $complete", complete is PairFinalizeOutcome.Success)
+        for ((index, name) in names.withIndex()) {
+            val entry = publisher.entries.values.single { it.displayName == name }
+            assertFalse(entry.isPending)
+            assertArrayEquals(expectedBytes[index], entry.data)
+            assertTrue(publisher.restoredTimes.getValue(entry.mediaId) > 0)
+        }
+        val xmp = publisher.entries.values.single { it.displayName.endsWith(".xmp") }
+        assertEquals("Download/EasySave/", xmp.relativePath)
+        assertEquals(1700000000000L, publisher.restoredTimes[xmp.mediaId])
+    }
+
+    @Test
+    fun testDriveRestoreCollisionKeepsTheSidecarNamePaired() {
+        val restore = buildDriveRestoreGroup(c2pa = true)
+        val root = "Download/EasySave/"
+        val mime = com.james.easysave.PairSavePolicy.SIDECAR_MIME
+        val old = publisher.insertPendingRestored(root, "original.jpg.xmp", mime, restore.last().partFile)
+        publisher.publish(old, "", 0, mime)
+        val result = runOnBg { finalizer.executePair(restore) }
+        assertTrue("Unexpected outcome: $result", result is PairFinalizeOutcome.Success)
+        assertTrue(publisher.entries.values.any { it.relativePath == root && it.displayName == "original-copy2.jpg" })
+        assertTrue(publisher.entries.values.any { it.relativePath == root && it.displayName == "original-copy2.jpg.xmp" })
+    }
+
+    @Test
+    fun testDriveRestoreRestartCompletesOrRollsBackTheWholeGroup() {
+        for (loseSidecar in listOf(false, true)) {
+            val restore = buildDriveRestoreGroup()
+            val albums = FakeMediaPublisher()
+            val first = TransferFinalizer(transfersDir, store, albums)
+            first.onStageForTesting = { _, stage ->
+                if (stage == "after_publish") throw SimulatedKillException("publish_interrupted")
+            }
+            val interrupted = runCatching { runOnBg { first.executePair(restore) } }
+            assertTrue(interrupted.exceptionOrNull() is SimulatedKillException)
+            assertEquals(1, albums.entries.values.count { !it.isPending })
+            if (loseSidecar) assertTrue(restore.last().partFile.delete())
+            val recovered = restore.map { it.copy(job = store.getJob(it.job.jobId)!!) }
+            val fresh = TransferFinalizer(transfersDir, store, albums)
+            val result = runOnBg { fresh.executePair(recovered) }
+            if (loseSidecar) {
+                assertTrue(result is PairFinalizeOutcome.Failed)
+                assertTrue(albums.entries.isEmpty())
+            } else {
+                assertTrue(result is PairFinalizeOutcome.Success)
+                assertEquals(3, albums.entries.size)
+                assertTrue(albums.entries.values.none { it.isPending })
+            }
+        }
     }
 
     @Test

@@ -1865,6 +1865,7 @@ class DownloadManager extends ChangeNotifier {
       if (owner == DownloadBatch.sourceMain) {
         _subscribeTransferEvents();
         unawaited(reconcileTransferHistoryPending());
+        unawaited(_refreshDriveRestoreState());
         unawaited(_cleanOrphanTransferParts());
       }
     });
@@ -8198,6 +8199,8 @@ class DownloadManager extends ChangeNotifier {
       );
       // Backfill jobs that changed while the bridge was down.
       unawaited(syncTransferBatchesFromSnapshot());
+      unawaited(_refreshDriveRestoreState());
+      unawaited(reconcileTransferHistoryPending());
     });
   }
 
@@ -8753,6 +8756,11 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> _handleTransferEvent(TransferEvent event) async {
+    if (event.jobId.startsWith('drive-restore-')) {
+      if (event is TransferCompletedEvent) await reconcileTransferHistoryPending();
+      if (event is TransferStateChangeEvent) await _refreshDriveRestoreState();
+      return;
+    }
     var found = _findTransferJob(event.jobId);
     if (found == null) {
       await _reloadMissingBatchesFromPrefs();
@@ -9468,6 +9476,53 @@ class DownloadManager extends ChangeNotifier {
       }
 
       for (final snap in pending) {
+        final assetId = snap.driveAssetId;
+        if (assetId != null) {
+          final platform = snap.platform;
+          final postId = snap.postId;
+          final itemIndex = snap.itemIndex;
+          final driveFileId = snap.driveFileId;
+          final mediaId = snap.mediaId;
+          final title = snap.title;
+          if (platform == null || postId == null || itemIndex == null ||
+              driveFileId == null || driveFileId.isEmpty || mediaId == null ||
+              mediaId.isEmpty || title == null || title.isEmpty) {
+            continue;
+          }
+          final role = assetId.split(':').last;
+          if (DriveBackupCoordinator.badgeKey(platform, postId, itemIndex, role) != assetId) {
+            continue;
+          }
+          db ??= await HistoryDb.instance();
+          final written = role == 'xmp' || await db.recordDriveRestore(
+            platform: platform,
+            postId: postId,
+            assetId: assetId,
+            driveFileId: driveFileId,
+            mediaId: mediaId,
+            filename: title,
+            startedAt: snap.createdAt,
+            relativePath: snap.relativePath,
+            size: snap.fileSize,
+            md5: snap.md5,
+          );
+          if (!written) continue;
+          if (role != 'xmp') {
+            GalleryLocatorService.instance.markPublished([mediaId]);
+          }
+          ackIds.add(snap.jobId);
+          ackFiles.add(TransferClient.historyFileAckPayload(
+            jobId: snap.jobId,
+            mediaId: mediaId,
+            platform: platform,
+            postId: postId,
+            itemIndex: itemIndex,
+            role: role,
+            assetId: assetId,
+            driveFileId: driveFileId,
+          ));
+          continue;
+        }
         final bId = snap.batchId;
         if (bId != null && bId.isNotEmpty) {
           byBatch.putIfAbsent(bId, () => <TransferJobSnapshot>[]).add(snap);
@@ -9537,6 +9592,18 @@ class DownloadManager extends ChangeNotifier {
     } catch (e) {
       _log('reconcileTransferHistoryPending failed: $e');
     }
+  }
+
+  Future<void> _refreshDriveRestoreState() async {
+    try {
+      final snapshots = await _transferClient.snapshot();
+      DriveBackupCoordinator.instance.updateRestoringAssets({
+        for (final job in snapshots)
+          if (job.driveAssetId != null &&
+              !const {'done', 'failed', 'canceled', 'interrupted'}.contains(job.state))
+            job.driveAssetId!,
+      });
+    } catch (_) {}
   }
 
   @visibleForTesting
