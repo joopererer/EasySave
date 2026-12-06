@@ -233,10 +233,12 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
         _controller.value = 0.0;
       }
     }
+    FrameTimingLog.instance.badgeAnimating(this, _controller.isAnimating);
   }
 
   @override
   void dispose() {
+    FrameTimingLog.instance.badgeAnimating(this, false);
     _scrollPosition?.removeListener(_onScrollChanged);
     _scrollPosition = null;
     _controller.dispose();
@@ -266,14 +268,19 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
         width: widget.size,
         height: widget.size,
         child: _isSpinningState
-            ? AnimatedBuilder(
-                animation: _controller,
-                builder: (_, _) => CustomPaint(
-                  painter: BackupBadgePainter(
-                    kind: kind,
-                    style: style,
-                    ringColor: ringColor,
-                    rotation: reduceMotion ? 0.0 : _controller.value,
+            // The arc repaints every frame. Without its own repaint boundary
+            // that repaint climbs to the card's boundary and re-rasterises the
+            // whole cover (texture, clip, shadow) per badge per frame.
+            ? RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _controller,
+                  builder: (_, _) => CustomPaint(
+                    painter: BackupBadgePainter(
+                      kind: kind,
+                      style: style,
+                      ringColor: ringColor,
+                      rotation: reduceMotion ? 0.0 : _controller.value,
+                    ),
                   ),
                 ),
               )

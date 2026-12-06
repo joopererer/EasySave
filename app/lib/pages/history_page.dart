@@ -39,6 +39,7 @@ import '../services/parse_service.dart';
 import '../services/perf_trace.dart';
 import '../services/settings.dart';
 import '../services/site_registry.dart';
+import '../services/thumbnail_diagnostics.dart';
 import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/balanced_masonry_view.dart';
@@ -149,6 +150,47 @@ List<HistorySelectionAction> historySelectionActions({
   ];
 }
 
+/// The icon of a multi-select action. The selection bar and every long-press
+/// menu of a card read it here, so one action never shows two icons.
+IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
+    switch (kind) {
+      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
+      HistorySelectionActionKind.share => Icons.share,
+      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
+      HistorySelectionActionKind.redownload => Icons.refresh,
+      HistorySelectionActionKind.delete => Icons.delete_outline,
+    };
+
+/// One row of a card's long-press menu: an icon and a label, like the
+/// buttons of the selection bar. [destructive] rows (delete) are painted in
+/// the error color.
+class HistoryMenuTile extends StatelessWidget {
+  const HistoryMenuTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.destructive = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool destructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = destructive ? Theme.of(context).colorScheme.error : null;
+    return ListTile(
+      leading: Icon(icon, color: color),
+      title: Text(label),
+      textColor: color,
+      iconColor: color,
+      onTap: onTap,
+    );
+  }
+}
+
 /// Bottom bar of the history multi-select mode, one button per action.
 class HistorySelectionBar extends StatelessWidget {
   const HistorySelectionBar({
@@ -190,13 +232,7 @@ class HistorySelectionBar extends StatelessWidget {
     final destructive = action.kind == HistorySelectionActionKind.delete;
     final shape = const StadiumBorder();
     final padding = const EdgeInsets.symmetric(vertical: 12);
-    final icon = Icon(switch (action.kind) {
-      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
-      HistorySelectionActionKind.share => Icons.share,
-      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
-      HistorySelectionActionKind.redownload => Icons.refresh,
-      HistorySelectionActionKind.delete => Icons.delete_outline,
-    }, size: 18);
+    final icon = Icon(historySelectionActionIcon(action.kind), size: 18);
     // The bar may hold four or five buttons on a narrow phone; the label
     // shrinks instead of overflowing.
     final label = FittedBox(
@@ -1029,22 +1065,24 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ? controller.position.viewportDimension
         : 800.0;
 
-    if (offset > 20 * viewportHeight) {
-      // C3: Very far (> 20 screens): fast jump near top, then smooth scroll
-      controller.jumpTo(2 * viewportHeight);
-      await controller.animateTo(
-        0.0,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOutCubic,
-      );
-    } else {
-      // Smooth scroll to top, duration <= 500ms
-      final durationMs = (offset / (4 * viewportHeight) * 300).clamp(200, 450).toInt();
+    // Jump to one screen below the top, then animate the last screen. Animating
+    // the whole way builds every card it passes and decodes its thumbnails,
+    // which evicts the first screen from the image cache right before the
+    // user gets there.
+    final start = offset < viewportHeight ? offset : viewportHeight;
+    final diagnostics = ThumbnailDiagnostics.instance;
+    diagnostics.scrollTopStarted();
+    if (offset > start) controller.jumpTo(start);
+    // Short: the remaining distance is at most one screen.
+    final durationMs = (start / viewportHeight * 300).clamp(120, 300).toInt();
+    try {
       await controller.animateTo(
         0.0,
         duration: Duration(milliseconds: durationMs),
         curve: Curves.easeOutCubic,
       );
+    } finally {
+      diagnostics.scrollTopSettled();
     }
   }
 
@@ -1260,32 +1298,54 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     widget.onSelectionModeChanged?.call(true);
   }
 
+  /// Opens a card's long-press menu: one [HistoryMenuTile] per row.
+  void _showCardMenu(List<Widget> Function(BuildContext sheetContext) rows) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: rows(sheetContext),
+        ),
+      ),
+    );
+  }
+
   void _handleCardLongPress(HistoryRecord record, String key) {
     if (_selectionMode) {
       _enterSelection(key);
       return;
     }
     if (!_canRecoverRecord(record)) {
-      showModalBottomSheet<void>(
-        context: context,
-        builder: (context) => SafeArea(child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(title: const Text('重下'), onTap: () {
-              Navigator.pop(context);
-              unawaited(_reparse(record));
-            }),
-            ListTile(title: const Text('删除'), onTap: () {
-              Navigator.pop(context);
-              unawaited(_deleteRecords([record]));
-            }),
-            ListTile(title: const Text('多选'), onTap: () {
-              Navigator.pop(context);
-              _enterSelection(key);
-            }),
-          ],
-        )),
-      );
+      // Same actions, icons and order as the selection bar offers for a post
+      // that lost both copies (redownload, then delete); multi-select last.
+      _showCardMenu((sheetContext) => [
+        HistoryMenuTile(
+          icon: historySelectionActionIcon(HistorySelectionActionKind.redownload),
+          label: '重下',
+          onTap: () {
+            Navigator.pop(sheetContext);
+            unawaited(_reparse(record));
+          },
+        ),
+        HistoryMenuTile(
+          icon: historySelectionActionIcon(HistorySelectionActionKind.delete),
+          label: '删除',
+          destructive: true,
+          onTap: () {
+            Navigator.pop(sheetContext);
+            unawaited(_deleteRecords([record]));
+          },
+        ),
+        HistoryMenuTile(
+          icon: Icons.checklist,
+          label: '多选',
+          onTap: () {
+            Navigator.pop(sheetContext);
+            _enterSelection(key);
+          },
+        ),
+      ]);
       return;
     }
     final batch = _downloadBatches[record.postId];
@@ -1293,43 +1353,37 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (!isDownloading) {
       if (_backupFilter != BackupStatusFilter.cloudOnly &&
           record.files.any((file) => _inCloudOnlyFilter(record, file))) {
-        showModalBottomSheet<void>(
-          context: context,
-          builder: (sheetContext) => SafeArea(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.cloud_download_outlined),
-                  title: const Text('全部下载到本机'),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    unawaited(_restoreCloudFiles([
-                      for (final file in record.files)
-                        if (_inCloudOnlyFilter(record, file)) (record, file),
-                    ]));
-                  },
-                ),
-                ListTile(
-                  leading: const Icon(Icons.checklist),
-                  title: const Text('多选'),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    _enterSelection(key);
-                  },
-                ),
-                ListTile(
-                  leading: const Icon(Icons.delete_outline),
-                  title: const Text('删除'),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    unawaited(_deleteRecords([record]));
-                  },
-                ),
-              ],
-            ),
+        // Selection-bar order (download, then delete); multi-select last.
+        _showCardMenu((sheetContext) => [
+          HistoryMenuTile(
+            icon: historySelectionActionIcon(HistorySelectionActionKind.download),
+            label: '全部下载到本机',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_restoreCloudFiles([
+                for (final file in record.files)
+                  if (_inCloudOnlyFilter(record, file)) (record, file),
+              ]));
+            },
           ),
-        );
+          HistoryMenuTile(
+            icon: historySelectionActionIcon(HistorySelectionActionKind.delete),
+            label: '删除',
+            destructive: true,
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_deleteRecords([record]));
+            },
+          ),
+          HistoryMenuTile(
+            icon: Icons.checklist,
+            label: '多选',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              _enterSelection(key);
+            },
+          ),
+        ]);
         return;
       }
       _enterSelection(key);
@@ -1338,40 +1392,34 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final paused = _isPaused(record.postId);
     final failed = _isFailed(record.postId) || _recordFailed(record);
     final toggleLabel = failed ? '重试' : (paused ? '继续下载' : '暂停下载');
-    showModalBottomSheet(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(failed ? Icons.refresh : (paused ? Icons.play_arrow : Icons.pause)),
-              title: Text(toggleLabel),
-              onTap: () {
-                Navigator.pop(ctx);
-                _toggleDownload(record.postId);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.close),
-              title: const Text('取消下载'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _cancelDownload(record.postId);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.checklist),
-              title: const Text('多选'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _enterSelection(key);
-              },
-            ),
-          ],
-        ),
+    _showCardMenu((sheetContext) => [
+      HistoryMenuTile(
+        icon: failed
+            ? historySelectionActionIcon(HistorySelectionActionKind.redownload)
+            : (paused ? Icons.play_arrow : Icons.pause),
+        label: toggleLabel,
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _toggleDownload(record.postId);
+        },
       ),
-    );
+      HistoryMenuTile(
+        icon: Icons.close,
+        label: '取消下载',
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _cancelDownload(record.postId);
+        },
+      ),
+      HistoryMenuTile(
+        icon: Icons.checklist,
+        label: '多选',
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _enterSelection(key);
+        },
+      ),
+    ]);
   }
 
   Future<void> _backupRecords(List<HistoryRecord> records) async {

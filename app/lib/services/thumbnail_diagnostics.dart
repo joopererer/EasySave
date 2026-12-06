@@ -150,13 +150,83 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   /// A thumbnail found its decoded image in the image cache.
   void noteCacheHit() {
     _hits++;
+    if (_scrollTopWatch != null) {
+      _scrollTopHits++;
+      _scrollTopPending++;
+    }
     notifyListeners();
   }
 
   /// A thumbnail had to issue a native request.
   void noteCacheMiss() {
     _misses++;
+    if (_scrollTopWatch != null) {
+      _scrollTopMisses++;
+      _scrollTopPending++;
+    }
     notifyListeners();
+  }
+
+  // Scroll-to-top probe (build 138): one line per tap on the back-to-top
+  // button,
+  //
+  //   [PERF] scroll_top first_screen_ms=<n> cache_hit=<n>/<n>
+  //
+  // first_screen_ms runs from the tap to the last first frame of the
+  // thumbnails the cards requested on the way (or to the deadline, with the
+  // count that never arrived). cache_hit counts those thumbnails that found
+  // their decoded image already in the image cache, over all of them.
+  Stopwatch? _scrollTopWatch;
+  int _scrollTopHits = 0;
+  int _scrollTopMisses = 0;
+  int _scrollTopPending = 0;
+  bool _scrollTopSettled = false;
+  Timer? _scrollTopDeadline;
+
+  /// A thumbnail that never answers must not keep the line from appearing.
+  static const Duration scrollTopDeadline = Duration(seconds: 5);
+
+  /// True while a scroll to the top is being measured.
+  bool get scrollTopMeasuring => _scrollTopWatch != null;
+
+  /// The back-to-top button was tapped.
+  void scrollTopStarted() {
+    _scrollTopDeadline?.cancel();
+    _scrollTopWatch = Stopwatch()..start();
+    _scrollTopHits = 0;
+    _scrollTopMisses = 0;
+    _scrollTopPending = 0;
+    _scrollTopSettled = false;
+    _scrollTopDeadline = Timer(scrollTopDeadline, _closeScrollTop);
+  }
+
+  /// The scroll reached the top; every thumbnail of the first screen has been
+  /// requested by now.
+  void scrollTopSettled() {
+    if (_scrollTopWatch == null) return;
+    _scrollTopSettled = true;
+    _maybeCloseScrollTop();
+  }
+
+  void _maybeCloseScrollTop() {
+    if (!_scrollTopSettled || _scrollTopPending > 0) return;
+    _closeScrollTop();
+  }
+
+  void _closeScrollTop() {
+    final watch = _scrollTopWatch;
+    if (watch == null) return;
+    _scrollTopWatch = null;
+    _scrollTopDeadline?.cancel();
+    _scrollTopDeadline = null;
+    unawaited(
+      DevLog.write(
+        'PERF',
+        '[PERF] scroll_top first_screen_ms=${watch.elapsedMilliseconds} '
+            'cache_hit=$_scrollTopHits/${_scrollTopHits + _scrollTopMisses} '
+            'pending=$_scrollTopPending',
+      ),
+    );
   }
 
   @visibleForTesting
@@ -275,6 +345,10 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     _hits = 0;
     _misses = 0;
     _resolved = 0;
+    _scrollTopDeadline?.cancel();
+    _scrollTopDeadline = null;
+    _scrollTopWatch = null;
+    _scrollTopPending = 0;
   }
 
   /// Frees a request without recording an outcome (e.g. the card scrolled
@@ -283,6 +357,7 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     if (request == null) return;
     if (_open.remove(request.id) != null) {
       _resolved++;
+      _scrollTopClosed();
       _afterChange();
     }
   }
@@ -290,7 +365,16 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   Duration? _resolve(ThumbnailRequest request) {
     if (_open.remove(request.id) == null) return null;
     _resolved++;
+    _scrollTopClosed();
     return DateTime.now().difference(request.issuedAt);
+  }
+
+  /// A request of the scroll-to-top probe ended (frame, failure, timeout or
+  /// card gone), so it no longer holds the line back.
+  void _scrollTopClosed() {
+    if (_scrollTopWatch == null || _scrollTopPending <= 0) return;
+    _scrollTopPending--;
+    _maybeCloseScrollTop();
   }
 
   /// Keeps the periodic timer alive only while something is in flight, so the

@@ -34,6 +34,11 @@ void backgroundMain() {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Local thumbnails decode at 160 px (media grid) or 400 px (waterfall
+  // cover), about 100 KB and 640 KB each. Flutter's 100 MB default keeps some
+  // 160 covers; one and a half times that lets the first screens of a long
+  // list stay in the cache while the cards next to them decode.
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 160 << 20;
   CrashReport.install();
   await CrashReport.reportPrevious();
   FrameTimingLog.instance.setEnabled((await AppSettings.load()).recordFrameTiming);

@@ -14,8 +14,24 @@ class FrameTimingLog {
   int _cards = 0;
   int _badges = 0;
 
+  /// The badges whose rotating arc is running right now. Each one repaints
+  /// every frame, so the count is printed with the frame timings: a high
+  /// raster_p90 with card=0 reads against it.
+  final Set<Object> _animatingBadges = {};
+
+  int get animatedBadgeCount => _animatingBadges.length;
+
   void gridBuilt() {
     if (_timer != null) _grids++;
+  }
+
+  /// Called by a badge when its arc starts or stops spinning.
+  void badgeAnimating(Object badge, bool animating) {
+    if (animating) {
+      _animatingBadges.add(badge);
+    } else {
+      _animatingBadges.remove(badge);
+    }
   }
 
   void cardBuilt() {
@@ -63,7 +79,8 @@ class FrameTimingLog {
         'PERF',
         '[PERF] frames n=$n build_p50=${percentile(build, .5)} '
             'build_p90=${percentile(build, .9)} raster_p50=${percentile(raster, .5)} '
-            'raster_p90=${percentile(raster, .9)} jank=$jank',
+            'raster_p90=${percentile(raster, .9)} jank=$jank '
+            'animated_badges=${_animatingBadges.length}',
       ),
     );
     unawaited(DevLog.write('PERF', rebuilds));
