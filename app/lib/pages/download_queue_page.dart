@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/models.dart';
 import '../services/download_manager.dart';
@@ -84,6 +85,8 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
   List<DownloadBatch> _batches = const [];
   final _transfer = TransferClient();
   List<TransferJobSnapshot> _restores = const [];
+  static const _hiddenKey = 'downloadQueueHidden136';
+  Set<String> _hidden = {};
   bool _loading = true;
   bool _busy = false;
   Timer? _poll;
@@ -106,25 +109,75 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
   Future<void> _refresh() async {
     if (!mounted) return;
     final list = await DownloadManager.instance.liveBatches();
+    final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {
-      // Only what is still downloading (or paused); finished batches belong
-      // to the history.
+      _hidden = (prefs.getStringList(_hiddenKey) ?? const []).toSet();
       _batches = [
-        for (final b in list)
-          if (!b.cancelledByDeletion && (!b.isTerminal || b.failedCount > 0)) b,
+        for (final batch in list)
+          if (!batch.cancelledByDeletion &&
+              (!batch.isTerminal || !_hidden.contains(_batchKey(batch))))
+            batch,
       ];
       _loading = false;
     });
-    try {
-      final snapshots = await _transfer.snapshot();
-      if (!mounted) return;
-      setState(() {
-        _restores = snapshots.where((job) =>
-            job.driveAssetId != null && !const {'done', 'canceled'}.contains(job.state)).toList();
-      });
-    } catch (_) {}
+    final snapshots = await _transfer.snapshot().catchError(
+      (Object _) => _restores,
+    );
+    if (!mounted) return;
+    setState(() {
+      _restores = [
+        for (final job in snapshots)
+          if (job.driveAssetId != null &&
+              job.state != 'canceled' &&
+              (!(job.state == 'done' || _restoreFailed(job)) ||
+                  !_hidden.contains(_restoreKey(job))))
+            job,
+      ];
+    });
   }
+
+  String _batchKey(DownloadBatch batch) =>
+      'batch:${batch.batchId}:${batch.updatedAt}';
+  String _restoreKey(TransferJobSnapshot job) =>
+      'restore:${job.jobId}:${job.updatedAt}';
+
+  bool _restoreFailed(TransferJobSnapshot job) =>
+      job.state == 'failed' || job.state == 'interrupted';
+
+  String _restoreFailureLabel(TransferJobSnapshot job) {
+    if (job.cloudMissing ||
+        (job.pairId != null &&
+            _restores.any(
+              (other) => other.pairId == job.pairId && other.cloudMissing,
+            ))) {
+      return '云端文件已删除';
+    }
+    return switch (job.restoreFailure) {
+      'needs_auth' => 'Google Drive 需要重新授权',
+      'md5_mismatch' || 'restore_metadata_changed' => '云端文件校验失败',
+      'network_error_while_validated' => '网络连接失败',
+      final String code when code.startsWith('http_') =>
+        'Google Drive HTTP ${code.substring(5)}',
+      _ => '恢复失败',
+    };
+  }
+
+  Future<void> _hide(Iterable<String> keys) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_hiddenKey, {..._hidden, ...keys}.toList());
+  }
+
+  Future<void> _clearTerminal({required bool failed}) => _run(
+    () => _hide([
+      for (final batch in _batches)
+        if (batch.isTerminal && (batch.failedCount > 0) == failed)
+          _batchKey(batch),
+      for (final job in _restores)
+        if (failed ? _restoreFailed(job) : job.state == 'done')
+          _restoreKey(job),
+    ]),
+  );
 
   Future<void> _run(Future<void> Function() action) async {
     if (_busy) return;
@@ -149,9 +202,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       builder: (ctx) => AlertDialog(
         title: Text(batch.isTerminal ? '删除下载任务' : '取消下载？'),
         content: Text(
-          batch.isTerminal
-              ? '从队列中移除这条记录？已保存的文件不会被删除。'
-              : '取消并删除已下载部分？',
+          batch.isTerminal ? '从队列中移除这条记录？已保存的文件不会被删除。' : '取消并删除已下载部分？',
         ),
         actions: [
           TextButton(
@@ -166,11 +217,21 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       ),
     );
     if (ok == true) {
-      await _run(() => DownloadManager.instance.removeBatch(batch, source: 'queue_remove'));
+      await _run(
+        () => batch.isTerminal
+            ? _hide([_batchKey(batch)])
+            : DownloadManager.instance.removeBatch(
+                batch,
+                source: 'queue_remove',
+              ),
+      );
     }
   }
 
-  Future<void> _cancelJobWithConfirm(DownloadBatch batch, DownloadJob job) async {
+  Future<void> _cancelJobWithConfirm(
+    DownloadBatch batch,
+    DownloadJob job,
+  ) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -189,7 +250,10 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       ),
     );
     if (ok == true) {
-      await _run(() => DownloadManager.instance.cancelJob(batch, job, source: 'queue_job'));
+      await _run(
+        () =>
+            DownloadManager.instance.cancelJob(batch, job, source: 'queue_job'),
+      );
     }
   }
 
@@ -223,11 +287,21 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       appBar: AppBar(
         title: const Text('下载队列'),
         actions: [
-          if (_batches.isNotEmpty)
+          TextButton(
+            onPressed: _busy ? null : () => _clearTerminal(failed: false),
+            child: const Text('清空已完成'),
+          ),
+          PopupMenuButton<bool>(
+            tooltip: '下载队列操作',
+            enabled: !_busy,
+            onSelected: (failed) => _clearTerminal(failed: failed),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: true, child: Text('清空失败')),
+            ],
+          ),
+          if (_batches.any((batch) => !batch.isTerminal))
             TextButton(
-              onPressed: _busy
-                  ? null
-                  : _cancelAllWithConfirm,
+              onPressed: _busy ? null : _cancelAllWithConfirm,
               child: const Text('全部取消'),
             ),
         ],
@@ -248,12 +322,15 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
               itemBuilder: (_, index) {
                 if (index < _restores.length) {
                   final job = _restores[index];
-                  final canRetry = job.state == 'failed' || job.state == 'interrupted';
+                  final failed = _restoreFailed(job);
+                  final failureLabel = _restoreFailureLabel(job);
+                  final canRetry = failed && failureLabel != '云端文件已删除';
                   final details = switch (job.state) {
-                    'waiting_network' => '等待网络或 Wi-Fi',
+                    'waiting_network' => job.waitingWifi ? '等待 Wi-Fi' : '等待网络',
                     'finishing' => '正在写入相册',
                     'waiting_pair' => '等待同组文件',
-                    'failed' || 'interrupted' => '恢复失败',
+                    'failed' || 'interrupted' => failureLabel,
+                    'done' => '已完成',
                     _ => '从云端恢复',
                   };
                   return Card(
@@ -261,55 +338,76 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
                       leading: const Icon(Icons.cloud_download_outlined),
                       title: Text(job.title ?? '从云端恢复'),
                       subtitle: Text('从云端恢复 · $details'),
-                      trailing: IconButton(
-                        tooltip: canRetry ? '重试' : '取消',
-                        icon: Icon(canRetry ? Icons.refresh : Icons.close),
-                        onPressed: () async {
-                          if (canRetry) {
-                            await _transfer.retry(job.jobId);
-                          } else {
-                            await _transfer.cancel(job.jobId);
-                          }
-                          await _refresh();
-                        },
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (canRetry)
+                            IconButton(
+                              tooltip: '重试',
+                              icon: const Icon(Icons.refresh),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(() async {
+                                      await _transfer.retry(job.jobId);
+                                    }),
+                            ),
+                          if (failed)
+                            IconButton(
+                              tooltip: '删除',
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(() => _hide([_restoreKey(job)])),
+                            )
+                          else if (job.state != 'done')
+                            IconButton(
+                              tooltip: '取消',
+                              icon: const Icon(Icons.close),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(() async {
+                                      await _transfer.cancel(job.jobId);
+                                    }),
+                            ),
+                        ],
                       ),
                     ),
                   );
                 }
                 final i = index - _restores.length;
                 return _BatchCard(
-                batch: _batches[i],
-                stalled: _batches[i].isStalledAt(now),
-                busy: _busy,
-                onCancelJob: (j) => _cancelJobWithConfirm(_batches[i], j),
-                onRetryJob: (j) => _run(() async {
-                  final owned = await DownloadManager.instance.forceAdopt(
-                    _batches[i],
-                  );
-                  final job = owned.jobs.firstWhere((x) => x.key == j.key);
-                  await DownloadManager.instance.retryJob(owned, job);
-                }),
-                onRetryAll: () => _run(() async {
-                  final owned = await DownloadManager.instance.forceAdopt(
-                    _batches[i],
-                  );
-                  await DownloadManager.instance.retryBatch(owned);
-                }),
-                onToggle: () => _run(() async {
-                  final b = _batches[i];
-                  final dm = DownloadManager.instance;
-                  if (b.isTerminal && b.failedCount > 0) {
-                    await dm.retryBatch(await dm.forceAdopt(b));
-                  } else if (b.isPaused) {
-                    await dm.resumeBatch(b);
-                  } else if (b.isStalledAt(now)) {
-                    final owned = await dm.forceAdopt(b);
-                    await dm.restartBatch(owned);
-                  } else {
-                    await dm.pauseBatch(b);
-                  }
-                }),
-                onRemove: () => _confirmRemove(_batches[i]),
+                  batch: _batches[i],
+                  stalled: _batches[i].isStalledAt(now),
+                  busy: _busy,
+                  onCancelJob: (j) => _cancelJobWithConfirm(_batches[i], j),
+                  onRetryJob: (j) => _run(() async {
+                    final owned = await DownloadManager.instance.forceAdopt(
+                      _batches[i],
+                    );
+                    final job = owned.jobs.firstWhere((x) => x.key == j.key);
+                    await DownloadManager.instance.retryJob(owned, job);
+                  }),
+                  onRetryAll: () => _run(() async {
+                    final owned = await DownloadManager.instance.forceAdopt(
+                      _batches[i],
+                    );
+                    await DownloadManager.instance.retryBatch(owned);
+                  }),
+                  onToggle: () => _run(() async {
+                    final b = _batches[i];
+                    final dm = DownloadManager.instance;
+                    if (b.isTerminal && b.failedCount > 0) {
+                      await dm.retryBatch(await dm.forceAdopt(b));
+                    } else if (b.isPaused) {
+                      await dm.resumeBatch(b);
+                    } else if (b.isStalledAt(now)) {
+                      final owned = await dm.forceAdopt(b);
+                      await dm.restartBatch(owned);
+                    } else {
+                      await dm.pauseBatch(b);
+                    }
+                  }),
+                  onRemove: () => _confirmRemove(_batches[i]),
                 );
               },
             ),

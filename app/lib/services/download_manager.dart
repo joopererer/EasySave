@@ -1925,6 +1925,9 @@ class DownloadManager extends ChangeNotifier {
     final oldType = _lastNetworkType;
     if (oldType == newType) return;
     _lastNetworkType = newType;
+    if (owner == DownloadBatch.sourceMain) {
+      unawaited(_refreshDriveRestoreState());
+    }
 
     unawaited(
       DevLog.write(
@@ -9605,7 +9608,14 @@ class DownloadManager extends ChangeNotifier {
       }, waitingWifi: {
         for (final job in snapshots)
           if (job.driveAssetId != null && job.waitingWifi) job.driveAssetId!,
-      });
+      }, waitingNetwork: {
+        for (final job in snapshots)
+          if (job.driveAssetId != null && job.state == 'waiting_network' &&
+              !job.waitingWifi) job.driveAssetId!,
+      }, activeCount: snapshots.where((job) =>
+          job.driveAssetId != null &&
+          !const {'done', 'failed', 'canceled', 'interrupted'}.contains(job.state)
+      ).length);
     } catch (_) {}
   }
 

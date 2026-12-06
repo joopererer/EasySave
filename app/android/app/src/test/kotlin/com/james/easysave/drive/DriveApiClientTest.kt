@@ -93,6 +93,43 @@ class DriveApiClientTest {
     }
 
     @Test
+    fun `cloud deletion trashes all matching files across pages`() = runBlocking {
+        val token = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"main"}],"nextPageToken":"next"}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"thumb"}]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("{}").build())
+        server.enqueue(MockResponse.Builder().code(410).build())
+        assertEquals(1, createClient().trashByAssetId("x:42#1:main", token))
+        assertEquals("GET", server.takeRequest().method)
+        assertTrue(server.takeRequest().url.queryParameter("pageToken") == "next")
+        for (id in listOf("main", "thumb")) {
+            val request = server.takeRequest()
+            assertEquals("PATCH", request.method)
+            assertTrue(request.url.encodedPath.endsWith("/files/$id"))
+            assertEquals("""{"trashed":true}""", request.body?.utf8())
+        }
+    }
+
+    @Test
+    fun `cloud deletion uses the post key for whole-post JSON`() = runBlocking {
+        val token = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"post-json"}]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("{}").build())
+
+        assertEquals(1, createClient().trashByAssetId("post:x:42", token))
+        val query = server.takeRequest().url.queryParameter("q").orEmpty()
+        assertTrue(query.contains("key='postKey' and value='x:42'"))
+        assertTrue(query.contains("key='kind' and value='post'"))
+        assertEquals("/drive/v3/files/post-json", server.takeRequest().url.encodedPath)
+    }
+
+    @Test
     fun `new media uploads to the platform while a month move is in flight`() = runBlocking {
         val token = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "token"
@@ -959,7 +996,7 @@ class DriveApiClientTest {
     }
 
     @Test
-    fun `deleteByAssetId deletes matching non-trashed Drive file`() = runBlocking {
+    fun `trashByAssetId moves the matching Drive file to the trash`() = runBlocking {
         server.enqueue(
             MockResponse.Builder()
                 .code(200)
@@ -973,12 +1010,13 @@ class DriveApiClientTest {
             override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
-        val deleted = createClient().deleteByAssetId("xhs:p9#1:main", tokenProvider)
-        assertTrue(deleted)
+        val trashed = createClient().trashByAssetId("xhs:p9#1:main", tokenProvider)
+        assertEquals(1, trashed)
         val searchReq = server.takeRequest()
         val delReq = server.takeRequest()
         assertEquals("GET", searchReq.method)
-        assertEquals("DELETE", delReq.method)
+        assertEquals("PATCH", delReq.method)
+        assertEquals("""{"trashed":true}""", delReq.body?.utf8())
         assertTrue(delReq.url.encodedPath.contains("drv_del_1"))
     }
 

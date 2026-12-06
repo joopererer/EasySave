@@ -52,10 +52,20 @@ object TransferChannels {
         val base = job.toMap()
         if (!job.jobId.startsWith("drive-restore-")) return base
         val file = java.io.File(context.filesDir, "transfers/${job.jobId}.meta")
-        val payload = TransferMeta.read(file)?.driveRestore ?: return base
+        val meta = TransferMeta.read(file) ?: return base
+        val payload = meta.driveRestore ?: return base
         return base + mapOf(
             "driveAssetId" to payload.optString("assetId"),
             "driveFileId" to payload.optString("fileId"),
+            "restoreFailure" to meta.restoreFailure,
+            "cloudMissing" to (job.state == JobState.FAILED &&
+                (meta.restoreFailure == "cloud_missing" ||
+                    com.james.easysave.drive.DriveUploadStore(context).use { store ->
+                        store.getJob(payload.optString("assetId"))?.let {
+                            it.state == com.james.easysave.drive.DriveJobState.CLOUD_MISSING &&
+                                it.driveFileId == payload.optString("fileId")
+                        } == true
+                    })),
             "platform" to job.platform,
             "postId" to job.postId,
             "itemIndex" to job.itemIndex,

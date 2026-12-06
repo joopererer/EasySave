@@ -904,6 +904,83 @@ class TransferSchedulerTest {
     }
 
     @Test
+    fun restoreWaitsOfflineAfterColdStartAndWakesWhenMonitorReattaches() = runBlocking {
+        val checker = TestNetworkChecker(isValidated = false)
+        val workerStarted = CompletableDeferred<Unit>()
+        fun newScheduler() = TransferScheduler(
+            store = store,
+            scope = testScope,
+            networkChecker = checker,
+            restoreWifiOnly = { false },
+            workerFactory = {
+                object : TransferWorker {
+                    override suspend fun execute(job: TransferJob, onProgress: suspend (Long, Long) -> Unit): WorkerResult {
+                        workerStarted.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                }
+            },
+        )
+        val job = TransferJob("drive-restore-cold-start")
+        val first = newScheduler()
+        first.send(SchedulerEvent.EnqueueRestore(listOf(job)))
+        pollUntil { first.notificationSnapshot.waitingNetworkCount == 1 }
+        assertFalse(first.notificationSnapshot.isIdle)
+        assertFalse(workerStarted.isCompleted)
+        first.shutdown()
+
+        val restarted = newScheduler()
+        val monitor = TransferNetworkMonitor(context, restarted, checker)
+        try {
+            restarted.handleRestoreFromStore()
+            pollUntil { restarted.notificationSnapshot.waitingNetworkCount == 1 }
+            assertFalse(workerStarted.isCompleted)
+            checker.isValidated = true
+            monitor.start()
+            pollUntil { workerStarted.isCompleted }
+        } finally {
+            monitor.stop()
+            restarted.shutdown()
+        }
+    }
+
+    @Test
+    fun socketFailureDuringDownloadWaitsForNetworkWithoutSpendingRetry() = runBlocking {
+        val checker = TestNetworkChecker()
+        val clock = TestTransferClock()
+        val started = CompletableDeferred<Unit>()
+        val disconnect = CompletableDeferred<Unit>()
+        val scheduler = TransferScheduler(
+            store = store,
+            scope = testScope,
+            networkChecker = checker,
+            clock = clock,
+            workerFactory = {
+                object : TransferWorker {
+                    override suspend fun execute(job: TransferJob, onProgress: suspend (Long, Long) -> Unit): WorkerResult {
+                        started.complete(Unit)
+                        disconnect.await()
+                        throw java.net.SocketException("test")
+                    }
+                }
+            },
+        )
+        val job = TransferJob("socket-disconnect")
+        try {
+            scheduler.send(SchedulerEvent.Enqueue(job))
+            pollUntil { started.isCompleted }
+            checker.isValidated = false
+            disconnect.complete(Unit)
+            pollUntil { clock.scheduledTasks.any { !it.isCancelled && it.delayMs == 2000L } }
+            clock.advanceTimeBy(2000L)
+            pollUntil { scheduler.notificationSnapshot.waitingNetworkCount == 1 }
+            assertEquals(0, scheduler.jobs[job.jobId]?.retryCount)
+        } finally {
+            scheduler.shutdown()
+        }
+    }
+
+    @Test
     fun restoreWaitsForWifiAndCanCancelOnlyOneJob() = runBlocking {
         var unmetered = false
         val started = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()

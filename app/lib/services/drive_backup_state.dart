@@ -72,6 +72,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
   Map<String, String> _remoteMedia = const {};
   Set<String> _restoringAssets = const {};
   Set<String> _restoreWifiAssets = const {};
+  Set<String> _restoreNetworkAssets = const {};
+  final activeRestoreCount = ValueNotifier<int>(0);
   final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
   final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
   final ValueNotifier<DriveQueueSummary> queueSummaryNotifier = ValueNotifier(
@@ -136,8 +138,32 @@ class DriveBackupCoordinator extends ChangeNotifier {
   bool isRestoringAsset(String? assetId) => _restoringAssets.contains(assetId);
   bool isRestoreWaitingWifi(String? assetId) => _restoreWifiAssets.contains(assetId);
 
-  void updateRestoringAssets(Set<String> assets, {Set<String> waitingWifi = const {}}) {
-    if (setEquals(_restoringAssets, assets) && setEquals(_restoreWifiAssets, waitingWifi)) return;
+  bool isRestoreWaitingNetwork(String? assetId) => _restoreNetworkAssets.contains(assetId);
+
+  String? restoreActionLabel(HistoryRecord record, {int? itemIndex}) {
+    final prefix = '${postKey(record.platform, record.postId)}#';
+    bool matches(String assetId) => itemIndex == null
+        ? assetId.startsWith(prefix)
+        : assetId.startsWith('$prefix$itemIndex:');
+    if (_restoreWifiAssets.any(matches)) return '等待 Wi-Fi';
+    if (_restoreNetworkAssets.any(matches)) return '等待网络';
+    if (_restoringAssets.any(matches)) return '下载中…';
+    return null;
+  }
+
+  void updateRestoringAssets(
+    Set<String> assets, {
+    Set<String> waitingWifi = const {},
+    Set<String> waitingNetwork = const {},
+    int? activeCount,
+  }) {
+    activeRestoreCount.value = activeCount ?? assets.length;
+    if (setEquals(_restoringAssets, assets) &&
+        setEquals(_restoreWifiAssets, waitingWifi) &&
+        setEquals(_restoreNetworkAssets, waitingNetwork)) {
+      return;
+    }
+    _restoreNetworkAssets = waitingNetwork;
     final affected = {..._restoringAssets, ...assets};
     _restoringAssets = assets;
     _restoreWifiAssets = waitingWifi;
@@ -302,6 +328,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
     if (_restoreWifiAssets.any((id) => id.startsWith(prefix))) {
       return DriveBackupState.waitingWifi;
     }
+    if (_restoreNetworkAssets.any((id) => id.startsWith(prefix))) {
+      return DriveBackupState.waitingNetwork;
+    }
     if (_restoringAssets.any((id) => id.startsWith(prefix))) {
       return DriveBackupState.restoring;
     }
@@ -317,6 +346,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
     if (isRestoreWaitingWifi(assetIdForFile(record, file))) {
       return DriveBackupState.waitingWifi;
+    }
+    if (isRestoreWaitingNetwork(assetIdForFile(record, file))) {
+      return DriveBackupState.waitingNetwork;
     }
     if (isRestoringAsset(assetIdForFile(record, file))) {
       return DriveBackupState.restoring;
@@ -770,9 +802,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
     _jobsByPostKey.clear();
     for (final job in jobs) {
       _jobsByAssetId[job.assetId] = job;
-      _jobsByPostKey
-          .putIfAbsent(postKey(job.platform, job.postId), () => [])
-          .add(job);
+      if (job.kind != 'delete') {
+        _jobsByPostKey
+            .putIfAbsent(postKey(job.platform, job.postId), () => [])
+            .add(job);
+      }
     }
     _pausedReason = pausedReason;
     _wifiOnly = wifiOnly;
@@ -847,6 +881,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   void _onEvent(DriveUploadEvent event) {
+    if (event.kind == 'delete') {
+      unawaited(refresh());
+      return;
+    }
     // A delivered event is the only real proof the bridge is alive; it resets
     // the re-subscribe backoff (build 113).
     if (_resubAttempts > 0) _resubAttempts = 0;

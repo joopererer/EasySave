@@ -10,6 +10,21 @@ class FrameTimingLog {
 
   final List<FrameTiming> _frames = [];
   Timer? _timer;
+  int _grids = 0;
+  int _cards = 0;
+  int _badges = 0;
+
+  void gridBuilt() {
+    if (_timer != null) _grids++;
+  }
+
+  void cardBuilt() {
+    if (_timer != null) _cards++;
+  }
+
+  void badgeBuilt() {
+    if (_timer != null) _badges++;
+  }
 
   void setEnabled(bool enabled) {
     if (enabled == (_timer != null)) return;
@@ -22,25 +37,35 @@ class FrameTimingLog {
       _timer?.cancel();
       _timer = null;
       _frames.clear();
+      _grids = _cards = _badges = 0;
     }
   }
 
   void _collect(List<FrameTiming> timings) => _frames.addAll(timings);
 
   void _report() {
+    final rebuilds = '[PERF] rebuilds grid=$_grids card=$_cards badge=$_badges';
+    _grids = _cards = _badges = 0;
     if (_frames.isEmpty) return;
-    final build = _frames.map((t) => t.buildDuration.inMicroseconds).toList()..sort();
-    final raster = _frames.map((t) => t.rasterDuration.inMicroseconds).toList()..sort();
+    final build = _frames.map((t) => t.buildDuration.inMicroseconds).toList()
+      ..sort();
+    final raster = _frames.map((t) => t.rasterDuration.inMicroseconds).toList()
+      ..sort();
     final n = _frames.length;
-    final jank = _frames.where((t) => t.totalSpan.inMicroseconds > 16700).length;
+    final jank = _frames
+        .where((t) => t.totalSpan.inMicroseconds > 16700)
+        .length;
     _frames.clear();
     String percentile(List<int> values, double p) =>
         (values[(n * p).ceil() - 1] / 1000).toStringAsFixed(2);
-    unawaited(DevLog.write(
-      'PERF',
-      '[PERF] frames n=$n build_p50=${percentile(build, .5)} '
-      'build_p90=${percentile(build, .9)} raster_p50=${percentile(raster, .5)} '
-      'raster_p90=${percentile(raster, .9)} jank=$jank',
-    ));
+    unawaited(
+      DevLog.write(
+        'PERF',
+        '[PERF] frames n=$n build_p50=${percentile(build, .5)} '
+            'build_p90=${percentile(build, .9)} raster_p50=${percentile(raster, .5)} '
+            'raster_p90=${percentile(raster, .9)} jank=$jank',
+      ),
+    );
+    unawaited(DevLog.write('PERF', rebuilds));
   }
 }

@@ -199,7 +199,9 @@ class DriveUploadScheduler(
         return jobs.values.none {
             it.state == DriveJobState.QUEUED ||
                 it.state == DriveJobState.UPLOADING ||
-                it.state == DriveJobState.VERIFYING
+                it.state == DriveJobState.VERIFYING ||
+                it.state == DriveJobState.WAITING_NETWORK ||
+                it.state == DriveJobState.WAITING_WIFI
         }
     }
 
@@ -512,6 +514,19 @@ class DriveUploadScheduler(
                     if (existing != null && !existing.state.isTerminal) {
                         continue
                     }
+                    if (j.kind == DriveUploadJob.KIND_DELETE) {
+                        val target = jobs[j.mediaId]
+                        if (target != null && !target.state.isTerminal) {
+                            if (activeAssetId == target.assetId) {
+                                activeCoroutineJob?.cancel()
+                                activeCoroutineJob = null
+                                activeAssetId = null
+                                networkWaiter?.cancel()
+                                networkWaiter = null
+                            }
+                            updateJobState(target, DriveJobState.CANCELLED, reason = "cancelled")
+                        }
+                    }
                     if (j.kind == DriveUploadJob.KIND_MEDIA &&
                         existing != null &&
                         existing.state == DriveJobState.DONE &&
@@ -712,6 +727,21 @@ class DriveUploadScheduler(
                 }
                 val cur = jobs[event.assetId]
                 if (cur != null && cur.reason != "cancelled") {
+                    if (cur.kind == DriveUploadJob.KIND_DELETE && event.state == DriveJobState.DONE) {
+                        val target = cur.mediaId
+                        jobs.remove(target)
+                        val cache = jobStore as? DriveUploadStore
+                        if (cache != null) {
+                            if (target.startsWith("post:")) {
+                                cache.getPostCacheByKey(target.removePrefix("post:"))?.let {
+                                    cache.deletePostCache(it.driveFileId)
+                                }
+                            } else {
+                                cache.getJob(target)?.driveFileId?.let { cache.markRemoteMediaTrashed(it) }
+                            }
+                        }
+                        jobStore.deleteJob(target)
+                    }
                     val updated = updateJobState(
                         cur = cur,
                         newState = event.state,
@@ -721,7 +751,21 @@ class DriveUploadScheduler(
                         md5 = event.md5 ?: cur.md5,
                     )
                     if (updated.state == DriveJobState.DONE) {
-                        maybeEnqueuePostJson(updated)
+                        if (updated.kind == DriveUploadJob.KIND_DELETE) {
+                            val target = updated.mediaId
+                            if (!target.startsWith("post:") &&
+                                jobs["delete:${NativePostJsonBuilder.postAssetId(updated.platform, updated.postId)}"] == null &&
+                                jobs.values.none {
+                                    it.kind == DriveUploadJob.KIND_DELETE &&
+                                        it.platform == updated.platform && it.postId == updated.postId &&
+                                        !it.state.isTerminal
+                                }
+                            ) {
+                                enqueuePostJson(updated.platform, updated.postId, "cloud_delete")
+                            }
+                        } else {
+                            maybeEnqueuePostJson(updated)
+                        }
                     }
                 }
                 dispatchNextIfIdle()
@@ -815,7 +859,31 @@ class DriveUploadScheduler(
         }
     }
 
+    private suspend fun runDeleteWorker(job: DriveUploadJob) {
+        while (true) {
+            try {
+                awaitNetworkConstraint(job)
+                val trashed = apiClient.trashByAssetId(job.mediaId, tokenProvider)
+                DriveLog.d("[DRIVE] cloud_delete state=done trashed=$trashed")
+                send(DriveSchedulerEvent.WorkerFinished(job.assetId, DriveJobState.DONE))
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (error is IOException && !networkChecker.isDefaultNetworkValidated()) continue
+                val reason = (error as? DriveApiException)?.code ?: "cloud_delete_failed"
+                DriveLog.d("[DRIVE] cloud_delete state=failed reason=$reason")
+                send(DriveSchedulerEvent.WorkerFinished(job.assetId, DriveJobState.FAILED, reason))
+                return
+            }
+        }
+    }
+
     private suspend fun runWorker(job: DriveUploadJob) {
+        if (job.kind == DriveUploadJob.KIND_DELETE) {
+            runDeleteWorker(job)
+            return
+        }
         if (job.kind == DriveUploadJob.KIND_POST) {
             runPostJsonWorker(job)
             return
@@ -1258,6 +1326,7 @@ class DriveUploadScheduler(
     }
 
     private fun notifyIdleChanged() {
-        onIdleChanged?.invoke(isIdle())
+        publishNotificationSnapshot()
+        onIdleChanged?.invoke(notificationSnapshot.isIdle)
     }
 }

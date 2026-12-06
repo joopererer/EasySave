@@ -110,6 +110,7 @@ data class DriveUploadJob(
     companion object {
         const val KIND_MEDIA = "media"
         const val KIND_POST = "post"
+        const val KIND_DELETE = "delete"
     }
 }
 

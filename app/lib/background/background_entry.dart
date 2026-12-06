@@ -12,6 +12,7 @@ import '../core/dev_log.dart';
 import '../core/error_copy.dart';
 import '../core/models.dart';
 import '../core/media_request.dart';
+import '../services/crash_report.dart';
 import '../services/media_request_policy.dart';
 import '../services/site_registry.dart';
 import '../services/download_manager.dart';
@@ -98,6 +99,7 @@ Completer<List<int>?>? _selectCompleter;
 /// in `main.dart`).
 void backgroundEntry() {
   WidgetsFlutterBinding.ensureInitialized();
+  CrashReport.install();
   // This isolate owns the batches it starts: it is the only one allowed to
   // save them to the album and write their history record (the main isolate
   // reads the same SharedPreferences snapshots and must ignore them).

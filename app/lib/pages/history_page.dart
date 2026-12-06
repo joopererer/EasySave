@@ -26,6 +26,7 @@ import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_backfill_service.dart';
 import '../services/history_db.dart';
+import '../services/frame_timing_log.dart';
 import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
 import '../services/history_io.dart';
@@ -45,6 +46,7 @@ import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/history_filter_bar.dart';
+import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
 import 'cloud_backup_page.dart';
@@ -165,6 +167,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   /// One key per card, so the card the user was looking at can be found again
   /// after a data update reorders the list.
+  final Map<String, DateTime> _anchorDates = {};
   final Map<String, GlobalKey> _anchors = <String, GlobalKey>{};
 
   /// A position waiting for the target list to exist and have a height.
@@ -1060,8 +1063,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Wraps a card with the key the anchor rules find it by (v1.11 batch 3).
   /// The card keeps its own key, so nothing about the list's own diffing
   /// changes.
-  Widget _anchored(String itemKey, Widget child) =>
-      KeyedSubtree(key: _anchors.putIfAbsent(itemKey, GlobalKey.new), child: child);
+  Widget _anchored(String itemKey, DateTime date, Widget child) {
+    _anchorDates[itemKey] = date;
+    return KeyedSubtree(
+      key: _anchors.putIfAbsent(itemKey, GlobalKey.new),
+      child: child,
+    );
+  }
+
+  String? _visibleScrollMonth() {
+    final date = _anchorDates[_captureAnchor()?.key];
+    return date == null ? null : '${date.year} 年 ${date.month} 月';
+  }
 
   // -------------------------------------------------------------- selection
 
@@ -1311,7 +1324,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     } on PlatformException catch (error) {
       message = switch (error.code) {
         'storage_full' => '存储空间不足，恢复未开始',
-        'cloud_missing' => '云端文件缺失，无法找回',
+        'cloud_missing' => '云端文件已删除',
         'needs_auth' => '请重新连接 Google Drive',
         'missing_metadata' => '恢复所需的云端文件信息不完整',
         _ => '无法开始从云端恢复',
@@ -1588,7 +1601,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               final assetIds = <String>[];
               for (final item in deletedItems) {
                 final matchingFiles = record0.files.where(
-                  (f) => f.itemIndex == item.index || f.itemIndex == item.index + 1,
+                  (f) => f.itemIndex == item.itemIndex,
                 );
                 for (final f in matchingFiles) {
                   assetIds.addAll(DriveBackupCoordinator.instance.assetIdsForFile(record0, f));
@@ -1609,8 +1622,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 }
                 // Deleting a single item keeps the posts JSON but rewrites it
                 // so its `files` array reflects the choice above.
-                await DriveBackupCoordinator.instance
-                    .upsertPostJsonFor(record0.platform, record0.postId);
+                if (!deleteDriveBackup) {
+                  await DriveBackupCoordinator.instance
+                      .upsertPostJsonFor(record0.platform, record0.postId);
+                }
                 await DriveBackupCoordinator.instance.refresh();
               } catch (_) {}
             },
@@ -1829,7 +1844,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           content: Text(
             driveProblem ?? '已删除 ${records.length} 条记录',
           ),
-          action: driveProblem == null
+          action: driveProblem == null && !result.deleteDriveBackup
               ? SnackBarAction(
                   label: '撤销',
                   onPressed: () async {
@@ -2113,7 +2128,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
   }
 
-  DateTime _fileSavedAt(HistThumbRef ref) {
+  final _mediaSavedDates = Expando<DateTime>();
+
+  DateTime _fileSavedAt(HistThumbRef ref) =>
+      _mediaSavedDates[ref] ??= _readMediaSavedAt(ref);
+
+  DateTime _readMediaSavedAt(HistThumbRef ref) {
     for (final f in ref.record.catalogFiles) {
       if (f.itemIndex == ref.itemIndex && f.savedAt > 0) {
         return DateTime.fromMillisecondsSinceEpoch(f.savedAt);
@@ -2281,8 +2301,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _queueButton() {
-    final count = _unfinished.length;
-    return _queueCircleButton(
+    return ValueListenableBuilder<int>(
+      valueListenable: DriveBackupCoordinator.instance.activeRestoreCount,
+      builder: (context, restoring, _) {
+        final count = _unfinished.length + restoring;
+        return _queueCircleButton(
       key: const Key('download_queue_button'),
       icon: Icons.download_for_offline_outlined,
       tooltip: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
@@ -2295,6 +2318,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         unawaited(_reload());
       },
       count: count,
+        );
+      },
     );
   }
 
@@ -2474,7 +2499,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     padding: const EdgeInsets.symmetric(vertical: 12),
                   ),
                   icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                  label: const Text('备份到 Drive'),
+                  label: const Text('备份'),
                   onPressed: _selected.isEmpty
                       ? null
                       : () async {
@@ -3018,7 +3043,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ],
       );
     }
-    final canRecover = _canRecoverRecord(record);
+    final restoreLabel = DriveBackupCoordinator.instance.restoreActionLabel(record);
+    final canRecover = restoreLabel == null && _canRecoverRecord(record);
     return Stack(
       children: [
         Opacity(opacity: 0.55, child: card),
@@ -3035,7 +3061,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               child: InkWell(
                 key: Key('unhide_post_${record.postId}'),
                 borderRadius: BorderRadius.circular(14),
-                onTap: canRecover
+                onTap: restoreLabel != null
+                    ? null
+                    : canRecover
                     ? () => _recoverRecord(record)
                     : () {
                         ScaffoldMessenger.of(context).showSnackBar(
@@ -3048,7 +3076,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     vertical: 4,
                   ),
                   child: Text(
-                    canRecover ? '找回' : '无法找回',
+                    restoreLabel ?? (canRecover ? '找回' : '无法找回'),
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -3198,20 +3226,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _buildModeView(HistoryView view) {
+    FrameTimingLog.instance.gridBuilt();
     final controller = _modeScroll.putIfAbsent(
       view,
       () => _newController(view),
     );
-    switch (view) {
-      case HistoryView.posts:
-        return _layout == HistoryLayout.waterfall
-            ? _postsWaterfall(controller)
-            : _postsList(controller);
-      case HistoryView.all:
-        return _allWaterfall(controller);
-      case HistoryView.creators:
-        return _creators(controller);
-    }
+    final child = switch (view) {
+      HistoryView.posts => _layout == HistoryLayout.waterfall
+          ? _postsWaterfall(controller)
+          : _postsList(controller),
+      HistoryView.all => _allWaterfall(controller),
+      HistoryView.creators => _creators(controller),
+    };
+    return HistoryFastScrollbar(
+      controller: controller,
+      visibleMonth: _visibleScrollMonth,
+      child: child,
+    );
   }
 
   /// Data changed. Every hidden mode now owes itself a rebuild, which it gets
@@ -3396,7 +3427,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   final key = _postKey(record);
                   return _wrapFirstRow(
                     gi == 0 && index == 0,
-                    _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
+                    _anchored(key, record.createdAt, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
                   builder: (context, driveState, _) {
                     final effectiveDriveState = record.isDeleted
@@ -3478,6 +3509,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       gi == 0 && index == 0,
                       _anchored(
                     key,
+                    record.createdAt,
                     _highlightWrapper(
                       record.postId,
                       Padding(
@@ -3608,7 +3640,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   final isDeletedItem =
                       ref.record.isDeleted || itemFiles.any(isDeletedHistoryFile);
                   final locator = GalleryLocatorService.instance;
-                  final canRecoverItem = itemFiles.any((f) {
+                  final canRecoverItem = _showDeleted && isDeletedItem && itemFiles.any((f) {
                     final localPresent = locator.hasAccess
                         ? (locator.getAssetById(f.mediaId) != null ||
                             locator.locateAsset(f, ref.record.postId) != null)
@@ -3623,6 +3655,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     gi == 0 && index == 0,
                     _anchored(
                   key,
+                  _fileSavedAt(ref),
                   _highlightWrapper(
                     ref.record.postId,
                     AllMediaCard(
@@ -3676,6 +3709,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               index == 0,
               _anchored(
             'c:${c.platform}:${c.authorName}',
+            DateTime.fromMillisecondsSinceEpoch(c.latestSavedMs),
             CreatorCard(
             authorName: c.authorName,
             platform: c.platform,

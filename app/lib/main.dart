@@ -10,6 +10,7 @@ import 'services/album_name_registry.dart';
 import 'services/backup/startup_backup_coordinator.dart';
 import 'services/bubble_service.dart';
 import 'services/download_manager.dart';
+import 'services/crash_report.dart';
 import 'services/drive_backup_state.dart';
 import 'services/frame_timing_log.dart';
 import 'services/gallery_locator_service.dart';
@@ -33,6 +34,8 @@ void backgroundMain() {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  CrashReport.install();
+  await CrashReport.reportPrevious();
   FrameTimingLog.instance.setEnabled((await AppSettings.load()).recordFrameTiming);
   // Let the native HostService tell us when the background engine wrote
   // history, and pick up an error notification tapped at cold start.

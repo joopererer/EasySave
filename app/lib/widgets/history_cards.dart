@@ -16,6 +16,7 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
+import '../services/frame_timing_log.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../theme/app_theme.dart';
@@ -47,10 +48,20 @@ String formatSavedAt(DateTime time) {
 /// Built from the rows the browser may show, so a post whose first file left
 /// the device still points at that same item (its placeholder) instead of
 /// silently jumping to another one.
-MediaItem? coverItemFor(HistoryRecord record) {
+final _coverItems = Expando<({MediaItem? item})>();
+final _allMediaItems = Expando<Map<int, MediaItem?>>();
+final _parsedPosts = Expando<ParsedPost>();
+
+ParsedPost _parsedPost(HistoryRecord record) =>
+    _parsedPosts[record] ??= record.toPost();
+
+MediaItem? coverItemFor(HistoryRecord record) =>
+    (_coverItems[record] ??= (item: _buildCoverItem(record))).item;
+
+MediaItem? _buildCoverItem(HistoryRecord record) {
   final entries = pairSavedMedia(record.savedFiles);
   final isCoverLive = entries.isNotEmpty && entries.first.isLive;
-  final post = record.toPost();
+  final post = _parsedPost(record);
   if (post.items.isEmpty) {
     if (entries.isNotEmpty) {
       final first = entries.first;
@@ -136,10 +147,15 @@ double allMediaCardHeight(MediaItem? item, double width) =>
     width / aspectRatioFor(item);
 
 /// The media item an [AllMediaCard] shows for [itemIndex].
-MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) {
+MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) =>
+    (_allMediaItems[record] ??= {}).putIfAbsent(
+      itemIndex, () => _buildAllMediaItem(record, itemIndex),
+    );
+
+MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
   final entries = pairSavedMedia(record.catalogFiles);
   final matchingEntry = entries.where((e) => e.itemIndex == itemIndex).firstOrNull;
-  final post = record.toPost();
+  final post = _parsedPost(record);
   final visible = record.visibleFiles;
   final is1Based = visible.isNotEmpty &&
       visible.every((f) => f.itemIndex > 0);
@@ -207,7 +223,7 @@ class HistoryThumb extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final locator = GalleryLocatorService.instance;
-    final items = record.toPost().items;
+    final items = _parsedPost(record).items;
     final visible = record.visibleFiles;
     final candidates = showDeleted ? record.visibleFilesWithDeleted : visible;
     final index = itemIndex == null
@@ -1008,6 +1024,7 @@ class WaterfallPostCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     final cover = coverItemFor(record);
     final itemCount = savedMediaEntryCount(
       showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
@@ -1285,6 +1302,7 @@ class ListPostRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     final cover = coverItemFor(record);
     // Items, never files: a Live photo's still and clip are one item, and this
     // number is what the row says (v1.11 build 59).
@@ -1519,6 +1537,7 @@ class AllMediaCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     final item = allMediaItemFor(record, itemIndex);
     final radius = BorderRadius.circular(16);
     final badge = listTypeBadge(item);
@@ -1552,7 +1571,15 @@ class AllMediaCard extends StatelessWidget {
                 Positioned(
                   right: 6,
                   bottom: 6,
-                  child: Material(
+                  child: ValueListenableBuilder<DriveBackupState>(
+                    valueListenable: DriveBackupCoordinator.instance.postStateListenable(
+                      record.platform, record.postId,
+                    ),
+                    builder: (context, _, _) {
+                      final label = DriveBackupCoordinator.instance.restoreActionLabel(
+                        record, itemIndex: itemIndex,
+                      );
+                    return Material(
                     color: canRecover
                         ? Theme.of(context).colorScheme.primaryContainer
                         : Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -1560,14 +1587,14 @@ class AllMediaCard extends StatelessWidget {
                     child: InkWell(
                       key: Key('unhide_media_${record.postId}_$itemIndex'),
                       borderRadius: BorderRadius.circular(12),
-                      onTap: canRecover ? onRecover : null,
+                      onTap: canRecover && label == null ? onRecover : null,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
                           vertical: 3,
                         ),
                         child: Text(
-                          canRecover ? '找回' : '无法找回',
+                          label ?? (canRecover ? '找回' : '无法找回'),
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
@@ -1580,6 +1607,8 @@ class AllMediaCard extends StatelessWidget {
                         ),
                       ),
                     ),
+                  );
+                    },
                   ),
                 ),
               if (badge != null)
@@ -1659,6 +1688,7 @@ class CreatorCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     return GestureDetector(
       onTap: onTap,
       child: Column(

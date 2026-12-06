@@ -30,6 +30,8 @@ class TransferJobSnapshot {
     this.driveAssetId,
     this.driveFileId,
     this.waitingWifi = false,
+    this.cloudMissing = false,
+    this.restoreFailure,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -60,6 +62,8 @@ class TransferJobSnapshot {
       driveAssetId: map['driveAssetId'] as String?,
       driveFileId: map['driveFileId'] as String?,
       waitingWifi: map['waitingWifi'] == true,
+      cloudMissing: map['cloudMissing'] == true,
+      restoreFailure: map['restoreFailure'] as String?,
     );
   }
 
@@ -89,6 +93,8 @@ class TransferJobSnapshot {
   final String? driveAssetId;
   final String? driveFileId;
   final bool waitingWifi;
+  final bool cloudMissing;
+  final String? restoreFailure;
 }
 
 /// 传输事件基类

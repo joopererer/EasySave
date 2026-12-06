@@ -1544,7 +1544,12 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
               .map((e) => e.item)
               .where((it) => result.succeededIndices.contains(it.index))
               .toList();
-          if (succeededItems.isNotEmpty) {
+          final wholePost = choice.deleteDriveBackup &&
+              _deleted.isEmpty &&
+              _items.every((item) => result.succeededIndices.contains(item.index));
+          if (wholePost && widget.onDeleteDrivePost != null) {
+            await widget.onDeleteDrivePost!();
+          } else if (succeededItems.isNotEmpty) {
             unawaited(
               widget.onDeleteDriveItems?.call(
                 succeededItems,
@@ -3599,6 +3604,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                   final reason = _deletedSourceReason;
                   final waitingWifi = DriveBackupCoordinator.instance
                       .isRestoreWaitingWifi(it.cloudAssetId);
+                  final waitingNetwork = DriveBackupCoordinator.instance
+                      .isRestoreWaitingNetwork(it.cloudAssetId);
                   final canRecover = it.asset != null ||
                       (it.canRecover && !DriveBackupCoordinator.instance
                           .isCloudMissingForAsset(it.cloudAssetId));
@@ -3610,7 +3617,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                         batch.jobs.any((job) => job.itemIndex == it.index + 1 && !job.isTerminal),
                   );
                   final action = canRecover ? widget.onRecover : widget.onRedownloadDeleted;
-                  final status = waitingWifi ? '等待 Wi-Fi' : reason ?? (it.asset != null
+                  final status = waitingWifi ? '等待 Wi-Fi' : waitingNetwork ? '等待网络' : reason ?? (it.asset != null
                       ? '本机有文件'
                       : canRecover ? '云端有备份' : '无法找回');
                   return Column(
@@ -3654,7 +3661,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                             }
                           },
                           child: Text(canRecover
-                              ? (waitingWifi ? '等待 Wi-Fi' : _deletedBusy || downloading ? '找回中…' : '找回')
+                              ? (waitingWifi ? '等待 Wi-Fi' : waitingNetwork ? '等待网络' : _deletedBusy || downloading ? '下载中…' : '找回')
                               : (_checkingDeletedSource ? '检查中…'
                                   : _deletedBusy || downloading ? '下载中…' : '重新下载')),
                         ),
@@ -3739,8 +3746,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                       if (mounted) setState(() => _deletedBusy = false);
                     }
                   },
-                  child: Text(missing ? '无法找回' : drive.isRestoreWaitingWifi(it.cloudAssetId)
-                      ? '等待 Wi-Fi' : restoring ? '找回中…' : '找回'),
+                  child: Text(missing ? '云端文件已删除' : drive.isRestoreWaitingWifi(it.cloudAssetId)
+                      ? '等待 Wi-Fi' : drive.isRestoreWaitingNetwork(it.cloudAssetId)
+                      ? '等待网络' : restoring ? '下载中…' : '找回'),
                 );
               },
             ),

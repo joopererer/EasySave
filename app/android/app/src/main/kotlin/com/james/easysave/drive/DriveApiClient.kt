@@ -223,7 +223,7 @@ class DriveApiClient(
         tokenProvider: DriveTokenProvider,
         kind: String? = null,
     ): DriveExistingFile? {
-        val escaped = assetId.replace("'", "\\'")
+        val escaped = assetId.replace("\\", "\\\\").replace("'", "\\'")
         val kindQuery = if (kind == "thumb") {
             "appProperties has { key='kind' and value='thumb' }"
         } else {
@@ -282,13 +282,53 @@ class DriveApiClient(
         }
     }
 
-    suspend fun deleteByAssetId(
-        assetId: String,
-        tokenProvider: DriveTokenProvider,
-    ): Boolean {
-        val existing = findByAssetId(assetId, tokenProvider) ?: return false
-        deleteFile(existing.id, tokenProvider)
-        return true
+    suspend fun trashByAssetId(assetId: String, tokenProvider: DriveTokenProvider): Int {
+        val post = assetId.startsWith("post:")
+        val property = if (post) "postKey" else "assetId"
+        val target = if (post) assetId.removePrefix("post:") else assetId
+        val escaped = target.replace("\\", "\\\\").replace("'", "\\'")
+        val kindFilter = if (post) " and appProperties has { key='kind' and value='post' }" else ""
+        val ids = linkedSetOf<String>()
+        var pageToken: String? = null
+        do {
+            val url = apiBaseUrl.newBuilder()
+                .addPathSegments("drive/v3/files")
+                .addQueryParameter("q", "appProperties has { key='$property' and value='$escaped' } and trashed=false$kindFilter")
+                .addQueryParameter("fields", "nextPageToken,files(id)")
+                .addQueryParameter("spaces", "drive")
+                .apply { pageToken?.let { addQueryParameter("pageToken", it) } }
+                .build()
+            executeWithAuthRetry("cloud_delete_list", tokenProvider) { token ->
+                Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+            }.use { response ->
+                if (!response.isSuccessful) {
+                    throw DriveApiException("cloud_delete_list_failed", "HTTP ${response.code}", response.code)
+                }
+                val json = JSONObject(response.body.string())
+                val files = json.optJSONArray("files") ?: JSONArray()
+                for (index in 0 until files.length()) {
+                    files.getJSONObject(index).optString("id").takeIf(String::isNotBlank)?.let(ids::add)
+                }
+                pageToken = json.optString("nextPageToken").takeIf(String::isNotBlank)
+            }
+        } while (pageToken != null)
+
+        var count = 0
+        for (id in ids) {
+            val url = apiBaseUrl.newBuilder().addPathSegments("drive/v3/files").addPathSegment(id).build()
+            executeWithAuthRetry("cloud_delete", tokenProvider) { token ->
+                Request.Builder().url(url)
+                    .header("Authorization", "Bearer $token")
+                    .patch("""{"trashed":true}""".toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+            }.use { response ->
+                if (!response.isSuccessful && response.code != 404 && response.code != 410) {
+                    throw DriveApiException("cloud_delete_failed", "HTTP ${response.code}", response.code)
+                }
+                if (response.isSuccessful) count++
+            }
+        }
+        return count
     }
 
     // ---- P1-4 reconciliation (Drive Changes API) ----

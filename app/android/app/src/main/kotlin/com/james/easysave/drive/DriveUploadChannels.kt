@@ -64,8 +64,11 @@ object DriveUploadChannels {
      * run that baseline exactly once; this entry point just kicks it off in the
      * background without needing a Flutter engine.
      */
+    @Synchronized
     fun maybeRunStartupReconcile(context: Context) {
         if (startupReconcileStarted) return
+        val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(context.applicationContext)
+        if (!checker.isDefaultNetworkValidated()) return
         startupReconcileStarted = true
         val appContext = context.applicationContext
         scope.launch(Dispatchers.IO) {
@@ -73,7 +76,14 @@ object DriveUploadChannels {
                 val auth = DriveAuthManager.getInstance(appContext)
                 if (!auth.isSignedIn() || !auth.hasDriveScopeCached() || auth.needsReauth()) return@launch
                 runReconcile(appContext, force = false)
-            } catch (_: Throwable) {
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                startupReconcileStarted = false
+                throw cancelled
+            } catch (_: Exception) {
+                startupReconcileStarted = false
+                if (!checker.isDefaultNetworkValidated()) {
+                    DriveLog.d("[DRIVE] startup_reconcile state=waiting_network")
+                }
             }
         }
     }
@@ -726,8 +736,13 @@ object DriveUploadChannels {
                 waitMs = 5_000L
                 if (!auth.hasDriveScopeCached() || auth.needsReauth()) continue
                 if (scheduler.snapshot().any { !it.state.isTerminal }) continue
-                val uploaded = thumbnails.backfillOne { job ->
-                    scheduler.enqueuePostJson(job.platform, job.postId, "cloud_thumb")
+                val uploaded = try {
+                    thumbnails.backfillOne { job ->
+                        scheduler.enqueuePostJson(job.platform, job.postId, "cloud_thumb")
+                    }
+                } catch (_: java.io.IOException) {
+                    DriveLog.d("[DRIVE] cloud_thumb state=waiting_retry")
+                    false
                 }
                 if (!uploaded) waitMs = 60_000L
             }
@@ -956,24 +971,42 @@ object DriveUploadChannels {
             }
             "deleteDriveBackups" -> {
                 val assetIds = call.argument<List<*>>("assetIds")?.mapNotNull { it as? String } ?: emptyList()
+                val tasks = assetIds.distinct().filterNot { it.startsWith("delete:") }.mapNotNull { target ->
+                    val key = target.removePrefix("post:")
+                    val platform = key.substringBefore(':')
+                    val postId = key.substringAfter(':', "").substringBeforeLast('#')
+                    if (postId.isBlank()) return@mapNotNull null
+                    DriveUploadJob(
+                        assetId = "delete:$target",
+                        mediaId = target,
+                        platform = platform,
+                        postId = postId,
+                        itemIndex = 0,
+                        role = "delete",
+                        fileName = "移到 Drive 回收站",
+                        mimeType = "",
+                        downloadedAt = System.currentTimeMillis(),
+                        expectedSize = 0L,
+                        kind = DriveUploadJob.KIND_DELETE,
+                    )
+                }
+                if (tasks.isNotEmpty()) TransferService.startService(context)
                 scope.launch(Dispatchers.IO) {
-                    val api = DriveApiClient()
-                    val tp = DriveAuthManager.getInstance(context).tokenProvider(context)
-                    var deleted = 0
-                    var failed = 0
-                    for (assetId in assetIds.distinct()) {
-                        try {
-                            if (api.deleteByAssetId(assetId, tp)) {
-                                deleted++
-                            }
-                            DriveUploadStore(context).deleteJob(assetId)
-                            scheduler.jobs.remove(assetId)
-                        } catch (_: Throwable) {
-                            failed++
+                    try {
+                        scheduler.enqueue(tasks)
+                        scheduler.awaitActorIdle()
+                        val persisted = DriveUploadStore(context).use { store ->
+                            tasks.count { store.getJob(it.assetId) != null }
                         }
-                    }
-                    mainHandler.post {
-                        result.success(mapOf("deleted" to deleted, "failed" to failed))
+                        DriveLog.d("[DRIVE] cloud_delete queued=$persisted")
+                        mainHandler.post {
+                            result.success(mapOf("queued" to persisted, "failed" to (assetIds.distinct().size - persisted)))
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        DriveLog.w("[DRIVE] cloud_delete state=enqueue_failed")
+                        mainHandler.post { result.error("cloud_delete_enqueue_failed", null, null) }
                     }
                 }
             }

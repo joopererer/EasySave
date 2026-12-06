@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../services/frame_timing_log.dart';
+
 import '../services/badge_style.dart';
 import '../services/drive_upload_service.dart';
 import 'backup_badge_painter.dart';
@@ -243,6 +245,7 @@ class DriveBackupBadgeState extends State<DriveBackupBadge>
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.badgeBuilt();
     if (!DriveBackupBadge.isVisibleState(widget.state)) {
       return const SizedBox.shrink();
     }

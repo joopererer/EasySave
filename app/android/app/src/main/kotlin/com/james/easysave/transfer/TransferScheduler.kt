@@ -215,8 +215,12 @@ class TransferScheduler(
                     maxObservedConcurrency = current
                 }
                 try {
+                    val wasIdle = notificationSnapshot.isIdle
                     handleEvent(event)
                     publishSnapshots()
+                    if (wasIdle != notificationSnapshot.isIdle) {
+                        onIdleChanged?.invoke(notificationSnapshot.isIdle)
+                    }
                 } catch (t: Throwable) {
                     TransferLog.e("Error processing event $event: ${t.message}", t)
                 } finally {
@@ -361,6 +365,12 @@ class TransferScheduler(
         val group = if (isRestore(job) && job.pairId != null) {
             listOf(job) + findPairPartners(job)
         } else listOf(job)
+        if (isRestore(job) && group.any { partner ->
+                partner.state == JobState.FAILED &&
+                    transfersDir?.let { TransferMeta.read(java.io.File(it, "${partner.jobId}.meta")) }
+                        ?.restoreFailure == "cloud_missing"
+            }
+        ) return
         group.forEach(::requeueFailedJob)
         dispatchNext()
     }
@@ -623,6 +633,13 @@ class TransferScheduler(
 
     private fun handleOtherError(jobId: String, job: TransferJob, reason: String) {
         if (isRestore(job) && reason != "network_error") {
+            transfersDir?.let { directory ->
+                val file = java.io.File(directory, "$jobId.meta")
+                TransferMeta.read(file)?.let { meta ->
+                    val code = reason.takeIf { it.matches(Regex("[a-z0-9_]{1,48}")) } ?: "restore_failed"
+                    runCatching { TransferMeta.write(file, meta.copy(restoreFailure = code)) }
+                }
+            }
             job.state = JobState.FAILED
             job.updatedAt = clock.currentTimeMillis()
             store.updateJobState(jobId, JobState.FAILED, job.retryCount, job.updatedAt)
@@ -717,6 +734,7 @@ class TransferScheduler(
             }
         }
         dispatchNext()
+        publishSnapshots()
     }
 
     private fun launchFinalizer(job: TransferJob) {
@@ -997,8 +1015,6 @@ class TransferScheduler(
             }
         }
 
-        val activeCount = jobs.values.count { it.state.isInFlight }
-        onIdleChanged?.invoke(activeCount == 0)
     }
 
     private fun isRestore(job: TransferJob): Boolean = job.jobId.startsWith("drive-restore-")
@@ -1052,7 +1068,12 @@ class TransferScheduler(
                 TransferLog.i("job=${TransferLog.shortId(job.jobId)} worker cancelled")
             } catch (t: Throwable) {
                 if (isActive) {
-                    send(SchedulerEvent.WorkerResultEvent(job.jobId, WorkerResult.OtherError(t.message ?: "unknown_error")))
+                    val result = if (HttpWorker.isNetworkException(t)) {
+                        WorkerResult.NetworkError()
+                    } else {
+                        WorkerResult.OtherError("worker_error")
+                    }
+                    send(SchedulerEvent.WorkerResultEvent(job.jobId, result))
                 }
             }
         }
