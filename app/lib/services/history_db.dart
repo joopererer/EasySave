@@ -1287,6 +1287,10 @@ class HistoryDb {
           'PRIMARY KEY(platform, post_id))',
         );
         await db.execute(
+          'CREATE TABLE IF NOT EXISTS removed_posts('
+          'platform TEXT NOT NULL, post_id TEXT NOT NULL, PRIMARY KEY(platform, post_id))',
+        );
+        await db.execute(
           'CREATE TABLE IF NOT EXISTS resolved_post_links('
           'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
         );
@@ -1470,6 +1474,14 @@ class HistoryDb {
     var mergedKept = 0;
     var mergedDropped = 0;
     final writtenCount = await _writeTransaction<int?>((txn) async {
+      final removed = await txn.query('removed_posts',
+          where: 'platform = ? AND post_id = ?',
+          whereArgs: [record.platform, record.postId]);
+      if (removed.isNotEmpty) {
+        if (!userSave) return null;
+        await txn.delete('removed_posts', where: 'platform = ? AND post_id = ?',
+            whereArgs: [record.platform, record.postId]);
+      }
       if (downloadStartedAt != null) {
         final barriers = await txn.query(
           'download_delete_barriers',
@@ -2285,6 +2297,13 @@ class HistoryDb {
         where: 'id = ?',
         whereArgs: [id],
       );
+      if (records.isNotEmpty && records.first['is_deleted'] == 1) {
+        await txn.insert('removed_posts', {
+          'platform': records.first['platform'],
+          'post_id': records.first['post_id'],
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        return txn.delete('history_records', where: 'id = ?', whereArgs: [id]);
+      }
       String nextFilesJson = '[]';
       if (records.isNotEmpty) {
         await txn.insert('download_delete_barriers', {
@@ -2384,6 +2403,10 @@ class HistoryDb {
     await _writeTransaction<void>((txn) async {
       await txn.delete('history_records');
       for (final record in records) {
+        final removed = await txn.query('removed_posts',
+            where: 'platform = ? AND post_id = ?',
+            whereArgs: [record.platform, record.postId]);
+        if (removed.isNotEmpty) continue;
         final map = record.toMap()
           ..remove('id')
           ..['file_count'] = record.savedFiles.length;

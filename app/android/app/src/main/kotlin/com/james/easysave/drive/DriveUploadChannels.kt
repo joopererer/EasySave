@@ -1083,17 +1083,33 @@ object DriveUploadChannels {
             "reconcile" -> {
                 val force = call.argument<Boolean>("force") ?: false
                 scope.launch(Dispatchers.IO) {
-                    val res = runReconcile(context.applicationContext, force = force)
-                    mainHandler.post {
-                        result.success(mapOf(
-                            "mode" to res.mode,
-                            "checked" to res.checked,
-                            "missing" to res.missing,
-                            "requeued" to res.requeued,
-                            "driveListed" to res.driveListed,
-                            "adopted" to res.adopted,
-                            "orphan" to res.orphan,
-                        ))
+                    // build 137: the reconciler only catches DriveApiException,
+                    // so an OkHttp DNS / connect failure (IOException) used to
+                    // escape this coroutine and kill the process when the app
+                    // started in airplane mode. Report it as waiting_network
+                    // instead; the throttle timestamp is left untouched so the
+                    // next foreground / network change retries.
+                    try {
+                        val res = runReconcile(context.applicationContext, force = force)
+                        mainHandler.post {
+                            result.success(mapOf(
+                                "mode" to res.mode,
+                                "checked" to res.checked,
+                                "missing" to res.missing,
+                                "requeued" to res.requeued,
+                                "driveListed" to res.driveListed,
+                                "adopted" to res.adopted,
+                                "orphan" to res.orphan,
+                            ))
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: java.io.IOException) {
+                        DriveLog.d("[DRIVE] reconcile state=waiting_network")
+                        mainHandler.post { result.error("waiting_network", "等待网络", null) }
+                    } catch (e: Exception) {
+                        DriveLog.w("[DRIVE] reconcile state=failed")
+                        mainHandler.post { result.error("reconcile_failed", e.message, null) }
                     }
                 }
             }

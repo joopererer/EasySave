@@ -53,12 +53,19 @@ object BubbleTransferProgress {
             state == JobState.FINISHING ||
             state == JobState.WAITING_PAIR
 
+    /**
+     * Whether a tap on the bubble reads the clipboard. Only an error redirects
+     * the tap (to the error page). While downloads run the bubble stays
+     * responsive, so a new link can be queued without waiting for them.
+     */
+    fun tapChecksClipboard(state: BubbleState): Boolean = state != BubbleState.ERROR
+
     fun compute(
         jobs: Collection<TransferJob>,
         trackedBatchId: String? = null,
         previousOverallProgress: Float = 0f,
     ): Pair<BubbleTransferSnapshot, String?> {
-        val downloadJobs = jobs.filter { it.direction == Direction.DOWNLOAD && !it.batchId.isNullOrEmpty() }
+        val downloadJobs = jobs.filter { it.direction == Direction.DOWNLOAD && !it.jobId.startsWith("drive-restore-") && !it.batchId.isNullOrEmpty() }
         if (downloadJobs.isEmpty()) {
             return BubbleTransferSnapshot.IDLE to null
         }

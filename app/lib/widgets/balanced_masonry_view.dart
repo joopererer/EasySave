@@ -35,7 +35,7 @@ import 'balanced_masonry.dart';
 /// keep an element when the order changes; [estimatedHeightOf] must return the
 /// exact height the card will occupy at [columnWidth], derived from known data
 /// only — nothing here may build a card to find out how tall it is.
-class LazyMasonrySliver extends StatelessWidget {
+class LazyMasonrySliver extends StatefulWidget {
   const LazyMasonrySliver({
     super.key,
     required this.itemKeys,
@@ -63,6 +63,20 @@ class LazyMasonrySliver extends StatelessWidget {
   final double rowGap;
   final double tieThreshold;
 
+  @override
+  State<LazyMasonrySliver> createState() => _LazyMasonrySliverState();
+}
+
+class _LazyMasonrySliverState extends State<LazyMasonrySliver> {
+  double? _width;
+  Widget? _columns;
+
+  @override
+  void didUpdateWidget(LazyMasonrySliver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _columns = null;
+  }
+
   static const String _keyPrefix = 'lazy-masonry:';
 
   @override
@@ -70,18 +84,20 @@ class LazyMasonrySliver extends StatelessWidget {
     return SliverLayoutBuilder(
       builder: (BuildContext context, SliverConstraints constraints) {
         final double width = constraints.crossAxisExtent;
-        final double columnWidth = ((width - columnGap) / 2).clamp(0.0, width);
+        if (_width == width && _columns != null) return _columns!;
+        _width = width;
+        final double columnWidth = ((width - widget.columnGap) / 2).clamp(0.0, width);
         final List<double> heights = <double>[
-          for (var i = 0; i < itemKeys.length; i++)
-            estimatedHeightOf(i, columnWidth),
+          for (var i = 0; i < widget.itemKeys.length; i++)
+            widget.estimatedHeightOf(i, columnWidth),
         ];
-        final MasonryLayout layout = balanced
+        final MasonryLayout layout = widget.balanced
             ? layoutBalancedMasonry(
                 heights,
-                tieThreshold: tieThreshold,
-                rowGap: rowGap,
+                tieThreshold: widget.tieThreshold,
+                rowGap: widget.rowGap,
               )
-            : layoutGreedyMasonry(heights, rowGap: rowGap);
+            : layoutGreedyMasonry(heights, rowGap: widget.rowGap);
 
         final List<int> left = <int>[];
         final List<int> right = <int>[];
@@ -89,10 +105,10 @@ class LazyMasonrySliver extends StatelessWidget {
           (layout.slots[i].column == 0 ? left : right).add(i);
         }
 
-        return SliverCrossAxisGroup(
+        return _columns = SliverCrossAxisGroup(
           slivers: <Widget>[
-            _column(context, left, leading: 0, trailing: columnGap / 2),
-            _column(context, right, leading: columnGap / 2, trailing: 0),
+            _column(context, left, leading: 0, trailing: widget.columnGap / 2),
+            _column(context, right, leading: widget.columnGap / 2, trailing: 0),
           ],
         );
       },
@@ -107,20 +123,20 @@ class LazyMasonrySliver extends StatelessWidget {
   }) {
     final Map<String, int> positions = <String, int>{
       for (var position = 0; position < indices.length; position++)
-        '$_keyPrefix${itemKeys[indices[position]]}': position,
+        '$_keyPrefix${widget.itemKeys[indices[position]]}': position,
     };
     return SliverList(
       delegate: SliverChildBuilderDelegate(
         (BuildContext context, int position) {
           final int index = indices[position];
           return Padding(
-            key: ValueKey<String>('$_keyPrefix${itemKeys[index]}'),
+            key: ValueKey<String>('$_keyPrefix${widget.itemKeys[index]}'),
             padding: EdgeInsets.only(
               left: leading,
               right: trailing,
-              bottom: rowGap,
+              bottom: widget.rowGap,
             ),
-            child: itemBuilder(context, index),
+            child: widget.itemBuilder(context, index),
           );
         },
         childCount: indices.length,

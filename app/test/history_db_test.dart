@@ -37,6 +37,23 @@ void main() {
     }
   });
 
+
+  test('permanent removal blocks catalog adoption and restore apply', () async {
+    final record = HistoryRecord(platform: 'xhs', postId: 'removed137',
+        postUrl: '', fileCount: 0, createdAt: DateTime(2026));
+    await db.upsert(record);
+    final rows = await db.getAllIncludingDeletedReadOnly();
+    final id = rows.first.id!;
+    await db.delete(id);
+    await db.delete(id);
+    await db.upsert(record, restoreDeleted: true);
+    expect(await db.getAllIncludingDeletedReadOnly(), isEmpty);
+    await db.applyRestoreTransactionally([record], verifyInTxn: (written) async {
+      expect(written, isEmpty);
+    });
+    expect(await db.getAllIncludingDeletedReadOnly(), isEmpty);
+  });
+
   group('Soft delete', () {
     test('delete() marks record as deleted without removing it', () async {
       final record = HistoryRecord(
@@ -562,3 +579,4 @@ void main() {
     });
   });
 }
+

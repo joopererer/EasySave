@@ -73,6 +73,163 @@ Widget historyGroupSliver({
   );
 }
 
+String historyItemCountRange(int count) => count >= 10 ? '10 项以上'
+    : count >= 5 ? '5–9 项' : count >= 2 ? '2–4 项' : '1 项';
+
+enum HistorySelectionActionKind { download, share, backup, redownload, delete }
+
+/// One button of the multi-select bar: what it does, its label, and the
+/// positions in the selection it runs on.
+@visibleForTesting
+class HistorySelectionAction {
+  const HistorySelectionAction(this.kind, this.label, this.targetIndices);
+
+  final HistorySelectionActionKind kind;
+  final String label;
+  final List<int> targetIndices;
+}
+
+/// Decides which buttons the multi-select bar offers.
+///
+/// [recoverable] says per selected item whether its media is still on this
+/// device or in Drive; [cloudOnly] whether it has files that only exist in
+/// Drive. A post that lost both cannot be shared or backed up, only parsed
+/// again or removed.
+///
+/// An action no selected item can run is left out. When only part of the
+/// selection can run it, the label carries that count and the action is bound
+/// to those items, so a tap never silently skips posts. Post-level actions
+/// ([HistorySelectionActionKind.backup], [HistorySelectionActionKind.delete])
+/// are only offered while the posts view is active.
+@visibleForTesting
+List<HistorySelectionAction> historySelectionActions({
+  required List<bool> recoverable,
+  required List<bool> cloudOnly,
+  required bool cloudOnlyFilter,
+  required bool postMode,
+}) {
+  final total = recoverable.length;
+  if (total == 0) return const [];
+  String label(String name, int count) =>
+      count == total ? name : '$name ($count)';
+  final kept = [for (var i = 0; i < total; i++) if (recoverable[i]) i];
+  final lost = [for (var i = 0; i < total; i++) if (!recoverable[i]) i];
+  final cloud = [for (var i = 0; i < total; i++) if (cloudOnly[i]) i];
+  return [
+    if (cloudOnlyFilter && cloud.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.download,
+        label('下载', cloud.length),
+        cloud,
+      ),
+    if (kept.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.share,
+        label('分享', kept.length),
+        kept,
+      ),
+    if (postMode && kept.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.backup,
+        label('备份', kept.length),
+        kept,
+      ),
+    if (lost.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.redownload,
+        label('重下', lost.length),
+        lost,
+      ),
+    if (postMode)
+      HistorySelectionAction(
+        HistorySelectionActionKind.delete,
+        '删除',
+        List.unmodifiable(List.generate(total, (i) => i)),
+      ),
+  ];
+}
+
+/// Bottom bar of the history multi-select mode, one button per action.
+class HistorySelectionBar extends StatelessWidget {
+  const HistorySelectionBar({
+    super.key,
+    required this.actions,
+    required this.onAction,
+  });
+
+  final List<HistorySelectionAction> actions;
+  final ValueChanged<HistorySelectionAction> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SafeArea(
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          boxShadow: AppTokens.cardShadow,
+        ),
+        child: Row(
+          children: [
+            for (var i = 0; i < actions.length; i++) ...[
+              if (i > 0) const SizedBox(width: 8),
+              Expanded(child: _button(context, scheme, actions[i])),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _button(
+    BuildContext context,
+    ColorScheme scheme,
+    HistorySelectionAction action,
+  ) {
+    final destructive = action.kind == HistorySelectionActionKind.delete;
+    final shape = const StadiumBorder();
+    final padding = const EdgeInsets.symmetric(vertical: 12);
+    final icon = Icon(switch (action.kind) {
+      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
+      HistorySelectionActionKind.share => Icons.share,
+      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
+      HistorySelectionActionKind.redownload => Icons.refresh,
+      HistorySelectionActionKind.delete => Icons.delete_outline,
+    }, size: 18);
+    // The bar may hold four or five buttons on a narrow phone; the label
+    // shrinks instead of overflowing.
+    final label = FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(action.label, maxLines: 1, softWrap: false),
+    );
+    if (destructive) {
+      return FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor: AppTokens.primary,
+          shape: shape,
+          padding: padding,
+        ),
+        icon: icon,
+        label: label,
+        onPressed: () => onAction(action),
+      );
+    }
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: SecondaryBg.beige(context),
+        foregroundColor: scheme.onSurface,
+        side: BorderSide(color: scheme.outline.withValues(alpha: 0.6)),
+        shape: shape,
+        padding: padding,
+      ),
+      icon: icon,
+      label: label,
+      onPressed: () => onAction(action),
+    );
+  }
+}
+
 enum BackupStatusFilter {
   all('全部'),
   backedUp('已备份'),
@@ -1072,8 +1229,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   String? _visibleScrollMonth() {
-    final date = _anchorDates[_captureAnchor()?.key];
-    return date == null ? null : '${date.year} 年 ${date.month} 月';
+    if (_view == HistoryView.creators) return null;
+    final key = _captureAnchor()?.key;
+    final date = _anchorDates[key];
+    final record = _records.where((r) =>
+        key == _postKey(r) || key?.startsWith('m${r.id}:') == true).firstOrNull;
+    return switch (_sort) {
+      HistorySort.latest || HistorySort.earliest =>
+        date == null ? null : '${date.year} 年 ${date.month} 月',
+      HistorySort.type => record == null ? null : postKindLabel(record),
+      HistorySort.author => record?.authorName ?? '未知作者',
+      HistorySort.mostFiles => record == null ? null :
+        historyItemCountRange(savedMediaEntryCount(record.savedFiles)),
+    };
   }
 
   // -------------------------------------------------------------- selection
@@ -1095,6 +1263,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _handleCardLongPress(HistoryRecord record, String key) {
     if (_selectionMode) {
       _enterSelection(key);
+      return;
+    }
+    if (!_canRecoverRecord(record)) {
+      showModalBottomSheet<void>(
+        context: context,
+        builder: (context) => SafeArea(child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(title: const Text('重下'), onTap: () {
+              Navigator.pop(context);
+              unawaited(_reparse(record));
+            }),
+            ListTile(title: const Text('删除'), onTap: () {
+              Navigator.pop(context);
+              unawaited(_deleteRecords([record]));
+            }),
+            ListTile(title: const Text('多选'), onTap: () {
+              Navigator.pop(context);
+              _enterSelection(key);
+            }),
+          ],
+        )),
+      );
       return;
     }
     final batch = _downloadBatches[record.postId];
@@ -1368,10 +1559,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       final outcome = await parsePostOutcome(record.postUrl, source: 'history_refresh', forceRefresh: true);
       if (!mounted) return;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      unawaited(PreviewPage.open(context,
+      // Awaited so a multi-select "重下" opens the next post only after this
+      // preview page closes.
+      await PreviewPage.open(context,
           post: outcome.data,
           rawImages: outcome.rawImages,
-      ));
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -1777,6 +1970,43 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Future<void> _deleteRecords(List<HistoryRecord> records) async {
     final ids = records.map((r) => r.id).whereType<int>().toList();
     if (ids.isEmpty) return;
+    if (records.every((record) => record.isDeleted)) {
+      var deleteCloud = false;
+      // Offer the cloud option only while Drive still holds a file for the
+      // post; a post whose backup was already trashed settles with the
+      // tombstone alone.
+      final hasCloud = records.any(
+        (record) => DriveBackupCoordinator.instance.hasAnyDriveBackup(record),
+      );
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => StatefulBuilder(builder: (context, update) =>
+          AlertDialog(
+            title: const Text('从记录中移除'),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Text('从记录中移除，此操作不可恢复'),
+              if (hasCloud) CheckboxListTile(
+                value: deleteCloud,
+                title: const Text('同时删除云端'),
+                onChanged: (value) => update(() => deleteCloud = value ?? false),
+              ),
+            ]),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+              TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('移除')),
+            ],
+          )),
+      );
+      if (confirmed != true) return;
+      if (deleteCloud) {
+        await DriveUploadService.deleteDriveBackups([
+          for (final record in records)
+            ...DriveBackupCoordinator.instance.assetIdsForRecord(record),
+        ]);
+      }
+      await _deleteDatabaseRecords(await HistoryDb.instance(), records);
+      return;
+    }
 
     // The sheet reports what the user actually saved for these posts, not just
     // the rows that already carry a located album id: build 46 offered
@@ -1872,7 +2102,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (media.isEmpty) {
       if (!await _deleteDatabaseRecords(
         db, records, preserveFilesAsDeleted: preserveFiles,
-      )) return;
+      )) {
+        return;
+      }
       final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2421,118 +2653,74 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  /// The selected items: whole posts, or single media items in the "all" grid.
+  List<_SelectionTarget> _selectionTargets() {
+    if (_view == HistoryView.all) {
+      return [
+        for (final ref in _selectedMedia) _SelectionTarget(ref.record, ref.itemIndex),
+      ];
+    }
+    return [for (final record in _selectedRecords) _SelectionTarget(record, null)];
+  }
+
   Widget _selectionBottomBar() {
-    final scheme = Theme.of(context).colorScheme;
-    return SafeArea(
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
-          boxShadow: AppTokens.cardShadow,
-        ),
-        child: Row(
-          children: [
-            if (_backupFilter == BackupStatusFilter.cloudOnly)
-              Expanded(
-                child: OutlinedButton.icon(
-                  icon: const Icon(Icons.cloud_download_outlined, size: 18),
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                  ),
-                  label: const FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text('下载', maxLines: 1, softWrap: false),
-                  ),
-                  onPressed: _selected.isEmpty ? null : () {
-                    final files = _view == HistoryView.all
-                        ? [
-                            for (final ref in _selectedMedia)
-                              for (final file in ref.record.files)
-                                if (file.itemIndex == ref.itemIndex && _inCloudOnlyFilter(ref.record, file))
-                                  (ref.record, file),
-                          ]
-                        : [
-                            for (final record in _selectedRecords)
-                              for (final file in record.files)
-                                if (_inCloudOnlyFilter(record, file)) (record, file),
-                          ];
-                    _exitSelection();
-                    unawaited(_restoreCloudFiles(files));
-                  },
-                ),
-              ),
-            Expanded(
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  backgroundColor: SecondaryBg.beige(context),
-                  foregroundColor: scheme.onSurface,
-                  side: BorderSide(
-                    color: scheme.outline.withValues(alpha: 0.6),
-                  ),
-                  shape: const StadiumBorder(),
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.share, size: 18),
-                label: const Text('分享'),
-                onPressed: _selected.isEmpty
-                    ? null
-                    : () {
-                        if (_view == HistoryView.all) {
-                          _shareMedia(_selectedMedia);
-                        } else {
-                          _shareRecords(_selectedRecords);
-                        }
-                      },
-              ),
-            ),
-            if (_view == HistoryView.posts) ...[
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    backgroundColor: SecondaryBg.beige(context),
-                    foregroundColor: scheme.onSurface,
-                    side: BorderSide(
-                      color: scheme.outline.withValues(alpha: 0.6),
-                    ),
-                    shape: const StadiumBorder(),
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                  label: const Text('备份'),
-                  onPressed: _selected.isEmpty
-                      ? null
-                      : () async {
-                          final records = _selectedRecords;
-                          _exitSelection();
-                          await _backupRecords(records);
-                        },
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppTokens.primary,
-                    shape: const StadiumBorder(),
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  icon: const Icon(Icons.delete_outline, size: 18),
-                  label: const Text('删除'),
-                  onPressed: _selected.isEmpty
-                      ? null
-                      : () async {
-                          final records = _selectedRecords;
-                          _exitSelection();
-                          await _deleteRecords(records);
-                        },
-                ),
-              ),
-            ],
-          ],
-        ),
+    final targets = _selectionTargets();
+    return HistorySelectionBar(
+      actions: historySelectionActions(
+        recoverable: [
+          for (final target in targets) _canRecoverFiles(target.record, target.files),
+        ],
+        cloudOnly: [
+          for (final target in targets)
+            target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
+        ],
+        cloudOnlyFilter: _backupFilter == BackupStatusFilter.cloudOnly,
+        postMode: _view != HistoryView.all,
       ),
+      onAction: (action) => _runSelectionAction(action.kind, [
+        for (final i in action.targetIndices) targets[i],
+      ]),
     );
+  }
+
+  Future<void> _runSelectionAction(
+    HistorySelectionActionKind kind,
+    List<_SelectionTarget> targets,
+  ) async {
+    // A media selection can hold several items of one post; post-level
+    // actions run once per post.
+    final records = <HistoryRecord>[];
+    for (final target in targets) {
+      if (!records.contains(target.record)) records.add(target.record);
+    }
+    _exitSelection();
+    switch (kind) {
+      case HistorySelectionActionKind.download:
+        await _restoreCloudFiles([
+          for (final target in targets)
+            for (final file in target.files)
+              if (_inCloudOnlyFilter(target.record, file)) (target.record, file),
+        ]);
+      case HistorySelectionActionKind.share:
+        if (_view == HistoryView.all) {
+          await _shareMedia([
+            for (final target in targets)
+              HistThumbRef(target.record, target.itemIndex!),
+          ]);
+        } else {
+          await _shareRecords(records);
+        }
+      case HistorySelectionActionKind.backup:
+        await _backupRecords(records);
+      case HistorySelectionActionKind.redownload:
+        // One post at a time: each parse opens its preview page, and the
+        // next one starts only after that page closes.
+        for (final record in records) {
+          await _reparse(record);
+        }
+      case HistorySelectionActionKind.delete:
+        await _deleteRecords(records);
+    }
   }
 
   Widget _permissionBanners() {
@@ -2953,10 +3141,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
-  bool _canRecoverRecord(HistoryRecord record) {
+  /// Whether any of [files] is on this device or still in Drive.
+  bool _canRecoverFiles(HistoryRecord record, Iterable<HistoryFile> files) {
     final locator = GalleryLocatorService.instance;
-    if (record.files.isEmpty) return false;
-    return record.files.any((f) {
+    return files.any((f) {
       if (isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f)) return true;
       final localPresent = locator.hasAccess
           ? (locator.getAssetById(f.mediaId) != null ||
@@ -2965,6 +3153,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       return HistoryDb.canRecoverFile(record, f, localPresent: localPresent);
     });
   }
+
+  bool _canRecoverRecord(HistoryRecord record) =>
+      _canRecoverFiles(record, record.files);
 
   Future<void> _recoverRecord(HistoryRecord record) async {
     await _recoverFiles(record, record.files);
@@ -3795,6 +3986,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       context,
     ).showSnackBar(const SnackBar(content: Text('历史记录已清空')));
   }
+}
+
+/// One entry of a multi-selection: a whole post ([itemIndex] null), or a
+/// single media item while the "all" grid is in selection mode.
+class _SelectionTarget {
+  const _SelectionTarget(this.record, this.itemIndex);
+
+  final HistoryRecord record;
+  final int? itemIndex;
+
+  Iterable<HistoryFile> get files => itemIndex == null
+      ? record.files
+      : record.files.where((f) => f.itemIndex == itemIndex);
 }
 
 class _PostGroup {

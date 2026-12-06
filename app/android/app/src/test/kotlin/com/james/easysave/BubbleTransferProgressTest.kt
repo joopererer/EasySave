@@ -15,6 +15,34 @@ import org.junit.Test
 class BubbleTransferProgressTest {
 
     @Test
+    fun cloudRestoreNeverAppearsInBubbleProgress() {
+        // A cloud restore is a download job whose id starts with "drive-restore-".
+        val restore = TransferJob(
+            jobId = "drive-restore-137",
+            direction = Direction.DOWNLOAD,
+            state = JobState.RUNNING,
+            batchId = "drive-restore-137",
+        )
+        val (snapshot, tracked) = BubbleTransferProgress.compute(listOf(restore))
+        assertEquals(BubbleState.IDLE, snapshot.state)
+        assertNull(tracked)
+    }
+
+    @Test
+    fun tapDuringDownloadStillChecksTheClipboard() {
+        val job = TransferJob(
+            jobId = "j1",
+            direction = Direction.DOWNLOAD,
+            state = JobState.RUNNING,
+            batchId = "b1",
+        )
+        val (snapshot, _) = BubbleTransferProgress.compute(listOf(job))
+        assertEquals(BubbleState.BUSY, snapshot.state)
+        assertTrue(BubbleTransferProgress.tapChecksClipboard(snapshot.state))
+        assertFalse(BubbleTransferProgress.tapChecksClipboard(BubbleState.ERROR))
+    }
+
+    @Test
     fun singleFileBatch_hidesInnerRingAndShowsOverallPercent() {
         val job = TransferJob(
             jobId = "j1",

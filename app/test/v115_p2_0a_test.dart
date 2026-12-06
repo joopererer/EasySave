@@ -390,11 +390,13 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
       await settle(tester, steps: 12);
 
-      // Long-press the post row to enter multi-select and tap the delete icon.
+      // Long-press the post row. A post with nothing left to recover offers
+      // redownload and delete in a sheet (build 137) instead of multi-select;
+      // tap its delete entry.
       await tester.longPress(find.text('待删测试帖'));
       await settle(tester, steps: 6);
-
-      await tester.tap(find.byIcon(Icons.delete_outline));
+      expect(find.text('重下'), findsOneWidget);
+      await tester.tap(find.text('删除'));
       await settle(tester, steps: 8);
 
       // Confirm deletion in the bottom sheet without checking Drive backup removal.
