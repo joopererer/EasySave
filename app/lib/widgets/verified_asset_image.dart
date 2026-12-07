@@ -11,6 +11,7 @@ import '../core/dev_log.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/verified_media.dart';
+import '../services/viewport_admission.dart';
 
 /// How long one local thumbnail may take before the card draws its fallback.
 ///
@@ -24,7 +25,7 @@ class VerifiedAssetImage extends StatefulWidget {
   const VerifiedAssetImage(this.asset, {super.key, required this.fallback,
     this.isOriginal = false, this.thumbnailSize = LocalThumbnailTiers.medium,
     this.fit, this.width, this.height, this.verifyExistence, this.onFrame,
-    this.onFailed});
+    this.onFailed, this.diagnosticsKey});
   final AssetEntity asset;
   final Widget fallback;
   final bool isOriginal;
@@ -32,6 +33,12 @@ class VerifiedAssetImage extends StatefulWidget {
   final BoxFit? fit;
   final double? width, height;
   final Future<bool> Function(String)? verifyExistence;
+
+  /// Identity of the card slot this image fills (`<recordId>|<mediaId>`),
+  /// used by the scroll-to-top probe to count cache hits of the first screen
+  /// only (build 139). Measurement only: null keeps the old whole-window
+  /// counting.
+  final String? diagnosticsKey;
 
   /// Called once, when the first frame of this thumbnail has painted (v1.11
   /// batch 3). Measurement only: it never changes what the widget draws.
@@ -53,9 +60,11 @@ class VerifiedAssetImage extends StatefulWidget {
   static ImageProvider Function(AssetEntity asset, bool isOriginal, ThumbnailSize size)?
       providerForTesting;
 
-  /// Delay before retrying an unanswered or failed local thumbnail (v1.12 build 75).
+  /// Delay before retrying an unanswered or failed local thumbnail (v1.12
+  /// build 75). Shortened in build 139: a timed-out first-screen thumbnail
+  /// must not stay a blank box for 20s while the user is looking at it.
   @visibleForTesting
-  static Duration lateRetryDelay = const Duration(seconds: 20);
+  static Duration lateRetryDelay = const Duration(seconds: 2);
 
   /// How long a local thumbnail decode failure is remembered per `(mediaId, modified)`
   /// so cards fall back directly to cached/network covers without flickering or
@@ -251,7 +260,9 @@ class VerifiedAssetImage extends StatefulWidget {
   State<VerifiedAssetImage> createState() => _VerifiedAssetImageState();
 }
 
-class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBindingObserver {
+class _VerifiedAssetImageState extends State<VerifiedAssetImage>
+    with WidgetsBindingObserver, VisibilityAwareAdmissionMixin
+    implements VisibilityAdmissionHost {
   Future<bool>? _exists;
   bool _verifiedPresent = false;
   bool _failed = false;
@@ -346,6 +357,15 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
 
   void _listenToStream() {
     if (widget.isOriginal) return;
+    // Off-screen cards do not start a native request: a photo_manager call
+    // cannot be cancelled once issued, so the cancellation point is here —
+    // the queued start is dropped when the card leaves the visible area or
+    // the tree (build 139).
+    admissionRequestStart(_startStreamListen);
+  }
+
+  void _startStreamListen() {
+    if (!mounted || widget.isOriginal) return;
     _cleanupStream();
     _requestStartTime = DateTime.now();
     try {
@@ -436,10 +456,26 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
           _failed) {
         return;
       }
-      _retryAttempted = true;
-      _cachedProvider = null;
-      _listenToStream();
+      // A card that timed out while off-screen retries the moment it is
+      // admitted again, so the first screen never keeps a blank box after a
+      // queue_timeout (build 139).
+      if (!admissionIsAdmitted) admissionHasOffscreenPending = true;
+      admissionRequestStart(_attemptRetry);
     });
+  }
+
+  void _attemptRetry() {
+    if (!mounted ||
+        _frameSeen ||
+        _imageInfo != null ||
+        _retryAttempted ||
+        _hasTerminalLocalThumbState ||
+        _failed) {
+      return;
+    }
+    _retryAttempted = true;
+    _cachedProvider = null;
+    _startStreamListen();
   }
 
   /// Starts this item's own deadline. A HEIC the platform rejects can leave the
@@ -448,6 +484,14 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   /// and the item is logged. Nothing global is held: the abandoned native call
   /// keeps running and its late frame is adopted via late_ok (v1.12 build 75).
   void _startWatchdog() {
+    // The request (and the deadline that watches it) only starts once the
+    // card is admitted; an off-screen card neither occupies a native decode
+    // slot nor counts towards inflight (build 139).
+    admissionRequestStart(_startWatchdogAdmitted);
+  }
+
+  void _startWatchdogAdmitted() {
+    if (!mounted) return;
     _watchdog?.cancel();
     _retryTimer?.cancel();
     ThumbnailDiagnostics.instance.abandon(_request);
@@ -458,11 +502,14 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
         .statusForKey(_provider)
         .keepAlive;
     if (cached) {
-      ThumbnailDiagnostics.instance.noteCacheHit();
+      ThumbnailDiagnostics.instance.noteCacheHit(key: widget.diagnosticsKey);
     } else {
-      ThumbnailDiagnostics.instance.noteCacheMiss();
+      ThumbnailDiagnostics.instance.noteCacheMiss(key: widget.diagnosticsKey);
     }
-    _request = ThumbnailDiagnostics.instance.begin(_thumbKey);
+    _request = ThumbnailDiagnostics.instance.begin(
+      _thumbKey,
+      countKey: widget.diagnosticsKey,
+    );
     _watchdog = Timer(kLocalThumbnailTimeout, () {
       if (!mounted || _frameSeen || _failed) return;
       _timedOut = true;
@@ -477,6 +524,31 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
     });
   }
 
+  /// Runs everything the card owes once it becomes visible again: the load
+  /// that was deferred while off-screen, and the retry of a request that
+  /// timed out before the card was ever admitted.
+  void _admitNow() {
+    if (!mounted) return;
+    admissionNoteVisibility(true);
+    if (!admissionHasOffscreenPending) return;
+    admissionHasOffscreenPending = false;
+    if (_frameSeen || _imageInfo != null || _failed) return;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _attemptRetry();
+  }
+
+  /// Host hook: report that this thumbnail entered ([visible] true) or left
+  /// the visible area. Leaving cancels every load that has not started yet.
+  @override
+  void setVisibleAdmission(bool visible) {
+    if (visible) {
+      _admitNow();
+      return;
+    }
+    admissionNoteVisibility(false);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -488,6 +560,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage> with WidgetsBin
   void dispose() {
     _watchdog?.cancel();
     _retryTimer?.cancel();
+    // The card left the tree: drop every load that has not started yet —
+    // this is where an off-screen card's request is cancelled (build 139).
+    admissionRevoke();
     _cleanupStream();
     ThumbnailDiagnostics.instance.abandon(_request);
     WidgetsBinding.instance.removeObserver(this);

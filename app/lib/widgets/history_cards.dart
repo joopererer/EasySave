@@ -10,7 +10,6 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
 import '../pages/download_queue_page.dart';
-import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
@@ -318,6 +317,9 @@ class HistoryThumb extends StatelessWidget {
           fit: fit,
           width: width,
           height: height,
+          // Slot identity for the scroll-to-top first-screen probe; records
+          // that are not in the DB yet (no id) cannot be matched (build 139).
+          diagnosticsKey: record.id != null ? '${record.id}|${asset.id}' : null,
         ),
         record: record,
         itemIndex: itemIndex,
@@ -405,7 +407,6 @@ class DownloadingOverlay extends StatelessWidget {
   const DownloadingOverlay({
     super.key,
     required this.progress,
-    this.batch,
     this.compact = false,
     this.paused = false,
     this.userPaused,
@@ -417,13 +418,14 @@ class DownloadingOverlay extends StatelessWidget {
     this.savingPhase,
     this.partial = false,
     this.failureReason,
+    this.transferState,
+    this.totalKnown,
     this.onTogglePause,
     this.onTapQueue,
     this.onCancel,
   });
 
   final double progress;
-  final DownloadBatch? batch;
   final bool compact;
 
   /// The user paused the download: shows a play icon and "已暂停".
@@ -455,6 +457,13 @@ class DownloadingOverlay extends StatelessWidget {
   /// Short failure reason ("存储空间不足", "空间不足", "HTTP 403", ...) shown in the label.
   final String? failureReason;
 
+  /// Aggregated transfer-pipeline state of the download ('running', 'paused',
+  /// 'storage_full', ...); non-null selects the new-pipeline status branch.
+  final String? transferState;
+
+  /// Whether the total size is known, so a running download shows a percentage.
+  final bool? totalKnown;
+
   /// Pause / resume (retry when [stalled]); null hides the control.
   final VoidCallback? onTogglePause;
 
@@ -468,7 +477,6 @@ class DownloadingOverlay extends StatelessWidget {
   Widget build(BuildContext context) {
     final pct = (progress.clamp(0.0, 1.0) * 100).round();
     final status = resolveDownloadStatus(
-      batch: batch,
       progress: progress,
       statusText: statusText,
       failureReason: failureReason,
@@ -480,6 +488,8 @@ class DownloadingOverlay extends StatelessWidget {
       stalled: stalled,
       failed: failed,
       partial: partial,
+      transferState: transferState,
+      totalKnown: totalKnown,
     );
 
     final String label = status.label;
@@ -971,7 +981,6 @@ class WaterfallPostCard extends StatelessWidget {
     this.onLongPress,
     this.onToggleSelect,
     this.downloadProgress,
-    this.downloadBatch,
     this.downloadPaused = false,
     this.downloadUserPaused = false,
     this.downloadStatusText,
@@ -981,6 +990,8 @@ class WaterfallPostCard extends StatelessWidget {
     this.downloadIsFinishing = false,
     this.downloadSavingPhase,
     this.downloadFailureReason,
+    this.downloadTransferState,
+    this.downloadTotalKnown,
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
@@ -998,7 +1009,6 @@ class WaterfallPostCard extends StatelessWidget {
 
   /// 0..1 while a download of this post is running, null otherwise.
   final double? downloadProgress;
-  final DownloadBatch? downloadBatch;
   final bool downloadPaused;
   final bool downloadUserPaused;
   final String? downloadStatusText;
@@ -1013,6 +1023,12 @@ class WaterfallPostCard extends StatelessWidget {
   final String? downloadSavingPhase;
 
   final String? downloadFailureReason;
+
+  /// Transfer-pipeline scalars forwarded to the overlay so it can resolve the
+  /// new-pipeline status (percent label, storage-full, network-wait) without
+  /// holding the DownloadBatch itself.
+  final String? downloadTransferState;
+  final bool? downloadTotalKnown;
 
   /// Pause / resume (retry when stalled) and cancel of the running download.
   final VoidCallback? onToggleDownload;
@@ -1125,7 +1141,6 @@ class WaterfallPostCard extends StatelessWidget {
                         bottom: 0,
                         child: DownloadingOverlay(
                           progress: downloadProgress!,
-                          batch: downloadBatch,
                           paused: downloadPaused,
                           userPaused: downloadUserPaused,
                           statusText: downloadStatusText,
@@ -1135,6 +1150,8 @@ class WaterfallPostCard extends StatelessWidget {
                           isFinishing: downloadIsFinishing,
                           savingPhase: downloadSavingPhase,
                           failureReason: downloadFailureReason,
+                          transferState: downloadTransferState,
+                          totalKnown: downloadTotalKnown,
                           partial: record.savedFiles.isNotEmpty,
                           // Hidden in multi-select so taps keep selecting.
                           onTogglePause: selectionMode
@@ -1256,7 +1273,6 @@ class ListPostRow extends StatelessWidget {
     this.onLongPress,
     this.onToggleSelect,
     this.downloadProgress,
-    this.downloadBatch,
     this.downloadPaused = false,
     this.downloadUserPaused = false,
     this.downloadStatusText,
@@ -1265,6 +1281,8 @@ class ListPostRow extends StatelessWidget {
     this.downloadIsFinishing = false,
     this.downloadSavingPhase,
     this.downloadFailureReason,
+    this.downloadTransferState,
+    this.downloadTotalKnown,
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
@@ -1284,7 +1302,6 @@ class ListPostRow extends StatelessWidget {
 
   /// 0..1 while a download of this post is running, null otherwise.
   final double? downloadProgress;
-  final DownloadBatch? downloadBatch;
   final bool downloadPaused;
   final bool downloadUserPaused;
   final String? downloadStatusText;
@@ -1293,6 +1310,10 @@ class ListPostRow extends StatelessWidget {
   final bool downloadIsFinishing;
   final String? downloadSavingPhase;
   final String? downloadFailureReason;
+
+  /// Transfer-pipeline scalars forwarded to the overlay (see WaterfallPostCard).
+  final String? downloadTransferState;
+  final bool? downloadTotalKnown;
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
@@ -1342,7 +1363,6 @@ class ListPostRow extends StatelessWidget {
                           bottom: 0,
                           child: DownloadingOverlay(
                             progress: downloadProgress!,
-                            batch: downloadBatch,
                             compact: true,
                             paused: downloadPaused,
                             userPaused: downloadUserPaused,
@@ -1352,6 +1372,8 @@ class ListPostRow extends StatelessWidget {
                             isFinishing: downloadIsFinishing,
                             savingPhase: downloadSavingPhase,
                             failureReason: downloadFailureReason,
+                            transferState: downloadTransferState,
+                            totalKnown: downloadTotalKnown,
                             partial: record.savedFiles.isNotEmpty,
                             onTogglePause: selectionMode
                                 ? null

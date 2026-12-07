@@ -20,6 +20,7 @@ import '../core/models.dart';
 import '../services/auth.dart';
 import '../services/creator_sort.dart';
 import '../services/download_manager.dart';
+import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
@@ -432,16 +433,33 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Timer? _downloadPoll;
   bool _refreshingDownloads = false;
 
-  /// Unfinished batches (placeholder cards + queue badge).
-  List<DownloadBatch> _unfinished = const [];
-
-  /// postId -> 0..1 for posts that are being downloaded right now.
-  Map<String, double> _downloadProgress = const {};
-
   /// postId -> unfinished batch, for the pause / cancel controls on a card.
   Map<String, DownloadBatch> _downloadBatches = const {};
-  Set<String> _lastFinishing = const {};
-  Map<String, String?> _lastStatus = const {};
+
+  /// What a card shows about the download of its post, per postId. A poll
+  /// that changes nothing for a post leaves its notifier alone, so only the
+  /// cards whose download actually moved rebuild (v1.15 build 139).
+  final Map<String, ValueNotifier<_DownloadCardState>> _downloadStates = {};
+  final Set<String> _downloadActivePostIds = {};
+
+  /// Count of unfinished batches, for the queue badge.
+  final ValueNotifier<int> _unfinishedCount = ValueNotifier<int>(0);
+
+  /// The current record of one post, per postId. A history upsert that only
+  /// changes an existing post replaces the record and notifies just that
+  /// card, not the grid.
+  final Map<String, ValueNotifier<HistoryRecord>> _recordStates = {};
+
+  /// Item count behind the app bar subtitle; it moves while files arrive
+  /// without the grid itself being rebuilt.
+  final ValueNotifier<int> _itemCount = ValueNotifier<int>(0);
+
+  /// A structural change (a post added, removed or moved) waits here, so a
+  /// burst of upserts during a download lands as one grid rebuild.
+  static const Duration _structuralWindow = Duration(milliseconds: 500);
+  List<HistoryRecord>? _pendingStructuralRecords;
+  Timer? _structuralTimer;
+  DateTime? _lastStructuralFlush;
 
   bool _isPaused(String postId) => _downloadBatches[postId]?.isPaused ?? false;
   bool _isFailed(String postId) => _downloadBatches[postId]?.isTerminal == true &&
@@ -452,12 +470,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// original link.
   bool _recordFailed(HistoryRecord record) =>
       _downloadBatches[record.postId] == null && record.downloadError != null;
-
-  bool _isStalled(String postId) =>
-      _downloadBatches[postId]?.isStalledAt(
-        DateTime.now().millisecondsSinceEpoch,
-      ) ??
-      false;
 
   /// Pause, resume or (when stalled) restart the download of [postId].
   Future<void> _toggleDownload(String postId) async {
@@ -525,42 +537,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       if (!mounted) return;
       final unfinished = [for (final b in all)
         if (!b.cancelledByDeletion && (!b.isTerminal || b.failedCount > 0)) b];
-      final progress = <String, double>{
-        for (final b in unfinished) b.postId: b.progress,
-      };
-      final pausedNow = {
-        for (final b in unfinished)
-          if (b.isPaused) b.postId,
-      };
-      final finishingNow = {
-        for (final b in unfinished)
-          for (final j in b.jobs)
-            if (j.isFinishing) '${b.postId}:${j.savingPhase}',
-      };
-      final statusNow = {
-        for (final b in unfinished) b.postId: b.statusText,
-      };
-      final changed = progress.length != _downloadProgress.length ||
-          unfinished.length != _unfinished.length ||
-          pausedNow.length !=
-              _downloadBatches.values.where((b) => b.isPaused).length ||
-          progress.entries.any(
-            (e) => (_downloadProgress[e.key] ?? -1) != e.value,
-          ) ||
-          !setEquals(finishingNow, _lastFinishing) ||
-          !mapEquals(statusNow, _lastStatus);
-      if (changed) {
-        setState(() {
-          _markHiddenModesPending();
-          _unfinished = unfinished;
-          _downloadProgress = progress;
-          _downloadBatches = {for (final b in unfinished) b.postId: b};
-          _lastFinishing = finishingNow;
-          _lastStatus = statusNow;
-        });
-      } else {
-        // Same numbers, but keep the batch objects fresh for the actions.
-        _downloadBatches = {for (final b in unfinished) b.postId: b};
+      // Fresh objects for the pause / cancel actions; this alone rebuilds
+      // nothing. Only a card whose download state changed is notified.
+      _downloadBatches = {for (final b in unfinished) b.postId: b};
+      _unfinishedCount.value = unfinished.length;
+      final offline = !NetworkStatus.instance.online;
+      final activeIds = {for (final b in unfinished) b.postId};
+      for (final postId in _downloadActivePostIds.difference(activeIds)) {
+        final state = _downloadStates[postId];
+        if (state != null) state.value = const _DownloadCardState.none();
+      }
+      _downloadActivePostIds
+        ..clear()
+        ..addAll(activeIds);
+      for (final b in unfinished) {
+        _downloadStateOf(b.postId).value =
+            _DownloadCardState.of(b, offline: offline);
       }
     } catch (_) {
       // Progress display is best effort.
@@ -568,6 +560,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _refreshingDownloads = false;
     }
   }
+
+  ValueNotifier<_DownloadCardState> _downloadStateOf(String postId) =>
+      _downloadStates.putIfAbsent(
+        postId,
+        () => ValueNotifier<_DownloadCardState>(const _DownloadCardState.none()),
+      );
+
+  ValueNotifier<HistoryRecord> _recordStateOf(HistoryRecord record) =>
+      _recordStates.putIfAbsent(
+        record.postId,
+        () => ValueNotifier<HistoryRecord>(record),
+      );
 
   @override
   void dispose() {
@@ -586,6 +590,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     DownloadManager.instance.removeListener(_refreshDownloads);
     NetworkStatus.instance.removeListener(_refreshDownloads);
     _downloadPoll?.cancel();
+    _structuralTimer?.cancel();
+    _unfinishedCount.dispose();
+    _itemCount.dispose();
+    for (final notifier in _downloadStates.values) {
+      notifier.dispose();
+    }
+    for (final notifier in _recordStates.values) {
+      notifier.dispose();
+    }
     _searchController.dispose();
     super.dispose();
   }
@@ -712,11 +725,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _dbError = null;
       });
     }
-    // New or deleted records must not move the list: the card under the top
-    // edge is held where it is (v1.11 batch 3). A read that changes nothing
-    // restores the same offset, so pull-to-refresh is unchanged.
-    final anchor = _captureAnchor();
-    final offset = _activeOffset;
     // Only a read that started before a delete committed can still return the
     // deleted rows (v1.11 build 59).
     final readStartedAt = DateTime.now();
@@ -729,8 +737,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           ),
           deadline: _historyRefresh.deadline);
       if (!mounted) return;
-      final oldPostIds = _records.map((r) => r.postId).toSet();
-      final hadRecordsBefore = _records.isNotEmpty;
       final newRecords = _showDeleted
           ? records
           : dropDeletedRecords(
@@ -738,47 +744,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ids: _suppressedIds(readStartedAt),
               postKeys: _suppressedPostKeys(readStartedAt),
             );
-      final incomingPostIds = newRecords.map((r) => r.postId).toSet();
-      final addedPostIds = incomingPostIds.difference(oldPostIds);
-
-      final isAwayFromTop = _isAwayFromTop(offset);
-      final isUserScrolling =
-          _activeAttached &&
-          _activeController.hasClients &&
-          _activeController.position.isScrollingNotifier.value;
-      final shouldAutoScrollToTop =
-          hadRecordsBefore &&
-          addedPostIds.isNotEmpty &&
-          !isAwayFromTop &&
-          !isUserScrolling;
-
-      setState(() {
-        _markHiddenModesPending();
-        _records = newRecords;
-        if (hadRecordsBefore && isAwayFromTop && addedPostIds.isNotEmpty) {
-          _pendingNewPostIds.addAll(addedPostIds);
-        } else if (!isAwayFromTop) {
-          _pendingNewPostIds.clear();
-        }
-        _loading = false;
-        _dbError = null;
-      });
+      _applyRecords(newRecords);
       // Reads are serialised (one refresh at a time), so a delete older than
       // this read has served its purpose and can no longer be needed.
       _forgetDeletionsBefore(readStartedAt);
-      if (shouldAutoScrollToTop) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            unawaited(_scrollToTop());
-          }
-        });
-      } else {
-        _scheduleScroll(
-          offset,
-          anchorKey: anchor?.key,
-          anchorDelta: anchor?.top ?? 0,
-        );
-      }
       // A quiet, read-only pass over stills the album already holds: a HEIC
       // this device cannot decode is marked so its card can say so. It runs
       // once per session, one file at a time, and never opens a decode path
@@ -791,6 +760,136 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _dbError = _records.isEmpty ? '$e' : null;
       });
       if (e is TimeoutException) HistoryDb.retryPendingOpen();
+    }
+  }
+
+  /// Applies a read. A post added, removed or moved is structural and
+  /// rebuilds the grid, at most once per [_structuralWindow]; a change to
+  /// existing records only rebuilds the cards whose post changed.
+  void _applyRecords(List<HistoryRecord> newRecords) {
+    if (!mounted) return;
+    final old = _records;
+    var structural = old.length != newRecords.length;
+    if (!structural) {
+      for (var i = 0; i < old.length; i++) {
+        if (old[i].postId != newRecords[i].postId) {
+          structural = true;
+          break;
+        }
+      }
+    }
+    if (structural || _pendingStructuralRecords != null) {
+      // While a structural refresh is pending, the latest read wins.
+      _scheduleStructuralRecords(newRecords);
+      return;
+    }
+    // Same posts in the same order: swap the records without a grid rebuild
+    // and notify only the cards whose content changed.
+    _records = newRecords;
+    if (_loading || _dbError != null) {
+      setState(() {
+        _loading = false;
+        _dbError = null;
+      });
+    }
+    _syncRecordStates(newRecords);
+    _updateItemCount();
+  }
+
+  /// Keeps one notifier per post and moves only the changed ones, so a card
+  /// rebuilt by the grid still shows the record it had.
+  void _syncRecordStates(List<HistoryRecord> records) {
+    final byId = {for (final r in records) r.postId: r};
+    for (final postId in _recordStates.keys.toList()) {
+      // Dropping the map entry only forgets it; a card still on screen keeps
+      // the notifier it was given until the grid rebuild replaces it.
+      if (!byId.containsKey(postId)) {
+        _recordStates.remove(postId);
+        _downloadStates.remove(postId);
+      }
+    }
+    for (final record in records) {
+      final notifier = _recordStateOf(record);
+      final current = notifier.value;
+      if (!identical(current, record) &&
+          !mapEquals(current.toMap(), record.toMap())) {
+        notifier.value = record;
+      }
+    }
+  }
+
+  void _updateItemCount() {
+    _itemCount.value = _filtered.fold<int>(
+      0,
+      (sum, r) => sum + savedMediaEntryCount(r.catalogFiles),
+    );
+  }
+
+  void _scheduleStructuralRecords(List<HistoryRecord> records) {
+    _pendingStructuralRecords = records;
+    if (_structuralTimer != null) return;
+    final last = _lastStructuralFlush;
+    final elapsed = last == null ? null : DateTime.now().difference(last);
+    if (elapsed == null || elapsed >= _structuralWindow) {
+      _flushStructuralRecords();
+      return;
+    }
+    _structuralTimer = Timer(
+      _structuralWindow - elapsed,
+      _flushStructuralRecords,
+    );
+  }
+
+  void _flushStructuralRecords() {
+    _structuralTimer = null;
+    final newRecords = _pendingStructuralRecords;
+    _pendingStructuralRecords = null;
+    if (!mounted || newRecords == null) return;
+    _lastStructuralFlush = DateTime.now();
+    final oldPostIds = _records.map((r) => r.postId).toSet();
+    final addedPostIds =
+        newRecords.map((r) => r.postId).toSet().difference(oldPostIds);
+    final hadRecordsBefore = _records.isNotEmpty;
+    final offset = _activeOffset;
+    final isAwayFromTop = _isAwayFromTop(offset);
+    final isUserScrolling =
+        _activeAttached &&
+        _activeController.hasClients &&
+        _activeController.position.isScrollingNotifier.value;
+    final shouldAutoScrollToTop =
+        hadRecordsBefore &&
+        addedPostIds.isNotEmpty &&
+        !isAwayFromTop &&
+        !isUserScrolling;
+    // New or deleted records must not move the list: the card under the top
+    // edge is held where it is (v1.11 batch 3). A read that changes nothing
+    // restores the same offset, so pull-to-refresh is unchanged.
+    final anchor = _captureAnchor();
+    setState(() {
+      _markHiddenModesPending();
+      _records = newRecords;
+      if (hadRecordsBefore && isAwayFromTop && addedPostIds.isNotEmpty) {
+        _pendingNewPostIds.addAll(addedPostIds);
+      } else if (!isAwayFromTop) {
+        _pendingNewPostIds.clear();
+      }
+      _loading = false;
+      _dbError = null;
+    });
+    _syncRecordStates(newRecords);
+    _updateItemCount();
+    if (shouldAutoScrollToTop) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_scrollToTop());
+        }
+      });
+    } else {
+      _scheduleScroll(
+        offset,
+        anchorKey: anchor?.key,
+        anchorDelta: anchor?.top ?? 0,
+      );
     }
   }
 
@@ -1071,7 +1170,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // user gets there.
     final start = offset < viewportHeight ? offset : viewportHeight;
     final diagnostics = ThumbnailDiagnostics.instance;
-    diagnostics.scrollTopStarted();
+    // Only the slots the first screen will show count towards cache_hit —
+    // build 138 measured 167/824 because every card built on the way was
+    // counted too (build 139).
+    diagnostics.scrollTopStarted(_firstScreenKeys());
     if (offset > start) controller.jumpTo(start);
     // Short: the remaining distance is at most one screen.
     final durationMs = (start / viewportHeight * 300).clamp(120, 300).toInt();
@@ -1084,6 +1186,66 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     } finally {
       diagnostics.scrollTopSettled();
     }
+  }
+
+  /// Card-slot keys (`<recordId>|<mediaId>`) of the first screen of the
+  /// current mode, in display order, capped at 12 — a generous first screen
+  /// on any phone. Slots whose record has no id or whose file has no local
+  /// media id are skipped: their thumbs cannot match a key anyway.
+  Set<String> _firstScreenKeys() {
+    final keys = <String>{};
+    switch (_view) {
+      case HistoryView.posts:
+        for (final r in _filtered.take(12)) {
+          final key = _coverSlotKey(r);
+          if (key != null) keys.add(key);
+        }
+      case HistoryView.all:
+        for (final group in _groupMedia(_filtered)) {
+          for (final ref in group.media) {
+            if (keys.length >= 12) break;
+            final key = _mediaSlotKey(ref.record, ref.itemIndex);
+            if (key != null) keys.add(key);
+          }
+          if (keys.length >= 12) break;
+        }
+      case HistoryView.creators:
+        for (final group in _creatorGroups(_filtered)) {
+          for (final ref in group.thumbs) {
+            if (keys.length >= 12) break;
+            final key = _mediaSlotKey(ref.record, ref.itemIndex);
+            if (key != null) keys.add(key);
+          }
+          if (keys.length >= 12) break;
+        }
+    }
+    return keys;
+  }
+
+  /// Key of the slot [HistoryThumb] fills for a specific file of [r].
+  String? _mediaSlotKey(HistoryRecord r, int itemIndex) {
+    if (r.id == null) return null;
+    for (final f in r.files) {
+      if (f.itemIndex == itemIndex && f.mediaId != null && f.mediaId!.isNotEmpty) {
+        return '${r.id}|${f.mediaId}';
+      }
+    }
+    return null;
+  }
+
+  /// Key of the cover slot [HistoryThumb] fills for [r] (no itemIndex): the
+  /// first visible file the gallery locator resolves to an asset, mirroring
+  /// the widget's own lookup.
+  String? _coverSlotKey(HistoryRecord r) {
+    if (r.id == null) return null;
+    final locator = GalleryLocatorService.instance;
+    final candidates = _showDeleted ? r.visibleFilesWithDeleted : r.visibleFiles;
+    for (final f in candidates) {
+      final asset = locator.getAssetById(f.mediaId) ??
+          locator.locateAsset(f, r.postId);
+      if (asset != null) return '${r.id}|${asset.id}';
+    }
+    return null;
   }
 
   Widget _buildScrollToTopButton() {
@@ -2583,9 +2745,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Widget _queueButton() {
     return ValueListenableBuilder<int>(
       valueListenable: DriveBackupCoordinator.instance.activeRestoreCount,
-      builder: (context, restoring, _) {
-        final count = _unfinished.length + restoring;
-        return _queueCircleButton(
+      builder: (context, restoring, _) => ValueListenableBuilder<int>(
+        valueListenable: _unfinishedCount,
+        builder: (context, unfinished, _) {
+          final count = unfinished + restoring;
+          return _queueCircleButton(
       key: const Key('download_queue_button'),
       icon: Icons.download_for_offline_outlined,
       tooltip: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
@@ -2598,30 +2762,35 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         unawaited(_reload());
       },
       count: count,
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
   PreferredSizeWidget _appBar() {
-    final filtered = _filtered;
-    final itemCount = filtered.fold<int>(
-      0,
-      (sum, r) => sum + savedMediaEntryCount(r.catalogFiles),
-    );
     return AppBar(
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           const Text('已保存'),
-          Text(
-            '${filtered.length} 个帖子 · $itemCount 项',
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppTokens.textSecondary,
-              fontWeight: FontWeight.normal,
-            ),
+          // Files keep arriving while a download runs, but that no longer
+          // rebuilds the page: the count listens to its own notifier and
+          // re-reads the filter, so both stay in step (v1.15 build 139).
+          ValueListenableBuilder<int>(
+            valueListenable: _itemCount,
+            builder: (context, itemCount, _) {
+              final filtered = _filtered;
+              return Text(
+                '${filtered.length} 个帖子 · $itemCount 项',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTokens.textSecondary,
+                  fontWeight: FontWeight.normal,
+                ),
+              );
+            },
           ),
         ],
       ),
@@ -3668,7 +3837,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     gi == 0 && index == 0,
                     _anchored(key, record.createdAt, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
-                  builder: (context, driveState, _) {
+                  builder: (context, driveState, _) =>
+                      // A history write or a download tick lands on this post's
+                      // own notifiers, so the card refreshes without the grid
+                      // being rebuilt (v1.15 build 139).
+                      ValueListenableBuilder<HistoryRecord>(
+                    valueListenable: _recordStateOf(record),
+                    builder: (context, record, _) =>
+                        ValueListenableBuilder<_DownloadCardState>(
+                      valueListenable: _downloadStateOf(record.postId),
+                      builder: (context, dl, _) {
                     final effectiveDriveState = record.isDeleted
                         ? DriveBackupCoordinator.instance.statusForRecord(record)
                         : (driveState == DriveBackupState.none &&
@@ -3690,21 +3868,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   selectionMode: _selectionMode,
                   selected: _selected.contains(key),
                   driveBackupState: effectiveDriveState,
-                  downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
-                  downloadBatch: _downloadBatches[record.postId],
-                  downloadPaused: _isPaused(record.postId),
-                  downloadUserPaused: _downloadBatches[record.postId]?.isUserPaused ?? false,
-                  downloadStatusText: _downloadBatches[record.postId]?.statusText,
-                  downloadStalled: _isStalled(record.postId),
-                  downloadWaitingForNetwork:
-                      !NetworkStatus.instance.online ||
-                      (_downloadBatches[record.postId]?.waitingForNetwork ??
-                          false),
-                  downloadFailed: _isFailed(record.postId) || _recordFailed(record),
-                  downloadIsFinishing: _downloadBatches[record.postId]?.jobs.any((j) => j.isFinishing) ?? false,
-                  downloadSavingPhase: _downloadBatches[record.postId]?.jobs.cast<DownloadJob?>().firstWhere((j) => j?.isFinishing == true, orElse: () => null)?.savingPhase,
-                  downloadFailureReason: _downloadBatches[record.postId]?.failureReason ?? record.downloadError,
-                  onToggleDownload: _recordFailed(record) ? () => _reparse(record) : _downloadBatches[record.postId]?.supportsPause == false && !_isFailed(record.postId) ? null : () => _toggleDownload(record.postId),
+                  downloadProgress: dl.progress ?? (_recordFailed(record) ? 0 : null),
+                  downloadPaused: dl.paused,
+                  downloadUserPaused: dl.userPaused,
+                  downloadStatusText: dl.statusText,
+                  downloadStalled: dl.stalled,
+                  downloadWaitingForNetwork: dl.waitingForNetwork,
+                  downloadFailed: dl.failed || _recordFailed(record),
+                  downloadIsFinishing: dl.isFinishing,
+                  downloadSavingPhase: dl.savingPhase,
+                  downloadFailureReason: dl.failureReason ?? record.downloadError,
+                  downloadTransferState: dl.transferState,
+                  downloadTotalKnown: dl.totalKnown,
+                  onToggleDownload: _recordFailed(record) ? () => _reparse(record) : !dl.supportsPause && !dl.failed ? null : () => _toggleDownload(record.postId),
                   onTapQueue: _openDownloadQueue,
                   onCancelDownload: () => _cancelDownload(record.postId),
                   onTap: () => _openRecord(record),
@@ -3712,7 +3888,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   onToggleSelect: () => _toggleSelection(key),
                       ),
                     );
-                  },
+                      },
+                    ),
+                  ),
                 ))));
               },
               ),
@@ -3785,7 +3963,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       },
                       child: ValueListenableBuilder<DriveBackupState>(
                         valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
-                        builder: (context, driveState, _) {
+                        builder: (context, driveState, _) =>
+                            // Same as the waterfall: this row follows its own
+                            // record and download notifiers (v1.15 build 139).
+                            ValueListenableBuilder<HistoryRecord>(
+                          valueListenable: _recordStateOf(record),
+                          builder: (context, record, _) =>
+                              ValueListenableBuilder<_DownloadCardState>(
+                            valueListenable: _downloadStateOf(record.postId),
+                            builder: (context, dl, _) {
                           final effectiveDriveState = record.isDeleted
                               ? DriveBackupCoordinator.instance.statusForRecord(record)
                               : (driveState == DriveBackupState.none &&
@@ -3806,17 +3992,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
                         driveBackupState: effectiveDriveState,
-                        downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
-                  downloadBatch: _downloadBatches[record.postId],
-                        downloadPaused: _isPaused(record.postId),
-                        downloadUserPaused: _downloadBatches[record.postId]?.isUserPaused ?? false,
-                        downloadStatusText: _downloadBatches[record.postId]?.statusText,
-                        downloadStalled: _isStalled(record.postId),
-                  downloadFailed: _isFailed(record.postId) || _recordFailed(record),
-                  downloadIsFinishing: _downloadBatches[record.postId]?.jobs.any((j) => j.isFinishing) ?? false,
-                  downloadSavingPhase: _downloadBatches[record.postId]?.jobs.cast<DownloadJob?>().firstWhere((j) => j?.isFinishing == true, orElse: () => null)?.savingPhase,
-                  downloadFailureReason: _downloadBatches[record.postId]?.failureReason ?? record.downloadError,
-                        onToggleDownload: _recordFailed(record) ? () => _reparse(record) : _downloadBatches[record.postId]?.supportsPause == false && !_isFailed(record.postId) ? null : () => _toggleDownload(record.postId),
+                        downloadProgress: dl.progress ?? (_recordFailed(record) ? 0 : null),
+                        downloadPaused: dl.paused,
+                        downloadUserPaused: dl.userPaused,
+                        downloadStatusText: dl.statusText,
+                        downloadStalled: dl.stalled,
+                  downloadFailed: dl.failed || _recordFailed(record),
+                  downloadIsFinishing: dl.isFinishing,
+                  downloadSavingPhase: dl.savingPhase,
+                  downloadFailureReason: dl.failureReason ?? record.downloadError,
+                  downloadTransferState: dl.transferState,
+                  downloadTotalKnown: dl.totalKnown,
+                        onToggleDownload: _recordFailed(record) ? () => _reparse(record) : !dl.supportsPause && !dl.failed ? null : () => _toggleDownload(record.postId),
                         onTapQueue: _openDownloadQueue,
                         onCancelDownload: () =>
                             _cancelDownload(record.postId),
@@ -3827,7 +4014,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         onOpenOriginal: () => _openOriginal(record.postUrl),
                             ),
                           );
-                        },
+                            },
+                          ),
+                        ),
                       ),
                     ),
                   ))));
@@ -4034,6 +4223,123 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       context,
     ).showSnackBar(const SnackBar(content: Text('历史记录已清空')));
   }
+}
+
+/// What one card shows about the download of its post.
+///
+/// The page polls the download manager every few seconds. Holding the result
+/// in a small comparable value per postId is what keeps a poll that moves one
+/// download from rebuilding every card on screen (v1.15 build 139).
+class _DownloadCardState {
+  const _DownloadCardState({
+    this.progress,
+    this.paused = false,
+    this.userPaused = false,
+    this.statusText,
+    this.stalled = false,
+    this.failed = false,
+    this.waitingForNetwork = false,
+    this.offline = false,
+    this.isFinishing = false,
+    this.savingPhase,
+    this.failureReason,
+    this.supportsPause = true,
+    this.transferState,
+    this.totalKnown = false,
+  });
+
+  /// A post with no unfinished download: the card shows no overlay at all.
+  const _DownloadCardState.none() : this();
+
+  factory _DownloadCardState.of(DownloadBatch batch, {required bool offline}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    DownloadJob? finishing;
+    for (final job in batch.jobs) {
+      if (job.isFinishing) {
+        finishing = job;
+        break;
+      }
+    }
+    return _DownloadCardState(
+      progress: batch.progress,
+      paused: batch.isPaused,
+      userPaused: batch.isUserPaused,
+      statusText: batch.statusText,
+      stalled: batch.isStalledAt(now),
+      failed: batch.isTerminal && batch.failedCount > 0,
+      waitingForNetwork: offline || batch.waitingForNetwork,
+      offline: offline,
+      isFinishing: finishing != null,
+      savingPhase: finishing?.savingPhase,
+      failureReason: batch.failureReason,
+      supportsPause: batch.supportsPause,
+      // Transfer-pipeline scalars: resolveDownloadStatus picks its new-pipeline
+      // branch (percent labels, storage-full, network-wait) from these alone,
+      // so the overlay no longer needs the batch object itself.
+      transferState: batchTransferState(batch),
+      totalKnown: batch.succeeded > 0 ||
+          batch.jobs.any(
+            (j) => (j.expectedBytes ?? 0) > 0 || (j.fileBytes ?? 0) > 0,
+          ),
+    );
+  }
+
+  final double? progress;
+  final bool paused;
+  final bool userPaused;
+  final String? statusText;
+  final bool stalled;
+  final bool failed;
+  final bool waitingForNetwork;
+  final bool offline;
+  final bool isFinishing;
+  final String? savingPhase;
+  final String? failureReason;
+  final bool supportsPause;
+
+  /// Aggregated transfer-pipeline state of the batch ('running', 'paused',
+  /// 'storage_full', ...); null for legacy-pipeline batches.
+  final String? transferState;
+
+  /// Whether the download total size is known, so the overlay can show a
+  /// percentage instead of a bare "下载中" label.
+  final bool totalKnown;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _DownloadCardState &&
+      progress == other.progress &&
+      paused == other.paused &&
+      userPaused == other.userPaused &&
+      statusText == other.statusText &&
+      stalled == other.stalled &&
+      failed == other.failed &&
+      waitingForNetwork == other.waitingForNetwork &&
+      offline == other.offline &&
+      isFinishing == other.isFinishing &&
+      savingPhase == other.savingPhase &&
+      failureReason == other.failureReason &&
+      supportsPause == other.supportsPause &&
+      transferState == other.transferState &&
+      totalKnown == other.totalKnown;
+
+  @override
+  int get hashCode => Object.hash(
+    progress,
+    paused,
+    userPaused,
+    statusText,
+    stalled,
+    failed,
+    waitingForNetwork,
+    offline,
+    isFinishing,
+    savingPhase,
+    failureReason,
+    supportsPause,
+    transferState,
+    totalKnown,
+  );
 }
 
 /// One entry of a multi-selection: a whole post ([itemIndex] null), or a

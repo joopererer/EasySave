@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../core/dev_log.dart';
@@ -14,6 +15,9 @@ class FrameTimingLog {
   int _cards = 0;
   int _badges = 0;
 
+  /// Counts builds without the reporting timer, for tests (v1.15 build 139).
+  bool _counting = false;
+
   /// The badges whose rotating arc is running right now. Each one repaints
   /// every frame, so the count is printed with the frame timings: a high
   /// raster_p90 with card=0 reads against it.
@@ -21,8 +25,10 @@ class FrameTimingLog {
 
   int get animatedBadgeCount => _animatingBadges.length;
 
+  bool get _countingBuilds => _timer != null || _counting;
+
   void gridBuilt() {
-    if (_timer != null) _grids++;
+    if (_countingBuilds) _grids++;
   }
 
   /// Called by a badge when its arc starts or stops spinning.
@@ -35,12 +41,29 @@ class FrameTimingLog {
   }
 
   void cardBuilt() {
-    if (_timer != null) _cards++;
+    if (_countingBuilds) _cards++;
   }
 
   void badgeBuilt() {
-    if (_timer != null) _badges++;
+    if (_countingBuilds) _badges++;
   }
+
+  /// Counts grid / card / badge builds with no timer and no log line, so a
+  /// test can read what a refresh rebuilt (v1.15 build 139).
+  @visibleForTesting
+  void setCountingForTesting(bool enabled) {
+    _counting = enabled;
+    if (!enabled) _grids = _cards = _badges = 0;
+  }
+
+  @visibleForTesting
+  int get gridsForTesting => _grids;
+
+  @visibleForTesting
+  int get cardsForTesting => _cards;
+
+  @visibleForTesting
+  int get badgesForTesting => _badges;
 
   void setEnabled(bool enabled) {
     if (enabled == (_timer != null)) return;

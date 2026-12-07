@@ -83,7 +83,7 @@ DownloadStatusPresentation resolveDownloadStatus({
   bool? totalKnown,
 }) {
   final effectiveTransferState =
-      transferState ?? job?.transferState ?? _batchTransferState(batch);
+      transferState ?? job?.transferState ?? batchTransferState(batch);
   final bool isNewPipeline = effectiveTransferState != null ||
       (batch?.usesNewTransferPipeline == true) ||
       (job?.usesNewTransferPipeline == true);
@@ -406,7 +406,11 @@ DownloadStatusPresentation resolveDownloadStatus({
   );
 }
 
-String? _batchTransferState(DownloadBatch? batch) {
+/// Aggregated transfer-pipeline state of a batch (highest-priority state among
+/// its jobs), or null for batches that do not use the new pipeline. Callers
+/// that snapshot a batch into scalars (history cards) use this to keep
+/// [resolveDownloadStatus] on the transfer-pipeline branch without the batch.
+String? batchTransferState(DownloadBatch? batch) {
   if (batch == null || !batch.usesNewTransferPipeline) return null;
   final states = batch.jobs.map((j) => j.transferState).whereType<String>().toList();
   if (states.isEmpty) return null;
