@@ -7,6 +7,9 @@
 //     visible cards never wait behind off-screen ones;
 //   * a thumbnail that timed out retries on its own after the late-retry
 //     delay, and an off-screen one retries the moment it is admitted again;
+//   * a real list reports visibility on its own, so dragging a card out of
+//     view and back drives the same cancellation and priority (no test ever
+//     calls `setVisibleAdmission` there);
 //   * the scroll-top probe counts only the first-screen card slots.
 
 import 'dart:async';
@@ -189,6 +192,78 @@ void main() {
       expect(loads['a'], 2); // admitted: the owed retry runs at once.
 
       await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
+
+  group('a real list drives visibility admission', () {
+    /// A list of cards taller in total than the viewport, so one card can be
+    /// scrolled out of view while it stays mounted inside the cache extent —
+    /// the situation a browser produces and the only place a load that has
+    /// not started yet can still be cancelled.
+    Widget listCards(int count) => MaterialApp(
+          home: ListView.builder(
+            itemExtent: 200,
+            cacheExtent: 1000,
+            itemCount: count,
+            itemBuilder: (context, index) => SizedBox(
+              key: ValueKey('slot-$index'),
+              height: 200,
+              child: VerifiedAssetImage(
+                _asset('i$index'),
+                fallback: const SizedBox.shrink(),
+                width: 120,
+                height: 160,
+              ),
+            ),
+          ),
+        );
+
+    Rect slotRect(WidgetTester tester, int index) => tester.getRect(
+          find.byKey(ValueKey('slot-$index'), skipOffstage: false),
+        );
+
+    State<VerifiedAssetImage> slotState(WidgetTester tester, int index) =>
+        tester.state<State<VerifiedAssetImage>>(find.descendant(
+          of: find.byKey(ValueKey('slot-$index'), skipOffstage: false),
+          matching: find.byType(VerifiedAssetImage, skipOffstage: false),
+        ));
+
+    testWidgets('scrolling a card out cancels what it owes; scrolling it back '
+        'starts it — driven by the list, not by a direct call',
+        (tester) async {
+      await tester.pumpWidget(listCards(40));
+      await tester.pump();
+
+      // Mount contract: a card that is built starts its own request at once.
+      expect(slotRect(tester, 0).top, 0.0);
+      expect(loads['i0'], 1);
+      final firstState = slotState(tester, 0);
+
+      // A real drag moves the first card fully above the viewport. It stays
+      // mounted inside the cache extent, so the list reports it invisible.
+      await tester.drag(find.byType(ListView), const Offset(0, -400));
+      await tester.pumpAndSettle();
+      expect(slotRect(tester, 0).bottom, lessThanOrEqualTo(0.0));
+      expect(identical(slotState(tester, 0), firstState), isTrue,
+          reason: 'the same card stayed mounted: nothing was rebuilt');
+
+      // Its own deadline (5s) expires while nobody can see it ...
+      await tester.pump(const Duration(seconds: 5));
+      // ... and the retry comes due 2s later: nothing may be issued for it.
+      await tester.pump(const Duration(seconds: 2));
+      expect(loads['i0'], 1,
+          reason: 'an off-screen card never starts a request it owes');
+
+      // Scrolling back makes the card visible again: what it owes starts now.
+      await tester.drag(find.byType(ListView), const Offset(0, 400));
+      await tester.pumpAndSettle();
+      expect(slotRect(tester, 0).top, 0.0);
+      expect(identical(slotState(tester, 0), firstState), isTrue,
+          reason: 'the retry belongs to the same card, not to a fresh mount');
+      expect(loads['i0'], 2, reason: 'a visible card is served first');
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(ThumbnailDiagnostics.instance.inflight, 0);
     });
   });
 

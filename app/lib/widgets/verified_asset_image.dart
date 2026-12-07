@@ -279,6 +279,12 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   ImageStreamListener? _streamListener;
   ImageInfo? _imageInfo;
 
+  /// The list that hosts this card, watched so entering or leaving the
+  /// visible area is reported for real (build 139). Null outside any list.
+  ScrollPosition? _scrollPosition;
+  bool _visibilitySyncScheduled = false;
+  bool? _reportedVisible;
+
   /// Diagnostic handle for the current request (v1.11 batch 1). Bookkeeping
   /// only: it never decides what the widget draws.
   ThumbnailRequest? _request;
@@ -540,13 +546,52 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
 
   /// Host hook: report that this thumbnail entered ([visible] true) or left
   /// the visible area. Leaving cancels every load that has not started yet.
+  /// Production callers do not invoke it directly: [_onScrollPositionChanged]
+  /// drives it from the list that hosts the card (build 139).
   @override
   void setVisibleAdmission(bool visible) {
+    if (_reportedVisible == visible) return;
+    _reportedVisible = visible;
     if (visible) {
       _admitNow();
       return;
     }
     admissionNoteVisibility(false);
+  }
+
+  /// True when the card overlaps the viewport of the list that hosts it.
+  /// Outside any list the card is always visible, so a plain page keeps the
+  /// mount contract and never reports admission at all.
+  bool _isWithinViewport() {
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null) return true;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+    final viewportBox = scrollable.context.findRenderObject();
+    if (viewportBox is! RenderBox ||
+        !viewportBox.attached ||
+        !viewportBox.hasSize) {
+      return false;
+    }
+    final topLeft = box.localToGlobal(Offset.zero, ancestor: viewportBox);
+    return (topLeft & box.size).overlaps(Offset.zero & viewportBox.size);
+  }
+
+  /// The list moved: re-check this card once the frame is laid out. One
+  /// callback per frame per card, no matter how many scroll events arrive.
+  void _onScrollPositionChanged() {
+    if (!mounted) return;
+    _scheduleVisibilitySync();
+  }
+
+  void _scheduleVisibilitySync() {
+    if (_visibilitySyncScheduled || !mounted) return;
+    _visibilitySyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilitySyncScheduled = false;
+      if (!mounted) return;
+      setVisibleAdmission(_isWithinViewport());
+    });
   }
 
   @override
@@ -557,7 +602,21 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = Scrollable.maybeOf(context)?.position;
+    if (identical(next, _scrollPosition)) return;
+    _scrollPosition?.removeListener(_onScrollPositionChanged);
+    _scrollPosition = next;
+    if (next == null) return;
+    next.addListener(_onScrollPositionChanged);
+    _scheduleVisibilitySync();
+  }
+
+  @override
   void dispose() {
+    _scrollPosition?.removeListener(_onScrollPositionChanged);
+    _scrollPosition = null;
     _watchdog?.cancel();
     _retryTimer?.cancel();
     // The card left the tree: drop every load that has not started yet —
