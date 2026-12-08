@@ -24,6 +24,7 @@ import '../services/history_db.dart';
 import '../services/links.dart';
 import '../services/network_status.dart';
 import '../services/parse_service.dart';
+import '../services/preview_hd_cache.dart';
 import '../services/preview_resources.dart';
 import '../services/shared_preview_cache.dart';
 import '../services/settings.dart';
@@ -101,6 +102,8 @@ List<Map<String, Object?>> Function(ParsedPost post)?
 
 /// Pending "选择下载" panel: completed by the native panel's result callback.
 Completer<List<int>?>? _selectCompleter;
+ParsedPost? _activeSelectPost;
+final Map<int, PreviewHdCancelToken> _bubbleHdTokens = {};
 
 /// Entry point executed by [HostService]'s FlutterEngine (see `backgroundMain`
 /// in `main.dart`).
@@ -126,7 +129,49 @@ void backgroundEntry() {
             : [for (final e in raw) (e as num).toInt()];
         final c = _selectCompleter;
         _selectCompleter = null;
+        _activeSelectPost = null;
+        for (final t in _bubbleHdTokens.values) {
+          t.cancel();
+        }
+        _bubbleHdTokens.clear();
         if (c != null && !c.isCompleted) c.complete(picked);
+        break;
+      case 'loadPreviewHd':
+        final args = (call.arguments as Map?) ?? const {};
+        final idx = (args['index'] as num?)?.toInt() ?? -1;
+        final post = _activeSelectPost;
+        if (post == null || idx < 0 || idx >= post.items.length) return null;
+        final item = post.items[idx];
+        if (item.type == 'video' || (item.isGif ?? false)) return null;
+        _bubbleHdTokens.remove(idx)?.cancel();
+        final token = PreviewHdCancelToken();
+        _bubbleHdTokens[idx] = token;
+        try {
+          final res = await PreviewHdCache.instance.loadHdImage(
+            platform: post.platform,
+            postId: post.id,
+            itemIndex: idx + 1,
+            item: item,
+            cancelToken: token,
+            entry: 'bubble',
+          );
+          return res.entry?.file.path;
+        } finally {
+          if (identical(_bubbleHdTokens[idx], token)) {
+            _bubbleHdTokens.remove(idx);
+          }
+        }
+      case 'cancelPreviewHd':
+        final args = (call.arguments as Map?) ?? const {};
+        final idx = (args['index'] as num?)?.toInt();
+        if (idx != null) {
+          _bubbleHdTokens.remove(idx)?.cancel();
+        } else {
+          for (final t in _bubbleHdTokens.values) {
+            t.cancel();
+          }
+          _bubbleHdTokens.clear();
+        }
         break;
       case 'mediaPolicyRejected':
         final values = call.arguments as Map? ?? const {};
@@ -673,6 +718,7 @@ Future<void> _handleSubmit(
           });
         }
         } // else (real panel items construction)
+        _activeSelectPost = post;
         await _invoke(channel, 'showSelectPanel', {
           'stickyPreview': settings.bubblePreviewSticky,
           'postUrl': url,

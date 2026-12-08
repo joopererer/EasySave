@@ -179,6 +179,7 @@ data class TransferDownloadParams(
     val mime: String? = null,
     val policyKey: String? = null,
     val provenance: Map<String, Any?>? = null,
+    val localSourcePath: String? = null,
 )
 
 /**

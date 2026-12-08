@@ -1713,22 +1713,56 @@ class CreatorCard extends StatelessWidget {
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           ClipRRect(
             borderRadius: BorderRadius.circular(20),
-            child: GridView.count(
-              crossAxisCount: 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 1,
-              crossAxisSpacing: 1,
-              children: [
-                for (var i = 0; i < 4; i++)
-                  _CreatorCell(ref: i < thumbs.length ? thumbs[i] : null),
-              ],
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: Column(
+                children: [
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.isNotEmpty ? thumbs[0] : null,
+                          ),
+                        ),
+                        const SizedBox(width: 1),
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.length > 1 ? thumbs[1] : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.length > 2 ? thumbs[2] : null,
+                          ),
+                        ),
+                        const SizedBox(width: 1),
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.length > 3 ? thumbs[3] : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 8),

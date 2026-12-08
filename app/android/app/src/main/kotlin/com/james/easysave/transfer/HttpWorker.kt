@@ -132,8 +132,10 @@ class HttpWorker(
             } ?: return WorkerResult.OtherError("needs_auth")
             DriveRestoreAuthorization(provider)
         } else null
+        val localSourcePath = (memoryParams?.localSourcePath ?: storedMeta?.localSourcePath)
+            ?.takeIf { it.isNotBlank() }
         val targetUrl = restore?.url?.toString() ?: memoryParams?.url ?: storedMeta?.url
-        if (targetUrl.isNullOrBlank()) {
+        if (localSourcePath == null && targetUrl.isNullOrBlank()) {
             TransferLog.e("job=${TransferLog.shortId(job.jobId)} missing url in params and meta")
             return WorkerResult.OtherError("missing_url")
         }
@@ -182,13 +184,54 @@ class HttpWorker(
                 return WorkerResult.OtherError("lock_busy")
             }
 
-            // 3. 执行下载流程（支持起点判断与续传）
+            // 3. 本地缓存复用路径：跳过网络请求，直接复制到 .part 并进入收尾流程
+            if (localSourcePath != null) {
+                val srcFile = File(localSourcePath)
+                if (srcFile.exists() && srcFile.isFile && srcFile.length() > 0L) {
+                    val totalBytes = srcFile.length()
+                    val usableSpace = spaceChecker(targetDir)
+                    val requiredSpace = totalBytes + EXTRA_STORAGE_MARGIN_BYTES
+                    if (usableSpace < requiredSpace) {
+                        TransferLog.w("job=${TransferLog.shortId(job.jobId)} storage_full(local): usable=$usableSpace required=$requiredSpace")
+                        return WorkerResult.StorageFull("storage_full", requiredSpace, usableSpace)
+                    }
+                    raf.setLength(0L)
+                    raf.seek(0L)
+                    srcFile.inputStream().use { inp ->
+                        val buf = ByteArray(BUFFER_SIZE)
+                        var copied = 0L
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            raf.write(buf, 0, n)
+                            copied += n
+                        }
+                        onProgress(copied, totalBytes)
+                    }
+                    val updatedMeta = (storedMeta ?: TransferMeta(url = targetUrl ?: "")).copy(
+                        total = totalBytes,
+                        mime = mime ?: storedMeta?.mime,
+                        policyKey = policyKey ?: storedMeta?.policyKey,
+                        provenance = memoryParams?.provenance ?: storedMeta?.provenance,
+                        localSourcePath = localSourcePath,
+                    )
+                    TransferMeta.write(metaFile, updatedMeta)
+                    TransferLog.i("job=${TransferLog.shortId(job.jobId)} local_cache_reuse completed (size=$totalBytes)")
+                    return WorkerResult.Success("local_cache_reuse")
+                }
+                if (targetUrl.isNullOrBlank()) {
+                    return WorkerResult.OtherError("local_source_missing")
+                }
+                TransferLog.w("job=${TransferLog.shortId(job.jobId)} local_source_missing, falling back to network")
+            }
+
+            // 4. 执行下载流程（支持起点判断与续传）
             val result = executeDownload(
                 job = job,
                 partFile = partFile,
                 metaFile = metaFile,
                 raf = raf,
-                targetUrl = targetUrl,
+                targetUrl = targetUrl!!,
                 headers = headers,
                 cookie = cookie,
                 allowedCookieDomains = allowedCookieDomains,

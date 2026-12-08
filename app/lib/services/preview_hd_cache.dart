@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -12,8 +14,8 @@ import '../core/dev_log.dart';
 import '../core/media_request.dart';
 import '../core/models.dart';
 import 'download_manager.dart';
-import 'image_format_preference.dart';
 import 'image_dimensions.dart';
+import 'image_format_preference.dart';
 import 'media_content_type.dart';
 import 'media_request_policy.dart';
 import 'settings.dart';
@@ -48,6 +50,20 @@ class PreviewHdLoadResult {
   final bool failed;
 }
 
+class PreviewHdLookupResult {
+  const PreviewHdLookupResult({
+    this.entry,
+    this.missReason,
+    this.previewFields = '-',
+    this.saveFields = '-',
+  });
+
+  final PreviewHdEntry? entry;
+  final String? missReason;
+  final String previewFields;
+  final String saveFields;
+}
+
 class PreviewHdCancelToken {
   bool _cancelled = false;
   final List<VoidCallback> _listeners = [];
@@ -74,62 +90,75 @@ class PreviewHdCancelToken {
   }
 }
 
-class _IndexRecord {
-  _IndexRecord({
+class _EntryMeta {
+  _EntryMeta({
     required this.key,
-    required this.filename,
     required this.bytes,
     required this.createdAtMs,
     required this.lastAccessMs,
     this.width,
     this.height,
+    this.platform,
+    this.postId,
+    this.itemIndex,
+    this.candidateHash,
   });
 
   final String key;
-  final String filename;
   final int bytes;
   final int createdAtMs;
   int lastAccessMs;
   final int? width;
   final int? height;
+  final String? platform;
+  final String? postId;
+  final int? itemIndex;
+  final String? candidateHash;
 
   Map<String, Object?> toJson() => {
         'key': key,
-        'filename': filename,
         'bytes': bytes,
         'createdAtMs': createdAtMs,
         'lastAccessMs': lastAccessMs,
         if (width != null) 'width': width,
         if (height != null) 'height': height,
+        if (platform != null) 'platform': platform,
+        if (postId != null) 'postId': postId,
+        if (itemIndex != null) 'itemIndex': itemIndex,
+        if (candidateHash != null) 'candidateHash': candidateHash,
       };
 
-  static _IndexRecord? fromJson(Map<String, Object?> json) {
+  static _EntryMeta? fromJson(Map<String, Object?> json) {
     final key = json['key'] as String?;
-    final filename = json['filename'] as String?;
     final bytes = (json['bytes'] as num?)?.toInt();
     final createdAtMs = (json['createdAtMs'] as num?)?.toInt();
     final lastAccessMs = (json['lastAccessMs'] as num?)?.toInt();
-    if (key == null || filename == null || bytes == null || createdAtMs == null || lastAccessMs == null) {
+    if (key == null || bytes == null || createdAtMs == null || lastAccessMs == null) {
       return null;
     }
-    return _IndexRecord(
+    return _EntryMeta(
       key: key,
-      filename: filename,
       bytes: bytes,
       createdAtMs: createdAtMs,
       lastAccessMs: lastAccessMs,
       width: (json['width'] as num?)?.toInt(),
       height: (json['height'] as num?)?.toInt(),
+      platform: json['platform'] as String?,
+      postId: json['postId'] as String?,
+      itemIndex: (json['itemIndex'] as num?)?.toInt(),
+      candidateHash: json['candidateHash'] as String?,
     );
   }
 }
 
-/// Disk-backed LRU + TTL cache for high-definition preview images (`cache/preview_hd/`).
+/// Lock-free, per-entry disk LRU + TTL cache for high-definition preview
+/// images (`cache/preview_hd/`).
 ///
-/// Keyed by `(platform, postId, itemIndex, candidateUrl)` so the preview viewer
-/// fetches the exact same candidate URL (with the same headers and cookie-domain
-/// rules) that [DownloadManager] would select, and [DownloadManager] can import
-/// directly from cache when the candidate matches.
+/// Each entry has its own `<key>.bin` data file and `<key>.json` metadata file,
+/// written via unique per-isolate temporary files and atomic rename. No shared
+/// `index.json` is used, so the main UI isolate and background `HostService`
+/// isolate (which run in the same OS process) can read and write concurrently
+/// without index corruption or lost updates.
 class PreviewHdCache {
   PreviewHdCache();
 
@@ -137,12 +166,16 @@ class PreviewHdCache {
 
   static const int defaultMaxBytes = 300 * 1024 * 1024;
   static const Duration defaultMaxAge = Duration(hours: 24);
+  static const Duration defaultTempMaxAge = Duration(minutes: 5);
 
   @visibleForTesting
   int maxBytesForTesting = defaultMaxBytes;
 
   @visibleForTesting
   Duration maxAgeForTesting = defaultMaxAge;
+
+  @visibleForTesting
+  Duration tempMaxAgeForTesting = defaultTempMaxAge;
 
   @visibleForTesting
   DateTime Function() clockForTesting = DateTime.now;
@@ -157,6 +190,9 @@ class PreviewHdCache {
   ImageFormatPreference? formatPrefForTesting;
 
   final Map<String, Future<PreviewHdLoadResult>> _inFlight = {};
+  final Random _rand = Random();
+  int _tmpSeq = 0;
+  bool _startupCleanupDone = false;
 
   static String buildKey({
     required String platform,
@@ -171,6 +207,9 @@ class PreviewHdCache {
 
   static String shortHash(String key) =>
       key.length <= 8 ? key : key.substring(0, 8);
+
+  static String shortUrlHash(String url) =>
+      shortHash(sha256.convert(utf8.encode(url)).toString());
 
   /// Selects the exact primary candidate URL that [DownloadManager.planFiles]
   /// would pick for [item] under the current [ImageFormatPreference].
@@ -211,38 +250,115 @@ class PreviewHdCache {
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
+    if (!_startupCleanupDone) {
+      _startupCleanupDone = true;
+      await _cleanupLegacyAndStaleTemp(dir);
+    }
     return dir;
   }
 
-  Future<Map<String, _IndexRecord>> _loadIndex(Directory dir) async {
-    final indexFile = File('${dir.path}${Platform.pathSeparator}index.json');
-    if (!await indexFile.exists()) return {};
+  File _binFile(Directory dir, String key) =>
+      File('${dir.path}${Platform.pathSeparator}$key.bin');
+
+  File _metaFile(Directory dir, String key) =>
+      File('${dir.path}${Platform.pathSeparator}$key.json');
+
+  File _uniqueTempFile(Directory dir, String prefix) {
+    final isoId = identityHashCode(Isolate.current);
+    final seq = _tmpSeq++;
+    final r = _rand.nextInt(1 << 24);
+    return File(
+      '${dir.path}${Platform.pathSeparator}$prefix.tmp.$pid.$isoId.$seq.$r',
+    );
+  }
+
+  Future<void> _atomicRename(File tmp, File target) async {
     try {
-      final raw = await indexFile.readAsString();
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return {};
-      final map = <String, _IndexRecord>{};
-      for (final item in decoded) {
-        if (item is Map) {
-          final rec = _IndexRecord.fromJson(item.cast<String, Object?>());
-          if (rec != null) map[rec.key] = rec;
-        }
+      await tmp.rename(target.path);
+    } on FileSystemException {
+      // On Windows, renaming over an existing file concurrently can throw
+      // ERROR_ACCESS_DENIED (errno 5). Retry after delete, or keep existing
+      // target if another writer already landed it.
+      try {
+        if (await target.exists()) await target.delete();
+        await tmp.rename(target.path);
+      } catch (_) {
+        if (!await target.exists()) rethrow;
       }
-      return map;
-    } catch (_) {
-      return {};
     }
   }
 
-  Future<void> _saveIndex(Directory dir, Map<String, _IndexRecord> index) async {
-    final indexFile = File('${dir.path}${Platform.pathSeparator}index.json');
-    final tmp = File('${dir.path}${Platform.pathSeparator}index.json.tmp');
-    final encoded = jsonEncode([for (final r in index.values) r.toJson()]);
-    await tmp.writeAsString(encoded, flush: true);
-    if (await indexFile.exists()) {
-      await indexFile.delete();
+  Future<void> _atomicWriteBytes(File target, Uint8List bytes) async {
+    final tmp = _uniqueTempFile(target.parent, target.uri.pathSegments.last);
+    try {
+      await tmp.writeAsBytes(bytes, flush: true);
+      await _atomicRename(tmp, target);
+    } finally {
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
     }
-    await tmp.rename(indexFile.path);
+  }
+
+  Future<void> _atomicWriteMeta(File target, _EntryMeta meta) async {
+    final tmp = _uniqueTempFile(target.parent, target.uri.pathSegments.last);
+    try {
+      await tmp.writeAsString(jsonEncode(meta.toJson()), flush: true);
+      await _atomicRename(tmp, target);
+    } finally {
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<_EntryMeta?> _readMeta(File file) async {
+    try {
+      if (!await file.exists()) return null;
+      final raw = await file.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return _EntryMeta.fromJson(decoded.cast<String, Object?>());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _deleteEntryFiles(Directory dir, String key) async {
+    for (final f in [_metaFile(dir, key), _binFile(dir, key)]) {
+      try {
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _cleanupLegacyAndStaleTemp(Directory dir) async {
+    try {
+      final nowMs = clockForTesting().millisecondsSinceEpoch;
+      final cutoffMs = nowMs - tempMaxAgeForTesting.inMilliseconds;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.last;
+        // Remove legacy shared index.json / index.json.tmp / .img files.
+        if (name == 'index.json' ||
+            name.startsWith('index.json.') ||
+            name.endsWith('.img')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+          continue;
+        }
+        // Remove stale temp files left by crashed writers.
+        if (name.contains('.tmp.')) {
+          try {
+            final stat = await entity.stat();
+            if (stat.modified.millisecondsSinceEpoch <= cutoffMs) {
+              await entity.delete();
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   /// Checks if [candidateUrl] for `(platform, postId, itemIndex)` is in cache,
@@ -253,6 +369,26 @@ class PreviewHdCache {
     required int itemIndex,
     required String candidateUrl,
   }) async {
+    final result = await lookupWithDiagnostics(
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
+      candidateUrl: candidateUrl,
+    );
+    return result.entry;
+  }
+
+  /// Like [lookupValidated], but also returns the exact miss reason and key
+  /// field summaries for `[V16DL] preview_reuse_miss` diagnostics.
+  Future<PreviewHdLookupResult> lookupWithDiagnostics({
+    required String platform,
+    required String postId,
+    required int itemIndex,
+    required String candidateUrl,
+  }) async {
+    final candHash = shortUrlHash(candidateUrl);
+    final saveFields =
+        'platform=$platform postId=$postId itemIndex=$itemIndex cand=$candHash';
     final key = buildKey(
       platform: platform,
       postId: postId,
@@ -261,135 +397,251 @@ class PreviewHdCache {
     );
     try {
       final dir = await _dir();
-      final index = await _loadIndex(dir);
-      final rec = index[key];
-      if (rec == null) return null;
+      final metaFile = _metaFile(dir, key);
+      final binFile = _binFile(dir, key);
+
+      final rec = await _readMeta(metaFile);
+      if (rec == null) {
+        // If a partial/orphan .bin or corrupt .json exists, clean it up.
+        await _deleteEntryFiles(dir, key);
+        return await _diagnoseMissingEntry(
+          dir: dir,
+          platform: platform,
+          postId: postId,
+          itemIndex: itemIndex,
+          saveFields: saveFields,
+        );
+      }
+
+      final previewFields =
+          'platform=${rec.platform ?? '-'} postId=${rec.postId ?? '-'} itemIndex=${rec.itemIndex ?? -1} cand=${rec.candidateHash ?? '-'}';
 
       final nowMs = clockForTesting().millisecondsSinceEpoch;
       if (nowMs - rec.createdAtMs >= maxAgeForTesting.inMilliseconds) {
-        await _deleteEntry(dir, index, key);
-        await _saveIndex(dir, index);
-        return null;
+        await _deleteEntryFiles(dir, key);
+        return PreviewHdLookupResult(
+          missReason: 'expired',
+          previewFields: previewFields,
+          saveFields: saveFields,
+        );
       }
 
-      final file = File('${dir.path}${Platform.pathSeparator}${rec.filename}');
-      if (!await file.exists()) {
-        index.remove(key);
-        await _saveIndex(dir, index);
-        return null;
+      if (!await binFile.exists()) {
+        await _deleteEntryFiles(dir, key);
+        return PreviewHdLookupResult(
+          missReason: 'size_mismatch',
+          previewFields: previewFields,
+          saveFields: saveFields,
+        );
       }
 
-      final len = await file.length();
+      final len = await binFile.length();
       if (len <= 0 || len != rec.bytes) {
-        await _deleteEntry(dir, index, key);
-        await _saveIndex(dir, index);
-        return null;
+        await _deleteEntryFiles(dir, key);
+        return PreviewHdLookupResult(
+          missReason: 'size_mismatch',
+          previewFields: previewFields,
+          saveFields: saveFields,
+        );
       }
 
       // Verify magic header bytes so truncated/HTML responses are never reused.
-      final raf = await file.open();
+      final raf = await binFile.open();
       try {
         final head = await raf.read(32);
         if (detectMediaContentType(head)?.isImage != true) {
-          await _deleteEntry(dir, index, key);
-          await _saveIndex(dir, index);
-          return null;
+          await _deleteEntryFiles(dir, key);
+          return PreviewHdLookupResult(
+            missReason: 'validate_failed',
+            previewFields: previewFields,
+            saveFields: saveFields,
+          );
         }
       } finally {
         await raf.close();
       }
 
+      // Re-check existence in case concurrent eviction removed it mid-read.
+      if (!await metaFile.exists() || !await binFile.exists()) {
+        return PreviewHdLookupResult(
+          missReason: 'no_entry',
+          previewFields: previewFields,
+          saveFields: saveFields,
+        );
+      }
+
       rec.lastAccessMs = nowMs;
-      await _saveIndex(dir, index);
-      return PreviewHdEntry(
-        key: key,
-        file: file,
-        bytes: rec.bytes,
-        width: rec.width,
-        height: rec.height,
+      try {
+        await _atomicWriteMeta(metaFile, rec);
+      } catch (_) {}
+
+      return PreviewHdLookupResult(
+        entry: PreviewHdEntry(
+          key: key,
+          file: binFile,
+          bytes: rec.bytes,
+          width: rec.width,
+          height: rec.height,
+        ),
+        previewFields: previewFields,
+        saveFields: saveFields,
       );
     } catch (_) {
-      return null;
+      return PreviewHdLookupResult(
+        missReason: 'lookup_error',
+        previewFields: '-',
+        saveFields: saveFields,
+      );
     }
   }
 
-  Future<void> _deleteEntry(
-    Directory dir,
-    Map<String, _IndexRecord> index,
-    String key,
-  ) async {
-    final rec = index.remove(key);
-    if (rec == null) return;
-    final file = File('${dir.path}${Platform.pathSeparator}${rec.filename}');
+  Future<PreviewHdLookupResult> _diagnoseMissingEntry({
+    required Directory dir,
+    required String platform,
+    required String postId,
+    required int itemIndex,
+    required String saveFields,
+  }) async {
+    _EntryMeta? sameIdentity;
+    _EntryMeta? samePost;
     try {
-      if (await file.exists()) await file.delete();
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.last;
+        if (!name.endsWith('.json')) continue;
+        final rec = await _readMeta(entity);
+        if (rec == null) continue;
+        if (rec.platform == platform && rec.postId == postId) {
+          if (rec.itemIndex == itemIndex) {
+            sameIdentity = rec;
+            break;
+          }
+          samePost ??= rec;
+        }
+      }
     } catch (_) {}
+
+    if (sameIdentity != null) {
+      return PreviewHdLookupResult(
+        missReason: 'candidate_mismatch',
+        previewFields:
+            'platform=${sameIdentity.platform ?? '-'} postId=${sameIdentity.postId ?? '-'} itemIndex=${sameIdentity.itemIndex ?? -1} cand=${sameIdentity.candidateHash ?? '-'}',
+        saveFields: saveFields,
+      );
+    }
+    if (samePost != null) {
+      return PreviewHdLookupResult(
+        missReason: 'identity_mismatch',
+        previewFields:
+            'platform=${samePost.platform ?? '-'} postId=${samePost.postId ?? '-'} itemIndex=${samePost.itemIndex ?? -1} cand=${samePost.candidateHash ?? '-'}',
+        saveFields: saveFields,
+      );
+    }
+    return PreviewHdLookupResult(
+      missReason: 'no_entry',
+      previewFields: '-',
+      saveFields: saveFields,
+    );
   }
 
-  /// Stores validated image [bytes] in `cache/preview_hd/` and enforces the
-  /// 24h TTL and 300MB LRU budget.
+  /// Stores validated image [bytes] in `cache/preview_hd/` as `<key>.bin` and
+  /// `<key>.json`, then enforces the 24h TTL and 300MB LRU budget.
   Future<PreviewHdEntry?> store({
     required String key,
     required Uint8List bytes,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? candidateUrl,
   }) async {
     if (bytes.isEmpty || detectMediaContentType(bytes)?.isImage != true) {
       return null;
     }
     final dir = await _dir();
-    final filename = '$key.img';
-    final target = File('${dir.path}${Platform.pathSeparator}$filename');
-    final tmp = File('${dir.path}${Platform.pathSeparator}$filename.tmp');
-    await tmp.writeAsBytes(bytes, flush: true);
-    if (await target.exists()) {
-      await target.delete();
-    }
-    await tmp.rename(target.path);
+    final binFile = _binFile(dir, key);
+    final metaFile = _metaFile(dir, key);
 
-    final size = await readImageSize(target.path);
+    // Write data file first, then metadata file, both via unique temp + rename.
+    await _atomicWriteBytes(binFile, bytes);
+    final size = await readImageSize(binFile.path);
     final nowMs = clockForTesting().millisecondsSinceEpoch;
-    final index = await _loadIndex(dir);
-    index[key] = _IndexRecord(
+    final meta = _EntryMeta(
       key: key,
-      filename: filename,
       bytes: bytes.length,
       createdAtMs: nowMs,
       lastAccessMs: nowMs,
       width: size?.width,
       height: size?.height,
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
+      candidateHash: candidateUrl == null ? null : shortUrlHash(candidateUrl),
     );
+    await _atomicWriteMeta(metaFile, meta);
 
-    // 1. Evict expired entries.
-    final expiredKeys = [
-      for (final entry in index.entries)
-        if (nowMs - entry.value.createdAtMs >= maxAgeForTesting.inMilliseconds)
-          entry.key,
-    ];
-    for (final k in expiredKeys) {
-      await _deleteEntry(dir, index, k);
-    }
-
-    // 2. Evict least-recently-used entries until total <= maxBytes.
-    var totalBytes = index.values.fold<int>(0, (sum, r) => sum + r.bytes);
-    if (totalBytes > maxBytesForTesting) {
-      final evictOrder = index.values
-          .where((r) => r.key != key)
-          .toList()
-        ..sort((a, b) => a.lastAccessMs.compareTo(b.lastAccessMs));
-      for (final victim in evictOrder) {
-        if (totalBytes <= maxBytesForTesting) break;
-        totalBytes -= victim.bytes;
-        await _deleteEntry(dir, index, victim.key);
-      }
-    }
-
-    await _saveIndex(dir, index);
+    await _evictExpiredAndLru(dir, keepKey: key, nowMs: nowMs);
     return PreviewHdEntry(
       key: key,
-      file: target,
+      file: binFile,
       bytes: bytes.length,
       width: size?.width,
       height: size?.height,
     );
+  }
+
+  Future<void> _evictExpiredAndLru(
+    Directory dir, {
+    required String keepKey,
+    required int nowMs,
+  }) async {
+    final active = <_EntryMeta>[];
+    final staleTempCutoffMs = nowMs - tempMaxAgeForTesting.inMilliseconds;
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.last;
+        if (name.contains('.tmp.')) {
+          try {
+            final stat = await entity.stat();
+            if (stat.modified.millisecondsSinceEpoch <= staleTempCutoffMs) {
+              await entity.delete();
+            }
+          } catch (_) {}
+          continue;
+        }
+        if (!name.endsWith('.json')) continue;
+        final rec = await _readMeta(entity);
+        if (rec == null) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+          continue;
+        }
+        if (nowMs - rec.createdAtMs >= maxAgeForTesting.inMilliseconds) {
+          await _deleteEntryFiles(dir, rec.key);
+          continue;
+        }
+        final bin = _binFile(dir, rec.key);
+        if (!await bin.exists()) {
+          await _deleteEntryFiles(dir, rec.key);
+          continue;
+        }
+        active.add(rec);
+      }
+    } catch (_) {
+      return;
+    }
+
+    var totalBytes = active.fold<int>(0, (sum, r) => sum + r.bytes);
+    if (totalBytes > maxBytesForTesting) {
+      final evictOrder = active.where((r) => r.key != keepKey).toList()
+        ..sort((a, b) => a.lastAccessMs.compareTo(b.lastAccessMs));
+      for (final victim in evictOrder) {
+        if (totalBytes <= maxBytesForTesting) break;
+        totalBytes -= victim.bytes;
+        await _deleteEntryFiles(dir, victim.key);
+      }
+    }
   }
 
   /// Loads the HD image for [item] (from cache or network) using the exact
@@ -401,6 +653,7 @@ class PreviewHdCache {
     required int itemIndex,
     required MediaItem item,
     PreviewHdCancelToken? cancelToken,
+    String entry = 'app',
   }) async {
     final sw = Stopwatch()..start();
     if (cancelToken?.isCancelled == true) {
@@ -423,7 +676,7 @@ class PreviewHdCache {
     final shortKey = shortHash(key);
 
     if (cancelToken?.isCancelled == true) {
-      _logLoad(shortKey, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
+      _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
       return const PreviewHdLoadResult(cancelled: true);
     }
 
@@ -434,7 +687,7 @@ class PreviewHdCache {
       candidateUrl: resolved.candidateUrl,
     );
     if (cached != null) {
-      _logLoad(shortKey, 'cache', cached.bytes, sw.elapsedMilliseconds, 'ok');
+      _logLoad(shortKey, entry, 'cache', cached.bytes, sw.elapsedMilliseconds, 'ok');
       return PreviewHdLoadResult(entry: cached);
     }
 
@@ -446,6 +699,10 @@ class PreviewHdCache {
     final future = _fetchAndCache(
       key: key,
       shortKey: shortKey,
+      entry: entry,
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
       resolved: resolved,
       sw: sw,
       cancelToken: cancelToken,
@@ -463,6 +720,10 @@ class PreviewHdCache {
   Future<PreviewHdLoadResult> _fetchAndCache({
     required String key,
     required String shortKey,
+    required String entry,
+    required String platform,
+    required String postId,
+    required int itemIndex,
     required ({
       String candidateUrl,
       MediaRequestResource resource,
@@ -484,7 +745,7 @@ class PreviewHdCache {
     try {
       final authorized = await resolved.policy.authorize(resolved.resource);
       if (cancelToken?.isCancelled == true) {
-        _logLoad(shortKey, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
+        _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
         return const PreviewHdLoadResult(cancelled: true);
       }
 
@@ -496,11 +757,11 @@ class PreviewHdCache {
       final req = http.Request('GET', authorized.uri)..headers.addAll(headers);
       final resp = await client.send(req);
       if (cancelToken?.isCancelled == true) {
-        _logLoad(shortKey, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
+        _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
         return const PreviewHdLoadResult(cancelled: true);
       }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        _logLoad(shortKey, 'network', 0, sw.elapsedMilliseconds, 'failed');
+        _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'failed');
         return const PreviewHdLoadResult(failed: true);
       }
 
@@ -509,6 +770,7 @@ class PreviewHdCache {
         if (cancelToken?.isCancelled == true) {
           _logLoad(
             shortKey,
+            entry,
             'network',
             builder.length,
             sw.elapsedMilliseconds,
@@ -519,17 +781,24 @@ class PreviewHdCache {
         builder.add(chunk);
       }
       final bytes = builder.takeBytes();
-      final stored = await store(key: key, bytes: bytes);
+      final stored = await store(
+        key: key,
+        bytes: bytes,
+        platform: platform,
+        postId: postId,
+        itemIndex: itemIndex,
+        candidateUrl: resolved.candidateUrl,
+      );
       if (stored == null) {
-        _logLoad(shortKey, 'network', bytes.length, sw.elapsedMilliseconds, 'failed');
+        _logLoad(shortKey, entry, 'network', bytes.length, sw.elapsedMilliseconds, 'failed');
         return const PreviewHdLoadResult(failed: true);
       }
-      _logLoad(shortKey, 'network', stored.bytes, sw.elapsedMilliseconds, 'ok');
+      _logLoad(shortKey, entry, 'network', stored.bytes, sw.elapsedMilliseconds, 'ok');
       return PreviewHdLoadResult(entry: stored);
     } catch (_) {
       final result =
           cancelToken?.isCancelled == true ? 'cancelled' : 'failed';
-      _logLoad(shortKey, 'network', 0, sw.elapsedMilliseconds, result);
+      _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, result);
       return PreviewHdLoadResult(
         cancelled: cancelToken?.isCancelled == true,
         failed: cancelToken?.isCancelled != true,
@@ -539,11 +808,18 @@ class PreviewHdCache {
     }
   }
 
-  void _logLoad(String shortKey, String source, int bytes, int ms, String result) {
+  void _logLoad(
+    String shortKey,
+    String entry,
+    String source,
+    int bytes,
+    int ms,
+    String result,
+  ) {
     unawaited(
       DevLog.write(
         'PREVIEW',
-        'hd_load key=$shortKey source=$source bytes=$bytes ms=$ms result=$result',
+        'hd_load key=$shortKey entry=$entry source=$source bytes=$bytes ms=$ms result=$result',
       ),
     );
   }
@@ -551,8 +827,10 @@ class PreviewHdCache {
   @visibleForTesting
   void resetForTesting() {
     _inFlight.clear();
+    _startupCleanupDone = false;
     maxBytesForTesting = defaultMaxBytes;
     maxAgeForTesting = defaultMaxAge;
+    tempMaxAgeForTesting = defaultTempMaxAge;
     clockForTesting = DateTime.now;
     cacheDirForTesting = null;
     httpClientForTesting = null;

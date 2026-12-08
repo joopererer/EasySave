@@ -352,6 +352,7 @@ class _PreviewPageState extends State<PreviewPage> {
               GalleryBrowserItem.fromMediaItem(
                 _post.items[i],
                 index: i,
+                itemIndex: i + 1,
                 cachePostId: _post.id,
                 asset: _localAssets[i],
                 liveVideoAsset: _localMotions[i],

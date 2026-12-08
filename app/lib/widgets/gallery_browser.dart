@@ -125,6 +125,7 @@ class GalleryBrowserItem {
     this.posterUrl,
     this.thumbnailUrl,
     this.fallbacks = const [],
+    this.downloadOrder = const [],
     this.requestResources,
     this.isGif = false,
     this.asset,
@@ -152,6 +153,7 @@ class GalleryBrowserItem {
   factory GalleryBrowserItem.fromMediaItem(
     MediaItem item, {
     required int index,
+    int? itemIndex,
     String? cachePostId,
     AssetEntity? asset,
     AssetEntity? liveVideoAsset,
@@ -160,12 +162,14 @@ class GalleryBrowserItem {
     String? filename,
   }) => GalleryBrowserItem(
     index: index,
+    itemIndex: itemIndex ?? (index + 1),
     type: item.type,
     url: item.url,
     videoUrl: item.videoUrl,
     posterUrl: item.posterUrl,
     thumbnailUrl: item.thumbnailUrl,
     fallbacks: item.fallbacks,
+    downloadOrder: item.downloadOrder,
     requestResources: item.requestResources,
     isGif: item.isGif ?? false,
     cachePostId: cachePostId ?? item.cachePostId,
@@ -190,6 +194,7 @@ class GalleryBrowserItem {
   /// fullscreen viewer and bottom strip fall back to a single URL and show a
   /// broken image whenever the primary CDN host drops the request.
   final List<String> fallbacks;
+  final List<String> downloadOrder;
   final List<MediaRequestResource>? requestResources;
   final bool isGif;
   final AssetEntity? asset;
@@ -242,6 +247,7 @@ class GalleryBrowserItem {
           thumbnailUrl: thumbnailUrl,
           isGif: isGif,
           fallbacks: fallbacks,
+          downloadOrder: downloadOrder,
           requestResources: requestResources,
         )
         ..cachePostId = cachePostId
@@ -1790,7 +1796,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       _hdCancelTokens[idx] = token;
       _hdLoadingIndices.add(idx);
       final expectedPostId = it.cachePostId!;
-      final expectedIndex = it.itemIndex ?? idx;
+      final expectedIndex = it.itemIndex > 0 ? it.itemIndex : (it.index + 1);
 
       PreviewHdCache.instance
           .loadHdImage(
@@ -1812,7 +1818,10 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             }
             final current = _items[idx];
             if (current.cachePostId != expectedPostId ||
-                (current.itemIndex ?? idx) != expectedIndex) {
+                (current.itemIndex > 0
+                        ? current.itemIndex
+                        : (current.index + 1)) !=
+                    expectedIndex) {
               setState(() {});
               return;
             }

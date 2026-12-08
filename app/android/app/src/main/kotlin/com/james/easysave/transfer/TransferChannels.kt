@@ -172,6 +172,7 @@ object TransferChannels {
                 )
 
                 val url = args["url"] as? String
+                val localSourcePath = (args["localSourcePath"] as? String)?.takeIf { it.isNotBlank() }
                 val headersRaw = (args["headers"] as? Map<*, *>) ?: emptyMap<Any?, Any?>()
                 val headers = headersRaw.entries.associate { it.key.toString() to it.value.toString() }
                 val cookie = args["cookie"] as? String
@@ -183,13 +184,13 @@ object TransferChannels {
                     com.james.easysave.policy.MediaPolicyRedirects.HostRule(domain, includeSubdomains)
                 }
 
-                val meta = if (url.isNullOrBlank()) {
+                val meta = if (url.isNullOrBlank() && localSourcePath.isNullOrBlank()) {
                     null
                 } else {
                     TransferParamsRegistry.set(
                         jobId,
                         TransferDownloadParams(
-                            url = url,
+                            url = url ?: "",
                             headers = headers,
                             cookie = cookie,
                             allowedCookieDomains = allowedCookieDomains,
@@ -197,14 +198,16 @@ object TransferChannels {
                             mime = mime,
                             policyKey = policyKey,
                             provenance = provenance,
+                            localSourcePath = localSourcePath,
                         )
                     )
                     TransferMeta(
-                        url = url,
+                        url = url ?: "",
                         mime = mime,
                         policyKey = policyKey,
                         provenance = provenance,
-                        requiresCookie = !cookie.isNullOrBlank(),
+                        requiresCookie = localSourcePath == null && !cookie.isNullOrBlank(),
+                        localSourcePath = localSourcePath,
                     )
                 }
                 // build 138: the .meta file is only read after completion

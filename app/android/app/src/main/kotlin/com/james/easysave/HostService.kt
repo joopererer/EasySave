@@ -505,6 +505,25 @@ class HostService : Service() {
                             channel?.invokeMethod("mediaPolicyRejected", mapOf("code" to code, "host" to host, "field" to field, "shape" to shape))
                         }
                     },
+                    onRequestPreviewHd = { idx, cb ->
+                        handler.post {
+                            val ch = channel
+                            if (ch == null) {
+                                cb(null)
+                            } else {
+                                ch.invokeMethod("loadPreviewHd", mapOf("index" to idx), object : MethodChannel.Result {
+                                    override fun success(res: Any?) = cb(res as? String)
+                                    override fun error(code: String, msg: String?, details: Any?) = cb(null)
+                                    override fun notImplemented() = cb(null)
+                                })
+                            }
+                        }
+                    },
+                    onCancelPreviewHd = { idx ->
+                        handler.post {
+                            channel?.invokeMethod("cancelPreviewHd", idx?.let { mapOf("index" to it) })
+                        }
+                    },
                     onOpenPreview = {
                         if (!postUrl.isNullOrBlank()) {
                             val intent = Intent(this, MainActivity::class.java).apply {

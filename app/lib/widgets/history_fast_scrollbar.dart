@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../services/local_thumbnail_queue.dart';
 import '../services/thumbnail_diagnostics.dart';
@@ -22,12 +23,60 @@ class HistoryFastScrollbar extends StatefulWidget {
 }
 
 class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
+  static const _gestureChannel = MethodChannel('easysave/gesture_exclusion');
+  static const double _hitWidth = 48.0;
+  static const double _hitVerticalPadding = 40.0;
+  static const double _thumbHeightExpanded = 48.0;
+  static const double _thumbHeightCollapsed = 44.0;
+
+  static const Key kThumbKey = ValueKey('fast_scrollbar_thumb');
+  static const Key kHitTargetKey = ValueKey('fast_scrollbar_hit_target');
+
+  final _trackKey = GlobalKey();
   final _position = ValueNotifier<double>(0);
   final _visible = ValueNotifier<bool>(false);
   final _month = ValueNotifier<String?>(null);
   Timer? _hideTimer;
+  Timer? _dragSettleTimer;
   bool _dragging = false;
   bool _monthPending = false;
+  bool _hasSpan = false;
+  String? _lastExclusionSig;
+
+  void _updateGestureExclusion({
+    required double hitTop,
+    required double hitHeight,
+    required bool active,
+  }) {
+    if (!mounted) return;
+    if (!active || hitHeight <= 0) {
+      if (_lastExclusionSig != 'empty') {
+        _lastExclusionSig = 'empty';
+        unawaited(_gestureChannel.invokeMethod('setRects', const <Map<String, int>>[]).catchError((_) {}));
+      }
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = _trackKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize || !box.attached) return;
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final clampedHeight = hitHeight.clamp(0.0, 180.0);
+      final topLeft = box.localToGlobal(Offset(box.size.width - _hitWidth, hitTop));
+      final bottomRight = box.localToGlobal(Offset(box.size.width, hitTop + clampedHeight));
+      final rect = <String, int>{
+        'left': (topLeft.dx * dpr).round(),
+        'top': (topLeft.dy * dpr).round(),
+        'right': (bottomRight.dx * dpr).round(),
+        'bottom': (bottomRight.dy * dpr).round(),
+      };
+      final sig = '${rect['left']}:${rect['top']}:${rect['right']}:${rect['bottom']}';
+      if (_lastExclusionSig != sig) {
+        _lastExclusionSig = sig;
+        unawaited(_gestureChannel.invokeMethod('setRects', [rect]).catchError((_) {}));
+      }
+    });
+  }
 
   void _show() {
     _hideTimer?.cancel();
@@ -43,7 +92,8 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
     if (event.depth != 0 || event.metrics.axis != Axis.vertical) return false;
     final metrics = event.metrics;
     final span = metrics.maxScrollExtent - metrics.minScrollExtent;
-    if (span > 0) {
+    _hasSpan = span > 0;
+    if (_hasSpan) {
       _position.value = ((metrics.pixels - metrics.minScrollExtent) / span)
           .clamp(0.0, 1.0);
       _show();
@@ -74,7 +124,10 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
     _month.value = null;
     ThumbnailDiagnostics.instance.dragSettleStarted();
     LocalThumbnailQueue.instance.setScrollDragActive(false);
-    Timer(const Duration(milliseconds: 160), () {
+    _dragSettleTimer?.cancel();
+    _dragSettleTimer = Timer(const Duration(milliseconds: 160), () {
+      _dragSettleTimer = null;
+      if (!mounted) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         ThumbnailDiagnostics.instance.dragSettleWindowReleased();
       });
@@ -84,6 +137,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
 
   @override
   void dispose() {
+    unawaited(_gestureChannel.invokeMethod('setRects', const <Map<String, int>>[]).catchError((_) {}));
     if (_dragging) {
       LocalThumbnailQueue.instance.setScrollDragActive(
         false,
@@ -91,6 +145,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
       );
     }
     _hideTimer?.cancel();
+    _dragSettleTimer?.cancel();
     _position.dispose();
     _visible.dispose();
     _month.dispose();
@@ -111,60 +166,129 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
             child: Align(
               alignment: Alignment.centerRight,
               child: SizedBox(
-                width: 36,
+                key: _trackKey,
+                width: _hitWidth,
                 child: LayoutBuilder(
                   builder: (context, constraints) {
-                    final extent = constraints.maxHeight - 44;
                     return ListenableBuilder(
                       listenable: Listenable.merge([
                         _position,
                         _visible,
                         _month,
                       ]),
-                      builder: (context, _) => IgnorePointer(
-                        ignoring: !_visible.value || extent <= 0,
-                        child: AnimatedOpacity(
-                          opacity: _visible.value && extent > 0 ? 1 : 0,
-                          duration: const Duration(milliseconds: 200),
-                          child: GestureDetector(
-                            onVerticalDragStart: (details) {
-                              _dragging = true;
-                              LocalThumbnailQueue.instance.setScrollDragActive(true);
-                              _show();
-                              _seek(details.localPosition.dy, extent);
-                            },
-                            onVerticalDragUpdate: (details) =>
-                                _seek(details.localPosition.dy, extent),
-                            onVerticalDragEnd: (_) => _endDrag(),
-                            onVerticalDragCancel: _endDrag,
-                            child: Stack(
-                              clipBehavior: Clip.none,
-                              children: [
-                                Positioned(
-                                  top: _position.value * extent,
-                                  right: 4,
-                                  child: Container(
-                                    width: 8,
-                                    height: 44,
+                      builder: (context, _) {
+                        final expanded = _dragging || _visible.value;
+                        final thumbH = expanded
+                            ? _thumbHeightExpanded
+                            : _thumbHeightCollapsed;
+                        final extent = (constraints.maxHeight - thumbH).clamp(
+                          0.0,
+                          double.infinity,
+                        );
+                        final canDrag = extent > 0 &&
+                            (_hasSpan ||
+                                (widget.controller.positions.length == 1 &&
+                                    widget.controller.position.maxScrollExtent >
+                                        widget.controller.position.minScrollExtent));
+                        final thumbTop = _position.value * extent;
+                        final hitTop = (thumbTop - _hitVerticalPadding).clamp(
+                          0.0,
+                          (constraints.maxHeight - (thumbH + _hitVerticalPadding * 2))
+                              .clamp(0.0, double.infinity),
+                        );
+                        final hitHeight = (thumbH + _hitVerticalPadding * 2).clamp(
+                          0.0,
+                          constraints.maxHeight,
+                        );
+                        _updateGestureExclusion(
+                          hitTop: hitTop,
+                          hitHeight: hitHeight,
+                          active: canDrag && expanded,
+                        );
+                        if (!canDrag) {
+                          return const SizedBox.shrink();
+                        }
+                        return Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            Positioned(
+                              top: thumbTop,
+                              right: 4,
+                              child: IgnorePointer(
+                                child: AnimatedOpacity(
+                                  opacity: expanded ? 1.0 : 0.0,
+                                  duration: const Duration(milliseconds: 200),
+                                  child: AnimatedContainer(
+                                    key: kThumbKey,
+                                    duration: const Duration(milliseconds: 160),
+                                    curve: Curves.easeOutCubic,
+                                    width: expanded ? 32 : 8,
+                                    height: thumbH,
                                     decoration: BoxDecoration(
                                       color: Theme.of(
                                         context,
                                       ).colorScheme.primary,
-                                      borderRadius: BorderRadius.circular(4),
+                                      borderRadius: BorderRadius.circular(
+                                        expanded ? 16 : 4,
+                                      ),
+                                      boxShadow: expanded
+                                          ? const [
+                                              BoxShadow(
+                                                color: Colors.black26,
+                                                blurRadius: 6,
+                                                offset: Offset(0, 2),
+                                              ),
+                                            ]
+                                          : null,
                                     ),
+                                    child: expanded
+                                        ? const Icon(
+                                            Icons.unfold_more,
+                                            size: 18,
+                                            color: Colors.white,
+                                          )
+                                        : null,
                                   ),
                                 ),
-                                if (_month.value case final month?)
-                                  Positioned(
-                                    top: _position.value * extent,
-                                    right: 34,
-                                    child: Chip(label: Text(month)),
-                                  ),
-                              ],
+                              ),
                             ),
-                          ),
-                        ),
-                      ),
+                            if (_month.value case final month?)
+                              Positioned(
+                                top: thumbTop,
+                                right: 44,
+                                child: IgnorePointer(
+                                  child: Chip(label: Text(month)),
+                                ),
+                              ),
+                            Positioned(
+                              top: hitTop,
+                              right: 0,
+                              width: _hitWidth,
+                              height: hitHeight,
+                              child: GestureDetector(
+                                key: kHitTargetKey,
+                                behavior: HitTestBehavior.opaque,
+                                onVerticalDragStart: (details) {
+                                  _dragging = true;
+                                  LocalThumbnailQueue.instance
+                                      .setScrollDragActive(true);
+                                  _show();
+                                  _seek(
+                                    hitTop + details.localPosition.dy,
+                                    extent,
+                                  );
+                                },
+                                onVerticalDragUpdate: (details) => _seek(
+                                  hitTop + details.localPosition.dy,
+                                  extent,
+                                ),
+                                onVerticalDragEnd: (_) => _endDrag(),
+                                onVerticalDragCancel: _endDrag,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     );
                   },
                 ),

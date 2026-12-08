@@ -3071,67 +3071,36 @@ class DownloadManager extends ChangeNotifier {
       (db) => writePlaceholderHistory(db, batch),
       stage: 'placeholder',
     );
-    int previewReuseHit = 0;
-    int previewReuseMiss = 0;
-    for (final job in batch.jobs) {
-      // One failing enqueue must not strand the remaining jobs in `queued`
-      // (that kept the batch non-terminal forever, e.g. stuck at ~50%).
-      try {
-        if (job.isImage && job.urls.isNotEmpty) {
-          final cachedPreview = await PreviewHdCache.instance.lookupValidated(
-            platform: batch.platform,
-            postId: batch.postId,
-            itemIndex: job.itemIndex,
-            candidateUrl: job.urls.first,
-          );
-          if (cachedPreview != null) {
-            previewReuseHit++;
-            final tmpDir = cachedPreview.file.parent;
-            final tmpPath =
-                '${tmpDir.path}${Platform.pathSeparator}reuse_${batch.batchId}_${job.itemIndex}_${job.filename}';
-            await cachedPreview.file.copy(tmpPath);
-            try {
-              job.fileBytes = cachedPreview.bytes;
-              if (batch.usesNewTransferPipeline) {
-                job.transferState = 'done';
-              }
-              await _importFile(
-                batch,
-                job,
-                tmpPath,
-                itemIndex: job.itemIndex,
-                isImage: true,
-              );
-            } finally {
-              try {
-                final f = File(tmpPath);
-                if (await f.exists()) await f.delete();
-              } catch (_) {}
-            }
-            continue;
+    final previewStats = <int>[0, 0]; // [hit, miss]
+    _batchPreviewReuseStats[batchId] = previewStats;
+    try {
+      for (final job in batch.jobs) {
+        // One failing enqueue must not strand the remaining jobs in `queued`
+        // (that kept the batch non-terminal forever, e.g. stuck at ~50%).
+        try {
+          if (batch.usesNewTransferPipeline) {
+            await _enqueueViaTransferService(batch, job);
+          } else {
+            await _enqueueAttempt(batch, job, source: 'start');
           }
-          previewReuseMiss++;
+        } catch (e) {
+          _log('enqueue failed ${job.key}: $e');
+          job.state = JobState.failed;
+          if (batch.usesNewTransferPipeline) {
+            job.transferState = 'failed';
+            job.error = '启动失败，点重试';
+          } else {
+            job.error = '加入下载队列失败';
+          }
+        } finally {
+          _enqueuingTransferJobs.remove(job.key);
         }
-        if (batch.usesNewTransferPipeline) {
-          await _enqueueViaTransferService(batch, job);
-        } else {
-          await _enqueueAttempt(batch, job, source: 'start');
-        }
-      } catch (e) {
-        _log('enqueue failed ${job.key}: $e');
-        job.state = JobState.failed;
-        if (batch.usesNewTransferPipeline) {
-          job.transferState = 'failed';
-          job.error = '启动失败，点重试';
-        } else {
-          job.error = '加入下载队列失败';
-        }
-      } finally {
-        _enqueuingTransferJobs.remove(job.key);
       }
+    } finally {
+      _batchPreviewReuseStats.remove(batchId);
     }
-    if (previewReuseHit > 0 || previewReuseMiss > 0) {
-      _log('preview_reuse hit=$previewReuseHit miss=$previewReuseMiss');
+    if (previewStats[0] > 0 || previewStats[1] > 0) {
+      _log('preview_reuse hit=${previewStats[0]} miss=${previewStats[1]}');
     }
     await _persist(batch);
     notifyListeners();
@@ -8580,6 +8549,8 @@ class DownloadManager extends ChangeNotifier {
     return true;
   }
 
+  final Map<String, List<int>> _batchPreviewReuseStats = {};
+
   Future<void> _enqueueViaTransferService(
     DownloadBatch batch,
     DownloadJob job, {
@@ -8747,29 +8718,84 @@ class DownloadManager extends ChangeNotifier {
       ),
     );
 
-    try {
-      await _transferClient.enqueue(
-        jobId: transferJobId,
-        direction: 'download',
-        category: category,
-        batchId: batch.batchId,
-        pairId: schedulerPairId,
-        url: authorized.uri.toString(),
-        headers: authorized.headers,
-        cookie: authorized.cookie,
-        allowedCookieDomains: cookieDomains,
-        policyHosts: mediaHosts,
-        mime: mime,
-        policyKey: batch.platform,
-        provenance: provenance.toJson(),
-        batchTotalCount: batch.jobs.length,
-        // Explicit identity columns: the auto-backup reads them from
-        // transfer.db, so they must not depend on the provenance JSON shape.
+    String? localSourcePath;
+    if (job.isImage && index == 0) {
+      final lookup = await PreviewHdCache.instance.lookupWithDiagnostics(
         platform: batch.platform,
         postId: batch.postId,
         itemIndex: job.itemIndex,
-        role: driveRoleOf(job),
+        candidateUrl: candidateUrl,
       );
+      final stats = _batchPreviewReuseStats[batch.batchId];
+      if (lookup.entry != null) {
+        localSourcePath = lookup.entry!.file.path;
+        if (stats != null) stats[0]++;
+      } else {
+        if (stats != null) stats[1]++;
+        final missKey = PreviewHdCache.shortHash(
+          PreviewHdCache.buildKey(
+            platform: batch.platform,
+            postId: batch.postId,
+            itemIndex: job.itemIndex,
+            candidateUrl: candidateUrl,
+          ),
+        );
+        _log(
+          'preview_reuse_miss key=$missKey '
+          'reason=${lookup.missReason ?? 'unknown'} '
+          'preview=(${lookup.previewFields}) '
+          'save=(${lookup.saveFields})',
+        );
+      }
+    }
+
+    try {
+      if (localSourcePath != null) {
+        await _transferClient.enqueueWithLocalSource(
+          jobId: transferJobId,
+          direction: 'download',
+          category: category,
+          batchId: batch.batchId,
+          pairId: schedulerPairId,
+          url: authorized.uri.toString(),
+          headers: authorized.headers,
+          cookie: authorized.cookie,
+          allowedCookieDomains: cookieDomains,
+          policyHosts: mediaHosts,
+          mime: mime,
+          policyKey: batch.platform,
+          provenance: provenance.toJson(),
+          batchTotalCount: batch.jobs.length,
+          platform: batch.platform,
+          postId: batch.postId,
+          itemIndex: job.itemIndex,
+          role: driveRoleOf(job),
+          localSourcePath: localSourcePath,
+        );
+      } else {
+        await _transferClient.enqueue(
+          jobId: transferJobId,
+          direction: 'download',
+          category: category,
+          batchId: batch.batchId,
+          pairId: schedulerPairId,
+          url: authorized.uri.toString(),
+          headers: authorized.headers,
+          cookie: authorized.cookie,
+          allowedCookieDomains: cookieDomains,
+          policyHosts: mediaHosts,
+          mime: mime,
+          policyKey: batch.platform,
+          provenance: provenance.toJson(),
+          batchTotalCount: batch.jobs.length,
+          // Explicit identity columns: the auto-backup reads them from
+          // transfer.db, so they must not depend on the provenance JSON shape.
+          platform: batch.platform,
+          postId: batch.postId,
+          itemIndex: job.itemIndex,
+          role: driveRoleOf(job),
+        );
+      }
     } catch (e) {
       await DevLog.write(
         'V16DL',
