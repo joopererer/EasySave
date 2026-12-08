@@ -25,6 +25,7 @@ import '../services/history_db.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
 import '../services/media_delete_service.dart';
+import '../services/preview_hd_cache.dart';
 import '../services/preview_video.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/perf_trace.dart';
@@ -1743,6 +1744,100 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   /// neighbours and the last pages seen.
   final _decoded = DecodedImageKeeper(capacity: 5);
 
+  /// Cached high-definition preview images keyed by page index.
+  final Map<int, PreviewHdEntry> _hdEntries = {};
+  final Map<int, PreviewHdCancelToken> _hdCancelTokens = {};
+  final Set<int> _hdLoadingIndices = {};
+
+  bool _isRemotePreviewHdEligible(GalleryBrowserItem it) {
+    return it.asset == null &&
+        it.type != 'video' &&
+        !it.isGif &&
+        (it.cachePostId?.isNotEmpty ?? false);
+  }
+
+  void _scheduleHdWindow(int centerIdx) {
+    if (_items.isEmpty) return;
+    final targets = <int>{centerIdx};
+    if (centerIdx + 1 < _items.length) {
+      targets.add(centerIdx + 1);
+    } else if (centerIdx - 1 >= 0) {
+      targets.add(centerIdx - 1);
+    }
+
+    for (final entry in _hdCancelTokens.entries.toList()) {
+      if (!targets.contains(entry.key)) {
+        entry.value.cancel();
+        _hdCancelTokens.remove(entry.key);
+        _hdLoadingIndices.remove(entry.key);
+      }
+    }
+
+    final ordered = <int>[
+      centerIdx,
+      for (final t in targets)
+        if (t != centerIdx) t,
+    ];
+    for (final idx in ordered) {
+      if (idx < 0 || idx >= _items.length) continue;
+      if (_hdEntries.containsKey(idx) || _hdLoadingIndices.contains(idx)) {
+        continue;
+      }
+      final it = _items[idx];
+      if (!_isRemotePreviewHdEligible(it)) continue;
+
+      final token = PreviewHdCancelToken();
+      _hdCancelTokens[idx] = token;
+      _hdLoadingIndices.add(idx);
+      final expectedPostId = it.cachePostId!;
+      final expectedIndex = it.itemIndex ?? idx;
+
+      PreviewHdCache.instance
+          .loadHdImage(
+            platform: widget.platform,
+            postId: expectedPostId,
+            itemIndex: expectedIndex,
+            item: it.toMediaItem(),
+            cancelToken: token,
+          )
+          .then((res) {
+            if (!mounted) return;
+            _hdLoadingIndices.remove(idx);
+            if (identical(_hdCancelTokens[idx], token)) {
+              _hdCancelTokens.remove(idx);
+            }
+            if (idx >= _items.length) {
+              setState(() {});
+              return;
+            }
+            final current = _items[idx];
+            if (current.cachePostId != expectedPostId ||
+                (current.itemIndex ?? idx) != expectedIndex) {
+              setState(() {});
+              return;
+            }
+            if (res.entry != null) {
+              setState(() {
+                _hdEntries[idx] = res.entry!;
+                final infoKey =
+                    '${current.index}_${current.asset?.id ?? current.url}';
+                final existing = _mediaInfoCache[infoKey];
+                if (existing != null) {
+                  _mediaInfoCache[infoKey] = existing.copyWith(
+                    width: res.entry!.width ?? existing.width,
+                    height: res.entry!.height ?? existing.height,
+                    sizeBytes: res.entry!.bytes,
+                    isEstimatedSize: false,
+                  );
+                }
+              });
+            } else {
+              setState(() {});
+            }
+          });
+    }
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -1772,6 +1867,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       HostBridge.historyRevision.addListener(_refreshRestoredItems);
     }
     _resetCollapseTimer();
+    _scheduleHdWindow(_currentIndex);
   }
 
   Future<void> _refreshRestoredItems() async {
@@ -1789,6 +1885,11 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   void dispose() {
     HostBridge.historyRevision.removeListener(_refreshRestoredItems);
     _collapseTimer?.cancel();
+    for (final token in _hdCancelTokens.values) {
+      token.cancel();
+    }
+    _hdCancelTokens.clear();
+    _hdLoadingIndices.clear();
     _decoded.dispose();
     _pageController.dispose();
     _thumbController.dispose();
@@ -2019,6 +2120,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       _isZoomed = false;
                     });
                     _keepDecodedAround(idx);
+                    _scheduleHdWindow(idx);
                     _resetCollapseTimer();
                     final item = _currentItem;
                     if (item != null && item.asset == null) {
@@ -2109,6 +2211,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       // clip, so the viewer never fetches two clips at once
                       // (v1.11 build 57).
                       isCurrentPage: idx == _currentIndex,
+                      hdEntry: _hdEntries[idx],
+                      hdLoading: _hdLoadingIndices.contains(idx),
                     );
                   },
                 ),
@@ -3109,6 +3213,8 @@ class _BrowserItemView extends StatefulWidget {
     /// motion clip, so the viewer never loads two clips at once (v1.11 build
     /// 57).
     this.isCurrentPage = true,
+    this.hdEntry,
+    this.hdLoading = false,
   });
 
   final GalleryBrowserItem item;
@@ -3121,6 +3227,8 @@ class _BrowserItemView extends StatefulWidget {
   final Future<void> Function()? onRedownloadDeleted;
   final bool selectionMode;
   final bool isCurrentPage;
+  final PreviewHdEntry? hdEntry;
+  final bool hdLoading;
 
   @override
   State<_BrowserItemView> createState() => _BrowserItemViewState();
@@ -4114,6 +4222,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                           ? BoxFit.contain
                           : BoxFit.cover,
                       signals: signals,
+                      hdEntry: widget.hdEntry,
                       onFrame: _trace.fullShown,
                       onFailed: _trace.failed,
                     ),
@@ -4164,6 +4273,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
               ),
             ),
 
+            if (widget.hdLoading && widget.hdEntry == null)
+              _buildHdLoadingBadge(),
+
             // Bottom hint
             if (!_isLiveHolding)
               Positioned(
@@ -4190,11 +4302,46 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
     // 5. Standard Image: Zoomable with double-tap zoom & pinch pan
     return _withSelectionTap(
-      _ZoomableImageView(
-        item: it,
-        platform: widget.platform,
-        onZoomChanged: widget.onZoomChanged,
-        onLongPress: widget.onToggleSelect,
+      Stack(
+        fit: StackFit.expand,
+        children: [
+          _ZoomableImageView(
+            item: it,
+            platform: widget.platform,
+            hdEntry: widget.hdEntry,
+            onZoomChanged: widget.onZoomChanged,
+            onLongPress: widget.onToggleSelect,
+          ),
+          if (widget.hdLoading && widget.hdEntry == null)
+            _buildHdLoadingBadge(),
+        ],
+      ),
+    );
+  }
+
+  static const Key kHdLoadingIndicatorKey = ValueKey('preview_hd_loading');
+
+  Widget _buildHdLoadingBadge() {
+    return Positioned(
+      top: 60,
+      right: 16,
+      child: IgnorePointer(
+        child: Container(
+          key: kHdLoadingIndicatorKey,
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: Colors.black45,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              valueColor: AlwaysStoppedAnimation<Color>(Colors.white70),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -4285,6 +4432,7 @@ Widget viewerFullStill({
   required String platform,
   required BoxFit fit,
   required StagedPhotoSignals signals,
+  PreviewHdEntry? hdEntry,
   VoidCallback? onFrame,
   VoidCallback? onFailed,
 }) {
@@ -4316,7 +4464,7 @@ Widget viewerFullStill({
       },
     );
   }
-  return CoverImage(
+  final lowRes = CoverImage(
     item: mediaItem,
     platform: platform,
     fit: fit,
@@ -4331,17 +4479,96 @@ Widget viewerFullStill({
       signals.onFailure();
     },
   );
+  if (hdEntry != null) {
+    return _HdOverlayImage(
+      lowRes: lowRes,
+      hdFile: hdEntry.file,
+      fit: fit,
+      onHdFrame: () {
+        onFrame?.call();
+        signals.onFrame();
+      },
+    );
+  }
+  return lowRes;
+}
+
+class _HdOverlayImage extends StatefulWidget {
+  const _HdOverlayImage({
+    required this.lowRes,
+    required this.hdFile,
+    required this.fit,
+    this.onHdFrame,
+  });
+
+  final Widget lowRes;
+  final File hdFile;
+  final BoxFit fit;
+  final VoidCallback? onHdFrame;
+
+  @override
+  State<_HdOverlayImage> createState() => _HdOverlayImageState();
+}
+
+class _HdOverlayImageState extends State<_HdOverlayImage> {
+  bool _hdReady = false;
+
+  @override
+  void didUpdateWidget(covariant _HdOverlayImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hdFile.path != widget.hdFile.path) {
+      _hdReady = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        widget.lowRes,
+        AnimatedOpacity(
+          opacity: _hdReady ? 1.0 : 0.0,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+          child: Image.file(
+            widget.hdFile,
+            fit: widget.fit,
+            gaplessPlayback: true,
+            frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+              if (frame != null && !_hdReady) {
+                if (wasSynchronouslyLoaded) {
+                  _hdReady = true;
+                  widget.onHdFrame?.call();
+                } else {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted || _hdReady) return;
+                    setState(() => _hdReady = true);
+                    widget.onHdFrame?.call();
+                  });
+                }
+              }
+              return child;
+            },
+            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _ZoomableImageView extends StatefulWidget {
   const _ZoomableImageView({
     required this.item,
     required this.platform,
+    this.hdEntry,
     this.onZoomChanged,
     this.onLongPress,
   });
   final GalleryBrowserItem item;
   final String platform;
+  final PreviewHdEntry? hdEntry;
   final ValueChanged<bool>? onZoomChanged;
   final VoidCallback? onLongPress;
 
@@ -4448,6 +4675,7 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
               platform: widget.platform,
               fit: _aspect == null ? BoxFit.contain : BoxFit.cover,
               signals: signals,
+              hdEntry: widget.hdEntry,
               onFrame: _trace.fullShown,
               onFailed: _trace.failed,
             ),

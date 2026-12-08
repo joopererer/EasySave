@@ -24,7 +24,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
 /// Cross-fade from the placeholder to the full-resolution frame.
-const Duration kStagedPhotoCrossfade = Duration(milliseconds: 180);
+const Duration kStagedPhotoCrossfade = Duration(milliseconds: 200);
 
 /// The signals a full-resolution layer must report.
 class StagedPhotoSignals {

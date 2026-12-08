@@ -65,6 +65,9 @@ class ThumbnailRequest {
   /// (build 139).
   bool countsForScrollTop = false;
 
+  /// Whether this request counts towards the scrollbar drag-settle probe.
+  bool countsForDragSettle = false;
+
   bool get resolved => ThumbnailDiagnostics.instance._open[id] == null;
 }
 
@@ -165,6 +168,10 @@ class ThumbnailDiagnostics extends ChangeNotifier {
       _scrollTopHits++;
       _scrollTopPending++;
     }
+    if (_dragSettleWatch != null) {
+      _dragSettleMemHits++;
+      _dragSettleFirstMs ??= _dragSettleWatch!.elapsedMilliseconds;
+    }
     notifyListeners();
   }
 
@@ -174,6 +181,10 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     if (_scrollTopWatch != null && _scrollTopCounts(key)) {
       _scrollTopMisses++;
       _scrollTopPending++;
+    }
+    if (_dragSettleWatch != null) {
+      _dragSettleMisses++;
+      _dragSettlePending++;
     }
     notifyListeners();
   }
@@ -208,6 +219,58 @@ class ThumbnailDiagnostics extends ChangeNotifier {
 
   /// A thumbnail that never answers must not keep the line from appearing.
   static const Duration scrollTopDeadline = Duration(seconds: 5);
+
+  // Scrollbar drag-settle probe (build 144):
+  //   [PERF] drag_settle visible=<n> mem_hit=<n> first_ms=<n> all_ms=<n>
+  Stopwatch? _dragSettleWatch;
+  int _dragSettleMemHits = 0;
+  int _dragSettleMisses = 0;
+  int _dragSettlePending = 0;
+  int? _dragSettleFirstMs;
+  bool _dragSettleReleased = false;
+  Timer? _dragSettleDeadline;
+
+  void dragSettleStarted() {
+    _dragSettleDeadline?.cancel();
+    _dragSettleWatch = Stopwatch()..start();
+    _dragSettleMemHits = 0;
+    _dragSettleMisses = 0;
+    _dragSettlePending = 0;
+    _dragSettleFirstMs = null;
+    _dragSettleReleased = false;
+    _dragSettleDeadline = Timer(scrollTopDeadline, _closeDragSettle);
+  }
+
+  void dragSettleWindowReleased() {
+    if (_dragSettleWatch == null) return;
+    _dragSettleReleased = true;
+    _maybeCloseDragSettle();
+  }
+
+  void _maybeCloseDragSettle() {
+    if (!_dragSettleReleased || _dragSettlePending > 0) return;
+    _closeDragSettle();
+  }
+
+  void _closeDragSettle() {
+    final watch = _dragSettleWatch;
+    if (watch == null) return;
+    _dragSettleWatch = null;
+    _dragSettleDeadline?.cancel();
+    _dragSettleDeadline = null;
+    final allMs = watch.elapsedMilliseconds;
+    final firstMs = _dragSettleFirstMs ?? allMs;
+    final visible = _dragSettleMemHits + _dragSettleMisses;
+    unawaited(
+      DevLog.write(
+        'PERF',
+        'drag_settle visible=$visible '
+            'mem_hit=$_dragSettleMemHits '
+            'first_ms=$firstMs '
+            'all_ms=$allMs',
+      ),
+    );
+  }
 
   /// True while a scroll to the top is being measured.
   bool get scrollTopMeasuring => _scrollTopWatch != null;
@@ -316,6 +379,7 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     );
     request.countsForScrollTop =
         _scrollTopWatch != null && _scrollTopCounts(countKey);
+    request.countsForDragSettle = _dragSettleWatch != null;
     _open[request.id] = request;
     _issued++;
     if (_open.length > _maxInflight) _maxInflight = _open.length;
@@ -420,6 +484,14 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     _scrollTopWatch = null;
     _scrollTopKeys = null;
     _scrollTopPending = 0;
+    _dragSettleDeadline?.cancel();
+    _dragSettleDeadline = null;
+    _dragSettleWatch = null;
+    _dragSettleMemHits = 0;
+    _dragSettleMisses = 0;
+    _dragSettlePending = 0;
+    _dragSettleFirstMs = null;
+    _dragSettleReleased = false;
   }
 
   /// Frees a request without recording an outcome (e.g. the card scrolled
@@ -429,6 +501,7 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     if (_open.remove(request.id) != null) {
       _resolved++;
       if (request.countsForScrollTop) _scrollTopClosed();
+      if (request.countsForDragSettle) _dragSettleClosed(resolvedFrame: false);
       _afterChange();
     }
   }
@@ -437,7 +510,20 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     if (_open.remove(request.id) == null) return null;
     _resolved++;
     if (request.countsForScrollTop) _scrollTopClosed();
+    if (request.countsForDragSettle) _dragSettleClosed(resolvedFrame: true);
     return DateTime.now().difference(request.issuedAt);
+  }
+
+  void _dragSettleClosed({required bool resolvedFrame}) {
+    final watch = _dragSettleWatch;
+    if (watch == null) return;
+    if (resolvedFrame) {
+      _dragSettleFirstMs ??= watch.elapsedMilliseconds;
+    }
+    if (_dragSettlePending > 0) {
+      _dragSettlePending--;
+    }
+    _maybeCloseDragSettle();
   }
 
   /// A request of the scroll-to-top probe ended (frame, failure, timeout or

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../services/local_thumbnail_queue.dart';
+import '../services/thumbnail_diagnostics.dart';
 
 class HistoryFastScrollbar extends StatefulWidget {
   const HistoryFastScrollbar({
@@ -71,7 +72,13 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
   void _endDrag() {
     _dragging = false;
     _month.value = null;
+    ThumbnailDiagnostics.instance.dragSettleStarted();
     LocalThumbnailQueue.instance.setScrollDragActive(false);
+    Timer(const Duration(milliseconds: 160), () {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        ThumbnailDiagnostics.instance.dragSettleWindowReleased();
+      });
+    });
     _show();
   }
 

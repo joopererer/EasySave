@@ -1179,16 +1179,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // build 138 measured 167/824 because every card built on the way was
     // counted too (build 139).
     diagnostics.scrollTopStarted(_firstScreenKeys());
-    final firstAssets = await _firstScreenAssets();
-    if (firstAssets.isNotEmpty && mounted) {
-      unawaited(
-        VerifiedAssetImage.preloadFirstScreen(
-          context,
-          firstAssets,
-          thumbnailSize: preloadSize,
-        ),
-      );
-    }
+    // Preload in parallel without blocking the scroll jump/animation;
+    // awaiting sequential getAssetByIdAsync calls before jumpTo inflated
+    // first_screen_ms by 500-700ms even on 100% cache hit.
+    unawaited(
+      _firstScreenAssets().then((firstAssets) {
+        if (firstAssets.isNotEmpty && mounted) {
+          return VerifiedAssetImage.preloadFirstScreen(
+            context,
+            firstAssets,
+            thumbnailSize: preloadSize,
+          );
+        }
+      }),
+    );
     if (offset > start) controller.jumpTo(start);
     // Short: the remaining distance is at most one screen.
     final durationMs = (start / viewportHeight * 300).clamp(120, 300).toInt();

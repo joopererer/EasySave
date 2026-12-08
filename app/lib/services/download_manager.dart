@@ -41,6 +41,7 @@ import 'network_status.dart';
 import 'image_decode_probe.dart';
 import 'media_content_type.dart';
 import 'mp4_audio_probe.dart';
+import 'preview_hd_cache.dart';
 import 'transfer_headers.dart';
 import 'storage_guard.dart';
 import 'auth.dart';
@@ -3070,10 +3071,47 @@ class DownloadManager extends ChangeNotifier {
       (db) => writePlaceholderHistory(db, batch),
       stage: 'placeholder',
     );
+    int previewReuseHit = 0;
+    int previewReuseMiss = 0;
     for (final job in batch.jobs) {
       // One failing enqueue must not strand the remaining jobs in `queued`
       // (that kept the batch non-terminal forever, e.g. stuck at ~50%).
       try {
+        if (job.isImage && job.urls.isNotEmpty) {
+          final cachedPreview = await PreviewHdCache.instance.lookupValidated(
+            platform: batch.platform,
+            postId: batch.postId,
+            itemIndex: job.itemIndex,
+            candidateUrl: job.urls.first,
+          );
+          if (cachedPreview != null) {
+            previewReuseHit++;
+            final tmpDir = cachedPreview.file.parent;
+            final tmpPath =
+                '${tmpDir.path}${Platform.pathSeparator}reuse_${batch.batchId}_${job.itemIndex}_${job.filename}';
+            await cachedPreview.file.copy(tmpPath);
+            try {
+              job.fileBytes = cachedPreview.bytes;
+              if (batch.usesNewTransferPipeline) {
+                job.transferState = 'done';
+              }
+              await _importFile(
+                batch,
+                job,
+                tmpPath,
+                itemIndex: job.itemIndex,
+                isImage: true,
+              );
+            } finally {
+              try {
+                final f = File(tmpPath);
+                if (await f.exists()) await f.delete();
+              } catch (_) {}
+            }
+            continue;
+          }
+          previewReuseMiss++;
+        }
         if (batch.usesNewTransferPipeline) {
           await _enqueueViaTransferService(batch, job);
         } else {
@@ -3091,6 +3129,9 @@ class DownloadManager extends ChangeNotifier {
       } finally {
         _enqueuingTransferJobs.remove(job.key);
       }
+    }
+    if (previewReuseHit > 0 || previewReuseMiss > 0) {
+      _log('preview_reuse hit=$previewReuseHit miss=$previewReuseMiss');
     }
     await _persist(batch);
     notifyListeners();
