@@ -1199,7 +1199,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         curve: Curves.easeOutCubic,
       );
     } finally {
-      diagnostics.scrollTopSettled();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        diagnostics.scrollTopSettled();
+      });
     }
   }
 
@@ -1218,11 +1220,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       case HistoryView.all:
         for (final group in _groupMedia(_filtered)) {
           for (final ref in group.media) {
-            if (keys.length >= 12) break;
+            if (keys.length >= 16) break;
             final key = _mediaSlotKey(ref.record, ref.itemIndex);
             if (key != null) keys.add(key);
           }
-          if (keys.length >= 12) break;
+          if (keys.length >= 16) break;
         }
       case HistoryView.creators:
         for (final group in _creatorGroups(_filtered)) {
@@ -1273,10 +1275,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       case HistoryView.all:
         for (final group in _groupMedia(_filtered)) {
           for (final ref in group.media) {
-            if (assets.length >= 12) break;
+            if (assets.length >= 16) break;
             await addMedia(ref.record, ref.itemIndex);
           }
-          if (assets.length >= 12) break;
+          if (assets.length >= 16) break;
         }
       case HistoryView.creators:
         for (final group in _creatorGroups(_filtered)) {

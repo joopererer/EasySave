@@ -5,6 +5,8 @@ import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/services/local_thumbnail_queue.dart';
 import 'package:easysave/services/local_thumbnail_tiers.dart';
 import 'package:easysave/services/thumbnail_diagnostics.dart';
+import 'package:easysave/theme/app_theme.dart';
+import 'package:easysave/widgets/history_fast_scrollbar.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -315,6 +317,266 @@ void main() {
           isTrue,
         );
       }
+    },
+  );
+
+  test('placeholder colors have clear contrast against light and dark backgrounds', () {
+    // Dark mode: darkThumbPlaceholder must be noticeably lighter than darkBackground & darkCard.
+    final darkDeltaBg = AppTokens.darkThumbPlaceholder.computeLuminance() -
+        AppTokens.darkBackground.computeLuminance();
+    final darkDeltaCard = AppTokens.darkThumbPlaceholder.computeLuminance() -
+        AppTokens.darkCard.computeLuminance();
+    expect(darkDeltaBg, greaterThan(0.02));
+    expect(darkDeltaCard, greaterThan(0.015));
+
+    // Light mode: thumbPlaceholder must be noticeably darker than white card & background.
+    final lightDeltaCard = AppTokens.card.computeLuminance() -
+        AppTokens.thumbPlaceholder.computeLuminance();
+    final lightDeltaBg = AppTokens.background.computeLuminance() -
+        AppTokens.thumbPlaceholder.computeLuminance();
+    expect(lightDeltaCard, greaterThan(0.15));
+    expect(lightDeltaBg, greaterThan(0.10));
+  });
+
+  testWidgets(
+    'VerifiedAssetImage renders visible placeholder while decoding and shows 160x160 cache fallback during drag',
+    (tester) async {
+      final asset = AssetEntity(id: 'ph-asset', typeInt: 1, width: 400, height: 400);
+      final pending = Completer<void>();
+      VerifiedAssetImage.existenceForTesting = (_) async => true;
+      VerifiedAssetImage.providerForTesting = (a, isOriginal, size) {
+        return _RecordingImageProvider(
+          a.id,
+          size,
+          image: testImage,
+          onLoad: (_, _) => pending.future,
+        );
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 120,
+              height: 160,
+              child: VerifiedAssetImage(
+                asset,
+                thumbnailSize: LocalThumbnailTiers.medium,
+                fallback: const Text('fallback'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Must render a visible ColoredBox with darkThumbPlaceholder, never an empty transparent box.
+      final coloredBoxes = tester.widgetList<ColoredBox>(find.byType(ColoredBox));
+      expect(
+        coloredBoxes.any((b) => b.color == AppTokens.darkThumbPlaceholder),
+        isTrue,
+      );
+
+      // Now seed the 160x160 small tier into ImageCache and mount a second card during drag:
+      // it must display the 160x160 cached image immediately without starting a 400x400 request.
+      final smallProvider = VerifiedAssetImage.providerFor(
+        asset,
+        thumbnailSize: LocalThumbnailTiers.small,
+      );
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        smallProvider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture(ImageInfo(image: testImage.clone())),
+        ),
+      );
+      LocalThumbnailQueue.instance.setScrollDragActive(true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 120,
+              height: 160,
+              child: VerifiedAssetImage(
+                asset,
+                key: const ValueKey('dragged-card'),
+                thumbnailSize: LocalThumbnailTiers.medium,
+                fallback: const Text('fallback'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const ValueKey('small-preview-ph-asset')), findsOneWidget);
+      LocalThumbnailQueue.instance.setScrollDragActive(false, settleDelay: Duration.zero);
+
+      pending.complete();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'fast scrollbar drag issues zero requests during drag and only loads visible cards after 150ms settle',
+    (tester) async {
+      const total = 100;
+      final assets = List<AssetEntity>.generate(
+        total,
+        (i) => AssetEntity(id: 'drag-$i', typeInt: 1, width: 400, height: 400),
+      );
+      final requestedIds = <String>[];
+      VerifiedAssetImage.existenceForTesting = (_) async => true;
+      VerifiedAssetImage.providerForTesting = (asset, isOriginal, size) {
+        return _RecordingImageProvider(
+          asset.id,
+          size,
+          image: testImage,
+          onLoad: (id, _) async {
+            requestedIds.add(id);
+          },
+        );
+      };
+
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              height: 600,
+              child: HistoryFastScrollbar(
+                controller: controller,
+                visibleMonth: () => '2026-12',
+                child: ListView.builder(
+                  controller: controller,
+                  itemCount: total,
+                  cacheExtent: 600,
+                  itemExtent: 150,
+                  itemBuilder: (context, index) => SizedBox(
+                    height: 150,
+                    child: VerifiedAssetImage(
+                      assets[index],
+                      thumbnailSize: LocalThumbnailTiers.medium,
+                      fallback: const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Startup only loaded visible cards (4 items in 600px viewport), NOT cacheExtent offscreen cards.
+      expect(requestedIds.length, lessThanOrEqualTo(5));
+      requestedIds.clear();
+
+      // Start fast scrollbar drag and jump across multiple positions.
+      LocalThumbnailQueue.instance.setScrollDragActive(true);
+      controller.jumpTo(3000);
+      await tester.pump();
+      controller.jumpTo(6000);
+      await tester.pump();
+      controller.jumpTo(9000);
+      await tester.pump();
+
+      // Zero requests issued during drag, and zero queued in normalQueue.
+      expect(requestedIds, isEmpty);
+      expect(LocalThumbnailQueue.instance.normalQueued, 0);
+
+      // End drag: still suppressed before 150ms, then resumes only visible cards after 150ms.
+      LocalThumbnailQueue.instance.setScrollDragActive(false);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(requestedIds, isEmpty);
+
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+
+      // At offset 9000 (items 60..63 in 600px viewport), only visible items are requested.
+      expect(requestedIds, isNotEmpty);
+      expect(requestedIds.length, lessThanOrEqualTo(5));
+      expect(requestedIds.every((id) => int.parse(id.split('-').last) >= 59), isTrue);
+    },
+  );
+
+  testWidgets(
+    'All-mode 14-item first screen logs first_screen_item for every visible card',
+    (tester) async {
+      const total = 40;
+      final assets = List<AssetEntity>.generate(
+        total,
+        (i) => AssetEntity(id: 'all-$i', typeInt: 1, width: 400, height: 400),
+      );
+      VerifiedAssetImage.existenceForTesting = (_) async => true;
+      VerifiedAssetImage.providerForTesting = (asset, isOriginal, size) {
+        return _RecordingImageProvider(
+          asset.id,
+          size,
+          image: testImage,
+          onLoad: (_, _) async {},
+        );
+      };
+
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      late BuildContext capturedContext;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              height: 1400,
+              child: Builder(
+                builder: (context) {
+                  capturedContext = context;
+                  return GridView.builder(
+                    controller: controller,
+                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      childAspectRatio: 2.0,
+                    ),
+                    itemCount: total,
+                    itemBuilder: (context, index) => VerifiedAssetImage(
+                      assets[index],
+                      thumbnailSize: LocalThumbnailTiers.medium,
+                      diagnosticsKey: 'allrec-$index|${assets[index].id}',
+                      fallback: const SizedBox.shrink(),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      PaintingBinding.instance.imageCache.clear();
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+
+      DevLog.clear();
+      final firstKeys = {for (var i = 0; i < 14; i++) 'allrec-$i|all-$i'};
+      ThumbnailDiagnostics.instance.scrollTopStarted(firstKeys);
+      await VerifiedAssetImage.preloadFirstScreen(
+        capturedContext,
+        assets.take(14).toList(),
+        thumbnailSize: LocalThumbnailTiers.medium,
+      );
+      controller.jumpTo(0.0);
+      await tester.pump();
+      await tester.pump();
+      ThumbnailDiagnostics.instance.scrollTopSettled();
+      await tester.pump();
+
+      final logs = DevLog.recentLines(200);
+      final itemLogs = logs.where((l) => l.contains('[PERF] first_screen_item')).toList();
+      expect(itemLogs.length, greaterThanOrEqualTo(6));
+      expect(itemLogs.every((l) => l.contains('mem_hit=y')), isTrue);
+      expect(ThumbnailDiagnostics.instance.queueTimeouts, 0);
     },
   );
 }

@@ -268,7 +268,7 @@ class HistoryThumb extends StatelessWidget {
           ? (Theme.of(context).brightness == Brightness.dark
                 ? Colors.white10
                 : Colors.grey.shade200)
-          : SecondaryBg.beige(context),
+          : SecondaryBg.thumbPlaceholder(context),
       child: Center(
         child: Icon(
           isVideo ? Icons.videocam_outlined : Icons.photo_outlined,
@@ -312,6 +312,7 @@ class HistoryThumb extends StatelessWidget {
         VerifiedAssetImage(
           asset,
           fallback: fallbackCover,
+          placeholder: neutralPlaceholder,
           isOriginal: false,
           thumbnailSize: thumbnailSize,
           fit: fit,

@@ -13,6 +13,7 @@ import '../services/local_thumbnail_tiers.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/verified_media.dart';
 import '../services/viewport_admission.dart';
+import '../theme/app_theme.dart';
 
 /// How long one local thumbnail may take before the card draws its fallback.
 ///
@@ -24,11 +25,13 @@ const Duration kLocalThumbnailTimeout = Duration(seconds: 5);
 
 class VerifiedAssetImage extends StatefulWidget {
   const VerifiedAssetImage(this.asset, {super.key, required this.fallback,
+    this.placeholder,
     this.isOriginal = false, this.thumbnailSize = LocalThumbnailTiers.medium,
     this.fit, this.width, this.height, this.verifyExistence, this.onFrame,
     this.onFailed, this.diagnosticsKey});
   final AssetEntity asset;
   final Widget fallback;
+  final Widget? placeholder;
   final bool isOriginal;
   final ThumbnailSize thumbnailSize;
   final BoxFit? fit;
@@ -326,6 +329,11 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   bool _countsForScrollTop = false;
   bool _firstScreenLogged = false;
   bool _highPriorityJob = false;
+  bool _loadStarted = false;
+  bool _pendingDragResume = false;
+  bool _isInitialVisibleLoad = false;
+  bool _streamErrorPending = false;
+  bool _streamAttached = false;
   int _queuePos = 0;
   int _waitMs = 0;
 
@@ -367,6 +375,10 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _verifiedPresent = present;
     if (present) {
       VerifiedAssetImage._knownPresent.add(id);
+      if (_streamErrorPending && mounted) {
+        _streamErrorPending = false;
+        _invalidate();
+      }
     } else {
       VerifiedAssetImage._knownPresent.remove(id);
     }
@@ -392,6 +404,10 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _frameSeen = false;
     _imageInfo = null;
     _lateArrived = false;
+    _loadStarted = false;
+    _pendingDragResume = false;
+    _streamErrorPending = false;
+    _streamAttached = false;
     _retryCount = 0;
     if (_failed) {
       _cachedProvider = null;
@@ -416,6 +432,20 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       isOriginal: widget.isOriginal,
       thumbnailSize: widget.thumbnailSize,
     );
+    _ensureLoadStarted(initialVisible: false);
+  }
+
+  void _ensureLoadStarted({bool initialVisible = false}) {
+    if (!mounted || widget.isOriginal || _failed || _extractedVideoPath != null) {
+      return;
+    }
+    if (_loadStarted) return;
+    if (LocalThumbnailQueue.instance.isDragSuppressed) {
+      _pendingDragResume = true;
+      return;
+    }
+    _loadStarted = true;
+    _isInitialVisibleLoad = initialVisible;
     _startWatchdog();
     _listenToStream();
   }
@@ -431,6 +461,14 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
 
   void _startStreamListen() {
     if (!mounted || widget.isOriginal) return;
+    if (LocalThumbnailQueue.instance.isDragSuppressed) {
+      _pendingDragResume = true;
+      _loadStarted = false;
+      _watchdog?.cancel();
+      ThumbnailDiagnostics.instance.abandon(_request);
+      _request = null;
+      return;
+    }
     _cleanupStream();
     _requestStartTime = DateTime.now();
     final cacheHit = PaintingBinding.instance.imageCache
@@ -446,7 +484,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       _attachProviderStream();
       return;
     }
-    _highPriorityJob = _countsForScrollTop;
+    _highPriorityJob = _countsForScrollTop || _isInitialVisibleLoad;
     _thumbJob = LocalThumbnailQueue.instance.enqueue(
       highPriority: _highPriorityJob,
       onStart: (queuePos, waitMs) {
@@ -464,6 +502,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
 
   void _attachProviderStream() {
     if (!mounted || widget.isOriginal) return;
+    _streamAttached = true;
+    _armWatchdogTimer();
     final stream = _provider.resolve(ImageConfiguration.empty);
     _imageStream = stream;
     _streamListener = ImageStreamListener(
@@ -476,6 +516,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   void _cleanupStream() {
     _thumbJob?.cancel();
     _thumbJob = null;
+    _streamAttached = false;
     if (_streamListener != null && _imageStream != null) {
       _imageStream!.removeListener(_streamListener!);
     }
@@ -540,6 +581,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       });
       return;
     }
+    final needPaint = _imageInfo == null;
     _imageInfo = info;
     if (!_frameSeen) {
       _frameSeen = true;
@@ -547,6 +589,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       ThumbnailDiagnostics.instance.succeeded(_request);
       _request = null;
       widget.onFrame?.call();
+    }
+    if (needPaint && !synchronousCall) {
+      setState(() {});
     }
   }
 
@@ -562,6 +607,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     }
     if (_verifiedPresent) {
       _invalidate();
+    } else {
+      _streamErrorPending = true;
     }
   }
 
@@ -631,6 +678,11 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       _thumbKey,
       countKey: widget.diagnosticsKey,
     );
+  }
+
+  void _armWatchdogTimer() {
+    _watchdog?.cancel();
+    final id = widget.asset.id;
     _watchdog = Timer(kLocalThumbnailTimeout, () {
       if (!mounted || _frameSeen || _failed) return;
       _timedOut = true;
@@ -661,6 +713,31 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _attemptRetry();
   }
 
+  void _onDragSuppressedChanged() {
+    if (!mounted) return;
+    if (LocalThumbnailQueue.instance.isDragSuppressed) {
+      if (_thumbJob != null && !_frameSeen && _imageInfo == null) {
+        _thumbJob?.cancel();
+        _thumbJob = null;
+        _loadStarted = false;
+        _pendingDragResume = true;
+        _watchdog?.cancel();
+        ThumbnailDiagnostics.instance.abandon(_request);
+        _request = null;
+      }
+      return;
+    }
+    if (_pendingDragResume &&
+        !_frameSeen &&
+        _imageInfo == null &&
+        !_failed &&
+        !_hasTerminalLocalThumbState &&
+        _isWithinViewport()) {
+      _pendingDragResume = false;
+      _ensureLoadStarted(initialVisible: true);
+    }
+  }
+
   /// Host hook: report that this thumbnail entered ([visible] true) or left
   /// the visible area. Leaving cancels every load that has not started yet.
   /// Production callers do not invoke it directly: [_onScrollPositionChanged]
@@ -671,6 +748,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _reportedVisible = visible;
     if (visible) {
       _admitNow();
+      _ensureLoadStarted(initialVisible: true);
       return;
     }
     admissionNoteVisibility(false);
@@ -717,6 +795,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    LocalThumbnailQueue.instance.dragSuppressed.addListener(_onDragSuppressedChanged);
     _initLoadState(clearVideoExtract: true);
   }
 
@@ -724,16 +803,22 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final next = Scrollable.maybeOf(context)?.position;
+    if (next == null) {
+      _scrollPosition?.removeListener(_onScrollPositionChanged);
+      _scrollPosition = null;
+      _ensureLoadStarted(initialVisible: false);
+      return;
+    }
     if (identical(next, _scrollPosition)) return;
     _scrollPosition?.removeListener(_onScrollPositionChanged);
     _scrollPosition = next;
-    if (next == null) return;
     next.addListener(_onScrollPositionChanged);
     _scheduleVisibilitySync();
   }
 
   @override
   void dispose() {
+    LocalThumbnailQueue.instance.dragSuppressed.removeListener(_onDragSuppressedChanged);
     _scrollPosition?.removeListener(_onScrollPositionChanged);
     _scrollPosition = null;
     _watchdog?.cancel();
@@ -769,6 +854,11 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
         old.isOriginal != widget.isOriginal) {
       _retryTimer?.cancel();
       _initLoadState(clearVideoExtract: true);
+      if (_scrollPosition == null) {
+        _ensureLoadStarted(initialVisible: false);
+      } else if (admissionIsAdmitted) {
+        _ensureLoadStarted(initialVisible: _reportedVisible == true);
+      }
     }
   }
 
@@ -824,6 +914,45 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     });
   }
 
+  Widget _buildPlaceholder(BuildContext context) {
+    if (widget.placeholder != null) {
+      return widget.placeholder!;
+    }
+    final double? w = widget.width;
+    final double? h = widget.height;
+    return ColoredBox(
+      color: SecondaryBg.thumbPlaceholder(context),
+      child: SizedBox(
+        width: w ?? (h != null ? h * 0.75 : 80),
+        height: h ?? (w != null ? w / 0.75 : 80),
+      ),
+    );
+  }
+
+  Widget? _buildSmallCachedPreviewIfAvailable() {
+    if (widget.isOriginal ||
+        widget.thumbnailSize == LocalThumbnailTiers.small ||
+        !LocalThumbnailQueue.instance.isDragSuppressed) {
+      return null;
+    }
+    final smallProvider = VerifiedAssetImage.providerFor(
+      widget.asset,
+      isOriginal: false,
+      thumbnailSize: LocalThumbnailTiers.small,
+    );
+    if (!PaintingBinding.instance.imageCache.statusForKey(smallProvider).keepAlive) {
+      return null;
+    }
+    return Image(
+      image: smallProvider,
+      key: ValueKey('small-preview-${widget.asset.id}'),
+      fit: widget.fit,
+      gaplessPlayback: true,
+      width: widget.width,
+      height: widget.height,
+    );
+  }
+
   /// Reports a file the album no longer holds, once the frame that draws the
   /// fallback is done (never during build).
   void _reportMissing() {
@@ -874,12 +1003,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
         return widget.fallback;
       }
       if (snapshot.data != true && !PaintingBinding.instance.imageCache.statusForKey(_provider).keepAlive) {
-        final double? w = widget.width;
-        final double? h = widget.height;
-        return SizedBox(
-          width: w ?? (h != null ? h * 0.75 : 80),
-          height: h ?? (w != null ? w / 0.75 : 80),
-        );
+        return _buildSmallCachedPreviewIfAvailable() ?? _buildPlaceholder(context);
       }
       final Widget imageWidget;
       if (_lateArrived && _imageInfo != null) {
@@ -890,7 +1014,10 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
           width: widget.width,
           height: widget.height,
         );
-      } else {
+      } else if (widget.isOriginal ||
+          _streamAttached ||
+          _imageInfo != null ||
+          PaintingBinding.instance.imageCache.statusForKey(_provider).keepAlive) {
         imageWidget = Image(
           image: _provider,
           key: ValueKey(widget.asset.id),
@@ -906,6 +1033,10 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
               _request = null;
               widget.onFrame?.call();
             }
+            if (frame == null && !wasSync && !widget.isOriginal) {
+              return _buildSmallCachedPreviewIfAvailable() ??
+                  _buildPlaceholder(context);
+            }
             return child;
           },
           errorBuilder: (_, _, _) {
@@ -913,6 +1044,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
             return widget.fallback;
           },
         );
+      } else {
+        imageWidget = _buildSmallCachedPreviewIfAvailable() ?? _buildPlaceholder(context);
       }
 
       if (_lateArrived) {

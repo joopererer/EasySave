@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../services/local_thumbnail_queue.dart';
+
 class HistoryFastScrollbar extends StatefulWidget {
   const HistoryFastScrollbar({
     super.key,
@@ -69,11 +71,18 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
   void _endDrag() {
     _dragging = false;
     _month.value = null;
+    LocalThumbnailQueue.instance.setScrollDragActive(false);
     _show();
   }
 
   @override
   void dispose() {
+    if (_dragging) {
+      LocalThumbnailQueue.instance.setScrollDragActive(
+        false,
+        settleDelay: Duration.zero,
+      );
+    }
     _hideTimer?.cancel();
     _position.dispose();
     _visible.dispose();
@@ -113,6 +122,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                           child: GestureDetector(
                             onVerticalDragStart: (details) {
                               _dragging = true;
+                              LocalThumbnailQueue.instance.setScrollDragActive(true);
                               _show();
                               _seek(details.localPosition.dy, extent);
                             },

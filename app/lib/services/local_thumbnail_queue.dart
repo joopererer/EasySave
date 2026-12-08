@@ -28,9 +28,45 @@ class LocalThumbnailQueue {
   final List<LocalThumbJobHandle> _normalQueue = <LocalThumbJobHandle>[];
   int _inFlight = 0;
 
+  /// True while the user is dragging the fast scrollbar or within the 150ms
+  /// settle window afterwards. During this window no new native thumbnail
+  /// requests are issued; cards show cached images or visible placeholders.
+  final ValueNotifier<bool> dragSuppressed = ValueNotifier<bool>(false);
+  Timer? _settleTimer;
+
+  bool get isDragSuppressed => dragSuppressed.value;
+
   int get inFlight => _inFlight;
   int get highQueued => _highQueue.length;
   int get normalQueued => _normalQueue.length;
+
+  /// Updates scrollbar-drag suppression. Starting a drag immediately drops
+  /// queued normal jobs; ending a drag waits [settleDelay] (default 150ms)
+  /// before allowing visible cards to resume in the high-priority lane.
+  void setScrollDragActive(
+    bool active, {
+    Duration settleDelay = const Duration(milliseconds: 150),
+  }) {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    if (active) {
+      for (final job in _normalQueue) {
+        job._cancelled = true;
+        job._completed = true;
+      }
+      _normalQueue.clear();
+      dragSuppressed.value = true;
+      return;
+    }
+    if (settleDelay <= Duration.zero) {
+      dragSuppressed.value = false;
+      return;
+    }
+    _settleTimer = Timer(settleDelay, () {
+      _settleTimer = null;
+      dragSuppressed.value = false;
+    });
+  }
 
   /// Enqueues a thumbnail decode job and returns a handle to complete or
   /// cancel it.
@@ -89,6 +125,9 @@ class LocalThumbnailQueue {
 
   @visibleForTesting
   void resetForTesting() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    dragSuppressed.value = false;
     _highQueue.clear();
     _normalQueue.clear();
     _inFlight = 0;
