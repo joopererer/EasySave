@@ -240,6 +240,19 @@ class VerifiedAssetImage extends StatefulWidget {
       providerForTesting?.call(asset, isOriginal, thumbnailSize) ??
       AssetEntityImageProvider(asset, isOriginal: isOriginal, thumbnailSize: thumbnailSize);
 
+  /// Pre-warm the image cache for [assets] so the first screen is already
+  /// decoded when cards mount (scroll-to-top, build 140).
+  static Future<void> preloadFirstScreen(BuildContext context, List<AssetEntity> assets) async {
+    for (final asset in assets) {
+      try {
+        final provider = providerFor(asset);
+        await precacheImage(provider, context);
+      } catch (_) {
+        // Best-effort: a missing asset must not block the scroll.
+      }
+    }
+  }
+
   /// Assets confirmed present in this session; a revisited page renders
   /// at once instead of waiting for another existence check.
   static final Set<String> _knownPresent = {};
@@ -269,7 +282,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   bool _frameSeen = false;
   bool _timedOut = false;
   bool _lateArrived = false;
-  bool _retryAttempted = false;
+  int _retryCount = 0;
+  static const int _maxRetries = 3;
   bool _videoExtractAttempted = false;
   String? _extractedVideoPath;
   Timer? _watchdog;
@@ -333,7 +347,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _frameSeen = false;
     _imageInfo = null;
     _lateArrived = false;
-    _retryAttempted = false;
+    _retryCount = 0;
     if (_failed) {
       _cachedProvider = null;
       _exists = Future.value(true);
@@ -374,15 +388,13 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     if (!mounted || widget.isOriginal) return;
     _cleanupStream();
     _requestStartTime = DateTime.now();
-    try {
-      final stream = _provider.resolve(ImageConfiguration.empty);
-      _imageStream = stream;
-      _streamListener = ImageStreamListener(
-        _handleImageFrame,
-        onError: _handleImageError,
-      );
-      stream.addListener(_streamListener!);
-    } catch (_) {}
+    final stream = _provider.resolve(ImageConfiguration.empty);
+    _imageStream = stream;
+    _streamListener = ImageStreamListener(
+      _handleImageFrame,
+      onError: _handleImageError,
+    );
+    stream.addListener(_streamListener!);
   }
 
   void _cleanupStream() {
@@ -396,7 +408,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   void _handleImageFrame(ImageInfo info, bool synchronousCall) {
     if (!mounted) return;
     final now = DateTime.now();
-    if (_retryAttempted && _imageInfo == null) {
+    if (_retryCount > 0 && _imageInfo == null) {
       unawaited(DevLog.write(
         'ThumbLoad',
         'event=late_retry key=$_thumbKey result=ok',
@@ -439,7 +451,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
 
   void _handleImageError(Object exception, StackTrace? stackTrace) {
     if (!mounted) return;
-    if (_retryAttempted) {
+    if (_retryCount > 0) {
       unawaited(DevLog.write(
         'ThumbLoad',
         'event=late_retry key=$_thumbKey result=fail',
@@ -457,7 +469,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       if (!mounted ||
           _frameSeen ||
           _imageInfo != null ||
-          _retryAttempted ||
+          _retryCount >= _maxRetries ||
           _hasTerminalLocalThumbState ||
           _failed) {
         return;
@@ -474,12 +486,12 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     if (!mounted ||
         _frameSeen ||
         _imageInfo != null ||
-        _retryAttempted ||
+        _retryCount >= _maxRetries ||
         _hasTerminalLocalThumbState ||
         _failed) {
       return;
     }
-    _retryAttempted = true;
+    _retryCount++;
     _cachedProvider = null;
     _startStreamListen();
   }
@@ -755,7 +767,12 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
         return widget.fallback;
       }
       if (snapshot.data != true && !PaintingBinding.instance.imageCache.statusForKey(_provider).keepAlive) {
-        return SizedBox(width: widget.width, height: widget.height);
+        final double? w = widget.width;
+        final double? h = widget.height;
+        return SizedBox(
+          width: w ?? (h != null ? h * 0.75 : 80),
+          height: h ?? (w != null ? w / 0.75 : 80),
+        );
       }
       final Widget imageWidget;
       if (_lateArrived && _imageInfo != null) {

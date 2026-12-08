@@ -5,12 +5,10 @@
 // 3. Rebuild deduplication with mixed timezone formats (e.g. +02:00 vs Z), testing both input orders
 
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:easysave/core/app_version.dart';
 import 'package:easysave/metadata/metadata_service.dart';
 import 'package:easysave/metadata/provenance_version.dart';
-import 'package:easysave/metadata/url_normalizer.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/history_rebuild_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -53,7 +51,7 @@ void main() {
       final match = RegExp(r'^version:\s*(\d+\.\d+\.\d+)\+(\d+)', multiLine: true).firstMatch(content);
       expect(match, isNotNull);
       final pubspecVersion = match!.group(1);
-      final buildNumber = match!.group(2);
+      final buildNumber = match.group(2);
       expect(AppVersion.defaultVersion, equals(pubspecVersion));
       expect(int.parse(buildNumber!), greaterThan(0));
       expect(AppVersion.capturedBy, equals('EasySave/$pubspecVersion'));

@@ -16,6 +16,7 @@ import '../services/auth.dart';
 import '../services/site_registry.dart';
 import '../services/media_request_policy.dart';
 import '../services/shared_preview_cache.dart';
+import '../services/viewport_admission.dart';
 import '../../core/media_request.dart';
 
 /// Primary capsule button: red-orange gradient with white text.
@@ -122,10 +123,15 @@ class CoverImage extends StatefulWidget {
   State<CoverImage> createState() => _CoverImageState();
 }
 
-class _CoverImageState extends State<CoverImage> {
+class _CoverImageState extends State<CoverImage>
+    with VisibilityAwareAdmissionMixin
+    implements VisibilityAdmissionHost {
   int _retry = 0;
   bool _reported = false;
   bool _errorReported = false;
+  ScrollPosition? _scrollPosition;
+  bool _visibilitySyncScheduled = false;
+  bool? _reportedVisible;
 
   void _reportFrame() {
     if (_reported) return;
@@ -140,6 +146,76 @@ class _CoverImageState extends State<CoverImage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = Scrollable.maybeOf(context)?.position;
+    if (identical(next, _scrollPosition)) return;
+    _scrollPosition?.removeListener(_onScrollPositionChanged);
+    _scrollPosition = next;
+    if (next == null) return;
+    next.addListener(_onScrollPositionChanged);
+    _scheduleVisibilitySync();
+  }
+
+  void _admitNow() {
+    if (!mounted) return;
+    admissionNoteVisibility(true);
+    if (!admissionHasOffscreenPending) return;
+    admissionHasOffscreenPending = false;
+    setState(() {});
+  }
+
+  @override
+  void setVisibleAdmission(bool visible) {
+    if (_reportedVisible == visible) return;
+    _reportedVisible = visible;
+    if (visible) {
+      _admitNow();
+      return;
+    }
+    admissionNoteVisibility(false);
+    if (mounted) setState(() {});
+  }
+
+  bool _isWithinViewport() {
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null) return true;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+    final viewportBox = scrollable.context.findRenderObject();
+    if (viewportBox is! RenderBox ||
+        !viewportBox.attached ||
+        !viewportBox.hasSize) {
+      return false;
+    }
+    final topLeft = box.localToGlobal(Offset.zero, ancestor: viewportBox);
+    return (topLeft & box.size).overlaps(Offset.zero & viewportBox.size);
+  }
+
+  void _onScrollPositionChanged() {
+    if (!mounted) return;
+    _scheduleVisibilitySync();
+  }
+
+  void _scheduleVisibilitySync() {
+    if (_visibilitySyncScheduled || !mounted) return;
+    _visibilitySyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilitySyncScheduled = false;
+      if (!mounted) return;
+      setVisibleAdmission(_isWithinViewport());
+    });
+  }
+
+  @override
+  void dispose() {
+    _scrollPosition?.removeListener(_onScrollPositionChanged);
+    _scrollPosition = null;
+    admissionRevoke();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final hasAnyUrl = urlsFor(widget.item).any((u) => u.isNotEmpty) ||
         (widget.item.thumbnailUrl?.isNotEmpty == true);
@@ -149,6 +225,11 @@ class _CoverImageState extends State<CoverImage> {
             color: Colors.black12,
             child: Center(child: Icon(Icons.broken_image)),
           );
+    }
+    if (!admissionIsAdmitted) {
+      return widget.placeholder ??
+          widget.errorPlaceholder ??
+          const ColoredBox(color: Colors.black12);
     }
     return LayoutBuilder(
       builder: (context, constraints) {

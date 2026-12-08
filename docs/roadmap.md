@@ -115,6 +115,7 @@
       可能需要登录时提供「去登录」，不要只给「重试」。
 - [ ] **TikTok `REGION_RESTRICTED`** 文案改为说明「该内容在当前地区不可用，登录无法解决」，
       避免用户尝试登录。
+- [ ] **技术债：`SelectPanelSavedPreviewTest` 异步等待竞态**：`app/android/app/src/test/kotlin/com/james/easysave/SelectPanelSavedPreviewTest.kt` 使用固定 `Thread.sleep(300)` 等待后台解码线程投递到主线程，在并发测试或高 CPU 负载下可能超时导致断言失败；后续应改为轮询等待条件（或可控的同步/latch 机制）。
 
 ---
 

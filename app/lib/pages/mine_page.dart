@@ -596,7 +596,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     // Show progress dialog
     final progressText = ValueNotifier<String>('准备中…');
     final cancelled = ValueNotifier<bool>(false);
-    final dialog = showDialog<void>(
+    showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (context) => AlertDialog(

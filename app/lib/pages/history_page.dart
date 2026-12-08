@@ -51,6 +51,7 @@ import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
 import 'download_queue_page.dart';
 import 'upload_queue_page.dart';
@@ -1163,6 +1164,24 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final viewportHeight = controller.position.hasViewportDimension
         ? controller.position.viewportDimension
         : 800.0;
+
+    // Pre-warm the image cache for the first screen so cards find cache_hit
+    // when they mount at the top (build 140).
+    final assets = <AssetEntity>[];
+    final locator = GalleryLocatorService.instance;
+    for (final r in _filtered) {
+      if (assets.length >= 12) break;
+      for (final f in r.files) {
+        if (assets.length >= 12) break;
+        if (f.mediaId == null || f.mediaId!.isEmpty) continue;
+        final entity = locator.getAssetById(f.mediaId) ??
+            await locator.getAssetByIdAsync(f.mediaId);
+        if (entity != null) assets.add(entity);
+      }
+    }
+    if (assets.isNotEmpty) {
+      unawaited(VerifiedAssetImage.preloadFirstScreen(context, assets));
+    }
 
     // Jump to one screen below the top, then animate the last screen. Animating
     // the whole way builds every card it passes and decodes its thumbnails,

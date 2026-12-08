@@ -35,9 +35,13 @@ void main() {
     );
   }
 
+  setUp(() {
+    VerifiedAssetImage.resetKnownPresentForTesting();
+  });
   tearDown(() {
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
+    VerifiedAssetImage.resetKnownPresentForTesting();
   });
   testWidgets(
     'layout remount reuses decoded thumbnail without fallback while freshly checking existence',

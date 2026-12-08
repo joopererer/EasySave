@@ -222,7 +222,7 @@ class SharedThumbnailCache {
     }
   }
 
-  static final decodeSlots = ThumbnailSlots(2);
+  static final decodeSlots = ThumbnailSlots(4);
   static final _downloadSlots = ThumbnailSlots(4);
   static final _prefetchSlots = ThumbnailSlots(1);
   static final _validationSlots = ThumbnailSlots(2);

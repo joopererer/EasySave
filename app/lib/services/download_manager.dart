@@ -941,11 +941,10 @@ class DownloadBatch {
         continue;
       }
       final transferring =
-          j.state == JobState.active ||
-          j.isFinishing ||
-          j.transferState == 'running' ||
-          j.transferState == 'finishing' ||
-          j.transferState == 'waiting_pair';
+          !j.isFinishing &&
+          (j.state == JobState.active ||
+           j.transferState == 'running' ||
+           j.transferState == 'waiting_pair');
       if (!transferring) continue;
       final total = j.expectedBytes ?? 0;
       if (total > 0) {

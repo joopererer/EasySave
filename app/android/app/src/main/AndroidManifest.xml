@@ -107,7 +107,25 @@
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
-            android:label="EasySave 后台下载"
+            android:label="@string/share_all_label"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/plain"/>
+            </intent-filter>
+        </activity>
+        <!-- v1.15: share-sheet entry that shows the select panel without
+             requiring SYSTEM_ALERT_WINDOW. The transparent Activity hosts the
+             panel in its own window, so it works even when the floating bubble
+             is disabled or overlay permission has not been granted. -->
+        <activity
+            android:name=".ShareToChooseActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:label="@string/share_choose_label"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.SEND"/>

@@ -50,7 +50,6 @@ object BubbleTransferProgress {
 
     private fun isTransferringState(state: JobState): Boolean =
         state == JobState.RUNNING ||
-            state == JobState.FINISHING ||
             state == JobState.WAITING_PAIR
 
     /**

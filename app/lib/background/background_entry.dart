@@ -92,6 +92,13 @@ Future<DownloadBatch> Function(
 })?
 backgroundStartBatchForTesting;
 
+/// When set, the select-mode flow uses this to produce panel items instead of
+/// going through the real gallery-lookup + media-policy construction (which
+/// requires native plugins unavailable in unit tests).
+@visibleForTesting
+List<Map<String, Object?>> Function(ParsedPost post)?
+    backgroundSelectPanelItemsForTesting;
+
 /// Pending "选择下载" panel: completed by the native panel's result callback.
 Completer<List<int>?>? _selectCompleter;
 
@@ -530,6 +537,11 @@ Future<void> _handleSubmit(
         }
         final completer = Completer<List<int>?>();
         _selectCompleter = completer;
+        List<Map<String, Object?>> panelItems;
+        final testPanelItems = backgroundSelectPanelItemsForTesting;
+        if (testPanelItems != null) {
+          panelItems = testPanelItems(post);
+        } else {
         // Which items of this post were already downloaded (so the panel can
         // mark them and the user can just fetch what is missing).
         final savedIdx = <int>{};
@@ -591,7 +603,7 @@ Future<void> _handleSubmit(
           };
         }
 
-        final panelItems = <Map<String, Object?>>[];
+        panelItems = <Map<String, Object?>>[];
         for (var i = 0; i < post.items.length; i++) {
           final item = post.items[i];
           final identity = thumbnailIdentity(
@@ -660,6 +672,7 @@ Future<void> _handleSubmit(
             if (savedAssets[i] != null) 'savedMediaId': savedAssets[i],
           });
         }
+        } // else (real panel items construction)
         await _invoke(channel, 'showSelectPanel', {
           'stickyPreview': settings.bubblePreviewSticky,
           'postUrl': url,
