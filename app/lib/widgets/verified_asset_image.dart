@@ -8,6 +8,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/dev_log.dart';
+import '../services/local_thumbnail_queue.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/verified_media.dart';
@@ -240,16 +241,42 @@ class VerifiedAssetImage extends StatefulWidget {
       providerForTesting?.call(asset, isOriginal, thumbnailSize) ??
       AssetEntityImageProvider(asset, isOriginal: isOriginal, thumbnailSize: thumbnailSize);
 
-  /// Pre-warm the image cache for [assets] so the first screen is already
-  /// decoded when cards mount (scroll-to-top, build 140).
-  static Future<void> preloadFirstScreen(BuildContext context, List<AssetEntity> assets) async {
+  /// Pre-warm the image cache for [assets] at [thumbnailSize] so the first
+  /// screen is already decoded when cards mount (scroll-to-top, build 140/142).
+  /// Runs concurrently in the high-priority lane of [LocalThumbnailQueue].
+  static Future<void> preloadFirstScreen(
+    BuildContext context,
+    List<AssetEntity> assets, {
+    ThumbnailSize thumbnailSize = LocalThumbnailTiers.medium,
+  }) async {
+    if (assets.isEmpty) return;
+    final futures = <Future<void>>[];
     for (final asset in assets) {
-      try {
-        final provider = providerFor(asset);
-        await precacheImage(provider, context);
-      } catch (_) {
-        // Best-effort: a missing asset must not block the scroll.
+      final provider = providerFor(asset, thumbnailSize: thumbnailSize);
+      if (PaintingBinding.instance.imageCache.statusForKey(provider).keepAlive) {
+        continue;
       }
+      final completer = Completer<void>();
+      late final LocalThumbJobHandle handle;
+      handle = LocalThumbnailQueue.instance.enqueue(
+        highPriority: true,
+        onStart: (_, _) async {
+          try {
+            if (context.mounted) {
+              await precacheImage(provider, context);
+            }
+          } catch (_) {
+            // Best-effort: a missing asset must not block the scroll.
+          } finally {
+            handle.complete();
+            if (!completer.isCompleted) completer.complete();
+          }
+        },
+      );
+      futures.add(completer.future);
+    }
+    if (futures.isNotEmpty) {
+      await Future.wait(futures);
     }
   }
 
@@ -263,6 +290,7 @@ class VerifiedAssetImage extends StatefulWidget {
     _localThumbFailures.clear();
     _extractedVideoThumbs.clear();
     _inFlightVideoExtracts.clear();
+    LocalThumbnailQueue.instance.resetForTesting();
     _prefsHydrated = false;
     thumbFailureTtl = const Duration(hours: 24);
     clockForTesting = DateTime.now;
@@ -289,9 +317,26 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   Timer? _watchdog;
   Timer? _retryTimer;
   DateTime? _requestStartTime;
+  DateTime? _decodeStartTime;
   ImageStream? _imageStream;
   ImageStreamListener? _streamListener;
   ImageInfo? _imageInfo;
+  LocalThumbJobHandle? _thumbJob;
+  bool _memHitAtStart = false;
+  bool _countsForScrollTop = false;
+  bool _firstScreenLogged = false;
+  bool _highPriorityJob = false;
+  int _queuePos = 0;
+  int _waitMs = 0;
+
+  static String _shortHash(String input) {
+    var hash = 0x811c9dc5;
+    for (var i = 0; i < input.length; i++) {
+      hash ^= input.codeUnitAt(i);
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return hash.toRadixString(16).padLeft(8, '0');
+  }
 
   /// The list that hosts this card, watched so entering or leaving the
   /// visible area is reported for real (build 139). Null outside any list.
@@ -388,6 +433,37 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     if (!mounted || widget.isOriginal) return;
     _cleanupStream();
     _requestStartTime = DateTime.now();
+    final cacheHit = PaintingBinding.instance.imageCache
+        .statusForKey(_provider)
+        .keepAlive;
+    _memHitAtStart = cacheHit;
+    _countsForScrollTop = ThumbnailDiagnostics.instance.isFirstScreenKey(widget.diagnosticsKey);
+    if (cacheHit) {
+      _queuePos = 0;
+      _waitMs = 0;
+      _decodeStartTime = DateTime.now();
+      _highPriorityJob = false;
+      _attachProviderStream();
+      return;
+    }
+    _highPriorityJob = _countsForScrollTop;
+    _thumbJob = LocalThumbnailQueue.instance.enqueue(
+      highPriority: _highPriorityJob,
+      onStart: (queuePos, waitMs) {
+        if (!mounted || widget.isOriginal) {
+          _thumbJob?.complete();
+          return;
+        }
+        _queuePos = queuePos;
+        _waitMs = waitMs;
+        _decodeStartTime = DateTime.now();
+        _attachProviderStream();
+      },
+    );
+  }
+
+  void _attachProviderStream() {
+    if (!mounted || widget.isOriginal) return;
     final stream = _provider.resolve(ImageConfiguration.empty);
     _imageStream = stream;
     _streamListener = ImageStreamListener(
@@ -398,6 +474,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   }
 
   void _cleanupStream() {
+    _thumbJob?.cancel();
+    _thumbJob = null;
     if (_streamListener != null && _imageStream != null) {
       _imageStream!.removeListener(_streamListener!);
     }
@@ -406,8 +484,31 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   }
 
   void _handleImageFrame(ImageInfo info, bool synchronousCall) {
+    _thumbJob?.complete();
+    _thumbJob = null;
     if (!mounted) return;
     final now = DateTime.now();
+    if (_countsForScrollTop && !_firstScreenLogged) {
+      _firstScreenLogged = true;
+      final decodeMs = _memHitAtStart || _decodeStartTime == null
+          ? 0
+          : now.difference(_decodeStartTime!).inMilliseconds;
+      final path = _memHitAtStart
+          ? 'VerifiedAssetImage->ImageCache'
+          : (_highPriorityJob
+              ? 'VerifiedAssetImage->LocalThumbQueue(high)'
+              : 'VerifiedAssetImage->LocalThumbQueue(normal)');
+      ThumbnailDiagnostics.instance.logFirstScreenItem(
+        keyHash: _shortHash(_thumbKey),
+        size: '${widget.thumbnailSize.width}x${widget.thumbnailSize.height}',
+        memHit: _memHitAtStart,
+        diskHit: false,
+        queuePos: _queuePos,
+        waitMs: _waitMs,
+        decodeMs: decodeMs,
+        path: path,
+      );
+    }
     if (_retryCount > 0 && _imageInfo == null) {
       unawaited(DevLog.write(
         'ThumbLoad',
@@ -450,6 +551,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   }
 
   void _handleImageError(Object exception, StackTrace? stackTrace) {
+    _thumbJob?.complete();
+    _thumbJob = null;
     if (!mounted) return;
     if (_retryCount > 0) {
       unawaited(DevLog.write(
@@ -531,6 +634,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _watchdog = Timer(kLocalThumbnailTimeout, () {
       if (!mounted || _frameSeen || _failed) return;
       _timedOut = true;
+      _thumbJob?.cancel();
+      _thumbJob = null;
       ThumbnailDiagnostics.instance.timedOut(
         _request,
         timeout: kLocalThumbnailTimeout,
@@ -569,6 +674,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       return;
     }
     admissionNoteVisibility(false);
+    _thumbJob?.cancel();
+    _thumbJob = null;
   }
 
   /// True when the card overlaps the viewport of the list that hosts it.

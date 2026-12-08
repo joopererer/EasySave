@@ -34,6 +34,7 @@ import '../services/history_io.dart';
 import '../services/history_scroll_memory.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
+import '../services/local_thumbnail_tiers.dart';
 import '../services/media_delete_service.dart';
 import '../services/network_status.dart';
 import '../services/parse_service.dart';
@@ -1165,34 +1166,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ? controller.position.viewportDimension
         : 800.0;
 
-    // Pre-warm the image cache for the first screen so cards find cache_hit
-    // when they mount at the top (build 140).
-    final assets = <AssetEntity>[];
-    final locator = GalleryLocatorService.instance;
-    for (final r in _filtered) {
-      if (assets.length >= 12) break;
-      for (final f in r.files) {
-        if (assets.length >= 12) break;
-        if (f.mediaId == null || f.mediaId!.isEmpty) continue;
-        final entity = locator.getAssetById(f.mediaId) ??
-            await locator.getAssetByIdAsync(f.mediaId);
-        if (entity != null) assets.add(entity);
-      }
-    }
-    if (assets.isNotEmpty) {
-      unawaited(VerifiedAssetImage.preloadFirstScreen(context, assets));
-    }
-
     // Jump to one screen below the top, then animate the last screen. Animating
     // the whole way builds every card it passes and decodes its thumbnails,
     // which evicts the first screen from the image cache right before the
     // user gets there.
     final start = offset < viewportHeight ? offset : viewportHeight;
     final diagnostics = ThumbnailDiagnostics.instance;
+    final preloadSize = _view == HistoryView.creators
+        ? LocalThumbnailTiers.small
+        : LocalThumbnailTiers.medium;
     // Only the slots the first screen will show count towards cache_hit —
     // build 138 measured 167/824 because every card built on the way was
     // counted too (build 139).
     diagnostics.scrollTopStarted(_firstScreenKeys());
+    final firstAssets = await _firstScreenAssets();
+    if (firstAssets.isNotEmpty && mounted) {
+      unawaited(
+        VerifiedAssetImage.preloadFirstScreen(
+          context,
+          firstAssets,
+          thumbnailSize: preloadSize,
+        ),
+      );
+    }
     if (offset > start) controller.jumpTo(start);
     // Short: the remaining distance is at most one screen.
     final durationMs = (start / viewportHeight * 300).clamp(120, 300).toInt();
@@ -1239,6 +1235,59 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         }
     }
     return keys;
+  }
+
+  /// Resolves up to 12 first-screen [AssetEntity] objects matching [_firstScreenKeys]
+  /// for the active view mode, so `preloadFirstScreen` warms the exact same slots.
+  Future<List<AssetEntity>> _firstScreenAssets() async {
+    final assets = <AssetEntity>[];
+    final locator = GalleryLocatorService.instance;
+
+    Future<void> addMedia(HistoryRecord r, int itemIndex) async {
+      if (r.id == null) return;
+      for (final f in r.files) {
+        if (f.itemIndex == itemIndex && f.mediaId != null && f.mediaId!.isNotEmpty) {
+          final entity = locator.getAssetById(f.mediaId) ??
+              await locator.getAssetByIdAsync(f.mediaId);
+          if (entity != null) assets.add(entity);
+          return;
+        }
+      }
+    }
+
+    switch (_view) {
+      case HistoryView.posts:
+        for (final r in _filtered.take(12)) {
+          if (r.id == null) continue;
+          final candidates = _showDeleted ? r.visibleFilesWithDeleted : r.visibleFiles;
+          for (final f in candidates) {
+            final entity = locator.getAssetById(f.mediaId) ??
+                await locator.getAssetByIdAsync(f.mediaId) ??
+                locator.locateAsset(f, r.postId);
+            if (entity != null) {
+              assets.add(entity);
+              break;
+            }
+          }
+        }
+      case HistoryView.all:
+        for (final group in _groupMedia(_filtered)) {
+          for (final ref in group.media) {
+            if (assets.length >= 12) break;
+            await addMedia(ref.record, ref.itemIndex);
+          }
+          if (assets.length >= 12) break;
+        }
+      case HistoryView.creators:
+        for (final group in _creatorGroups(_filtered)) {
+          for (final ref in group.thumbs) {
+            if (assets.length >= 12) break;
+            await addMedia(ref.record, ref.itemIndex);
+          }
+          if (assets.length >= 12) break;
+        }
+    }
+    return assets;
   }
 
   /// Key of the slot [HistoryThumb] fills for a specific file of [r].

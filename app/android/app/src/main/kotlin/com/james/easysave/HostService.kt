@@ -497,7 +497,9 @@ class HostService : Service() {
         handler.post {
             removePanelViewOnly()
             try {
-                val panel = SelectPanelView(this, stickyPreview = stickyPreview,
+                val act = currentSelectActivity()
+                val panelContext: Context = act ?: this
+                val panel = SelectPanelView(panelContext, stickyPreview = stickyPreview,
                     onPolicyRejected = { code, host, field, shape ->
                         handler.post {
                             channel?.invokeMethod("mediaPolicyRejected", mapOf("code" to code, "host" to host, "field" to field, "shape" to shape))
@@ -526,15 +528,16 @@ class HostService : Service() {
                     val payload: Any? = picked?.let { mapOf("indices" to it.map { i -> i as Any }) }
                     channel?.invokeMethod("selectResult", payload)
                 }
-                val act = currentSelectActivity()
                 if (act != null) {
-                    val params = android.view.WindowManager.LayoutParams(
-                        android.view.WindowManager.LayoutParams.MATCH_PARENT,
-                        android.view.WindowManager.LayoutParams.MATCH_PARENT,
-                        PixelFormat.TRANSLUCENT
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION,
+                        0,
+                        PixelFormat.TRANSLUCENT,
                     ).apply {
                         gravity = Gravity.TOP or Gravity.START
-                        softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                     }
                     act.windowManager.addView(panel, params)
                     panelHostActivity = act

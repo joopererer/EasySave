@@ -215,6 +215,39 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   /// True while the running probe only counts its first-screen key set.
   bool get scrollTopKeysActive => _scrollTopWatch != null && _scrollTopKeys != null;
 
+  /// True while a scroll-to-top probe is active and [key] belongs to its
+  /// first-screen key set.
+  bool isFirstScreenKey(String? key) =>
+      _scrollTopWatch != null && _scrollTopCounts(key);
+
+  /// Emits one `[PERF] first_screen_item` line for a card in the first screen
+  /// after scroll-to-top.
+  void logFirstScreenItem({
+    required String keyHash,
+    required String size,
+    required bool memHit,
+    required bool diskHit,
+    required int queuePos,
+    required int waitMs,
+    required int decodeMs,
+    required String path,
+  }) {
+    unawaited(
+      DevLog.write(
+        'PERF',
+        '[PERF] first_screen_item '
+            'key=$keyHash '
+            'size=$size '
+            'mem_hit=${memHit ? 'y' : 'n'} '
+            'disk_hit=${diskHit ? 'y' : 'n'} '
+            'queue_pos=$queuePos '
+            'wait_ms=$waitMs '
+            'decode_ms=$decodeMs '
+            'path=$path',
+      ),
+    );
+  }
+
   /// The back-to-top button was tapped. [firstScreenKeys] are the card slots
   /// of the first screen (`<recordId>|<mediaId>`); when given, cache_hit and
   /// pending only cover those, not every request issued on the way (build
