@@ -1554,6 +1554,56 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  /// Marks backed-up local files in [record] as `cloudOnly` without deleting
+  /// local album files (developer-only P3-0 verification helper; removed in P3-2).
+  Future<void> _debugMarkFreed(HistoryRecord record) async {
+    final id = record.id;
+    if (id == null) return;
+    final coord = DriveBackupCoordinator.instance;
+    final driveIds = <String, String>{};
+    for (final f in record.files) {
+      if (f.status != FileStatus.found) continue;
+      final driveId = coord.cloudFileId(record, f);
+      if (driveId != null && driveId.isNotEmpty) {
+        driveIds['${f.itemIndex}_${f.isImage}'] = driveId;
+      }
+    }
+    if (driveIds.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('该帖没有已确认备份的本地文件')),
+        );
+      }
+      return;
+    }
+    final db = await HistoryDb.instance();
+    final updated = await db.markFilesFreed(
+      id,
+      driveFileIdsByFileKey: driveIds,
+    );
+    if (!mounted) return;
+    if (updated != null) {
+      _recordStateOf(updated).value = updated;
+      await _reload();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已将 ${driveIds.length} 个文件标记为已释放（仅改状态）')),
+      );
+    }
+  }
+
+  bool _canDebugMarkFreed(HistoryRecord record) {
+    if (_settings?.developerOptionsVisible != true || record.id == null) {
+      return false;
+    }
+    final coord = DriveBackupCoordinator.instance;
+    return record.files.any(
+      (f) =>
+          f.status == FileStatus.found &&
+          (coord.cloudFileId(record, f)?.isNotEmpty == true),
+    );
+  }
+
   void _handleCardLongPress(HistoryRecord record, String key) {
     if (_selectionMode) {
       _enterSelection(key);
@@ -1616,6 +1666,36 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             onTap: () {
               Navigator.pop(sheetContext);
               unawaited(_deleteRecords([record]));
+            },
+          ),
+          if (_canDebugMarkFreed(record))
+            HistoryMenuTile(
+              icon: Icons.cleaning_services_outlined,
+              label: '将此帖标记为已释放（仅改状态，不删除文件）',
+              onTap: () {
+                Navigator.pop(sheetContext);
+                unawaited(_debugMarkFreed(record));
+              },
+            ),
+          HistoryMenuTile(
+            icon: Icons.checklist,
+            label: '多选',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              _enterSelection(key);
+            },
+          ),
+        ]);
+        return;
+      }
+      if (_canDebugMarkFreed(record)) {
+        _showCardMenu((sheetContext) => [
+          HistoryMenuTile(
+            icon: Icons.cleaning_services_outlined,
+            label: '将此帖标记为已释放（仅改状态，不删除文件）',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_debugMarkFreed(record));
             },
           ),
           HistoryMenuTile(
@@ -3500,10 +3580,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
     final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
-    if (!_showDeleted || (!record.isDeleted && deletedFileCount == 0)) {
+    final showDeletedBadge = _showDeleted && deletedFileCount > 0;
+    final cloudOnlyCount = partialCloudOnlyItemCount(record);
+    if (!record.isDeleted && !showDeletedBadge && cloudOnlyCount == 0) {
       return card;
     }
     if (!record.isDeleted) {
+      Widget buildOverlayBadge(Key key, String text) => Container(
+        key: key,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          text,
+          style: const TextStyle(
+            color: Colors.white70,
+            fontSize: 10,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      );
+
       return Stack(
         children: [
           card,
@@ -3511,21 +3610,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             right: 8,
             bottom: 8,
             child: IgnorePointer(
-              child: Container(
-                key: Key('deleted_files_badge_${record.postId}'),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.65),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  '含 $deletedFileCount 个已删除',
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (cloudOnlyCount > 0)
+                    buildOverlayBadge(
+                      Key('cloud_only_files_badge_${record.postId}'),
+                      '含 $cloudOnlyCount 项仅在云端',
+                    ),
+                  if (cloudOnlyCount > 0 && showDeletedBadge)
+                    const SizedBox(height: 4),
+                  if (showDeletedBadge)
+                    buildOverlayBadge(
+                      Key('deleted_files_badge_${record.postId}'),
+                      '含 $deletedFileCount 个已删除',
+                    ),
+                ],
               ),
             ),
           ),
@@ -3936,13 +4037,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         ValueListenableBuilder<_DownloadCardState>(
                       valueListenable: _downloadStateOf(record.postId),
                       builder: (context, dl, _) {
-                    final effectiveDriveState = record.isDeleted
-                        ? DriveBackupCoordinator.instance.statusForRecord(record)
-                        : (driveState == DriveBackupState.none &&
-                                record.visibleFiles.isNotEmpty &&
-                                record.visibleFiles.every(isCloudOnlyHistoryFile))
-                            ? DriveBackupState.cloudOnly
-                            : driveState;
+                    final effectiveDriveState = resolveCardDriveState(
+                      record,
+                      driveState,
+                    );
                     DriveBackupCoordinator.instance.noteCardBuild(
                       record.platform,
                       record.postId,
@@ -4061,13 +4159,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                               ValueListenableBuilder<_DownloadCardState>(
                             valueListenable: _downloadStateOf(record.postId),
                             builder: (context, dl, _) {
-                          final effectiveDriveState = record.isDeleted
-                              ? DriveBackupCoordinator.instance.statusForRecord(record)
-                              : (driveState == DriveBackupState.none &&
-                                      record.visibleFiles.isNotEmpty &&
-                                      record.visibleFiles.every(isCloudOnlyHistoryFile))
-                                  ? DriveBackupState.cloudOnly
-                                  : driveState;
+                          final effectiveDriveState = resolveCardDriveState(
+                            record,
+                            driveState,
+                          );
                           DriveBackupCoordinator.instance.noteCardBuild(
                             record.platform,
                             record.postId,
@@ -4264,10 +4359,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         () => _CreatorGroup(authorName: author, platform: SiteRegistry.current.canonicalId(r.platform)),
       );
       group.postCount++;
-      group.itemCount += savedMediaEntryCount(r.savedFiles);
+      group.itemCount += savedMediaEntryCount(r.catalogFiles);
       final createdMs = r.createdAt.millisecondsSinceEpoch;
       if (createdMs > group.latestSavedMs) group.latestSavedMs = createdMs;
-      for (final f in r.savedFiles) {
+      for (final f in r.catalogFiles) {
         if (f.savedAt > group.latestSavedMs) group.latestSavedMs = f.savedAt;
         if (group.thumbs.length < 4) {
           group.thumbs.add(HistThumbRef(r, f.itemIndex));
@@ -4613,4 +4708,41 @@ class _PendingScroll {
 
   /// That card's top relative to the viewport top when it was captured.
   final double anchorDelta;
+}
+
+/// Resolves the backup badge state for a post card/row in [HistoryPage].
+///
+/// When all visible files are `cloudOnly`, both `done` and `none` post states
+/// are mapped to [DriveBackupState.cloudOnly] so freed posts on the same device
+/// show "仅在云端" instead of "已备份". Partial `cloudOnly` posts keep their
+/// existing [postDriveState] and display "含 N 项仅在云端" via [partialCloudOnlyItemCount].
+@visibleForTesting
+DriveBackupState resolveCardDriveState(
+  HistoryRecord record,
+  DriveBackupState postDriveState,
+) {
+  if (record.isDeleted) {
+    return DriveBackupCoordinator.instance.statusForRecord(record);
+  }
+  final visible = record.visibleFiles;
+  if (visible.isNotEmpty &&
+      visible.every(isCloudOnlyHistoryFile) &&
+      (postDriveState == DriveBackupState.done ||
+          postDriveState == DriveBackupState.none)) {
+    return DriveBackupState.cloudOnly;
+  }
+  return postDriveState;
+}
+
+/// Returns the number of `cloudOnly` media items when [record] is partially
+/// freed/cloudOnly (some visible files are `cloudOnly`, others are not).
+/// Returns 0 when all or none of the visible files are `cloudOnly`.
+@visibleForTesting
+int partialCloudOnlyItemCount(HistoryRecord record) {
+  if (record.isDeleted) return 0;
+  final visible = record.visibleFiles;
+  if (visible.isEmpty || visible.every(isCloudOnlyHistoryFile)) return 0;
+  final cloud = visible.where(isCloudOnlyHistoryFile).toList();
+  if (cloud.isEmpty) return 0;
+  return savedMediaEntryCount(cloud);
 }

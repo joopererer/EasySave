@@ -57,6 +57,7 @@ class HistoryFile {
     this.rowVer,
     this.driveFileId,
     this.mimeType,
+    this.freedAt,
   });
 
   final String filename;
@@ -120,6 +121,10 @@ class HistoryFile {
   /// MIME type recorded for the backed-up media file (e.g. `image/jpeg`, `video/mp4`).
   final String? mimeType;
 
+  /// Epoch ms when this file's local copy was freed via "释放空间", or null
+  /// when present locally or restored from the cloud catalog.
+  final int? freedAt;
+
   Map<String, Object?> toMap() => {
     'filename': filename,
     'saved_at': savedAt,
@@ -139,6 +144,7 @@ class HistoryFile {
     if (rowVer != null) 'row_ver': rowVer,
     if (driveFileId != null) 'drive_file_id': driveFileId,
     if (mimeType != null) 'mime_type': mimeType,
+    if (freedAt != null) 'freed_at': freedAt,
   };
 
   factory HistoryFile.fromMap(Map<String, Object?> map) => HistoryFile(
@@ -166,12 +172,14 @@ class HistoryFile {
     driveFileId:
         map['drive_file_id'] as String? ?? map['driveFileId'] as String?,
     mimeType: map['mime_type'] as String? ?? map['mimeType'] as String?,
+    freedAt: (map['freed_at'] as num?)?.toInt() ?? (map['freedAt'] as num?)?.toInt(),
   );
 
   HistoryFile copyWith({
     String? filename,
     int? savedAt,
     String? mediaId,
+    bool clearMediaId = false,
     FileStatus? status,
     int? itemIndex,
     bool? isImage,
@@ -187,10 +195,12 @@ class HistoryFile {
     String? rowVer,
     String? driveFileId,
     String? mimeType,
+    int? freedAt,
+    bool clearFreedAt = false,
   }) => HistoryFile(
     filename: filename ?? this.filename,
     savedAt: savedAt ?? this.savedAt,
-    mediaId: mediaId ?? this.mediaId,
+    mediaId: clearMediaId ? null : (mediaId ?? this.mediaId),
     status: status ?? this.status,
     itemIndex: itemIndex ?? this.itemIndex,
     isImage: isImage ?? this.isImage,
@@ -206,6 +216,7 @@ class HistoryFile {
     rowVer: rowVer ?? this.rowVer,
     driveFileId: driveFileId ?? this.driveFileId,
     mimeType: mimeType ?? this.mimeType,
+    freedAt: clearFreedAt ? null : (freedAt ?? this.freedAt),
   );
 }
 
@@ -263,7 +274,7 @@ bool isShowableHistoryFile(HistoryFile file) =>
 /// progress and a failed post with its retry.
 List<HistoryRecord> recentSavedRecords(Iterable<HistoryRecord> records) => [
   for (final record in records)
-    if (record.savedFiles.isNotEmpty) record,
+    if (record.catalogFiles.isNotEmpty) record,
 ];
 
 /// A row kept through the one-time cleanup: anything that is neither a deleted
@@ -1759,6 +1770,7 @@ class HistoryDb {
         size: size,
         md5: md5,
         rowVer: 'download',
+        clearFreedAt: true,
       );
       validateHistoryFiles(files);
       await txn.update(
@@ -1900,6 +1912,11 @@ class HistoryDb {
           } else {
             if (proposedId != null && proposedId.isNotEmpty)
               claimedMediaIds.add(proposedId);
+            if (change.$2.status == FileStatus.notFound &&
+                current.status == FileStatus.cloudOnly) {
+              merged.add(current);
+              continue;
+            }
             if (change.$2.status == FileStatus.notFound &&
                 current.status == FileStatus.unknown &&
                 current.mediaId == null &&
@@ -2476,7 +2493,7 @@ class HistoryDb {
               (f.mediaId != null && f.mediaId!.isNotEmpty);
           final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
           if (hasLocal) {
-            nextFiles.add(f.copyWith(status: FileStatus.found));
+            nextFiles.add(f.copyWith(status: FileStatus.found, clearFreedAt: true));
             recoveredAny = true;
           } else if (driveId != null) {
             nextFiles.add(f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId));
@@ -2558,7 +2575,7 @@ class HistoryDb {
               localPresent ?? (f.mediaId != null && f.mediaId!.isNotEmpty);
           final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
           if (hasLocal) {
-            nextFiles.add(f.copyWith(status: FileStatus.found));
+            nextFiles.add(f.copyWith(status: FileStatus.found, clearFreedAt: true));
             changed = true;
           } else if (driveId != null) {
             nextFiles.add(f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId));
@@ -2605,6 +2622,81 @@ class HistoryDb {
       return true;
     }
     return false;
+  }
+
+  /// v1.16 P3-0: marks freed files of [recordId] as [FileStatus.cloudOnly]
+  /// with `mediaId = null` and `freedAt = freedAtMs`, preserving `driveFileId`
+  /// and keeping the post visible (`isDeleted = false`).
+  Future<HistoryRecord?> markFilesFreed(
+    int recordId, {
+    required Map<String, String> driveFileIdsByFileKey,
+    int? freedAtMs,
+  }) async {
+    if (driveFileIdsByFileKey.isEmpty) return null;
+    HistoryRecord? updated;
+    final ts = freedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    await _writeTransaction<void>((txn) async {
+      final rows = await txn.query(
+        'history_records',
+        where: 'id = ?',
+        whereArgs: [recordId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final existing = HistoryRecord.fromMap(rows.first);
+      var changed = false;
+      final nextFiles = <HistoryFile>[];
+      for (final f in existing.files) {
+        final fKey = '${f.itemIndex}_${f.isImage}';
+        final driveId = driveFileIdsByFileKey[fKey];
+        if (driveId != null &&
+            driveId.isNotEmpty &&
+            f.status == FileStatus.found) {
+          nextFiles.add(
+            f.copyWith(
+              status: FileStatus.cloudOnly,
+              clearMediaId: true,
+              driveFileId: driveId,
+              freedAt: ts,
+            ),
+          );
+          changed = true;
+        } else {
+          nextFiles.add(f);
+        }
+      }
+      if (!changed) return;
+      updated = HistoryRecord(
+        id: existing.id,
+        platform: existing.platform,
+        platformDisplayName: existing.platformDisplayName,
+        postId: existing.postId,
+        authorName: existing.authorName,
+        title: existing.title,
+        caption: existing.caption,
+        aiLabel: existing.aiLabel,
+        aiLabelSource: existing.aiLabelSource,
+        thumbnailUrl: existing.thumbnailUrl,
+        postUrl: existing.postUrl,
+        fileCount: nextFiles.where(isSavedHistoryFile).length,
+        createdAt: existing.createdAt,
+        itemsJson: existing.itemsJson,
+        files: nextFiles,
+        isDeleted: existing.isDeleted,
+        downloadError: existing.downloadError,
+      );
+      await txn.update(
+        'history_records',
+        updated!.toMap(),
+        where: 'id = ?',
+        whereArgs: [recordId],
+      );
+    });
+    if (updated != null) {
+      _remember(updated!);
+      notifyChanged('mark freed post=${updated!.postId}');
+    }
+    return updated;
   }
 
   /// Repairs only a uniquely identified history row with a different Drive index.

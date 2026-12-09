@@ -710,4 +710,45 @@ class DriveChangesReconcilerTest {
         val job = jobStore.getJob("xhs:pdel2#1:main")
         assertEquals(DriveJobState.CLOUD_MISSING, job?.state)
     }
+
+    @Test
+    fun `freed cloudOnly file with DONE state stays DONE when present on Drive and does not requeue`() = runBlocking {
+        jobStore.upsertJob(
+            DriveUploadJob(
+                assetId = "xhs:pfreed#1:main",
+                mediaId = "",
+                platform = "xhs",
+                postId = "pfreed",
+                itemIndex = 1,
+                role = "main",
+                fileName = "freed.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_freed",
+            ),
+        )
+        enqueueBaseline(
+            filesJson = """{"id":"drv_freed","name":"freed.jpg","size":"4096","md5Checksum":"abc","trashed":false,"appProperties":{"kind":"media","assetId":"xhs:pfreed#1:main","platform":"xhs","postId":"pfreed","itemIndex":"1","role":"main"}}""",
+        )
+
+        val r = DriveChangesReconciler(
+            api = api(),
+            tokenProvider = tokenProvider,
+            jobStore = jobStore,
+            scheduler = sink,
+            mediaResolver = { null },
+            prefs = prefs,
+            autoBackup = { true },
+            nowMs = { clock },
+        )
+        val res = r.reconcile(force = true)
+
+        assertEquals(0, res.missing)
+        assertEquals(0, res.requeued)
+        val job = jobStore.getJob("xhs:pfreed#1:main")
+        assertEquals(DriveJobState.DONE, job?.state)
+        assertEquals("drv_freed", job?.driveFileId)
+    }
 }

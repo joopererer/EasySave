@@ -192,4 +192,32 @@ class DriveHistoryCatalogTest {
         assertNull(miss.facts)
         assertFalse(miss.postKnown)
     }
+
+    @Test
+    fun `matches cloudOnly row with empty mediaId via assetId and driveFileId`() {
+        val cloudRow = """{"item_index":1,"media_id":"","status":"cloudOnly","is_image":1,"size":54321,"md5":"deadbeef","filename":"freed.jpg","saved_at":1700000000,"asset_id":"xhs:p1#1:main","drive_file_id":"drv_123","mime_type":"image/webp"}"""
+        val cat = catalog(
+            mapOf("p1" to listOf(HistoryCatalogRecord("xhs", files(cloudRow)))),
+        )
+        val hit = cat.lookup("xhs", "p1", 1, "main")
+        assertTrue(hit.facts != null)
+        assertTrue(hit.postKnown)
+        assertEquals("", hit.facts?.mediaId)
+        assertEquals(54321L, hit.facts?.size)
+        assertEquals("deadbeef", hit.facts?.md5)
+        assertEquals("freed.jpg", hit.facts?.fileName)
+        assertEquals("image/webp", hit.facts?.mimeType)
+    }
+
+    @Test
+    fun `prefers found row over cloudOnly row when both exist`() {
+        val cloudRow = """{"item_index":1,"media_id":"","status":"cloudOnly","is_image":1,"size":100,"drive_file_id":"drv_old"}"""
+        val foundRow = rowJson(1, "999", isImage = true, size = 200L)
+        val cat = catalog(
+            mapOf("p1" to listOf(HistoryCatalogRecord("xhs", files(cloudRow, foundRow)))),
+        )
+        val hit = cat.lookup("xhs", "p1", 1, "main")
+        assertEquals("999", hit.facts?.mediaId)
+        assertEquals(200L, hit.facts?.size)
+    }
 }

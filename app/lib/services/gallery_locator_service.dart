@@ -1340,6 +1340,7 @@ class GalleryLocatorService extends ChangeNotifier {
             mediaId: asset.id,
             status: FileStatus.found,
             relativePath: newRelPath,
+            clearFreedAt: true,
           ));
           changed = true;
         } else {
@@ -1354,7 +1355,9 @@ class GalleryLocatorService extends ChangeNotifier {
                 lookupTimeout,
                 onTimeout: () => true,
               );
-          if (!stillPresent && file.status != FileStatus.notFound) {
+          if (!stillPresent &&
+              file.status != FileStatus.notFound &&
+              file.status != FileStatus.cloudOnly) {
             updatedFiles.add(file.copyWith(status: FileStatus.notFound));
             changed = true;
           } else {

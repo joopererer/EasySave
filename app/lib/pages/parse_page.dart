@@ -1341,7 +1341,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
                     ),
                     subtitle: Text(
                       '${record.authorName ?? ''} · '
-                      '${savedMediaEntryCount(record.savedFiles)} 项',
+                      '${savedMediaEntryCount(record.catalogFiles)} 项',
                     ),
                     trailing: _openingRecordId == (record.id ?? -1)
                         ? const SizedBox(
