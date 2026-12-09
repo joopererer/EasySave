@@ -1034,6 +1034,8 @@ class GalleryBrowserPage extends StatefulWidget {
     this.driveBackupState,
     this.onBackupPost,
     this.onRebackupMissing,
+    this.canFreeItem,
+    this.onFreeItem,
     this.hasDriveBackup = false,
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
@@ -1054,6 +1056,8 @@ class GalleryBrowserPage extends StatefulWidget {
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
   final Future<void> Function()? onRebackupMissing;
+  final bool Function(GalleryBrowserItem item)? canFreeItem;
+  final Future<void> Function(GalleryBrowserItem item)? onFreeItem;
   final bool hasDriveBackup;
 
   /// build 111 fix 4: called after a single-item delete when the post has a
@@ -1879,6 +1883,16 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     _scheduleHdWindow(_currentIndex);
   }
 
+  Future<void> _freeCurrentItem(GalleryBrowserItem item) async {
+    if (_busy) return;
+    final onFree = widget.onFreeItem;
+    if (onFree == null) return;
+    await onFree(item);
+    if (mounted && widget.onRestoreRefresh != null) {
+      await _refreshRestoredItems();
+    }
+  }
+
   Future<void> _refreshRestoredItems() async {
     try {
       final refreshed = await widget.onRestoreRefresh?.call();
@@ -2582,6 +2596,11 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           driveBackupState: widget.driveBackupState,
                           onBackupPost: widget.onBackupPost,
                           onRebackupMissing: widget.onRebackupMissing,
+                          onFreeCurrentItem: currentItem != null &&
+                                  widget.onFreeItem != null &&
+                                  (widget.canFreeItem?.call(currentItem) ?? false)
+                              ? () => _freeCurrentItem(currentItem)
+                              : null,
                         ),
                       ],
                     ),
@@ -2602,6 +2621,7 @@ enum _BrowserMoreAction {
   redownloadMissing,
   backupPost,
   rebackupMissing,
+  freeSpace,
 }
 
 /// Bottom action bar of the fullscreen viewer.
@@ -2629,6 +2649,7 @@ class _BrowserActionBar extends StatelessWidget {
     this.driveBackupState,
     this.onBackupPost,
     this.onRebackupMissing,
+    this.onFreeCurrentItem,
   });
 
   final int selectionCount;
@@ -2644,6 +2665,7 @@ class _BrowserActionBar extends StatelessWidget {
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
   final Future<void> Function()? onRebackupMissing;
+  final Future<void> Function()? onFreeCurrentItem;
 
   /// One button slot: 48 dp high, and 48 dp wide keeps four of them side by
   /// side with the hint or the missing-items button on a 320 dp screen.
@@ -2960,6 +2982,8 @@ class _BrowserActionBar extends StatelessWidget {
           onBackupPost?.call();
         case _BrowserMoreAction.rebackupMissing:
           onRebackupMissing?.call();
+        case _BrowserMoreAction.freeSpace:
+          onFreeCurrentItem?.call();
       }
     },
     itemBuilder: (context) => [
@@ -3011,6 +3035,12 @@ class _BrowserActionBar extends StatelessWidget {
           _BrowserMoreAction.rebackupMissing,
           Icons.cloud_sync_outlined,
           '重新备份',
+        ),
+      if (onFreeCurrentItem != null)
+        _menuItem(
+          _BrowserMoreAction.freeSpace,
+          Icons.cleaning_services_outlined,
+          '释放此文件',
         ),
       if (missingInMenu && missingCount > 0 && onRedownloadMissing != null)
         _menuItem(

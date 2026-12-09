@@ -598,6 +598,29 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
+  /// P3-3: immediately hand off locally-present assets whose Drive files were
+  /// discovered missing/trashed during free-space verification, matching the
+  /// reconciler's `processMissing` semantics (`requeued` vs `marked`).
+  static Future<Map<String, String>> handleCloudMissing(
+    List<String> assetIds,
+  ) async {
+    if (assetIds.isEmpty) return const <String, String>{};
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'handleCloudMissing',
+        {'assetIds': assetIds},
+      );
+      if (res == null) return const <String, String>{};
+      return {
+        for (final entry in res.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } catch (_) {
+      return const <String, String>{};
+    }
+  }
+
   /// v1.15 P2-1: syncs Drive `posts/*.json` & `kind=media` into the local SQLite
   /// cache (`drive_post_cache` + `drive_remote_media_cache`) using incremental
   /// Changes API when available, and returns the cached snapshot.

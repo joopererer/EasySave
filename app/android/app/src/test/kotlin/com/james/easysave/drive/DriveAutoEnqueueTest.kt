@@ -660,4 +660,149 @@ class DriveAutoEnqueueTest {
             transferStore.close()
         }
     }
+
+    @Test
+    fun handleMissingJobsRequeuesWhenAutoBackupAndLocalPresent() {
+        val context = RuntimeEnvironment.getApplication()
+        val driveStore = DriveUploadStore(context, "missing_requeue_${System.nanoTime()}.db")
+        try {
+            val doneJob = DriveUploadJob(
+                assetId = "xhs:p_trashed#1:main",
+                mediaId = "701",
+                platform = "xhs",
+                postId = "p_trashed",
+                itemIndex = 1,
+                role = "main",
+                fileName = "t_1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_trashed_701",
+            )
+            driveStore.upsertJob(doneJob)
+            var kicked = 0
+            val scheduler = object : ReconcileJobSink {
+                override fun markJobState(
+                    assetId: String,
+                    state: DriveJobState,
+                    reason: String?,
+                    driveFileId: String?,
+                    sessionUri: String?,
+                ): DriveUploadJob? {
+                    val cur = driveStore.getJob(assetId) ?: return null
+                    val updated = cur.copy(
+                        state = state,
+                        reason = reason,
+                        driveFileId = driveFileId,
+                        sessionUri = sessionUri,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    driveStore.upsertJob(updated)
+                    return updated
+                }
+
+                override fun registerAdopted(job: DriveUploadJob): Boolean = false
+                override fun kick() {
+                    kicked++
+                }
+            }
+
+            val actions = DriveChangesReconciler.handleMissingJobs(
+                missing = listOf(doneJob),
+                scheduler = scheduler,
+                mediaResolver = { mediaId ->
+                    if (mediaId == "701") {
+                        ResolvedDriveSource(
+                            source = object : DriveUploadSource {
+                                override val totalSize: Long = 4096L
+                                override fun openInputStream(offset: Long) =
+                                    java.io.ByteArrayInputStream(ByteArray(0))
+                            },
+                            size = 4096L,
+                            mimeType = "image/jpeg",
+                            fileName = "t_1.jpg",
+                        )
+                    } else {
+                        null
+                    }
+                },
+                autoBackup = { true },
+            )
+
+            assertEquals("requeued", actions[doneJob.assetId])
+            assertEquals(1, kicked)
+            val updated = driveStore.getJob(doneJob.assetId)!!
+            assertEquals(DriveJobState.QUEUED, updated.state)
+            assertNull(updated.driveFileId)
+            assertNull(updated.reason)
+        } finally {
+            driveStore.close()
+        }
+    }
+
+    @Test
+    fun handleMissingJobsMarksCloudMissingWhenAutoBackupOff() {
+        val context = RuntimeEnvironment.getApplication()
+        val driveStore = DriveUploadStore(context, "missing_mark_${System.nanoTime()}.db")
+        try {
+            val doneJob = DriveUploadJob(
+                assetId = "xhs:p_trashed_off#1:main",
+                mediaId = "702",
+                platform = "xhs",
+                postId = "p_trashed_off",
+                itemIndex = 1,
+                role = "main",
+                fileName = "t_2.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_trashed_702",
+            )
+            driveStore.upsertJob(doneJob)
+            var kicked = 0
+            val scheduler = object : ReconcileJobSink {
+                override fun markJobState(
+                    assetId: String,
+                    state: DriveJobState,
+                    reason: String?,
+                    driveFileId: String?,
+                    sessionUri: String?,
+                ): DriveUploadJob? {
+                    val cur = driveStore.getJob(assetId) ?: return null
+                    val updated = cur.copy(
+                        state = state,
+                        reason = reason,
+                        driveFileId = driveFileId,
+                        sessionUri = sessionUri,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    driveStore.upsertJob(updated)
+                    return updated
+                }
+
+                override fun registerAdopted(job: DriveUploadJob): Boolean = false
+                override fun kick() {
+                    kicked++
+                }
+            }
+
+            val actions = DriveChangesReconciler.handleMissingJobs(
+                missing = listOf(doneJob),
+                scheduler = scheduler,
+                mediaResolver = { null },
+                autoBackup = { false },
+            )
+
+            assertEquals("marked", actions[doneJob.assetId])
+            assertEquals(0, kicked)
+            val updated = driveStore.getJob(doneJob.assetId)!!
+            assertEquals(DriveJobState.CLOUD_MISSING, updated.state)
+            assertEquals("cloud_missing", updated.reason)
+            assertNull(updated.driveFileId)
+        } finally {
+            driveStore.close()
+        }
+    }
 }

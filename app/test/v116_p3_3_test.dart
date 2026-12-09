@@ -1,0 +1,688 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:easysave/core/dev_log.dart';
+import 'package:easysave/pages/history_page.dart';
+import 'package:easysave/services/download_manager.dart';
+import 'package:easysave/services/drive_backup_state.dart';
+import 'package:easysave/services/drive_upload_service.dart';
+import 'package:easysave/services/free_space_service.dart';
+import 'package:easysave/services/history_db.dart';
+import 'package:easysave/services/media_delete_service.dart';
+import 'package:easysave/widgets/free_space_sheet.dart';
+import 'package:easysave/widgets/gallery_browser.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late Directory tempDir;
+
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    tempDir = Directory.systemTemp.createTempSync('easysave_p3_3_test_');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (call) async => tempDir.path,
+        );
+  });
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    HistoryDb.resetInstanceForTesting();
+    DevLog.resetRecentForTesting();
+    final db = await HistoryDb.instance();
+    await db.clear();
+  });
+
+  tearDownAll(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          null,
+        );
+    try {
+      tempDir.deleteSync(recursive: true);
+    } catch (_) {}
+  });
+
+  HistoryRecord makeRecord({
+    int id = 1,
+    String platform = 'xhs',
+    String postId = 'p33_post',
+    List<HistoryFile> files = const [],
+  }) {
+    return HistoryRecord(
+      id: id,
+      platform: platform,
+      postId: postId,
+      postUrl: 'https://www.xiaohongshu.com/explore/$postId',
+      authorName: 'Author',
+      title: 'Test Post',
+      fileCount: files.length,
+      createdAt: DateTime.utc(2026, 12, 1),
+      files: files,
+    );
+  }
+
+  DriveUploadJobStatus makeDoneJob(
+    String assetId, {
+    String driveFileId = 'drv_1',
+    DriveBackupState state = DriveBackupState.done,
+    int totalBytes = 1024,
+  }) {
+    return DriveUploadJobStatus(
+      assetId: assetId,
+      platform: 'xhs',
+      postId: 'p33_post',
+      itemIndex: 1,
+      role: 'main',
+      mediaId: '100',
+      fileName: 'a.jpg',
+      mimeType: 'image/jpeg',
+      downloadedAt: 1700000000000,
+      expectedSize: totalBytes,
+      uploadedBytes: state == DriveBackupState.done ? totalBytes : 0,
+      state: state,
+      driveFileId: driveFileId,
+    );
+  }
+
+  group('P3-3 entry eligibility & selection bar', () {
+    test('localFreeableForRecord enforces found + DONE + not transferring + Live atomicity', () async {
+      final coord = DriveBackupCoordinator.forTest(
+        queueStatusLoader: () async =>
+            DriveQueueStatus(pausedReason: null, wifiOnly: false),
+        snapshotLoader: () async => [
+          makeDoneJob('xhs:p33_post#1:main', driveFileId: 'drv_1', totalBytes: 2000),
+          makeDoneJob(
+            'xhs:p33_post#2:main',
+            driveFileId: 'drv_2a',
+            state: DriveBackupState.done,
+            totalBytes: 3000,
+          ),
+          makeDoneJob(
+            'xhs:p33_post#2:live_video',
+            driveFileId: 'drv_2b',
+            state: DriveBackupState.uploading,
+            totalBytes: 4000,
+          ),
+          makeDoneJob('xhs:p33_post#3:main', driveFileId: 'drv_3', totalBytes: 5000),
+        ],
+      );
+      await coord.refresh();
+
+      final record = makeRecord(
+        files: [
+          // Item 1: found + DONE -> eligible (2048 bytes)
+          HistoryFile(
+            itemIndex: 1,
+            isImage: true,
+            filename: 'f1.jpg',
+            savedAt: 1700000000000,
+            mediaId: '101',
+            status: FileStatus.found,
+            size: 2048,
+          ),
+          // Item 2: Live photo with live_video still uploading -> whole group ineligible
+          HistoryFile(
+            itemIndex: 2,
+            isImage: true,
+            filename: 'f2.jpg',
+            savedAt: 1700000000000,
+            mediaId: '102',
+            pairId: 'pair_2',
+            status: FileStatus.found,
+            size: 3000,
+          ),
+          HistoryFile(
+            itemIndex: 2,
+            isImage: false,
+            filename: 'f2.mp4',
+            savedAt: 1700000000000,
+            mediaId: '103',
+            pairId: 'pair_2',
+            status: FileStatus.found,
+            size: 4000,
+          ),
+          // Item 3: already cloudOnly -> ignored
+          HistoryFile(
+            itemIndex: 3,
+            isImage: true,
+            filename: 'f3.jpg',
+            savedAt: 1700000000000,
+            mediaId: null,
+            status: FileStatus.cloudOnly,
+            size: 5000,
+          ),
+          // Item 4: not backed up -> ineligible
+          HistoryFile(
+            itemIndex: 4,
+            isImage: true,
+            filename: 'f4.jpg',
+            savedAt: 1700000000000,
+            mediaId: '104',
+            status: FileStatus.found,
+            size: 6000,
+          ),
+        ],
+      );
+
+      final est = FreeSpaceService.localFreeableForRecord(
+        record,
+        coordinator: coord,
+      );
+      expect(est.fileCount, 1);
+      expect(est.estimatedBytes, 2048);
+      expect(est.files.single.itemIndex, 1);
+
+      // Active download on item 1 makes it ineligible.
+      final activeBatch = DownloadBatch(
+        batchId: 'b1',
+        album: 'EasySave',
+        platform: 'xhs',
+        postId: 'p33_post',
+        postUrl: 'https://example.com',
+        title: 't',
+        authorName: 'a',
+        jobs: [
+          DownloadJob(
+            key: 'j1',
+            label: '1',
+            itemIndex: 1,
+            isImage: true,
+            urls: const ['https://example.com/1.jpg'],
+            filename: '1.jpg',
+          )..state = JobState.active,
+        ],
+      );
+      final whileDownloading = FreeSpaceService.localFreeableForRecord(
+        record,
+        coordinator: coord,
+        activeDownloadBatch: activeBatch,
+      );
+      expect(whileDownloading.fileCount, 0);
+    });
+
+    test('historySelectionActions shows 释放空间 (n) for mixed selection and hides when n=0', () {
+      final mixed = historySelectionActions(
+        recoverable: [true, true, true],
+        cloudOnly: [false, false, false],
+        cloudOnlyFilter: false,
+        postMode: true,
+        freeableFileCounts: [2, 0, 1],
+      );
+      final freeAction = mixed.firstWhere(
+        (a) => a.kind == HistorySelectionActionKind.freeSpace,
+      );
+      expect(freeAction.label, '释放空间 (3)');
+      expect(freeAction.targetIndices, [0, 2]);
+
+      final none = historySelectionActions(
+        recoverable: [true, true],
+        cloudOnly: [false, false],
+        cloudOnlyFilter: false,
+        postMode: true,
+        freeableFileCounts: [0, 0],
+      );
+      expect(
+        none.where((a) => a.kind == HistorySelectionActionKind.freeSpace),
+        isEmpty,
+      );
+    });
+
+    testWidgets('GalleryBrowserPage more menu shows 释放此文件 only when canFreeItem is true', (tester) async {
+      var freedIndex = -1;
+      final items = [
+        GalleryBrowserItem(
+          index: 0,
+          itemIndex: 1,
+          type: 'image',
+          url: 'https://example.com/1.jpg',
+          status: FileStatus.found,
+        ),
+        GalleryBrowserItem(
+          index: 1,
+          itemIndex: 2,
+          type: 'image',
+          url: 'https://example.com/2.jpg',
+          status: FileStatus.cloudOnly,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GalleryBrowserPage(
+            items: items,
+            initialIndex: 0,
+            authorName: 'Author',
+            title: 'Title',
+            platform: 'xhs',
+            postUrl: 'https://example.com/post',
+            canFreeItem: (item) => item.itemIndex == 1,
+            onFreeItem: (item) async {
+              freedIndex = item.itemIndex;
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Open more menu on item 1 (canFree = true).
+      await tester.tap(find.byKey(const Key('browser_more')));
+      await tester.pumpAndSettle();
+      expect(find.text('释放此文件'), findsOneWidget);
+
+      await tester.tap(find.text('释放此文件'));
+      await tester.pumpAndSettle();
+      expect(freedIndex, 1);
+
+      // Re-build with item 2 (canFree = false).
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GalleryBrowserPage(
+            key: const ValueKey('page2'),
+            items: items,
+            initialIndex: 1,
+            authorName: 'Author',
+            title: 'Title',
+            platform: 'xhs',
+            postUrl: 'https://example.com/post',
+            canFreeItem: (item) => item.itemIndex == 1,
+            onFreeItem: (item) async {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byKey(const Key('browser_more')));
+      await tester.pumpAndSettle();
+      expect(find.text('释放此文件'), findsNothing);
+    });
+  });
+
+  group('P3-3 confirmation, progress, cancellation, and result UI', () {
+    testWidgets('showFreeSpaceConfirmDialog displays exact file count, size in MB, and notices', (tester) async {
+      bool? confirmed;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () async {
+                  confirmed = await showFreeSpaceConfirmDialog(
+                    ctx,
+                    fileCount: 5,
+                    estimatedBytes: 3 * 1024 * 1024 + 512 * 1024,
+                  );
+                },
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('释放手机空间'), findsOneWidget);
+      expect(
+        find.text('将从手机相册删除 5 个文件（约 3.50 MB），Google Drive 中的备份会保留；'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('帖子仍会显示在已保存页，标为"仅在云端"，随时可以下载回来；'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('注意：如果之后在 Google Drive 中删除这些备份，就只能从原帖重新下载；'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('部分手机（如小米）会把删除的文件暂存在系统相册的"最近删除"中'),
+        findsOneWidget,
+      );
+      expect(find.text('取消'), findsOneWidget);
+      expect(find.text('释放'), findsOneWidget);
+
+      await tester.tap(find.text('释放'));
+      await tester.pumpAndSettle();
+      expect(confirmed, true);
+    });
+
+    testWidgets('FreeSpaceResultSheet renders summary, Xiaomi note only when freed > 0, and all skip reason labels', (tester) async {
+      const reasons = [
+        FreeSpaceSkipReason.cloudTrashed,
+        FreeSpaceSkipReason.cloudNotFound,
+        FreeSpaceSkipReason.notBackedUp,
+        FreeSpaceSkipReason.sizeMismatch,
+        FreeSpaceSkipReason.md5Mismatch,
+        FreeSpaceSkipReason.md5Unavailable,
+        FreeSpaceSkipReason.livePairIncomplete,
+        FreeSpaceSkipReason.thumbFailed,
+        FreeSpaceSkipReason.transferInProgress,
+        FreeSpaceSkipReason.cloudError,
+        FreeSpaceSkipReason.userCancelled,
+        FreeSpaceSkipReason.stillPresent,
+      ];
+      final files = <HistoryFile>[
+        for (var i = 0; i < reasons.length; i++)
+          HistoryFile(
+            itemIndex: i + 1,
+            isImage: true,
+            mediaId: '${200 + i}',
+            filename: 'file_${i + 1}.jpg',
+            savedAt: 1700000000000,
+            status: FileStatus.found,
+          ),
+      ];
+      final record = makeRecord(id: 9, files: files);
+      final outcomes = [
+        for (var i = 0; i < reasons.length; i++)
+          FreeSpaceFileOutcome(
+            assetId: 'xhs:p33_post#${i + 1}:main',
+            recordId: 9,
+            fileKey: '${i + 1}_true',
+            freed: false,
+            skipReason: reasons[i],
+          ),
+      ];
+
+      final resWithFreed = FreeSpaceResult(
+        totalCandidates: reasons.length + 2,
+        freedCount: 2,
+        freedBytes: 1572864, // 1.50 MB
+        skippedCount: reasons.length,
+        fileOutcomes: outcomes,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FreeSpaceResultSheet(
+              result: resWithFreed,
+              records: [record],
+              skippedThumbBuilder: (_) => const Icon(Icons.photo),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('已释放 2 项，节省 1.50 MB'), findsOneWidget);
+      expect(
+        find.textContaining('部分手机（如小米）会把删除的文件暂存在系统相册的"最近删除"中'),
+        findsOneWidget,
+      );
+      expect(find.text('${reasons.length} 项未释放'), findsOneWidget);
+
+      // Expand skipped items and verify every user-friendly reason string.
+      await tester.tap(find.text('${reasons.length} 项未释放'));
+      await tester.pumpAndSettle();
+
+      for (final reason in reasons) {
+        expect(
+          find.text(freeSpaceSkipReasonLabel(reason)),
+          findsWidgets,
+          reason: 'Missing copy for $reason',
+        );
+      }
+
+      // Verify exact phrasing for each key category.
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.cloudTrashed),
+        '云端备份已被删除，已保留本机文件，并已重新开始备份',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.cloudNotFound),
+        '云端备份已被删除，已保留本机文件，并已重新开始备份',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.notBackedUp),
+        '尚未备份到 Google Drive',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.sizeMismatch),
+        '本机文件与云端备份不一致，已保留本机文件',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.md5Mismatch),
+        '本机文件与云端备份不一致，已保留本机文件',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.md5Unavailable),
+        '无法校验文件完整性',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.livePairIncomplete),
+        '实况照片的部分文件尚未备份',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.thumbFailed),
+        '无法生成预览图',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.transferInProgress),
+        '文件正在上传或下载',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.cloudError),
+        '暂时无法连接 Google Drive，请稍后重试',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.userCancelled),
+        '已取消',
+      );
+      expect(
+        freeSpaceSkipReasonLabel(FreeSpaceSkipReason.stillPresent),
+        '系统未删除该文件',
+      );
+
+      // When freedCount == 0, Xiaomi recently-deleted tip must NOT be shown.
+      final resZeroFreed = FreeSpaceResult(
+        totalCandidates: 1,
+        freedCount: 0,
+        freedBytes: 0,
+        skippedCount: 1,
+        fileOutcomes: [outcomes.first],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FreeSpaceResultSheet(
+              result: resZeroFreed,
+              records: [record],
+              skippedThumbBuilder: (_) => const Icon(Icons.photo),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('已释放 0 项，节省 0.00 MB'), findsOneWidget);
+      expect(
+        find.textContaining('最近删除'),
+        findsNothing,
+      );
+    });
+
+    testWidgets('cancelling during verification cancels token and shows 已取消释放', (tester) async {
+      final record = makeRecord(
+        files: [
+          HistoryFile(
+            itemIndex: 1,
+            isImage: true,
+            filename: 'c1.jpg',
+            savedAt: 1700000000000,
+            mediaId: '301',
+            status: FileStatus.found,
+            size: 1024 * 1024,
+          ),
+        ],
+      );
+      final completer = Completer<FreeSpaceResult>();
+      FreeSpaceCancelToken? capturedToken;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () {
+                  unawaited(
+                    runFreeSpaceUiFlow(
+                      ctx,
+                      records: [record],
+                      fileCount: 1,
+                      estimatedBytes: 1024 * 1024,
+                      runner: (
+                        recs, {
+                        onlyItemIndices,
+                        cancelToken,
+                        onProgress,
+                      }) {
+                        capturedToken = cancelToken;
+                        onProgress?.call(
+                          const FreeSpaceProgress(
+                            phase: FreeSpacePhase.verifyingCloud,
+                            processed: 1,
+                            total: 3,
+                          ),
+                        );
+                        return completer.future;
+                      },
+                    ),
+                  );
+                },
+                child: const Text('start'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('start'));
+      await tester.pumpAndSettle();
+
+      // Confirm dialog -> tap 释放
+      await tester.tap(find.text('释放'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('校验云端备份 1/3'), findsOneWidget);
+      expect(find.text('取消'), findsOneWidget);
+
+      await tester.tap(find.text('取消'));
+      await tester.pump();
+      expect(capturedToken?.isCancelled, true);
+
+      completer.complete(const FreeSpaceResult(cancelled: true));
+      await tester.pumpAndSettle();
+
+      expect(find.text('已取消释放'), findsOneWidget);
+    });
+  });
+
+  group('P3-3 cloud_missing_handoff', () {
+    test('freeSpaceForRecords immediately hands off cloud_trashed/cloud_not_found and logs', () async {
+      final db = await HistoryDb.instance();
+
+      await db.upsert(
+        HistoryRecord(
+          platform: 'xhs',
+          postId: 'p33_trashed',
+          postUrl: 'https://www.xiaohongshu.com/explore/p33_trashed',
+          authorName: 'Author',
+          title: 'Test Post',
+          fileCount: 1,
+          createdAt: DateTime.utc(2026, 12, 1),
+          files: [
+            HistoryFile(
+              itemIndex: 1,
+              isImage: true,
+              filename: 't1.jpg',
+              savedAt: 1700000000000,
+              mediaId: '401',
+              status: FileStatus.found,
+              size: 4096,
+            ),
+          ],
+        ),
+      );
+      final saved = (await db.getByPostId('p33_trashed', platform: 'xhs'))!;
+
+      final handoffCalls = <List<String>>[];
+      var refreshed = 0;
+      var deleteCalled = false;
+
+      final result = await FreeSpaceService.instance.freeSpaceForRecords(
+        [saved],
+        db: db,
+        supportsBatchDelete: () async => true,
+        loadDriveSnapshot: () async => [
+          DriveUploadJobStatus(
+            assetId: 'xhs:p33_trashed#1:main',
+            platform: 'xhs',
+            postId: 'p33_trashed',
+            itemIndex: 1,
+            role: 'main',
+            mediaId: '401',
+            fileName: 'a.jpg',
+            mimeType: 'image/jpeg',
+            downloadedAt: 1700000000000,
+            expectedSize: 4096,
+            uploadedBytes: 4096,
+            state: DriveBackupState.done,
+            driveFileId: 'drv_trashed_401',
+          ),
+        ],
+        isMediaPresent: (_) async => true,
+        hasActiveDownload: (_, _, _, _) async => false,
+        verifyDriveFiles: (ids) async => [
+          for (final id in ids)
+            DriveFileMetadata(
+              fileId: id,
+              ok: false,
+              status: 'cloud_trashed',
+              trashed: true,
+            ),
+        ],
+        handleCloudMissing: (assetIds) async {
+          handoffCalls.add(assetIds);
+          return {for (final id in assetIds) id: 'requeued'};
+        },
+        refreshDriveBackupState: () async {
+          refreshed++;
+        },
+        deleteMedia: (_) async {
+          deleteCalled = true;
+          return const MediaDeleteOutcome(approved: true, requested: 1);
+        },
+      );
+
+      expect(deleteCalled, false);
+      expect(result.freedCount, 0);
+      expect(result.skipReasons[FreeSpaceSkipReason.cloudTrashed], 1);
+      expect(handoffCalls, [
+        ['xhs:p33_trashed#1:main'],
+      ]);
+      expect(refreshed, 1);
+      final logged = DevLog.recentLines(200);
+      expect(
+        logged.any(
+          (l) =>
+              l.contains('cloud_missing_handoff') &&
+              l.contains(
+                'asset=${FreeSpaceService.shortHash('xhs:p33_trashed#1:main')}',
+              ) &&
+              l.contains('action=requeued'),
+        ),
+        true,
+      );
+    });
+  });
+}

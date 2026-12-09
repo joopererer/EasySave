@@ -162,6 +162,64 @@ class DriveChangesReconciler(
         const val RECONCILE_EPOCH = 3L
 
         private val DONE_STATES = setOf(DriveJobState.DONE, DriveJobState.SKIPPED)
+
+        /**
+         * Shared reconciliation handling for jobs whose Drive file was deleted or trashed.
+         * Returns a map of `assetId -> "requeued" | "marked"`.
+         */
+        fun handleMissingJobs(
+            missing: List<DriveUploadJob>,
+            scheduler: ReconcileJobSink,
+            mediaResolver: (String) -> ResolvedDriveSource?,
+            autoBackup: () -> Boolean,
+            isLocalDeleted: ((DriveUploadJob) -> Boolean)? = null,
+        ): Map<String, String> {
+            val actions = linkedMapOf<String, String>()
+            var requeued = 0
+            val auto = autoBackup()
+            for (job in missing) {
+                if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) {
+                    if (job.state != DriveJobState.CLOUD_MISSING) {
+                        scheduler.markJobState(
+                            job.assetId,
+                            DriveJobState.CLOUD_MISSING,
+                            reason = "local_deleted_cloud_missing",
+                            driveFileId = null,
+                        )
+                    }
+                    actions[job.assetId] = "marked"
+                    continue
+                }
+                val localPresent = try {
+                    mediaResolver(job.mediaId) != null
+                } catch (_: Throwable) {
+                    false
+                }
+                if (job.state == DriveJobState.CLOUD_MISSING && !auto) continue
+                if (auto && localPresent) {
+                    // 本机有 + 云端缺失 + 自动备份 -> 自动补传（排在媒体文件之后）
+                    scheduler.markJobState(
+                        job.assetId,
+                        DriveJobState.QUEUED,
+                        reason = null,
+                        driveFileId = null,
+                    )
+                    requeued++
+                    actions[job.assetId] = "requeued"
+                } else {
+                    // 只标记：保留 assetId，清空 driveFileId（本机不在时也仅标记）
+                    scheduler.markJobState(
+                        job.assetId,
+                        DriveJobState.CLOUD_MISSING,
+                        reason = "cloud_missing",
+                        driveFileId = null,
+                    )
+                    actions[job.assetId] = "marked"
+                }
+            }
+            if (requeued > 0) scheduler.kick()
+            return actions
+        }
     }
 
     /**
@@ -467,47 +525,14 @@ class DriveChangesReconciler(
     }
 
     private fun processMissing(missing: List<DriveUploadJob>): Int {
-        var requeued = 0
-        val auto = autoBackup()
-        for (job in missing) {
-            if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) {
-                if (job.state != DriveJobState.CLOUD_MISSING) {
-                    scheduler.markJobState(
-                        job.assetId,
-                        DriveJobState.CLOUD_MISSING,
-                        reason = "local_deleted_cloud_missing",
-                        driveFileId = null,
-                    )
-                }
-                continue
-            }
-            val localPresent = try {
-                mediaResolver(job.mediaId) != null
-            } catch (_: Throwable) {
-                false
-            }
-            if (job.state == DriveJobState.CLOUD_MISSING && !auto) continue
-            if (auto && localPresent) {
-                // 本机有 + 云端缺失 + 自动备份 -> 自动补传（排在媒体文件之后）
-                scheduler.markJobState(
-                    job.assetId,
-                    DriveJobState.QUEUED,
-                    reason = null,
-                    driveFileId = null,
-                )
-                requeued++
-            } else {
-                // 只标记：保留 assetId，清空 driveFileId（本机不在时也仅标记）
-                scheduler.markJobState(
-                    job.assetId,
-                    DriveJobState.CLOUD_MISSING,
-                    reason = "cloud_missing",
-                    driveFileId = null,
-                )
-            }
-        }
-        if (requeued > 0) scheduler.kick()
-        return requeued
+        val actions = handleMissingJobs(
+            missing = missing,
+            scheduler = scheduler,
+            mediaResolver = mediaResolver,
+            autoBackup = autoBackup,
+            isLocalDeleted = isLocalDeleted,
+        )
+        return actions.values.count { it == "requeued" }
     }
 
     private fun platformOf(assetId: String): String = assetId.substringBefore(':', "")

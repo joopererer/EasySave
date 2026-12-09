@@ -125,6 +125,18 @@ class FreeSpaceJournalRecoveryResult {
   final int discarded;
 }
 
+class FreeSpaceLocalEstimate {
+  const FreeSpaceLocalEstimate({
+    required this.files,
+    required this.fileCount,
+    required this.estimatedBytes,
+  });
+
+  final List<HistoryFile> files;
+  final int fileCount;
+  final int estimatedBytes;
+}
+
 class _CandidateFile {
   _CandidateFile({
     required this.record,
@@ -179,6 +191,130 @@ class FreeSpaceService {
   static String shortHash(String value) {
     final digest = sha256.convert(utf8.encode(value)).toString();
     return digest.substring(0, 12);
+  }
+
+  /// Synchronous local-only eligibility check for UI entry points and the
+  /// confirmation dialog. Enforces Live-photo group atomicity without touching
+  /// the network or MediaStore.
+  static FreeSpaceLocalEstimate localFreeableForRecord(
+    HistoryRecord record, {
+    DriveBackupCoordinator? coordinator,
+    Set<int>? onlyItemIndices,
+    DownloadBatch? activeDownloadBatch,
+  }) {
+    if (record.id == null || record.isDeleted) {
+      return const FreeSpaceLocalEstimate(
+        files: [],
+        fileCount: 0,
+        estimatedBytes: 0,
+      );
+    }
+    final coord = coordinator ?? DriveBackupCoordinator.instance;
+    final byItem = <int, List<HistoryFile>>{};
+    for (final f in record.visibleFiles) {
+      byItem.putIfAbsent(f.itemIndex, () => []).add(f);
+    }
+    final eligible = <HistoryFile>[];
+    var totalBytes = 0;
+
+    for (final entry in byItem.entries) {
+      final itemIndex = entry.key;
+      if (onlyItemIndices != null && !onlyItemIndices.contains(itemIndex)) {
+        continue;
+      }
+      final groupFiles = entry.value;
+      final nonCloudOnly = groupFiles
+          .where((f) => f.status != FileStatus.cloudOnly)
+          .toList();
+      if (nonCloudOnly.isEmpty) continue;
+
+      final xmpAssetId = '${record.platform}:${record.postId}#$itemIndex:xmp';
+      final xmpJob = coord.jobForAssetId(xmpAssetId);
+      if (xmpJob != null) {
+        final xmpActive =
+            _isUploadActive(xmpJob.state) ||
+            coord.isRestoringAsset(xmpAssetId) ||
+            coord.isRestoreWaitingWifi(xmpAssetId) ||
+            coord.isRestoreWaitingNetwork(xmpAssetId);
+        final xmpDriveId = xmpJob.driveFileId?.trim() ?? '';
+        if (xmpActive ||
+            xmpJob.state != DriveBackupState.done ||
+            xmpDriveId.isEmpty) {
+          continue;
+        }
+      }
+
+      var groupOk = true;
+      var groupBytes = 0;
+      for (final f in nonCloudOnly) {
+        final mediaId = f.mediaId?.trim() ?? '';
+        if (f.status != FileStatus.found || mediaId.isEmpty) {
+          groupOk = false;
+          break;
+        }
+        final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
+        final restoring =
+            coord.isRestoringAsset(assetId) ||
+            coord.isRestoreWaitingWifi(assetId) ||
+            coord.isRestoreWaitingNetwork(assetId);
+        final downloading =
+            activeDownloadBatch != null &&
+            !activeDownloadBatch.isTerminal &&
+            activeDownloadBatch.jobs.any(
+              (j) =>
+                  !j.isTerminal &&
+                  j.itemIndex == f.itemIndex &&
+                  j.isImage == f.isImage,
+            );
+        if (restoring || downloading) {
+          groupOk = false;
+          break;
+        }
+        final job = coord.jobForFile(record, f);
+        final driveId = job?.driveFileId?.trim() ?? '';
+        if (job == null ||
+            job.state != DriveBackupState.done ||
+            driveId.isEmpty) {
+          groupOk = false;
+          break;
+        }
+        final fileBytes = f.size ?? job.expectedSize;
+        if (fileBytes > 0) groupBytes += fileBytes;
+      }
+      if (groupOk) {
+        eligible.addAll(nonCloudOnly);
+        totalBytes += groupBytes;
+      }
+    }
+
+    return FreeSpaceLocalEstimate(
+      files: List.unmodifiable(eligible),
+      fileCount: eligible.length,
+      estimatedBytes: totalBytes,
+    );
+  }
+
+  static FreeSpaceLocalEstimate localFreeableForRecords(
+    List<HistoryRecord> records, {
+    DriveBackupCoordinator? coordinator,
+    Map<String, DownloadBatch>? downloadBatchesByPostId,
+  }) {
+    final allFiles = <HistoryFile>[];
+    var totalBytes = 0;
+    for (final record in records) {
+      final est = localFreeableForRecord(
+        record,
+        coordinator: coordinator,
+        activeDownloadBatch: downloadBatchesByPostId?[record.postId],
+      );
+      allFiles.addAll(est.files);
+      totalBytes += est.estimatedBytes;
+    }
+    return FreeSpaceLocalEstimate(
+      files: List.unmodifiable(allFiles),
+      fileCount: allFiles.length,
+      estimatedBytes: totalBytes,
+    );
   }
 
   /// Recovers any pending entries in `free_space_journal` left behind if the
@@ -304,6 +440,8 @@ class FreeSpaceService {
   /// Frees local album copies for eligible backed-up files in [records].
   Future<FreeSpaceResult> freeSpaceForRecords(
     List<HistoryRecord> records, {
+    Set<int>? onlyItemIndices,
+    Map<int, Set<int>>? onlyItemIndicesByRecordId,
     FreeSpaceCancelToken? cancelToken,
     void Function(FreeSpaceProgress progress)? onProgress,
     // Test / dependency-injection seams:
@@ -325,6 +463,9 @@ class FreeSpaceService {
     Future<FreedThumbGenBatchResult> Function(List<Map<String, String>> items)?
         generateFreedThumbs,
     Future<MediaDeleteOutcome> Function(List<MediaRef> media)? deleteMedia,
+    Future<Map<String, String>> Function(List<String> assetIds)?
+        handleCloudMissing,
+    Future<void> Function()? refreshDriveBackupState,
     int? nowMs,
   }) async {
     onProgress?.call(const FreeSpaceProgress(phase: FreeSpacePhase.checkingSupport));
@@ -421,8 +562,13 @@ class FreeSpaceService {
       for (final f in record.files) {
         byItem.putIfAbsent(f.itemIndex, () => []).add(f);
       }
+      final allowedItems =
+          onlyItemIndicesByRecordId?[record.id!] ?? onlyItemIndices;
       for (final entry in byItem.entries) {
         final itemIndex = entry.key;
+        if (allowedItems != null && !allowedItems.contains(itemIndex)) {
+          continue;
+        }
         final groupFiles = entry.value;
         final isLiveGroup =
             groupFiles.length > 1 || groupFiles.any((f) => f.pairId != null);
@@ -621,6 +767,7 @@ class FreeSpaceService {
       ),
     );
     final failedCandidates = <_CandidateFile, String>{};
+    final cloudMissingAssets = <String>{};
     final md5Passed = <_CandidateFile>[];
 
     for (var i = 0; i < candidates.length; i++) {
@@ -640,21 +787,31 @@ class FreeSpaceService {
         continue;
       }
       if (!meta.ok) {
-        failedCandidates[c] = switch (meta.status) {
+        final reason = switch (meta.status) {
           'cloud_not_found' => FreeSpaceSkipReason.cloudNotFound,
           'cloud_trashed' => FreeSpaceSkipReason.cloudTrashed,
           _ => FreeSpaceSkipReason.cloudError,
         };
+        failedCandidates[c] = reason;
+        if (reason == FreeSpaceSkipReason.cloudNotFound ||
+            reason == FreeSpaceSkipReason.cloudTrashed) {
+          cloudMissingAssets.add(c.assetId);
+        }
         continue;
       }
       if (c.xmpDriveFileId != null) {
         final xmpMeta = metaByDriveId[c.xmpDriveFileId!];
         if (xmpMeta == null || !xmpMeta.ok) {
-          failedCandidates[c] = xmpMeta?.status == 'cloud_not_found'
+          final reason = xmpMeta?.status == 'cloud_not_found'
               ? FreeSpaceSkipReason.cloudNotFound
               : xmpMeta?.status == 'cloud_trashed'
                   ? FreeSpaceSkipReason.cloudTrashed
                   : FreeSpaceSkipReason.cloudError;
+          failedCandidates[c] = reason;
+          if (reason == FreeSpaceSkipReason.cloudNotFound ||
+              reason == FreeSpaceSkipReason.cloudTrashed) {
+            cloudMissingAssets.add('${c.groupKey}:xmp');
+          }
           continue;
         }
       }
@@ -694,6 +851,32 @@ class FreeSpaceService {
           total: candidates.length,
         ),
       );
+    }
+
+    // Immediately hand off cloud_trashed / cloud_not_found assets to the
+    // Drive backup coordinator so badges update and auto-backup re-queues
+    // them without waiting for the next reconcile pass.
+    if (cloudMissingAssets.isNotEmpty) {
+      final handoffFn =
+          handleCloudMissing ?? DriveUploadService.handleCloudMissing;
+      Map<String, String> handoffActions;
+      try {
+        handoffActions = await handoffFn(cloudMissingAssets.toList());
+      } catch (_) {
+        handoffActions = const <String, String>{};
+      }
+      for (final entry in handoffActions.entries) {
+        DevLog.write(
+          'FREE',
+          'cloud_missing_handoff asset=${shortHash(entry.key)} action=${entry.value}',
+        );
+      }
+      if (handoffActions.isNotEmpty) {
+        try {
+          await (refreshDriveBackupState ??
+              DriveBackupCoordinator.instance.refresh)();
+        } catch (_) {}
+      }
     }
 
     // Apply Live-group atomicity for Drive/MD5 failures.

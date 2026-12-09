@@ -363,6 +363,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return DriveBackupState.none;
   }
 
+  DriveUploadJobStatus? jobForAssetId(String assetId) => _jobsByAssetId[assetId];
+
+  DriveUploadJobStatus? jobForFile(HistoryRecord record, HistoryFile file) =>
+      _jobForFile(record, file);
+
   /// Looks up the job for a history file by the canonical badge key only.
   /// A miss is treated as "not backed up": the old component-match fallback
   /// (itemIndex +/- 0/1) could mistake a neighbouring file for a backed-up one

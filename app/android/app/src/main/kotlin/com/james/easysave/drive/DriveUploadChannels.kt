@@ -1325,6 +1325,82 @@ object DriveUploadChannels {
                     }
                 }
             }
+            "handleCloudMissing" -> {
+                val assetIds = ((call.arguments as? Map<*, *>)?.get("assetIds") as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    ?.distinct()
+                    ?: emptyList()
+                if (assetIds.isEmpty()) {
+                    result.success(emptyMap<String, String>())
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val appContext2 = context.applicationContext
+                    val store = DriveUploadStore(appContext2)
+                    val sched = getOrCreateScheduler(appContext2)
+                    val prefs = appContext2.getSharedPreferences(
+                        "FlutterSharedPreferences",
+                        Context.MODE_PRIVATE,
+                    )
+                    val historyCatalog = DriveHistoryCatalog(
+                        sourceFactory = { SqliteHistoryCatalogSource(appContext2) },
+                    )
+                    val missingJobs = assetIds.mapNotNull { aid ->
+                        store.getJob(aid)?.takeIf { it.kind == DriveUploadJob.KIND_MEDIA }
+                    }
+                    if (missingJobs.isEmpty()) {
+                        mainHandler.post { result.success(emptyMap<String, String>()) }
+                        return@launch
+                    }
+                    val auto = prefs.getBoolean("flutter.driveAutoBackup", false)
+                    val hasLocal = missingJobs.any {
+                        MediaStoreBridge.resolvePresentMedia(appContext2, it.mediaId) != null
+                    }
+                    if (auto && hasLocal) {
+                        TransferService.startService(appContext2)
+                    }
+                    val actions = DriveChangesReconciler.handleMissingJobs(
+                        missing = missingJobs,
+                        scheduler = sched,
+                        mediaResolver = { mediaId ->
+                            val info = MediaStoreBridge.resolvePresentMedia(appContext2, mediaId)
+                                ?: return@handleMissingJobs null
+                            ResolvedDriveSource(
+                                source = ContentUriUploadSource(
+                                    appContext2.contentResolver,
+                                    info.uri,
+                                    info.size,
+                                ),
+                                size = info.size,
+                                mimeType = info.mimeType,
+                                fileName = info.displayName,
+                            )
+                        },
+                        autoBackup = { auto },
+                        isLocalDeleted = { job ->
+                            job.localDeletedAt != null ||
+                                historyCatalog.isLocallyDeleted(
+                                    job.platform,
+                                    job.postId,
+                                    job.itemIndex,
+                                    job.role,
+                                )
+                        },
+                    )
+                    if (actions.isNotEmpty()) {
+                        broadcastEvent(
+                            DriveUploadProgressEvent(
+                                type = "snapshot_changed",
+                                assetId = "",
+                                state = DriveJobState.DONE,
+                                uploadedBytes = 0L,
+                                totalBytes = 0L,
+                            ),
+                        )
+                    }
+                    mainHandler.post { result.success(actions) }
+                }
+            }
             "upsertPost" -> {
                 val platform = call.argument<String>("platform")
                 val postId = call.argument<String>("postId")

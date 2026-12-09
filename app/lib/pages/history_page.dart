@@ -49,6 +49,7 @@ import '../theme/app_theme.dart';
 import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
+import '../widgets/free_space_sheet.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
@@ -82,7 +83,14 @@ Widget historyGroupSliver({
 String historyItemCountRange(int count) => count >= 10 ? '10 项以上'
     : count >= 5 ? '5–9 项' : count >= 2 ? '2–4 项' : '1 项';
 
-enum HistorySelectionActionKind { download, share, backup, redownload, delete }
+enum HistorySelectionActionKind {
+  download,
+  share,
+  backup,
+  freeSpace,
+  redownload,
+  delete,
+}
 
 /// One button of the multi-select bar: what it does, its label, and the
 /// positions in the selection it runs on.
@@ -113,6 +121,7 @@ List<HistorySelectionAction> historySelectionActions({
   required List<bool> cloudOnly,
   required bool cloudOnlyFilter,
   required bool postMode,
+  List<int> freeableFileCounts = const [],
 }) {
   final total = recoverable.length;
   if (total == 0) return const [];
@@ -121,6 +130,14 @@ List<HistorySelectionAction> historySelectionActions({
   final kept = [for (var i = 0; i < total; i++) if (recoverable[i]) i];
   final lost = [for (var i = 0; i < total; i++) if (!recoverable[i]) i];
   final cloud = [for (var i = 0; i < total; i++) if (cloudOnly[i]) i];
+  final freeableTargets = [
+    for (var i = 0; i < total; i++)
+      if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
+  ];
+  final totalFreeableFiles = freeableTargets.fold<int>(
+    0,
+    (sum, i) => sum + freeableFileCounts[i],
+  );
   return [
     if (cloudOnlyFilter && cloud.isNotEmpty)
       HistorySelectionAction(
@@ -139,6 +156,12 @@ List<HistorySelectionAction> historySelectionActions({
         HistorySelectionActionKind.backup,
         label('备份', kept.length),
         kept,
+      ),
+    if (totalFreeableFiles > 0)
+      HistorySelectionAction(
+        HistorySelectionActionKind.freeSpace,
+        '释放空间 ($totalFreeableFiles)',
+        freeableTargets,
       ),
     if (lost.isNotEmpty)
       HistorySelectionAction(
@@ -162,6 +185,7 @@ IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
       HistorySelectionActionKind.download => Icons.cloud_download_outlined,
       HistorySelectionActionKind.share => Icons.share,
       HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
+      HistorySelectionActionKind.freeSpace => Icons.cleaning_services_outlined,
       HistorySelectionActionKind.redownload => Icons.refresh,
       HistorySelectionActionKind.delete => Icons.delete_outline,
     };
@@ -1558,89 +1582,66 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
-  bool _canDebugFreeSpace(HistoryRecord record) {
-    if (_settings?.developerOptionsVisible != true || record.id == null) {
-      return false;
-    }
-    return record.files.any((f) => f.status == FileStatus.found);
+  FreeSpaceLocalEstimate _freeableEstimateForRecord(
+    HistoryRecord record, {
+    Set<int>? onlyItemIndices,
+  }) {
+    return FreeSpaceService.localFreeableForRecord(
+      record,
+      onlyItemIndices: onlyItemIndices,
+      activeDownloadBatch: _downloadBatches[record.postId],
+    );
   }
 
-  Future<void> _debugFreeSpace(HistoryRecord record) async {
-    final id = record.id;
-    if (id == null) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('释放此帖空间（真实删除，测试用）'),
-        content: const Text(
-          '确认后将实时校验 Google Drive 备份并删除手机相册中的本机文件，云端备份会保留。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认释放'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            SizedBox(
-              width: 24,
-              height: 24,
-              child: CircularProgressIndicator(strokeWidth: 2.5),
-            ),
-            SizedBox(width: 16),
-            Expanded(child: Text('正在校验并释放空间...')),
-          ],
-        ),
-      ),
-    );
-    FreeSpaceResult res;
-    try {
-      res = await FreeSpaceService.instance.freeSpaceForRecords([record]);
-    } finally {
-      if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
+  Future<void> _freeSpaceForRecords(
+    List<HistoryRecord> records, {
+    Set<int>? onlyItemIndices,
+    Map<int, Set<int>>? onlyItemIndicesByRecordId,
+  }) async {
+    var fileCount = 0;
+    var estimatedBytes = 0;
+    final targetRecords = <HistoryRecord>[];
+    for (final r in records) {
+      final items = onlyItemIndicesByRecordId?[r.id ?? 0] ?? onlyItemIndices;
+      final est = _freeableEstimateForRecord(r, onlyItemIndices: items);
+      if (est.fileCount > 0) {
+        targetRecords.add(r);
+        fileCount += est.fileCount;
+        estimatedBytes += est.estimatedBytes;
       }
     }
-    if (!mounted) return;
+    if (targetRecords.isEmpty || fileCount == 0 || !mounted) return;
 
-    if (res.unsupportedPlatform) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(res.message ?? '系统版本不支持')),
-      );
-      return;
-    }
-
-    final db = await HistoryDb.instance();
-    final fresh = await db.getById(id);
-    if (fresh != null && mounted) {
-      _recordStateOf(fresh).value = fresh;
-    }
-    await _reload();
-    if (!mounted) return;
-
-    final mb = (res.freedBytes / (1024 * 1024)).toStringAsFixed(2);
-    final reasonSummary = res.skipReasons.isEmpty
-        ? ''
-        : '（${res.skipReasons.entries.map((e) => '${e.key}=${e.value}').join(', ')}）';
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '释放 ${res.freedCount} 项（$mb MB），跳过 ${res.skippedCount} 项$reasonSummary',
-        ),
+    await runFreeSpaceUiFlow(
+      context,
+      records: targetRecords,
+      fileCount: fileCount,
+      estimatedBytes: estimatedBytes,
+      onlyItemIndices: onlyItemIndices,
+      runner: (
+        recs, {
+        Set<int>? onlyItemIndices,
+        FreeSpaceCancelToken? cancelToken,
+        void Function(FreeSpaceProgress progress)? onProgress,
+      }) => FreeSpaceService.instance.freeSpaceForRecords(
+        recs,
+        onlyItemIndices: onlyItemIndices,
+        onlyItemIndicesByRecordId: onlyItemIndicesByRecordId,
+        cancelToken: cancelToken,
+        onProgress: onProgress,
       ),
+      onUpdated: () async {
+        final db = await HistoryDb.instance();
+        for (final r in targetRecords) {
+          final id = r.id;
+          if (id == null) continue;
+          final fresh = await db.getById(id);
+          if (fresh != null && mounted) {
+            _recordStateOf(fresh).value = fresh;
+          }
+        }
+        if (mounted) await _reload();
+      },
     );
   }
 
@@ -1684,9 +1685,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final batch = _downloadBatches[record.postId];
     final isDownloading = batch != null && !batch.isTerminal;
     if (!isDownloading) {
+      final canFree = _freeableEstimateForRecord(record).fileCount > 0;
       if (_backupFilter != BackupStatusFilter.cloudOnly &&
           record.files.any((file) => _inCloudOnlyFilter(record, file))) {
-        // Selection-bar order (download, then delete); multi-select last.
+        // Selection-bar order (download, then freeSpace, then delete); multi-select last.
         _showCardMenu((sheetContext) => [
           HistoryMenuTile(
             icon: historySelectionActionIcon(HistorySelectionActionKind.download),
@@ -1699,6 +1701,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ]));
             },
           ),
+          if (canFree)
+            HistoryMenuTile(
+              icon: historySelectionActionIcon(HistorySelectionActionKind.freeSpace),
+              label: '释放空间',
+              onTap: () {
+                Navigator.pop(sheetContext);
+                unawaited(_freeSpaceForRecords([record]));
+              },
+            ),
           HistoryMenuTile(
             icon: historySelectionActionIcon(HistorySelectionActionKind.delete),
             label: '删除',
@@ -1708,15 +1719,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               unawaited(_deleteRecords([record]));
             },
           ),
-          if (_canDebugFreeSpace(record))
-            HistoryMenuTile(
-              icon: Icons.cleaning_services_outlined,
-              label: '释放此帖空间（真实删除，测试用）',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(_debugFreeSpace(record));
-              },
-            ),
           HistoryMenuTile(
             icon: Icons.checklist,
             label: '多选',
@@ -1728,14 +1730,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ]);
         return;
       }
-      if (_canDebugFreeSpace(record)) {
+      if (canFree) {
         _showCardMenu((sheetContext) => [
           HistoryMenuTile(
-            icon: Icons.cleaning_services_outlined,
-            label: '释放此帖空间（真实删除，测试用）',
+            icon: historySelectionActionIcon(HistorySelectionActionKind.freeSpace),
+            label: '释放空间',
             onTap: () {
               Navigator.pop(sheetContext);
-              unawaited(_debugFreeSpace(record));
+              unawaited(_freeSpaceForRecords([record]));
             },
           ),
           HistoryMenuTile(
@@ -2180,6 +2182,21 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   ? '已重新加入备份队列（$enqueued 个文件）'
                   : (targets == 0 ? '没有需要补传的文件' : '本机和云端都没有这个文件');
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+            },
+            canFreeItem: (item) {
+              final current = _recordStateOf(record0).value;
+              return _freeableEstimateForRecord(
+                    current,
+                    onlyItemIndices: {item.itemIndex},
+                  ).fileCount >
+                  0;
+            },
+            onFreeItem: (item) async {
+              final current = _recordStateOf(record0).value;
+              await _freeSpaceForRecords(
+                [current],
+                onlyItemIndices: {item.itemIndex},
+              );
             },
             hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
             onRestoreRefresh: () async {
@@ -3094,6 +3111,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ],
         cloudOnlyFilter: _backupFilter == BackupStatusFilter.cloudOnly,
         postMode: _view != HistoryView.all,
+        freeableFileCounts: [
+          for (final target in targets)
+            _freeableEstimateForRecord(
+              target.record,
+              onlyItemIndices:
+                  target.itemIndex == null ? null : {target.itemIndex!},
+            ).fileCount,
+        ],
       ),
       onAction: (action) => _runSelectionAction(action.kind, [
         for (final i in action.targetIndices) targets[i],
@@ -3130,6 +3155,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         }
       case HistorySelectionActionKind.backup:
         await _backupRecords(records);
+      case HistorySelectionActionKind.freeSpace:
+        if (_view == HistoryView.all) {
+          final byRecordId = <int, Set<int>>{};
+          for (final target in targets) {
+            final rid = target.record.id;
+            final idx = target.itemIndex;
+            if (rid != null && idx != null) {
+              byRecordId.putIfAbsent(rid, () => <int>{}).add(idx);
+            }
+          }
+          await _freeSpaceForRecords(
+            records,
+            onlyItemIndicesByRecordId: byRecordId,
+          );
+        } else {
+          await _freeSpaceForRecords(records);
+        }
       case HistorySelectionActionKind.redownload:
         // One post at a time: each parse opens its preview page, and the
         // next one starts only after that page closes.

@@ -132,7 +132,8 @@
       避免用户尝试登录。
 - [ ] **技术债（对负载敏感的测试）**：以下测试在 `flutter test` 全速并发下存在偶发超时/失败（build 150 门禁曾临时使用 `-j 2`）；以后门禁仍默认全速并发，需要修复这些测试对负载的敏感：
       - `v115_preview_hd_cache_test`：全速并发时可能超时；
-      - `build30_storage_full_download_test`：测试内使用 `30ms` 超时，默认并发下偶发竞争失败。
+      - `build30_storage_full_download_test`：测试内使用 `30ms` 超时，默认并发下偶发竞争失败；
+      - `v1121_new_content_indicator_test`（P0-5c）：默认并发下偶发时序竞争失败。
 - [ ] **技术债（`FreedThumbStore` 跨层查库）**：`FreedThumbStore` 目前在原生层直接只读查询
       `easysave_history.db` 判断哪些缩略图仍处于 `cloudOnly` 释放状态；以后可考虑改为由 Dart 层传入。
 
