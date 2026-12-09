@@ -41,6 +41,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
   bool _dragging = false;
   bool _monthPending = false;
   bool _hasSpan = false;
+  double _dragGrabOffset = 24.0;
   String? _lastExclusionSig;
 
   void _updateGestureExclusion({
@@ -90,23 +91,38 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
 
   bool _onScroll(ScrollNotification event) {
     if (event.depth != 0 || event.metrics.axis != Axis.vertical) return false;
+    if (event is ScrollStartNotification) {
+      LocalThumbnailQueue.instance.setScrollActive(true);
+    } else if (event is ScrollEndNotification) {
+      LocalThumbnailQueue.instance.setScrollActive(false);
+    }
     final metrics = event.metrics;
     final span = metrics.maxScrollExtent - metrics.minScrollExtent;
     _hasSpan = span > 0;
     if (_hasSpan) {
       _position.value = ((metrics.pixels - metrics.minScrollExtent) / span)
           .clamp(0.0, 1.0);
-      _show();
+      if (!_dragging) {
+        _show();
+      }
     } else {
       _visible.value = false;
     }
     return false;
   }
 
-  void _seek(double y, double extent) {
+  double? _trackLocalY(Offset globalPosition) {
+    final box = _trackKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || !box.attached) return null;
+    return box.globalToLocal(globalPosition).dy;
+  }
+
+  void _seekToThumbTop(double thumbTop, double extent) {
     if (!widget.controller.hasClients || extent <= 0) return;
     final position = widget.controller.position;
-    final fraction = ((y - 22) / extent).clamp(0.0, 1.0);
+    final clampedTop = thumbTop.clamp(0.0, extent);
+    final fraction = (clampedTop / extent).clamp(0.0, 1.0);
+    _position.value = fraction;
     position.jumpTo(
       position.minScrollExtent +
           fraction * (position.maxScrollExtent - position.minScrollExtent),
@@ -138,6 +154,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
   @override
   void dispose() {
     unawaited(_gestureChannel.invokeMethod('setRects', const <Map<String, int>>[]).catchError((_) {}));
+    LocalThumbnailQueue.instance.setScrollActive(false);
     if (_dragging) {
       LocalThumbnailQueue.instance.setScrollDragActive(
         false,
@@ -212,6 +229,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                           clipBehavior: Clip.none,
                           children: [
                             Positioned(
+                              key: const ValueKey('fast_scrollbar_thumb_pos'),
                               top: thumbTop,
                               right: 4,
                               child: IgnorePointer(
@@ -252,15 +270,8 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                                 ),
                               ),
                             ),
-                            if (_month.value case final month?)
-                              Positioned(
-                                top: thumbTop,
-                                right: 44,
-                                child: IgnorePointer(
-                                  child: Chip(label: Text(month)),
-                                ),
-                              ),
                             Positioned(
+                              key: const ValueKey('fast_scrollbar_hit_pos'),
                               top: hitTop,
                               right: 0,
                               width: _hitWidth,
@@ -273,19 +284,52 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                                   LocalThumbnailQueue.instance
                                       .setScrollDragActive(true);
                                   _show();
-                                  _seek(
-                                    hitTop + details.localPosition.dy,
-                                    extent,
+                                  final trackY = _trackLocalY(
+                                    details.globalPosition,
+                                  );
+                                  if (trackY != null) {
+                                    final dragExtent = (constraints.maxHeight -
+                                            _thumbHeightExpanded)
+                                        .clamp(0.0, double.infinity);
+                                    final currentThumbTop =
+                                        _position.value * dragExtent;
+                                    _dragGrabOffset =
+                                        (trackY - currentThumbTop).clamp(
+                                      0.0,
+                                      _thumbHeightExpanded,
+                                    );
+                                    _seekToThumbTop(
+                                      trackY - _dragGrabOffset,
+                                      dragExtent,
+                                    );
+                                  }
+                                },
+                                onVerticalDragUpdate: (details) {
+                                  final trackY = _trackLocalY(
+                                    details.globalPosition,
+                                  );
+                                  if (trackY == null) return;
+                                  final dragExtent = (constraints.maxHeight -
+                                          _thumbHeightExpanded)
+                                      .clamp(0.0, double.infinity);
+                                  _seekToThumbTop(
+                                    trackY - _dragGrabOffset,
+                                    dragExtent,
                                   );
                                 },
-                                onVerticalDragUpdate: (details) => _seek(
-                                  hitTop + details.localPosition.dy,
-                                  extent,
-                                ),
                                 onVerticalDragEnd: (_) => _endDrag(),
                                 onVerticalDragCancel: _endDrag,
                               ),
                             ),
+                            if (_month.value case final month?)
+                              Positioned(
+                                key: const ValueKey('fast_scrollbar_month_pos'),
+                                top: thumbTop,
+                                right: 44,
+                                child: IgnorePointer(
+                                  child: Chip(label: Text(month)),
+                                ),
+                              ),
                           ],
                         );
                       },

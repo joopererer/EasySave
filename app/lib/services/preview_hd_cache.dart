@@ -503,7 +503,6 @@ class PreviewHdCache {
     required String saveFields,
   }) async {
     _EntryMeta? sameIdentity;
-    _EntryMeta? samePost;
     try {
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
@@ -511,12 +510,11 @@ class PreviewHdCache {
         if (!name.endsWith('.json')) continue;
         final rec = await _readMeta(entity);
         if (rec == null) continue;
-        if (rec.platform == platform && rec.postId == postId) {
-          if (rec.itemIndex == itemIndex) {
-            sameIdentity = rec;
-            break;
-          }
-          samePost ??= rec;
+        if (rec.platform == platform &&
+            rec.postId == postId &&
+            rec.itemIndex == itemIndex) {
+          sameIdentity = rec;
+          break;
         }
       }
     } catch (_) {}
@@ -526,14 +524,6 @@ class PreviewHdCache {
         missReason: 'candidate_mismatch',
         previewFields:
             'platform=${sameIdentity.platform ?? '-'} postId=${sameIdentity.postId ?? '-'} itemIndex=${sameIdentity.itemIndex ?? -1} cand=${sameIdentity.candidateHash ?? '-'}',
-        saveFields: saveFields,
-      );
-    }
-    if (samePost != null) {
-      return PreviewHdLookupResult(
-        missReason: 'identity_mismatch',
-        previewFields:
-            'platform=${samePost.platform ?? '-'} postId=${samePost.postId ?? '-'} itemIndex=${samePost.itemIndex ?? -1} cand=${samePost.candidateHash ?? '-'}',
         saveFields: saveFields,
       );
     }

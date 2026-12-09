@@ -446,3 +446,12 @@ Cookie 只在内存中传递，不写入日志、诊断信息或备份。
 
 - **微信视频号**：视频加密，只能在 PC 端通过代理实现，不符合本项目架构，**不要尝试实现**。
 - **YouTube**：EasySave 不内置下载，统一交给 Seal 处理（见 v1.2）。原因：需要 JS 运行时和 PO Token，Seal 在 Android 上 2026 年仍频繁出现 403 和机器人验证；内置 yt-dlp 会让 APK 增加数十 MB；违反 YouTube 条款和应用商店政策。**不要尝试内置 yt-dlp 或 youtubedl-android**。
+
+## 技术债（缩略图性能 · build 146 记录）
+
+- [ ] 缩略图加载与相册重操作解耦、排队与解码超时分离
+  - **诊断结论**：已保存页的缩略图解码（AssetEntityImageProvider）、单条资产查询（getAssetByIdAsync）、相册刷新（efresh-media / preloadMediaIds）、相册扫描（efresh-scan / scanAlbum）、queryFixedMedia、HistoryRebuildService 与 Saver 均共用 photo_manager 插件的同一个原生线程池。build 145 日志中 ThumbStat 出现长期 ok=0、inflight=83–85 不降且伴随 efresh-media-failed ms=5005 / efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即计入 inflight，而 _armWatchdogTimer() 在 build 143 改为拿到队列槽位进入 _attachProviderStream() 才启动；当原生线程池被重操作阻塞时，队列中等待的 ~80 个请求从未启动超时计时器，导致 inflight 永久挂起。
+  - **ContentResolver.loadThumbnail() 替代方案评估（未实现，供后续立项参考）**：Android 10+ 改用 ContentResolver.loadThumbnail(uri, Size, CancellationSignal)（Android 9 及以下回退 MediaStore.Images/Video.Thumbnails），配合自建支持优先级与取消的线程池及应用私有磁盘缩略图缓存。
+    - 涉及改动文件：原生侧 NativeChannels.kt、NativeThumbBitmaps.kt / NativeLocalBitmap.kt、ThumbnailQueues.kt；Dart 侧 VerifiedAssetImage（自定义 ImageProvider 替代 AssetEntityImageProvider）、LocalThumbnailQueue。
+    - 三项主要风险：1）快速滑出视口取消 CancellationSignal 与写盘缓存的竞态（必须先写临时文件再原子重命名，防止半截损坏）；2）mediaId 到图片/视频 ContentUri 的映射、视频首帧与 EXIF 旋转一致性，以及部分厂商 ROM 系统媒体服务 IPC 限流（并发度仍需控制在 4–6）；3）与 PreviewHdCache、SharedPreviewCache 叠加后的磁盘总预算与 LRU 淘汰协调。
+  - **待办（超时拆分）**：build 146 为防止 inflight 永久卡住，已暂时将 5 秒看门狗改回在 _startWatchdogAdmitted()（进入队列时）启动；后续应将「排队等待超时」与「原生解码超时」拆开计时与上报，避免启动或突发请求排队时误报 queue_timeout。

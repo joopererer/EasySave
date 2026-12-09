@@ -24,11 +24,21 @@ import '../theme/app_theme.dart';
 const Duration kLocalThumbnailTimeout = Duration(seconds: 5);
 
 class VerifiedAssetImage extends StatefulWidget {
-  const VerifiedAssetImage(this.asset, {super.key, required this.fallback,
+  const VerifiedAssetImage(
+    this.asset, {
+    super.key,
+    required this.fallback,
     this.placeholder,
-    this.isOriginal = false, this.thumbnailSize = LocalThumbnailTiers.medium,
-    this.fit, this.width, this.height, this.verifyExistence, this.onFrame,
-    this.onFailed, this.diagnosticsKey});
+    this.isOriginal = false,
+    this.thumbnailSize = LocalThumbnailTiers.medium,
+    this.fit,
+    this.width,
+    this.height,
+    this.verifyExistence,
+    this.onFrame,
+    this.onFailed,
+    this.diagnosticsKey,
+  });
   final AssetEntity asset;
   final Widget fallback;
   final Widget? placeholder;
@@ -61,8 +71,12 @@ class VerifiedAssetImage extends StatefulWidget {
 
   /// Test seam for the decoded image of an asset.
   @visibleForTesting
-  static ImageProvider Function(AssetEntity asset, bool isOriginal, ThumbnailSize size)?
-      providerForTesting;
+  static ImageProvider Function(
+    AssetEntity asset,
+    bool isOriginal,
+    ThumbnailSize size,
+  )?
+  providerForTesting;
 
   /// Delay before retrying an unanswered or failed local thumbnail (v1.12
   /// build 75). Shortened in build 139: a timed-out first-screen thumbnail
@@ -82,10 +96,7 @@ class VerifiedAssetImage extends StatefulWidget {
 
   /// Test seam for native `MediaMetadataRetriever` video frame extraction.
   @visibleForTesting
-  static Future<String?> Function(
-    AssetEntity asset,
-    int maxSize,
-  )?
+  static Future<String?> Function(AssetEntity asset, int maxSize)?
   extractVideoThumbForTesting;
 
   static const _mediaChannel = MethodChannel('easysave/media');
@@ -213,12 +224,12 @@ class VerifiedAssetImage extends StatefulWidget {
         final path = await (extractVideoThumbForTesting != null
             ? extractVideoThumbForTesting!(asset, maxSize)
             : _mediaChannel
-                .invokeMethod<String>('extractVideoThumb', {
-                  'mediaId': asset.id,
-                  'maxSize': maxSize,
-                  'modifiedSec': _safeModified(asset),
-                })
-                .timeout(const Duration(seconds: 6)));
+                  .invokeMethod<String>('extractVideoThumb', {
+                    'mediaId': asset.id,
+                    'maxSize': maxSize,
+                    'modifiedSec': _safeModified(asset),
+                  })
+                  .timeout(const Duration(seconds: 6)));
         if (path != null && path.isNotEmpty) {
           _extractedVideoThumbs[key] = path;
           return path;
@@ -242,7 +253,11 @@ class VerifiedAssetImage extends StatefulWidget {
     ThumbnailSize thumbnailSize = LocalThumbnailTiers.medium,
   }) =>
       providerForTesting?.call(asset, isOriginal, thumbnailSize) ??
-      AssetEntityImageProvider(asset, isOriginal: isOriginal, thumbnailSize: thumbnailSize);
+      AssetEntityImageProvider(
+        asset,
+        isOriginal: isOriginal,
+        thumbnailSize: thumbnailSize,
+      );
 
   /// Pre-warm the image cache for [assets] at [thumbnailSize] so the first
   /// screen is already decoded when cards mount (scroll-to-top, build 140/142).
@@ -256,7 +271,9 @@ class VerifiedAssetImage extends StatefulWidget {
     final futures = <Future<void>>[];
     for (final asset in assets) {
       final provider = providerFor(asset, thumbnailSize: thumbnailSize);
-      if (PaintingBinding.instance.imageCache.statusForKey(provider).keepAlive) {
+      if (PaintingBinding.instance.imageCache
+          .statusForKey(provider)
+          .keepAlive) {
         continue;
       }
       final completer = Completer<void>();
@@ -361,7 +378,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       '${widget.thumbnailSize.width}x${widget.thumbnailSize.height}';
 
   ImageProvider? _cachedProvider;
-  ImageProvider get _provider => _cachedProvider ??= VerifiedAssetImage.providerFor(
+  ImageProvider get _provider =>
+      _cachedProvider ??= VerifiedAssetImage.providerFor(
         widget.asset,
         isOriginal: widget.isOriginal,
         thumbnailSize: widget.thumbnailSize,
@@ -369,9 +387,10 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
 
   Future<bool> _verify() async {
     final id = widget.asset.id;
-    final present = await (widget.verifyExistence ??
-        VerifiedAssetImage.existenceForTesting ??
-        mediaExists)(id);
+    final present =
+        await (widget.verifyExistence ??
+            VerifiedAssetImage.existenceForTesting ??
+            mediaExists)(id);
     _verifiedPresent = present;
     if (present) {
       VerifiedAssetImage._knownPresent.add(id);
@@ -399,7 +418,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
         : VerifiedAssetImage.extractedVideoThumbPath(widget.asset);
     _verifiedPresent = false;
     _failed =
-        !widget.isOriginal && VerifiedAssetImage.isLocalThumbFailed(widget.asset);
+        !widget.isOriginal &&
+        VerifiedAssetImage.isLocalThumbFailed(widget.asset);
     _timedOut = false;
     _frameSeen = false;
     _imageInfo = null;
@@ -436,7 +456,10 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   }
 
   void _ensureLoadStarted({bool initialVisible = false}) {
-    if (!mounted || widget.isOriginal || _failed || _extractedVideoPath != null) {
+    if (!mounted ||
+        widget.isOriginal ||
+        _failed ||
+        _extractedVideoPath != null) {
       return;
     }
     if (_loadStarted) return;
@@ -475,7 +498,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
         .statusForKey(_provider)
         .keepAlive;
     _memHitAtStart = cacheHit;
-    _countsForScrollTop = ThumbnailDiagnostics.instance.isFirstScreenKey(widget.diagnosticsKey);
+    _countsForScrollTop = ThumbnailDiagnostics.instance.isFirstScreenKey(
+      widget.diagnosticsKey,
+    );
     if (cacheHit) {
       _queuePos = 0;
       _waitMs = 0;
@@ -537,8 +562,8 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       final path = _memHitAtStart
           ? 'VerifiedAssetImage->ImageCache'
           : (_highPriorityJob
-              ? 'VerifiedAssetImage->LocalThumbQueue(high)'
-              : 'VerifiedAssetImage->LocalThumbQueue(normal)');
+                ? 'VerifiedAssetImage->LocalThumbQueue(high)'
+                : 'VerifiedAssetImage->LocalThumbQueue(normal)');
       ThumbnailDiagnostics.instance.logFirstScreenItem(
         keyHash: _shortHash(_thumbKey),
         size: '${widget.thumbnailSize.width}x${widget.thumbnailSize.height}',
@@ -551,10 +576,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       );
     }
     if (_retryCount > 0 && _imageInfo == null) {
-      unawaited(DevLog.write(
-        'ThumbLoad',
-        'event=late_retry key=$_thumbKey result=ok',
-      ));
+      unawaited(
+        DevLog.write('ThumbLoad', 'event=late_retry key=$_thumbKey result=ok'),
+      );
       setState(() {
         _imageInfo = info;
         _timedOut = false;
@@ -567,10 +591,12 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       final lateMs = _requestStartTime != null
           ? now.difference(_requestStartTime!).inMilliseconds
           : 0;
-      unawaited(DevLog.write(
-        'ThumbLoad',
-        'event=late_ok key=$_thumbKey late_ms=$lateMs',
-      ));
+      unawaited(
+        DevLog.write(
+          'ThumbLoad',
+          'event=late_ok key=$_thumbKey late_ms=$lateMs',
+        ),
+      );
       _retryTimer?.cancel();
       _retryTimer = null;
       setState(() {
@@ -600,10 +626,12 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _thumbJob = null;
     if (!mounted) return;
     if (_retryCount > 0) {
-      unawaited(DevLog.write(
-        'ThumbLoad',
-        'event=late_retry key=$_thumbKey result=fail',
-      ));
+      unawaited(
+        DevLog.write(
+          'ThumbLoad',
+          'event=late_retry key=$_thumbKey result=fail',
+        ),
+      );
     }
     if (_verifiedPresent) {
       _invalidate();
@@ -678,6 +706,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       _thumbKey,
       countKey: widget.diagnosticsKey,
     );
+    _armWatchdogTimer();
   }
 
   void _armWatchdogTimer() {
@@ -795,7 +824,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    LocalThumbnailQueue.instance.dragSuppressed.addListener(_onDragSuppressedChanged);
+    LocalThumbnailQueue.instance.dragSuppressed.addListener(
+      _onDragSuppressedChanged,
+    );
     _initLoadState(clearVideoExtract: true);
   }
 
@@ -818,7 +849,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
 
   @override
   void dispose() {
-    LocalThumbnailQueue.instance.dragSuppressed.removeListener(_onDragSuppressedChanged);
+    LocalThumbnailQueue.instance.dragSuppressed.removeListener(
+      _onDragSuppressedChanged,
+    );
     _scrollPosition?.removeListener(_onScrollPositionChanged);
     _scrollPosition = null;
     _watchdog?.cancel();
@@ -879,7 +912,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
           : widget.thumbnailSize.height;
       unawaited(
         VerifiedAssetImage._extractVideoThumbOnce(asset, maxSize).then((path) {
-          if (!mounted || VerifiedAssetImage.thumbCacheKey(widget.asset) != VerifiedAssetImage.thumbCacheKey(asset)) {
+          if (!mounted ||
+              VerifiedAssetImage.thumbCacheKey(widget.asset) !=
+                  VerifiedAssetImage.thumbCacheKey(asset)) {
             return;
           }
           if (path != null && path.isNotEmpty) {
@@ -940,7 +975,9 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       isOriginal: false,
       thumbnailSize: LocalThumbnailTiers.small,
     );
-    if (!PaintingBinding.instance.imageCache.statusForKey(smallProvider).keepAlive) {
+    if (!PaintingBinding.instance.imageCache
+        .statusForKey(smallProvider)
+        .keepAlive) {
       return null;
     }
     return Image(
@@ -991,72 +1028,83 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     }
     return FutureBuilder<bool>(
       future: _exists,
-      initialData: VerifiedAssetImage._knownPresent.contains(widget.asset.id) ? true : null,
+      initialData: VerifiedAssetImage._knownPresent.contains(widget.asset.id)
+          ? true
+          : null,
       builder: (context, snapshot) {
         if (_failed) return widget.fallback;
         if (_timedOut && _imageInfo == null) return widget.fallback;
-      if (snapshot.connectionState == ConnectionState.done && snapshot.data != true) {
-        PaintingBinding.instance.imageCache.evict(_provider);
-        ThumbnailDiagnostics.instance.abandon(_request);
-        _request = null;
-        _reportMissing();
-        return widget.fallback;
-      }
-      if (snapshot.data != true && !PaintingBinding.instance.imageCache.statusForKey(_provider).keepAlive) {
-        return _buildSmallCachedPreviewIfAvailable() ?? _buildPlaceholder(context);
-      }
-      final Widget imageWidget;
-      if (_lateArrived && _imageInfo != null) {
-        imageWidget = RawImage(
-          key: ValueKey('raw-${widget.asset.id}'),
-          image: _imageInfo!.image,
-          fit: widget.fit,
-          width: widget.width,
-          height: widget.height,
-        );
-      } else if (widget.isOriginal ||
-          _streamAttached ||
-          _imageInfo != null ||
-          PaintingBinding.instance.imageCache.statusForKey(_provider).keepAlive) {
-        imageWidget = Image(
-          image: _provider,
-          key: ValueKey(widget.asset.id),
-          fit: widget.fit,
-          gaplessPlayback: true,
-          width: widget.width,
-          height: widget.height,
-          frameBuilder: (context, child, frame, wasSync) {
-            if (frame != null && !_frameSeen) {
-              _frameSeen = true;
-              _watchdog?.cancel();
-              ThumbnailDiagnostics.instance.succeeded(_request);
-              _request = null;
-              widget.onFrame?.call();
-            }
-            if (frame == null && !wasSync && !widget.isOriginal) {
-              return _buildSmallCachedPreviewIfAvailable() ??
-                  _buildPlaceholder(context);
-            }
-            return child;
-          },
-          errorBuilder: (_, _, _) {
-            _invalidate();
-            return widget.fallback;
-          },
-        );
-      } else {
-        imageWidget = _buildSmallCachedPreviewIfAvailable() ?? _buildPlaceholder(context);
-      }
+        if (snapshot.connectionState == ConnectionState.done &&
+            snapshot.data != true) {
+          PaintingBinding.instance.imageCache.evict(_provider);
+          ThumbnailDiagnostics.instance.abandon(_request);
+          _request = null;
+          _reportMissing();
+          return widget.fallback;
+        }
+        if (snapshot.data != true &&
+            !PaintingBinding.instance.imageCache
+                .statusForKey(_provider)
+                .keepAlive) {
+          return _buildSmallCachedPreviewIfAvailable() ??
+              _buildPlaceholder(context);
+        }
+        final Widget imageWidget;
+        if (_lateArrived && _imageInfo != null) {
+          imageWidget = RawImage(
+            key: ValueKey('raw-${widget.asset.id}'),
+            image: _imageInfo!.image,
+            fit: widget.fit,
+            width: widget.width,
+            height: widget.height,
+          );
+        } else if (widget.isOriginal ||
+            _streamAttached ||
+            _imageInfo != null ||
+            PaintingBinding.instance.imageCache
+                .statusForKey(_provider)
+                .keepAlive) {
+          imageWidget = Image(
+            image: _provider,
+            key: ValueKey(widget.asset.id),
+            fit: widget.fit,
+            gaplessPlayback: true,
+            width: widget.width,
+            height: widget.height,
+            frameBuilder: (context, child, frame, wasSync) {
+              if (frame != null && !_frameSeen) {
+                _frameSeen = true;
+                _watchdog?.cancel();
+                ThumbnailDiagnostics.instance.succeeded(_request);
+                _request = null;
+                widget.onFrame?.call();
+              }
+              if (frame == null && !wasSync && !widget.isOriginal) {
+                return _buildSmallCachedPreviewIfAvailable() ??
+                    _buildPlaceholder(context);
+              }
+              return child;
+            },
+            errorBuilder: (_, _, _) {
+              _invalidate();
+              return widget.fallback;
+            },
+          );
+        } else {
+          imageWidget =
+              _buildSmallCachedPreviewIfAvailable() ??
+              _buildPlaceholder(context);
+        }
 
-      if (_lateArrived) {
-        return AnimatedSwitcher(
-          duration: const Duration(milliseconds: 180),
-          child: KeyedSubtree(
-            key: ValueKey('late-${widget.asset.id}'),
-            child: imageWidget,
-          ),
-        );
-      }
+        if (_lateArrived) {
+          return AnimatedSwitcher(
+            duration: const Duration(milliseconds: 180),
+            child: KeyedSubtree(
+              key: ValueKey('late-${widget.asset.id}'),
+              child: imageWidget,
+            ),
+          );
+        }
         return imageWidget;
       },
     );

@@ -41,6 +41,7 @@ import '../services/parse_service.dart';
 import '../services/perf_trace.dart';
 import '../services/settings.dart';
 import '../services/site_registry.dart';
+import '../services/local_thumbnail_queue.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
@@ -712,8 +713,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Future<void> _reload() => _historyRefresh.refresh(_reloadRecords, () async {
     final locator = GalleryLocatorService.instance;
     if (locator.hasAccess) {
-      HistoryDb.logRefreshTrigger('*', 'media-refresh');
-      await locator.preloadMediaIds(_records);
+      await LocalThumbnailQueue.instance.waitUntilIdleForHeavyOp();
+      ThumbnailDiagnostics.instance.beginHeavyOp();
+      try {
+        HistoryDb.logRefreshTrigger('*', 'media-refresh');
+        await locator.preloadMediaIds(_records);
+      } finally {
+        ThumbnailDiagnostics.instance.endHeavyOp();
+      }
       if (mounted) setState(() {});
     }
   });
@@ -3852,7 +3859,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         await _reload();
         historyBackground('refresh-scan', () async {
           final locator = GalleryLocatorService.instance;
-          if (locator.hasAccess) await locator.scanAlbum(force: true);
+          if (locator.hasAccess) {
+            await LocalThumbnailQueue.instance.waitUntilIdleForHeavyOp();
+            ThumbnailDiagnostics.instance.beginHeavyOp();
+            try {
+              await locator.scanAlbum(force: true);
+            } finally {
+              ThumbnailDiagnostics.instance.endHeavyOp();
+            }
+          }
           if (mounted) setState(() {});
         }, timeout: const Duration(seconds: 5), deadline: _historyRefresh.deadline);
       },

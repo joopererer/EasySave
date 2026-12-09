@@ -33,8 +33,32 @@ class LocalThumbnailQueue {
   /// requests are issued; cards show cached images or visible placeholders.
   final ValueNotifier<bool> dragSuppressed = ValueNotifier<bool>(false);
   Timer? _settleTimer;
+  bool _scrollActive = false;
 
   bool get isDragSuppressed => dragSuppressed.value;
+  bool get isScrollActive => _scrollActive;
+
+  void setScrollActive(bool active) {
+    _scrollActive = active;
+  }
+
+  bool get isBusyForHeavyOp =>
+      isDragSuppressed ||
+      _scrollActive ||
+      _highQueue.isNotEmpty;
+
+  /// Waits briefly for active scrolling, scrollbar dragging, or high-priority
+  /// first-screen thumbnail decodes to settle before launching heavy
+  /// `photo_manager` scans.
+  Future<void> waitUntilIdleForHeavyOp({
+    Duration maxWait = const Duration(milliseconds: 1500),
+  }) async {
+    if (!isBusyForHeavyOp) return;
+    final deadline = DateTime.now().add(maxWait);
+    while (isBusyForHeavyOp && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
 
   int get inFlight => _inFlight;
   int get highQueued => _highQueue.length;

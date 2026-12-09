@@ -889,4 +889,117 @@ void main() {
     expect(await legacyImg.exists(), isFalse);
     expect(await staleTmp.exists(), isFalse);
   });
+
+  testWidgets('HistoryFastScrollbar thumb follows finger 1:1 (100px) and hides 1.5s after release', (
+    tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 400,
+            height: 600,
+            child: HistoryFastScrollbar(
+              controller: controller,
+              visibleMonth: () => '2026-12',
+              child: ListView.builder(
+                controller: controller,
+                itemCount: 100,
+                itemExtent: 80,
+                itemBuilder: (_, i) => Text('item $i'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Small scroll to make scrollbar appear at top.
+    await tester.dragFrom(const Offset(200, 300), const Offset(0, -40));
+    await tester.pump();
+
+    final thumbFinder = find.byKey(const ValueKey('fast_scrollbar_thumb'));
+    final hitFinder = find.byKey(const ValueKey('fast_scrollbar_hit_target'));
+    expect(thumbFinder, findsOneWidget);
+    expect(hitFinder, findsOneWidget);
+
+    final thumbTopBefore = tester.getTopLeft(thumbFinder).dy;
+    final gesture = await tester.startGesture(tester.getCenter(thumbFinder));
+    await tester.pump();
+
+    // Drag down by 100px: thumb must move by ~100px (1:1).
+    await gesture.moveBy(const Offset(0, 100));
+    await tester.pump();
+    await tester.pump();
+
+    final thumbTopAfter = tester.getTopLeft(thumbFinder).dy;
+    expect((thumbTopAfter - thumbTopBefore - 100).abs(), lessThanOrEqualTo(1.5));
+
+    // Month label is shown while dragging, and thumb is expanded (32dp).
+    expect(find.byType(Chip), findsOneWidget);
+    final expandedThumb = tester.widget<AnimatedContainer>(thumbFinder);
+    expect(expandedThumb.constraints?.maxWidth ?? 32.0, 32.0);
+
+    // Release finger: month label disappears immediately.
+    await gesture.up();
+    await tester.pump();
+    expect(find.byType(Chip), findsNothing);
+
+    // Wait 1.5s + settle: thumb shrinks back to thin 8dp and fades out.
+    await tester.pump(const Duration(milliseconds: 1600));
+    await tester.pump(const Duration(milliseconds: 250));
+    final opacity = tester.widget<AnimatedOpacity>(
+      find.ancestor(of: thumbFinder, matching: find.byType(AnimatedOpacity)).first,
+    );
+    expect(opacity.opacity, 0.0);
+    final collapsedBox = tester.getSize(thumbFinder);
+    expect(collapsedBox.width, closeTo(8.0, 0.1));
+
+    LocalThumbnailQueue.instance.setScrollDragActive(false, settleDelay: Duration.zero);
+  });
+
+  test('lookupWithDiagnostics reports no_entry (not identity_mismatch) when only another itemIndex is cached', () async {
+    final k1 = PreviewHdCache.buildKey(
+      platform: 'xiaohongshu',
+      postId: 'post_miss_label',
+      itemIndex: 1,
+      candidateUrl: 'https://example.com/1.png',
+    );
+    await PreviewHdCache.instance.store(
+      key: k1,
+      bytes: _validPng1x1,
+      platform: 'xiaohongshu',
+      postId: 'post_miss_label',
+      itemIndex: 1,
+      candidateUrl: 'https://example.com/1.png',
+    );
+
+    final lookup2 = await PreviewHdCache.instance.lookupWithDiagnostics(
+      platform: 'xiaohongshu',
+      postId: 'post_miss_label',
+      itemIndex: 2,
+      candidateUrl: 'https://example.com/2.png',
+    );
+    expect(lookup2.entry, isNull);
+    expect(lookup2.missReason, 'no_entry');
+  });
+
+  test('ThumbnailDiagnostics tracks heavy_ops_inflight in ThumbStat', () async {
+    DevLog.resetRecentForTesting();
+    ThumbnailDiagnostics.instance.beginHeavyOp();
+    expect(ThumbnailDiagnostics.instance.heavyOpsInflight, 1);
+    final req = ThumbnailDiagnostics.instance.begin('thumb_heavy');
+    ThumbnailDiagnostics.instance.succeeded(req);
+    ThumbnailDiagnostics.instance.endHeavyOp();
+    expect(ThumbnailDiagnostics.instance.heavyOpsInflight, 0);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(
+      DevLog.recentLines(50).any((l) => l.contains('heavy_ops_inflight=1')),
+      isTrue,
+    );
+  });
 }

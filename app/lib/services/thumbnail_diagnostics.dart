@@ -137,8 +137,18 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   int _totalDecodeErrors = 0;
   int _totalQueueTimeouts = 0;
   int _totalSystemTimeouts = 0;
+  int _heavyOpsInflight = 0;
 
   int get inflight => _open.length;
+  int get heavyOpsInflight => _heavyOpsInflight;
+
+  void beginHeavyOp() {
+    _heavyOpsInflight++;
+  }
+
+  void endHeavyOp() {
+    if (_heavyOpsInflight > 0) _heavyOpsInflight--;
+  }
 
   // Bookkeeping for the [ModeSwitch] timing line (v1.11 batch 3): how many
   // thumbnails found their decoded image in the cache, how many had to issue a
@@ -492,6 +502,7 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     _dragSettlePending = 0;
     _dragSettleFirstMs = null;
     _dragSettleReleased = false;
+    _heavyOpsInflight = 0;
   }
 
   /// Frees a request without recording an outcome (e.g. the card scrolled
@@ -568,7 +579,8 @@ class ThumbnailDiagnostics extends ChangeNotifier {
               'timeout=${_queueTimeouts + _systemTimeouts} '
               'queue=$_queueTimeouts system=$_systemTimeouts '
               'decode_fail=$_decodeErrors avg_ms=$average max_ms=$_maxMs '
-              'max_inflight=$_maxInflight inflight=$inflight',
+              'max_inflight=$_maxInflight inflight=$inflight '
+              'heavy_ops_inflight=$_heavyOpsInflight',
         ),
       );
       _ok = 0;
