@@ -1555,17 +1555,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   /// Marks backed-up local files in [record] as `cloudOnly` without deleting
-  /// local album files (developer-only P3-0 verification helper; removed in P3-2).
+  /// local album files (developer-only P3-0/P3-1 verification helper; removed in P3-2).
   Future<void> _debugMarkFreed(HistoryRecord record) async {
     final id = record.id;
     if (id == null) return;
     final coord = DriveBackupCoordinator.instance;
     final driveIds = <String, String>{};
+    final thumbByItem = <int, HistoryFile>{};
     for (final f in record.files) {
       if (f.status != FileStatus.found) continue;
       final driveId = coord.cloudFileId(record, f);
       if (driveId != null && driveId.isNotEmpty) {
         driveIds['${f.itemIndex}_${f.isImage}'] = driveId;
+        final prev = thumbByItem[f.itemIndex];
+        if (prev == null || (!prev.isImage && f.isImage)) {
+          thumbByItem[f.itemIndex] = f;
+        }
       }
     }
     if (driveIds.isEmpty) {
@@ -1575,6 +1580,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         );
       }
       return;
+    }
+    final thumbItems = <Map<String, String>>[
+      for (final f in thumbByItem.values)
+        if (f.mediaId != null && f.mediaId!.isNotEmpty)
+          {
+            'assetId': DriveBackupCoordinator.assetIdForFile(record, f),
+            'mediaId': f.mediaId!,
+            'mimeType': f.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(f),
+          },
+    ];
+    if (thumbItems.isNotEmpty) {
+      await DriveUploadService.generateFreedThumbs(thumbItems);
     }
     final db = await HistoryDb.instance();
     final updated = await db.markFilesFreed(
@@ -1592,6 +1609,26 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _debugUnmarkFreed(HistoryRecord record) async {
+    final id = record.id;
+    if (id == null) return;
+    final locator = GalleryLocatorService.instance;
+    await locator.scanAlbum(force: true);
+    final db = await HistoryDb.instance();
+    final res = await recoverFreedFilesFromLocator(db, locator, record);
+    if (!mounted) return;
+    if (res.record != null) {
+      _recordStateOf(res.record!).value = res.record!;
+      await _reload();
+      if (!mounted) return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已恢复 ${res.recoveredItems} 项，${res.stillCloudItems} 项仍仅在云端'),
+      ),
+    );
+  }
+
   bool _canDebugMarkFreed(HistoryRecord record) {
     if (_settings?.developerOptionsVisible != true || record.id == null) {
       return false;
@@ -1601,6 +1638,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       (f) =>
           f.status == FileStatus.found &&
           (coord.cloudFileId(record, f)?.isNotEmpty == true),
+    );
+  }
+
+  bool _canDebugUnmarkFreed(HistoryRecord record) {
+    if (_settings?.developerOptionsVisible != true || record.id == null) {
+      return false;
+    }
+    return record.files.any(
+      (f) => f.status == FileStatus.cloudOnly && f.freedAt != null,
     );
   }
 
@@ -1677,6 +1723,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 unawaited(_debugMarkFreed(record));
               },
             ),
+          if (_canDebugUnmarkFreed(record))
+            HistoryMenuTile(
+              icon: Icons.undo,
+              label: '取消已释放标记',
+              onTap: () {
+                Navigator.pop(sheetContext);
+                unawaited(_debugUnmarkFreed(record));
+              },
+            ),
           HistoryMenuTile(
             icon: Icons.checklist,
             label: '多选',
@@ -1688,16 +1743,26 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ]);
         return;
       }
-      if (_canDebugMarkFreed(record)) {
+      if (_canDebugMarkFreed(record) || _canDebugUnmarkFreed(record)) {
         _showCardMenu((sheetContext) => [
-          HistoryMenuTile(
-            icon: Icons.cleaning_services_outlined,
-            label: '将此帖标记为已释放（仅改状态，不删除文件）',
-            onTap: () {
-              Navigator.pop(sheetContext);
-              unawaited(_debugMarkFreed(record));
-            },
-          ),
+          if (_canDebugMarkFreed(record))
+            HistoryMenuTile(
+              icon: Icons.cleaning_services_outlined,
+              label: '将此帖标记为已释放（仅改状态，不删除文件）',
+              onTap: () {
+                Navigator.pop(sheetContext);
+                unawaited(_debugMarkFreed(record));
+              },
+            ),
+          if (_canDebugUnmarkFreed(record))
+            HistoryMenuTile(
+              icon: Icons.undo,
+              label: '取消已释放标记',
+              onTap: () {
+                Navigator.pop(sheetContext);
+                unawaited(_debugUnmarkFreed(record));
+              },
+            ),
           HistoryMenuTile(
             icon: Icons.checklist,
             label: '多选',
@@ -4745,4 +4810,56 @@ int partialCloudOnlyItemCount(HistoryRecord record) {
   final cloud = visible.where(isCloudOnlyHistoryFile).toList();
   if (cloud.isEmpty) return 0;
   return savedMediaEntryCount(cloud);
+}
+
+/// Developer-only P3-1 helper (removed in P3-2): scans [locator] for freed
+/// `cloudOnly` files (`freedAt != null`) in [record] and restores matched ones
+/// to `found` with `mediaId` and cleared `freedAt`.
+@visibleForTesting
+Future<({HistoryRecord? record, int recoveredItems, int stillCloudItems})>
+recoverFreedFilesFromLocator(
+  HistoryDb db,
+  GalleryLocatorService locator,
+  HistoryRecord record,
+) async {
+  final nextFiles = <HistoryFile>[];
+  final recoveredFiles = <HistoryFile>[];
+  final stillCloudFiles = <HistoryFile>[];
+  for (final f in record.files) {
+    if (f.status == FileStatus.cloudOnly && f.freedAt != null) {
+      final asset = await locator.locateAssetAsync(
+        f,
+        record.postId,
+        platform: record.platform,
+      );
+      if (asset != null) {
+        var relPath = f.relativePath;
+        if (relPath == null || relPath.isEmpty) {
+          relPath = await locator.getRelativePath(asset);
+        }
+        final restored = f.copyWith(
+          status: FileStatus.found,
+          mediaId: asset.id,
+          relativePath: relPath,
+          clearFreedAt: true,
+        );
+        nextFiles.add(restored);
+        recoveredFiles.add(restored);
+      } else {
+        nextFiles.add(f);
+        stillCloudFiles.add(f);
+      }
+    } else {
+      nextFiles.add(f);
+    }
+  }
+  HistoryRecord? updated;
+  if (recoveredFiles.isNotEmpty && record.id != null) {
+    updated = await db.recoverFreedFiles(record.id!, nextFiles);
+  }
+  return (
+    record: updated,
+    recoveredItems: savedMediaEntryCount(recoveredFiles),
+    stillCloudItems: savedMediaEntryCount(stillCloudFiles),
+  );
 }

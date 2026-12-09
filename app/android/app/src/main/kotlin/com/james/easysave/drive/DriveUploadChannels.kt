@@ -50,6 +50,7 @@ object DriveUploadChannels {
     @Volatile
     private var sharedScheduler: DriveUploadScheduler? = null
     @Volatile private var sharedThumbnails: DriveCloudThumbnails? = null
+    @Volatile private var sharedFreedThumbs: FreedThumbStore? = null
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
@@ -680,10 +681,13 @@ object DriveUploadChannels {
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
+        val freedThumbs = FreedThumbStore(java.io.File(appContext.filesDir, "freed_thumbs"))
+        sharedFreedThumbs = freedThumbs
         val thumbnails = DriveCloudThumbnails(
             appContext, store, DriveApiClient(), auth.tokenProvider(appContext), checker,
             auth::thumbnailAccountKey,
             { sharedScheduler?.wifiOnly ?: initialWifiOnly },
+            freedThumbs = freedThumbs,
         )
         val postJsonBuilder = NativePostJsonBuilder(
             jobStore = store,
@@ -827,13 +831,63 @@ object DriveUploadChannels {
                 val assetId = call.argument<String>("assetId").orEmpty()
                 val driveFileId = call.argument<String>("driveFileId").orEmpty()
                 val thumbnails = sharedThumbnails
-                if (assetId.isBlank() || driveFileId.isBlank() || thumbnails == null) {
+                val freedThumbs = sharedFreedThumbs
+                    ?: FreedThumbStore(java.io.File(context.applicationContext.filesDir, "freed_thumbs"))
+                if (assetId.isBlank()) {
                     result.success(null)
                     return
                 }
                 scope.launch(Dispatchers.IO) {
-                    val bytes = runCatching { thumbnails.load(assetId, driveFileId) }.getOrNull()
+                    val bytes = runCatching {
+                        if (thumbnails != null && driveFileId.isNotBlank()) {
+                            thumbnails.load(assetId, driveFileId)
+                        } else {
+                            freedThumbs.read(assetId)
+                        }
+                    }.getOrNull()
                     mainHandler.post { result.success(bytes) }
+                }
+            }
+            "generateFreedThumbs" -> {
+                val appContext = context.applicationContext
+                val freedThumbs = sharedFreedThumbs
+                    ?: FreedThumbStore(java.io.File(appContext.filesDir, "freed_thumbs")).also {
+                        sharedFreedThumbs = it
+                    }
+                val itemsRaw = (call.arguments as? Map<*, *>)?.get("items") as? List<*> ?: emptyList<Any?>()
+                scope.launch(Dispatchers.IO) {
+                    val started = System.currentTimeMillis()
+                    var total = 0
+                    var okCount = 0
+                    var failedCount = 0
+                    for (item in itemsRaw) {
+                        val map = item as? Map<*, *> ?: continue
+                        val assetId = (map["assetId"] as? String)?.trim().orEmpty()
+                        val mediaId = (map["mediaId"] as? String)?.trim().orEmpty()
+                        val fallbackMime = (map["mimeType"] as? String)?.trim().orEmpty()
+                        if (assetId.isBlank() || mediaId.isBlank()) continue
+                        total++
+                        val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
+                        if (info == null) {
+                            failedCount++
+                            continue
+                        }
+                        val mime = info.mimeType.ifBlank { fallbackMime }
+                        val ok = freedThumbs.generateFromMedia(appContext, assetId, info.uri, mime)
+                        if (ok) okCount++ else failedCount++
+                    }
+                    val ms = System.currentTimeMillis() - started
+                    DriveLog.d("[FREE] thumb_gen total=$total ok=$okCount failed=$failedCount ms=$ms")
+                    mainHandler.post {
+                        result.success(
+                            mapOf(
+                                "total" to total,
+                                "ok" to okCount,
+                                "failed" to failedCount,
+                                "ms" to ms,
+                            ),
+                        )
+                    }
                 }
             }
             "enqueueUpload" -> {

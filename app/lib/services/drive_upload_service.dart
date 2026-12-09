@@ -498,6 +498,30 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
+  /// v1.16 P3-1: Generates persistent 420px JPEG thumbnails in
+  /// `filesDir/freed_thumbs/` for local media items before freeing space.
+  static Future<Map<String, int>> generateFreedThumbs(
+    List<Map<String, String>> items,
+  ) async {
+    if (items.isEmpty) {
+      return const {'total': 0, 'ok': 0, 'failed': 0, 'ms': 0};
+    }
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'generateFreedThumbs',
+        {'items': items},
+      );
+      return {
+        'total': (res?['total'] as num?)?.toInt() ?? 0,
+        'ok': (res?['ok'] as num?)?.toInt() ?? 0,
+        'failed': (res?['failed'] as num?)?.toInt() ?? 0,
+        'ms': (res?['ms'] as num?)?.toInt() ?? 0,
+      };
+    } on MissingPluginException {
+      return const {'total': 0, 'ok': 0, 'failed': 0, 'ms': 0};
+    }
+  }
+
   /// Creates or updates `posts/<platform>_<postId>.json` on Drive (dedup by postKey).
   static Future<String?> upsertPost({
     required String platform,

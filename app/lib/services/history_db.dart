@@ -1186,6 +1186,25 @@ class HistoryDb {
     return evict;
   }
 
+  final Map<String, Timer> _coalescedNotifyTimers = {};
+  final Map<String, String> _coalescedNotifyReasons = {};
+
+  /// Debounce window used by [notifyChangedCoalesced].
+  @visibleForTesting
+  Duration coalesceNotifyDelay = const Duration(milliseconds: 300);
+
+  /// Coalesces rapid bursts of mutations for the same [postKey] (e.g.
+  /// multi-file `recordDriveRestore`) into a single listener notification.
+  void notifyChangedCoalesced(String postKey, {String reason = 'mutation'}) {
+    _coalescedNotifyTimers.remove(postKey)?.cancel();
+    _coalescedNotifyReasons[postKey] = reason;
+    _coalescedNotifyTimers[postKey] = Timer(coalesceNotifyDelay, () {
+      _coalescedNotifyTimers.remove(postKey);
+      final resolvedReason = _coalescedNotifyReasons.remove(postKey) ?? reason;
+      notifyChanged(resolvedReason);
+    });
+  }
+
   /// Notify every listener that history data changed.
   ///
   /// [reason] ends up in the device log so a bug report shows which mutation
@@ -1219,6 +1238,13 @@ class HistoryDb {
   }
 
   static void resetInstanceForTesting() {
+    for (final db in _readyInstances.values) {
+      for (final timer in db._coalescedNotifyTimers.values) {
+        timer.cancel();
+      }
+      db._coalescedNotifyTimers.clear();
+      db._coalescedNotifyReasons.clear();
+    }
     _instances.clear();
     _readyInstances.clear();
   }
@@ -1792,7 +1818,10 @@ class HistoryDb {
       oldFiles: result.record.files,
       newFiles: result.files,
     );
-    notifyChanged('recordDriveRestore post=$postId');
+    notifyChangedCoalesced(
+      '${platform.trim().toLowerCase()}:${postId.trim()}',
+      reason: 'recordDriveRestore post=$postId',
+    );
     return true;
   }
 
@@ -2695,6 +2724,55 @@ class HistoryDb {
     if (updated != null) {
       _remember(updated!);
       notifyChanged('mark freed post=${updated!.postId}');
+    }
+    return updated;
+  }
+
+  /// v1.16 P3-1: persists [nextFiles] after recovering freed `cloudOnly` files
+  /// back to `found` (e.g. via developer debug "取消已释放标记").
+  Future<HistoryRecord?> recoverFreedFiles(
+    int recordId,
+    List<HistoryFile> nextFiles,
+  ) async {
+    HistoryRecord? updated;
+    await _writeTransaction<void>((txn) async {
+      final rows = await txn.query(
+        'history_records',
+        where: 'id = ?',
+        whereArgs: [recordId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final existing = HistoryRecord.fromMap(rows.first);
+      updated = HistoryRecord(
+        id: existing.id,
+        platform: existing.platform,
+        platformDisplayName: existing.platformDisplayName,
+        postId: existing.postId,
+        authorName: existing.authorName,
+        title: existing.title,
+        caption: existing.caption,
+        aiLabel: existing.aiLabel,
+        aiLabelSource: existing.aiLabelSource,
+        thumbnailUrl: existing.thumbnailUrl,
+        postUrl: existing.postUrl,
+        fileCount: nextFiles.where(isSavedHistoryFile).length,
+        createdAt: existing.createdAt,
+        itemsJson: existing.itemsJson,
+        files: nextFiles,
+        isDeleted: existing.isDeleted,
+        downloadError: existing.downloadError,
+      );
+      await txn.update(
+        'history_records',
+        updated!.toMap(),
+        where: 'id = ?',
+        whereArgs: [recordId],
+      );
+    });
+    if (updated != null) {
+      _remember(updated!);
+      notifyChanged('recover freed post=${updated!.postId}');
     }
     return updated;
   }
