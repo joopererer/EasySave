@@ -3,9 +3,93 @@
 本文按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 整理面向用户的主要变化，中英文逐条对应。
 This file documents notable user-facing changes following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with matching Chinese and English entries.
 
-本稿依据 `docs/tasks/` 的任务文档与交接记录回顾整理；v1.10 已按用户确认的代码版本 0e367c1 定稿并随本节发布。
-
 ## [Unreleased]
+
+## [1.15.0] - 2026-12-09
+
+### 新增 / Added
+
+- **从 Google Drive 恢复（换机与重装找回）**：
+  - 新增「从 Google Drive 恢复」页面与增量目录同步，可对比云端备份与本机记录，查看可恢复的帖子与文件概览，并支持一键恢复或按需恢复到本机相册；
+  - 恢复下载统一经由后台传输队列执行，支持断点续传、遵守「仅 Wi-Fi」设置（移动网络下自动等待 Wi-Fi），且队列与恢复页状态实时同步；
+  - 云端存储按平台归档（媒体位于 `EasySave/media/<platform>/`，去掉了月份一层目录；缩略图位于 `EasySave/thumbs/<platform>/`；帖子信息位于 `EasySave/posts/`），并兼容既有云端文件的识别与迁移。
+- **「仅在云端」筛选与已删除媒体找回**：
+  - 「已保存」页新增「仅在云端」筛选，快速定位已备份到 Drive 但尚未在本机相册中的媒体；
+  - 新增「显示已删除」开关及恢复流程：本机已删但云端有备份的媒体可直接从 Drive 恢复下载；本地与云端均缺失的文件提供「重新下载」；已删除的帖子支持「从记录中移除」；长按菜单新增「重下」；
+  - 在 Google Drive 网页上删除（移到回收站）的文件，App 会识别为云端已删除，不再从回收站恢复。
+- **云端缩略图**：
+  - 「仅在云端」与本机缺失的记录支持加载并缓存 Google Drive 云端缩略图（视频同步提取封面帧），失败项带冷却缓存避免重复请求。
+- **高清预览与保存复用**：
+  - 解析预览页点开大图时先显示低清占位，同时按保存流程相同的画质策略、请求头与按域名匹配的 Cookie 在后台异步加载高清图，完成后约 200ms 淡入替换（保持当前缩放与平移位置）；仅加载当前页并最多预取相邻一页，滑走自动取消，右下角显示实际图片分辨率；
+  - 悬浮球长按预览同样先显示缩略图，再加载高清图；
+  - 高清预览缓存（`preview_hd`，约 300MB LRU、24 小时过期、无全局索引的并发安全设计）在主界面与悬浮球「选择下载」间共享；
+  - 保存时若命中完整且校验通过的高清缓存，直接通过原生传输引擎复用本地文件落盘，写入一致的 XMP 来源信息、触发 Drive 自动备份并同步更新悬浮球、通知与下载队列进度。
+- **分享「选择下载」入口**：
+  - 系统分享面板新增「EasySave：选择下载」入口（无需悬浮窗权限即可选图下载），原「EasySave 后台下载」更名为「EasySave：全部下载」。
+
+- **Restore from Google Drive**:
+  - Added incremental Drive catalog sync and a dedicated **Restore from Google Drive** flow to inspect recoverable posts/files and restore media back to the device gallery on demand or in batch;
+  - Cloud restores run through the unified background transfer queue with byte-range resume, respect the **Wi-Fi only** setting (waiting for Wi-Fi on mobile data), and keep queue and restore states in sync;
+  - Drive storage is organized by platform (`EasySave/media/<platform>/` without the month subfolder, thumbnails in `EasySave/thumbs/<platform>/`, and post metadata in `EasySave/posts/`) with backward compatibility for existing cloud files.
+- **Cloud-Only Filter & Deleted Media Recovery**:
+  - Added a **Cloud-only** filter on the Saved page to surface items backed up to Drive that are not currently on the device;
+  - Added a **Show deleted** toggle and recovery flow: items deleted locally but backed up to Drive restore directly from Drive; items missing both locally and in the cloud offer **Re-download**; deleted posts can be **Removed from records**; long-press menu adds **Re-download**;
+  - Files trashed on Google Drive web are now recognized as deleted in the cloud and will not be restored from Trash.
+- **Cloud Thumbnails**:
+  - Cloud-only and locally missing items now load and cache Drive thumbnails (including video cover frames), with failure-cooldown caching to avoid redundant requests.
+- **HD Image Preview & Save Reuse**:
+  - Opening a full-screen preview image now displays the low-res placeholder immediately while asynchronously fetching the exact save-selected HD candidate (with matching headers and per-domain cookies) and cross-fading (~200ms) without resetting zoom or pan; prefetches at most one adjacent page, cancels off-screen requests, and displays actual image dimensions;
+  - Floating bubble long-press preview also displays the thumbnail first before loading the HD image;
+  - The HD preview cache (`preview_hd`, ~300MB LRU, 24h TTL, lock-free per-entry files) is shared between the main app and the floating bubble's **Choose to Download** flow;
+  - When saving, verified HD cache hits are reused directly via the native transfer engine, preserving XMP provenance embedding, Drive auto-backup triggers, and floating bubble / notification / queue progress updates.
+- **Share "Choose to Download" Entry**:
+  - Added **EasySave: Choose to Download** to the system share sheet (no overlay permission required), and renamed the existing **EasySave 后台下载** entry to **EasySave: Download All** (`EasySave：全部下载`).
+
+### 改进 / Changed
+
+- **云端删除改为移入回收站（更安全）**：删除帖子时勾选「同时删除云端」，现在会将 Google Drive 中的媒体文件、缩略图和帖子信息移入回收站（30 天内可在 Drive 中找回），不再像 v1.14 那样直接永久删除。
+- **传输队列交互完善**：下载队列新增「清空已完成」与删除失败项操作；上传队列显示每条任务的添加或完成时间。
+- **快速滚动条优化**：扩大抓取热区并配置 Android 10+ 右侧系统返回手势排除区；拖动时把手 1:1 跟随手指移动（含放大状态下的轨道与把手尺寸重算）；松手后立即隐藏月份标签，约 1.5 秒后恢复细条并淡出（惯性滚动结束时重置计时）。
+- **已保存页性能与交互改进**：
+  - 优化离线与冷启动流程，启动阶段延后非首屏重型相册扫描与全量解码，首屏更早可交互；
+  - 快速拖动滚动条时暂停无谓解码并显示占位框；新增「回到顶部」缩略图优先队列，快速回顶后优先补齐顶部可见缩略图；
+  - 工具栏改为紧凑图标菜单，移除高风险的「清空历史记录」入口；统一「已保存」导航文案并提升 AI 徽标对比度。
+
+- **Safer Cloud Deletion (Move to Trash)**: When deleting a post with **Also delete from cloud** checked, media files, thumbnails, and post metadata are now moved to the Google Drive Trash (recoverable in Drive within 30 days) instead of being permanently deleted as in v1.14.
+- **Transfer Queue Improvements**: Download queue now supports **Clear completed** and deleting failed items; upload queue shows the added or completed timestamp for each item.
+- **Fast Scrollbar**: Enlarged the drag hit target with Android 10+ right-edge gesture exclusion; thumb now tracks finger movement 1:1 (accounting for expanded thumb/track dimensions); month bubble hides immediately on release and the thumb collapses and fades out ~1.5s after drag or inertial scroll settles.
+- **Saved Page Performance & UX**:
+  - Faster offline/cold startup by deferring heavy album scans and non-viewport work;
+  - Suppresses wasteful thumbnail decoding while dragging (showing clean placeholders) and prioritizes top visible thumbnails via a scroll-to-top priority queue;
+  - Compact icon menus on the toolbar, removed the risky "Clear all history" menu action, unified "Saved" wording, and improved AI badge contrast.
+
+### 修复 / Fixed
+
+- 修复飞行模式下打开 App 崩溃的问题。
+- 修复悬浮球外圈进度与数字计数不同步的问题。
+- 修复已删除帖子的链接在复制后仍提示下载的问题。
+- 修复刚下载的视频或已存在相册的文件偶发误判「不在本机」的问题（`_unreadableIds` 增加过期时间与原生复核，并立即结算既有相册关联）。
+- 修复创作者模式 2×2 四宫格封面在部分尺寸下的渲染异常。
+- 修复部分场景下 Live 图配对/角标显示不一致，以及从帖子重新下载未正确经由解析预览的问题。
+- 统一剪贴板链接去重规则与跨引擎传输通道的后台线程调度，降低主线程卡顿与状态不同步风险。
+
+- Fixed a crash when opening the app in airplane mode.
+- Fixed the floating bubble's outer progress ring falling out of sync with the numeric count.
+- Fixed deleted post links still triggering a download prompt when copied to the clipboard.
+- Fixed false "Not on device" status on newly downloaded or pre-existing gallery videos (added TTL and native re-check to `_unreadableIds`, plus immediate existing-album settlement).
+- Fixed creator-mode 2×2 collage thumbnail layout/rendering issues.
+- Fixed Live Photo pairing/badge inconsistencies and routed post re-downloads properly through parse & preview.
+- Unified clipboard link deduplication and moved transfer channel dispatching off the main thread to reduce jank.
+
+### 已知限制与隐私 / Known Limitations & Privacy
+
+- 相册文件较多时，已保存页缩略图仍可能加载较慢，将在后续版本持续优化。
+- 「释放手机空间」功能将在 **v1.16** 提供。
+- **隐私政策**：[https://joopererer.com/easysave/privacy/](https://joopererer.com/easysave/privacy/)
+- **Known Limitations & Privacy**:
+  - When the device gallery contains a large number of files, thumbnails on the Saved page may still load slowly; further optimization is planned for upcoming releases.
+  - "Free up phone space" will arrive in **v1.16**.
+  - Privacy Policy: [https://joopererer.com/easysave/privacy/](https://joopererer.com/easysave/privacy/)
 
 ## [1.14.0] - 2026-12-02
 

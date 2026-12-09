@@ -10,6 +10,7 @@ abstract final class AppTokens {
   static const primary = Color(0xFFEA3B48);
   static const pinkBg = Color(0xFFFFDCD7);
   static const beigeBg = Color(0xFFF3E9E1);
+  static const thumbPlaceholder = Color(0xFFE6DDD4);
   static const textPrimary = Color(0xFF1E130F);
   static const textSecondary = Color(0xFFA89B92);
 
@@ -19,6 +20,7 @@ abstract final class AppTokens {
   static const darkPrimary = Color(0xFFF26A75);
   static const darkPinkBg = Color(0xFF4A2622);
   static const darkBeigeBg = Color(0xFF33291F);
+  static const darkThumbPlaceholder = Color(0xFF3D342E);
   static const darkTextPrimary = Color(0xFFF5ECE6);
   static const darkTextSecondary = Color(0xFF8D7F76);
 
@@ -83,4 +85,29 @@ class SecondaryBg {
       Theme.of(context).brightness == Brightness.dark
       ? AppTokens.darkBeigeBg
       : AppTokens.beigeBg;
+
+  static Color thumbPlaceholder(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+      ? AppTokens.darkThumbPlaceholder
+      : AppTokens.thumbPlaceholder;
+}
+
+/// Dark/light aware colors for [AiLabelBadge] on card surfaces vs photo overlays.
+abstract final class AiBadgePalette {
+  static Color text(BuildContext context, {bool onMedia = false}) {
+    if (onMedia) return Colors.white;
+    return Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFFFFB4AB)
+        : const Color(0xFFB71C1C);
+  }
+
+  static Color border(BuildContext context) =>
+      Theme.of(context).colorScheme.primary;
+
+  static Color background(BuildContext context, {bool onMedia = false}) {
+    if (onMedia) return Colors.black.withValues(alpha: 0.48);
+    return Theme.of(context).brightness == Brightness.dark
+        ? const Color(0x2EF26A75)
+        : const Color(0x1FEA3B48);
+  }
 }

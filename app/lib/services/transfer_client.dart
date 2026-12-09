@@ -25,6 +25,13 @@ class TransferJobSnapshot {
     this.historyPending = false,
     this.batchTotalCount = 0,
     this.itemIndex,
+    this.platform,
+    this.postId,
+    this.driveAssetId,
+    this.driveFileId,
+    this.waitingWifi = false,
+    this.cloudMissing = false,
+    this.restoreFailure,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -50,6 +57,13 @@ class TransferJobSnapshot {
       historyPending: (map['historyPending'] as bool?) ?? false,
       batchTotalCount: (map['batchTotalCount'] as num?)?.toInt() ?? 0,
       itemIndex: (map['itemIndex'] as num?)?.toInt(),
+      platform: map['platform'] as String?,
+      postId: map['postId'] as String?,
+      driveAssetId: map['driveAssetId'] as String?,
+      driveFileId: map['driveFileId'] as String?,
+      waitingWifi: map['waitingWifi'] == true,
+      cloudMissing: map['cloudMissing'] == true,
+      restoreFailure: map['restoreFailure'] as String?,
     );
   }
 
@@ -74,6 +88,13 @@ class TransferJobSnapshot {
   final bool historyPending;
   final int batchTotalCount;
   final int? itemIndex;
+  final String? platform;
+  final String? postId;
+  final String? driveAssetId;
+  final String? driveFileId;
+  final bool waitingWifi;
+  final bool cloudMissing;
+  final String? restoreFailure;
 }
 
 /// 传输事件基类
@@ -146,6 +167,13 @@ class TransferReresolveRequiredEvent extends TransferEvent {
 
 /// 传输客户端（薄封装）
 class TransferClient {
+  Future<List<String>> enqueueDriveRestore(List<Map<String, Object?>> files) async {
+    final result = await _methodChannel.invokeListMethod<String>(
+      'enqueueDriveRestore',
+      files,
+    );
+    return result ?? const [];
+  }
   TransferClient({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
@@ -226,6 +254,97 @@ class TransferClient {
     int? itemIndex,
     String? role,
     String? mediaId,
+  }) => _invokeEnqueue(
+    jobId: jobId,
+    direction: direction,
+    category: category,
+    batchId: batchId,
+    pairId: pairId,
+    fakePlan: fakePlan,
+    url: url,
+    headers: headers,
+    cookie: cookie,
+    allowedCookieDomains: allowedCookieDomains,
+    policyHosts: policyHosts,
+    mime: mime,
+    policyKey: policyKey,
+    provenance: provenance,
+    batchTotalCount: batchTotalCount,
+    platform: platform,
+    postId: postId,
+    itemIndex: itemIndex,
+    role: role,
+    mediaId: mediaId,
+  );
+
+  Future<String> enqueueWithLocalSource({
+    String? jobId,
+    String direction = 'download',
+    String category = 'image',
+    String? batchId,
+    String? pairId,
+    String? fakePlan,
+    String? url,
+    Map<String, String>? headers,
+    String? cookie,
+    List<String>? allowedCookieDomains,
+    List<Map<String, dynamic>>? policyHosts,
+    String? mime,
+    String? policyKey,
+    Map<String, dynamic>? provenance,
+    int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
+    required String localSourcePath,
+  }) => _invokeEnqueue(
+    jobId: jobId,
+    direction: direction,
+    category: category,
+    batchId: batchId,
+    pairId: pairId,
+    fakePlan: fakePlan,
+    url: url,
+    headers: headers,
+    cookie: cookie,
+    allowedCookieDomains: allowedCookieDomains,
+    policyHosts: policyHosts,
+    mime: mime,
+    policyKey: policyKey,
+    provenance: provenance,
+    batchTotalCount: batchTotalCount,
+    platform: platform,
+    postId: postId,
+    itemIndex: itemIndex,
+    role: role,
+    mediaId: mediaId,
+    localSourcePath: localSourcePath,
+  );
+
+  Future<String> _invokeEnqueue({
+    String? jobId,
+    String direction = 'download',
+    String category = 'image',
+    String? batchId,
+    String? pairId,
+    String? fakePlan,
+    String? url,
+    Map<String, String>? headers,
+    String? cookie,
+    List<String>? allowedCookieDomains,
+    List<Map<String, dynamic>>? policyHosts,
+    String? mime,
+    String? policyKey,
+    Map<String, dynamic>? provenance,
+    int? batchTotalCount,
+    String? platform,
+    String? postId,
+    int? itemIndex,
+    String? role,
+    String? mediaId,
+    String? localSourcePath,
   }) async {
     final result = await _methodChannel.invokeMethod<String>('enqueue', {
       if (jobId != null) 'jobId': jobId,
@@ -251,6 +370,8 @@ class TransferClient {
       if (role != null && role.trim().isNotEmpty) 'role': role.trim(),
       if (mediaId != null && mediaId.trim().isNotEmpty)
         'mediaId': mediaId.trim(),
+      if (localSourcePath != null && localSourcePath.trim().isNotEmpty)
+        'localSourcePath': localSourcePath.trim(),
     }).timeout(_enqueueTimeout);
     if (result == null || result.trim().isEmpty) {
       throw StateError('TransferService enqueue returned empty jobId');
@@ -399,6 +520,12 @@ class TransferClient {
     required String postId,
     required int itemIndex,
     required String role,
+    String? fileName,
+    String? mimeType,
+    int? expectedSize,
+    int? downloadedAt,
+    String? assetId,
+    String? driveFileId,
   }) => {
     'jobId': jobId,
     'mediaId': mediaId,
@@ -406,6 +533,12 @@ class TransferClient {
     'postId': postId,
     'itemIndex': itemIndex,
     'role': role,
+    if (fileName != null && fileName.isNotEmpty) 'fileName': fileName,
+    if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
+    if (expectedSize != null && expectedSize > 0) 'expectedSize': expectedSize,
+    if (downloadedAt != null && downloadedAt > 0) 'downloadedAt': downloadedAt,
+    if (assetId != null) 'assetId': assetId,
+    if (driveFileId != null) 'driveFileId': driveFileId,
   };
 
   /// Post-level metadata for the native posts JSON task (build 110). The body

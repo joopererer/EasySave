@@ -474,5 +474,57 @@ void main() {
       final status = resolveDownloadStatus(batch: batch);
       expect(status.label, '下载中 50%');
     });
+
+    test('finishing job does not advance overall progress beyond done count',
+        () {
+      final j1 = DownloadJob(
+        key: 'd1',
+        label: 'image',
+        itemIndex: 0,
+        isImage: true,
+        urls: ['https://example.com/1.jpg'],
+        filename: '1.jpg',
+      )
+        ..state = JobState.done
+        ..usesNewTransferPipeline = true
+        ..transferState = 'done'
+        ..bytesRead = 1000
+        ..expectedBytes = 1000;
+      final j2 = DownloadJob(
+        key: 'f1',
+        label: 'large_file',
+        itemIndex: 1,
+        isImage: false,
+        urls: ['https://example.com/2.mp4'],
+        filename: '2.mp4',
+      )
+        ..state = JobState.active
+        ..usesNewTransferPipeline = true
+        ..transferState = 'finishing'
+        ..isFinishing = true
+        ..bytesRead = 9500
+        ..expectedBytes = 10000;
+      final j3 = DownloadJob(
+        key: 'q1',
+        label: 'image',
+        itemIndex: 2,
+        isImage: true,
+        urls: ['https://example.com/3.jpg'],
+        filename: '3.jpg',
+      )
+        ..state = JobState.queued
+        ..usesNewTransferPipeline = true
+        ..transferState = 'queued';
+
+      // FINISHING must contribute 0 to overall; only done counts.
+      final overall = DownloadBatch.computeTransferBatchOverallProgress(
+        [j1, j2, j3],
+        totalCount: 3,
+      );
+      expect(overall, closeTo(1.0 / 3.0, 0.001));
+
+      // Outer ring must not exceed (doneCount+1)/totalCount.
+      expect(overall, lessThanOrEqualTo(2.0 / 3.0));
+    });
   });
 }

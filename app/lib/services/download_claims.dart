@@ -3,8 +3,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 class AlreadyDownloading implements Exception {
+  const AlreadyDownloading([this.batchId]);
+
+  final String? batchId;
+
   @override
-  String toString() => '已在下载中';
+  String toString() => '该帖子正在处理中';
 }
 
 /// Android's registry is shared by both engines; desktop uses this isolate's

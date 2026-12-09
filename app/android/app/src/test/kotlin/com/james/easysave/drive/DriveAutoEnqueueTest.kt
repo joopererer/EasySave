@@ -2,11 +2,21 @@ package com.james.easysave.drive
 
 import android.content.Context
 import com.james.easysave.transfer.Direction
+import com.james.easysave.transfer.DriveRestoreSource
+import com.james.easysave.transfer.DriveRestoreQueue
 import com.james.easysave.transfer.JobCategory
 import com.james.easysave.transfer.JobState
 import com.james.easysave.transfer.TransferJob
+import com.james.easysave.transfer.TransferChannels
 import com.james.easysave.transfer.TransferStore
+import com.james.easysave.transfer.TransferScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,6 +27,111 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class DriveAutoEnqueueTest {
+
+    @Test
+    fun insufficientSpaceDoesNotCreateRestoreJobs() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        TransferStore(context).use { transfers ->
+            val scheduler = TransferScheduler(transfers, scope = scope)
+            try {
+                DriveUploadStore(context).use { uploads ->
+                    uploads.upsertRemoteMediaCache(
+                        DriveCachedRemoteMedia(
+                            "space-file", "xhs:space-post#1:main", 2048,
+                            md5 = "d41d8cd98f00b204e9800998ecf8427e",
+                            platform = "xhs", postId = "space-post",
+                        )
+                    )
+                }
+                val queue = DriveRestoreQueue(context, scheduler, availableSpace = { 2048 })
+                val error = runCatching {
+                    queue.enqueue(listOf(mapOf(
+                        "platform" to "xhs", "postId" to "space-post", "itemIndex" to 1,
+                        "role" to "main", "filename" to "original.jpg", "savedAt" to 1L,
+                    )))
+                }.exceptionOrNull()
+                assertEquals("storage_full", (error as DriveRestoreQueue.Rejected).code)
+                assertTrue(transfers.getAllJobs().none { it.jobId.startsWith("drive-restore-") })
+            } finally {
+                scheduler.shutdown()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun restoredCloudOnlyAssetIsNotUploadedByHistoryAck() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        setAutoBackup(context, true)
+        val ack = TransferChannels.AckHistoryFile(
+            "restore-job", "new-media-id", "xhs", "restore-post", 1, "main",
+            mimeType = "image/jpeg",
+            assetId = "xhs:restore-post#1:main",
+            driveFileId = "drive-file",
+        )
+        val source = DriveRestoreSource(
+            "drive-file", "xhs:restore-post#1:main", "account",
+            "d41d8cd98f00b204e9800998ecf8427e", 0, "original.jpg", 1700000000000L,
+        )
+        TransferStore(context).use { transfers ->
+            DriveUploadStore(context).use { uploads ->
+                val ledger = DriveRestoreLedger(uploads)
+                assertNull(ledger.recordRestored(source, ack.copy(assetId = "different")))
+                assertNull(ledger.recordRestored(source, ack.copy(driveFileId = "different")))
+                assertNull(uploads.getJob(source.assetId))
+                assertEquals(DriveJobState.DONE, ledger.recordRestored(source, ack)?.state)
+                val enqueued = mutableListOf<DriveUploadJob>()
+                DriveUploadChannels.maybeAutoEnqueueFromAck(
+                    context, listOf(ack.jobId), transfers,
+                    ackFiles = listOf(ack),
+                    driveStoreOverride = uploads,
+                    sidecarFinder = { _, _ -> null },
+                    startServiceFn = {},
+                    enqueueFn = { jobs -> enqueued.addAll(jobs); jobs.size },
+                )
+                assertTrue(enqueued.isEmpty())
+                assertEquals(ack.mediaId, uploads.getJob(source.assetId)?.mediaId)
+                assertEquals(source.fileId, uploads.getJob(source.assetId)?.driveFileId)
+                assertNull(ledger.recordMissing(source.copy(fileId = "stale-file")))
+                assertEquals(DriveJobState.CLOUD_MISSING, ledger.recordMissing(source)?.state)
+                val redownload = ack.copy(jobId = "original-source-download", assetId = null, driveFileId = null)
+                DriveUploadChannels.maybeAutoEnqueueFromAck(
+                    context, listOf(redownload.jobId), transfers,
+                    ackFiles = listOf(redownload),
+                    driveStoreOverride = uploads,
+                    sidecarFinder = { _, _ -> null },
+                    startServiceFn = {},
+                    enqueueFn = { jobs -> enqueued.addAll(jobs); jobs.size },
+                )
+                assertEquals(source.assetId, enqueued.single().assetId)
+                assertNull(enqueued.single().driveFileId)
+            }
+        }
+    }
+
+    @Test
+    fun missingCloudOnlyAssetStopsUsingTheRemoteCache() {
+        val context = RuntimeEnvironment.getApplication()
+        val source = DriveRestoreSource(
+            "missing-file", "xhs:missing-post#2:main", "account",
+            "d41d8cd98f00b204e9800998ecf8427e", 0, "original.jpg", 1700000000000L,
+        )
+        DriveUploadStore(context).use { uploads ->
+            uploads.upsertRemoteMediaCache(
+                DriveCachedRemoteMedia(
+                    source.fileId, source.assetId, source.size,
+                    platform = "xhs", postId = "missing-post", itemIndex = 2,
+                )
+            )
+            val missing = DriveRestoreLedger(uploads).recordMissing(source)
+            assertEquals(DriveJobState.CLOUD_MISSING, missing?.state)
+            assertEquals(DriveJobState.CLOUD_MISSING, uploads.getJob(source.assetId)?.state)
+            assertTrue(uploads.getAllRemoteMediaCaches().none { it.driveFileId == source.fileId })
+        }
+    }
 
     private fun setupConnectedAuth(context: Context) {
         context.getSharedPreferences("drive_prototype_prefs", Context.MODE_PRIVATE).edit()
@@ -157,6 +272,194 @@ class DriveAutoEnqueueTest {
             )
         } finally {
             store.close()
+        }
+    }
+
+    @Test
+    fun `post localDeleted mark and ack clear`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = DriveUploadStore(context, "post_del_ack_${System.nanoTime()}.db")
+        try {
+            val deletedJob = DriveUploadJob(
+                assetId = "xhs:post_del#1:main",
+                mediaId = "501",
+                platform = "xhs",
+                postId = "post_del",
+                itemIndex = 1,
+                role = "main",
+                fileName = "f1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_501",
+                md5 = "md5_501",
+                localDeletedAt = 1_700_050_000_000L,
+            )
+            store.upsertJob(deletedJob)
+            store.upsertPostMeta(
+                DrivePostMeta(
+                    postKey = "xhs:post_del",
+                    platform = "xhs",
+                    postId = "post_del",
+                    title = "orig",
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+
+            val enqueuedReasons = mutableListOf<Triple<String, String, String>>()
+            val (marked, enqDel) = DriveUploadChannels.markPostsLocalDeleted(
+                context = context,
+                posts = listOf("xhs" to "post_del", "xhs" to "never_backed_up"),
+                nowMs = 1_700_100_000_000L,
+                storeOverride = store,
+                checkAuth = { true },
+                startServiceFn = {},
+                enqueuePostJsonFn = { platform, postId, reason ->
+                    enqueuedReasons.add(Triple(platform, postId, reason))
+                    true
+                },
+            )
+            assertEquals(1, marked)
+            assertEquals(1, enqDel)
+            assertEquals(1_700_100_000_000L, store.getPostMeta("xhs:post_del")?.localDeletedAt)
+            assertNull(store.getPostMeta("xhs:never_backed_up"))
+            assertEquals(listOf(Triple("xhs", "post_del", "content_changed")), enqueuedReasons)
+
+            // Verify generated JSON before re-download carries post-level localDeleted.
+            val deletedJson = NativePostJsonBuilder(store, store).build("xhs", "post_del")!!
+            assertTrue(deletedJson.contains("\"localDeleted\":true"))
+
+            // Re-download occurs -> ackHistoryWritten updates metadata and calls clearLocalDeletedOnAck.
+            // Even when autoBackup is OFF, localDeleted on post & job is cleared and JSON rewrite queues.
+            store.upsertPostMeta(
+                DrivePostMeta(
+                    postKey = "xhs:post_del",
+                    platform = "xhs",
+                    postId = "post_del",
+                    title = "orig",
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+            enqueuedReasons.clear()
+            val ackFiles = listOf(
+                com.james.easysave.transfer.TransferChannels.AckHistoryFile(
+                    jobId = "re_dl_1",
+                    mediaId = "502",
+                    platform = "xhs",
+                    postId = "post_del",
+                    itemIndex = 1,
+                    role = "main",
+                ),
+            )
+            val (clearedCount, enqClear) = DriveUploadChannels.clearLocalDeletedOnAck(
+                context = context,
+                postMetas = listOf(
+                    DrivePostMeta(
+                        postKey = "xhs:post_del",
+                        platform = "xhs",
+                        postId = "post_del",
+                        title = "orig",
+                        downloadedAt = 1_700_000_000_000L,
+                    ),
+                ),
+                ackFiles = ackFiles,
+                storeOverride = store,
+                checkAuth = { true },
+                startServiceFn = {},
+                enqueuePostJsonFn = { platform, postId, reason ->
+                    enqueuedReasons.add(Triple(platform, postId, reason))
+                    true
+                },
+            )
+            assertEquals(1, clearedCount)
+            assertEquals(1, enqClear)
+            assertNull(store.getPostMeta("xhs:post_del")?.localDeletedAt)
+            assertNull(store.getJob("xhs:post_del#1:main")?.localDeletedAt)
+            assertEquals(listOf(Triple("xhs", "post_del", "content_changed")), enqueuedReasons)
+
+            val clearedJson = NativePostJsonBuilder(store, store).build("xhs", "post_del")!!
+            assertTrue(!clearedJson.contains("localDeleted"))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `associated ack without transfer row enqueues unless already done`() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        setAutoBackup(context, true)
+        val transferStore = TransferStore(context, "auto_assoc_t_${System.nanoTime()}.db")
+        val driveStore = DriveUploadStore(context, "auto_assoc_d_${System.nanoTime()}.db")
+        try {
+            val ackFiles = listOf(
+                com.james.easysave.transfer.TransferChannels.AckHistoryFile(
+                    jobId = "assoc:b_assoc_1:b_assoc_1-0",
+                    mediaId = "701",
+                    platform = "xhs",
+                    postId = "post_assoc_701",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "post_assoc_701_1.mp4",
+                    mimeType = "video/mp4",
+                    expectedSize = 3138698L,
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+            val enqueued = mutableListOf<DriveUploadJob>()
+            DriveUploadChannels.maybeAutoEnqueueFromAck(
+                context = context,
+                jobIds = listOf("assoc:b_assoc_1:b_assoc_1-0"),
+                store = transferStore,
+                ackFiles = ackFiles,
+                driveStoreOverride = driveStore,
+                sidecarFinder = { _, _ -> null },
+                startServiceFn = {},
+                enqueueFn = { jobs ->
+                    enqueued.addAll(jobs)
+                    jobs.size
+                },
+            )
+            assertEquals(1, enqueued.size)
+            assertEquals("xhs:post_assoc_701#1:main", enqueued.first().assetId)
+            assertEquals("701", enqueued.first().mediaId)
+            assertEquals("post_assoc_701_1.mp4", enqueued.first().fileName)
+            assertEquals(3138698L, enqueued.first().expectedSize)
+
+            // Mark the item already backed up on Drive; associating it again (even with a
+            // refreshed mediaId) must NOT re-enqueue an upload.
+            driveStore.upsertJob(
+                enqueued.first().copy(
+                    state = DriveJobState.DONE,
+                    driveFileId = "drv_already_701",
+                ),
+            )
+            enqueued.clear()
+            val ackRefreshed = listOf(
+                ackFiles.single().copy(mediaId = "702"),
+            )
+            DriveUploadChannels.maybeAutoEnqueueFromAck(
+                context = context,
+                jobIds = listOf("assoc:b_assoc_1:b_assoc_1-0"),
+                store = transferStore,
+                ackFiles = ackRefreshed,
+                driveStoreOverride = driveStore,
+                sidecarFinder = { _, _ -> null },
+                startServiceFn = {},
+                enqueueFn = { jobs ->
+                    enqueued.addAll(jobs)
+                    jobs.size
+                },
+            )
+            assertTrue(enqueued.isEmpty())
+            val stored = driveStore.getJob("xhs:post_assoc_701#1:main")!!
+            assertEquals(DriveJobState.DONE, stored.state)
+            assertEquals("drv_already_701", stored.driveFileId)
+            assertEquals("702", stored.mediaId)
+        } finally {
+            driveStore.close()
+            transferStore.close()
         }
     }
 }

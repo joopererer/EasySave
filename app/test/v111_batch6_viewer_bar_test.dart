@@ -340,7 +340,10 @@ void main() {
     // The tap target and the row height are unchanged.
     expect(tester.getRect(find.byKey(const Key('browser_more'))).height, 48);
 
+    // Let the already scheduled PhotoManager decode callback run before teardown.
+    await tester.pump(Duration.zero);
     await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(Duration.zero);
   });
 
   testWidgets('the 更多 menu hugs its entries', (tester) async {

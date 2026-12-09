@@ -7,10 +7,7 @@ import 'package:flutter/material.dart';
 import '../widgets/ai_label_badge.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:photo_manager/photo_manager.dart';
-import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/error_copy.dart';
@@ -37,6 +34,7 @@ import '../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/history_browser_flow.dart';
+import '../widgets/history_cards.dart';
 import '../widgets/parse_feedback.dart';
 import '../widgets/shared.dart';
 import 'batch_page.dart';
@@ -107,7 +105,6 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// resolved without a prompt, e.g. because they were already downloaded).
   /// Mirrors [_persistPromptedClipKey] so the process list never disagrees
   /// with the persisted ring.
-  static const String _promptedClipsKey = 'clipboard_prompted_keys';
   static const int _promptedClipsKeep = 8;
   final List<String> _promptedClips = [];
 
@@ -418,24 +415,16 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// bubble). Matching is done by post id, so a short link (xhslink) still
   /// matches the record stored under its canonical url.
   Future<bool> _alreadyDownloaded(String link, {String? resolvedUrl}) async {
-    if (isLinkKnown(link, _knownPosts, resolvedUrl: resolvedUrl)) return true;
     try {
       final db = await HistoryDb.instance();
-      if (await db.findRecordByLink(link, resolvedUrl: resolvedUrl) != null) {
-        return true;
+      var record = await db.findRecordByLink(link, resolvedUrl: resolvedUrl);
+      if (record == null && resolvedUrl == null) {
+        final resolved = await _resolveShortLinkQuiet(link);
+        if (resolved != null) {
+          record = await db.findRecordByLink(link, resolvedUrl: resolved);
+        }
       }
-    } catch (_) {}
-    if (resolvedUrl != null) return false;
-    String? resolved;
-    try {
-      resolved = await _resolveShortLinkQuiet(link);
-      if (resolved == null) return false;
-      if (isLinkKnown(link, _knownPosts, resolvedUrl: resolved)) return true;
-    } catch (_) {}
-    try {
-      final db = await HistoryDb.instance();
-      final record = await db.findRecordByLink(link, resolvedUrl: resolved);
-      return record != null;
+      return record?.hasCompleteLocalMedia ?? false;
     } catch (_) {
       return false;
     }
@@ -461,46 +450,41 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// the in-memory batches with the other engine's snapshots;
   /// [previewBatchForPost] matches by platform + post id).
   Future<bool> _isPostInQueue(String link, {String? resolvedUrl}) async {
-    final identity = postIdentityOfUrl(link, resolvedUrl: resolvedUrl);
-    if (identity == null) return false;
     try {
       final batches =
           await DownloadManager.instance.liveBatches().timeout(
                 const Duration(seconds: 2),
               );
-      final batch = previewBatchForPost(
-        batches,
-        identity.platform,
-        identity.postId,
+      return await matchesActiveBatchOrBubbleUrl(
+        link,
+        resolvedUrl: resolvedUrl,
+        batches: batches.map(
+          (b) => (
+            batchId: b.batchId,
+            postUrl: b.postUrl,
+            isTerminal: b.isTerminal,
+          ),
+        ),
       );
-      return batch != null && !batch.isTerminal;
     } catch (_) {
       return false;
     }
   }
 
-  /// build 114: loads the persisted ring of clipboard texts that were already
-  /// prompted (or resolved), so the same content never prompts twice across
-  /// restarts.
+  /// build 114 / v1.15: always reloads the persisted ring of clipboard texts
+  /// across isolates so keys saved by the bubble or another tab are visible.
   Future<void> _loadPromptedClips() async {
-    if (_promptedClips.isNotEmpty) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      _promptedClips
-        ..clear()
-        ..addAll(
-          prefs.getStringList(_promptedClipsKey) ?? const <String>[],
-        );
-    } catch (_) {
-      // Unreadable prefs: behave as "nothing prompted yet".
-    }
+    final loaded = await loadPromptedClipKeys();
+    _promptedClips
+      ..clear()
+      ..addAll(loaded);
   }
 
   /// build 114: remembers [key] as prompted (ring of
   /// [_promptedClipsKeep]) and persists the ring. Null keys (text without a
   /// usable link) are ignored.
   Future<void> _rememberPromptedClip(String? key) async {
-    if (key == null) return;
+    if (key == null || key.isEmpty) return;
     _promptedClips.remove(key);
     _promptedClips.add(key);
     if (_promptedClips.length > _promptedClipsKeep) {
@@ -509,12 +493,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
         _promptedClips.length - _promptedClipsKeep,
       );
     }
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_promptedClipsKey, List.of(_promptedClips));
-    } catch (_) {
-      // Unreadable prefs: keep in-memory ring only.
-    }
+    await rememberPromptedClipKey(key);
   }
 
   /// Clear leftovers in the input box: when every link in it is already in
@@ -530,6 +509,18 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     }
   }
 
+  void _logClipDecision({
+    required bool showPrompt,
+    String? reason,
+    String? key,
+  }) {
+    final scrubbedKey = (key == null || key.isEmpty) ? 'none' : DevLog.scrub(key);
+    final msg = showPrompt
+        ? '[CLIP] show reason=prompt key=$scrubbedKey'
+        : '[CLIP] skip reason=${reason ?? 'unknown'} key=$scrubbedKey';
+    unawaited(DevLog.write('CLIP', msg)); // i18n:ignore 日志
+  }
+
   Future<void> _checkClipboard() async {
     _clearStaleInput();
     final settings = await AppSettings.load();
@@ -543,18 +534,30 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     // extractLink filters it out and no prompt ever appears.
     final yt = extractYouTubeLink(text);
     if (yt != null) {
-      if (yt == _lastLink || yt == _linkController.text.trim()) return;
-      _lastLink = yt;
-      if (_promptedClips.contains(yt)) {
-        unawaited(
-          DevLog.write(
-            'CLIP',
-            '[CLIP] skip reason=${ClipPromptSkipReason.alreadyPrompted.name} key=$yt',
-          ),
-        ); // i18n:ignore 日志
+      final clipKey = clipboardKeyOf(yt) ?? yt;
+      final alreadyPrompted =
+          _promptedClips.contains(clipKey) || yt == _lastLink;
+      final inHistory = alreadyPrompted
+          ? false
+          : await _alreadyDownloaded(yt);
+      final inQueue = alreadyPrompted
+          ? false
+          : await _isPostInQueue(yt);
+      final decision = clipPromptDecision(
+        promptedKey: alreadyPrompted ? clipKey : null,
+        inHistory: inHistory,
+        inQueue: inQueue,
+      );
+      _logClipDecision(
+        showPrompt: decision.showPrompt,
+        reason: decision.reason?.name,
+        key: clipKey,
+      );
+      if (!decision.showPrompt) {
         return;
       }
-      await _rememberPromptedClip(yt);
+      _lastLink = yt;
+      await _rememberPromptedClip(clipKey);
       if (!mounted) return;
       final go = await showDialog<bool>(
         context: context,
@@ -580,17 +583,38 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     if (links.isEmpty || !mounted) return;
     if (links.length > 1) {
       final key = 'batch:${links.join('|')}';
-      if (key == _lastLink) return;
-      _lastLink = key;
-      if (_promptedClips.contains(key)) {
-        unawaited(
-          DevLog.write(
-            'CLIP',
-            '[CLIP] skip reason=${ClipPromptSkipReason.alreadyPrompted.name} key=$key',
-          ),
-        ); // i18n:ignore 日志
+      final alreadyPrompted =
+          _promptedClips.contains(key) || key == _lastLink;
+      var inHistory = false;
+      var inQueue = false;
+      if (!alreadyPrompted) {
+        var allHandled = true;
+        inHistory = true;
+        for (final itemLink in links) {
+          final resolvedItem = await _resolveShortLinkQuiet(itemLink);
+          final known =
+              await _alreadyDownloaded(itemLink, resolvedUrl: resolvedItem);
+          if (!known) inHistory = false;
+          if (!known && !await _isPostInQueue(itemLink, resolvedUrl: resolvedItem)) {
+            allHandled = false;
+          }
+        }
+        inQueue = allHandled && !inHistory;
+      }
+      final decision = clipPromptDecision(
+        promptedKey: alreadyPrompted ? key : null,
+        inHistory: inHistory,
+        inQueue: inQueue,
+      );
+      _logClipDecision(
+        showPrompt: decision.showPrompt,
+        reason: decision.reason?.name,
+        key: key,
+      );
+      if (!decision.showPrompt) {
         return;
       }
+      _lastLink = key;
       await _rememberPromptedClip(key);
       if (!mounted) return;
       final go = await showDialog<bool>(
@@ -618,47 +642,47 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
       return;
     }
     final link = links.single;
-    if (link == _lastLink) return;
-    _lastLink = link;
-    // Same URL as the input box: one tap away, don't nag again.
-    if (link == _linkController.text.trim()) return;
-    // build 114: the prompt must not nag for a post that is already known
-    // (in history, any engine) or already downloading (queued by the main or
-    // the background engine), and the same clipboard content must only ever
-    // prompt once — even after an app restart. All three checks reuse the
-    // existing dedupe/query logic; nothing new is invented here.
-    final clipKey = clipboardKeyOf(text);
+    final clipKey = clipboardKeyOf(text) ?? linkKey(link);
     final alreadyPrompted =
-        clipKey != null && _promptedClips.contains(clipKey);
+        (clipKey.isNotEmpty && _promptedClips.contains(clipKey)) ||
+        link == _lastLink;
     final resolved =
         alreadyPrompted ? null : await _resolveShortLinkQuiet(link);
     final inHistory = alreadyPrompted
         ? false
-        : (await _alreadyDownloaded(link, resolvedUrl: resolved) ||
-            isLinkKnown(link, _knownPosts, resolvedUrl: resolved));
+        : await _alreadyDownloaded(link, resolvedUrl: resolved);
     final inQueue = alreadyPrompted
         ? false
         : await _isPostInQueue(link, resolvedUrl: resolved);
     final decision = clipPromptDecision(
-      promptedKey: alreadyPrompted ? clipKey : null,
+      promptedKey: alreadyPrompted && clipKey.isNotEmpty ? clipKey : null,
       inHistory: inHistory,
       inQueue: inQueue,
     );
     if (!decision.showPrompt) {
-      unawaited(
-        DevLog.write(
-          'CLIP',
-          '[CLIP] skip reason=${decision.reason!.name} key=$clipKey',
-        ),
-      ); // i18n:ignore 日志
-      if (decision.reason != ClipPromptSkipReason.alreadyPrompted) {
-        await _rememberPromptedClip(clipKey);
-      }
+      _logClipDecision(
+        showPrompt: false,
+        reason: decision.reason!.name,
+        key: clipKey,
+      );
       return;
     }
     // An external entry (bubble) may have claimed this link, or started a
     // parse, while the history lookup was awaiting.
-    if (!mounted || _busy || _externalLink == link) return;
+    if (!mounted || _busy || _externalLink == link) {
+      _logClipDecision(
+        showPrompt: false,
+        reason: 'busy_or_external',
+        key: clipKey,
+      );
+      return;
+    }
+    _logClipDecision(
+      showPrompt: true,
+      reason: 'prompt',
+      key: clipKey,
+    );
+    _lastLink = link;
     await _rememberPromptedClip(clipKey);
     if (!mounted) return;
     final go = await showDialog<bool>(
@@ -840,6 +864,13 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   /// [entry] names the entry point (bubble / clipboard / share / input ...) and
   /// is what the DevLog line reports, so a device log shows which door the
   /// request came through. The dedup rule itself lives in [PreviewOpenGuard].
+  String? _historyRedownloadLink;
+
+  Future<void> redownloadHistoryPost(String link) async {
+    _historyRedownloadLink = link.trim();
+    await _resolve(link, entry: 'refresh');
+  }
+
   Future<void> _resolve(String link, {String entry = 'input'}) async {
     final tap = Stopwatch()..start();
     var waitMs = 0;
@@ -851,6 +882,8 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     }
     log('tap');
     final normalized = link.trim();
+    if (_historyRedownloadLink != normalized) _historyRedownloadLink = null;
+    final preferMissing = _historyRedownloadLink == normalized;
     final postId = postIdOfUrl(normalized);
     if (PreviewRouteObserver.instance.revealPreview(postId)) {
       log('previewShown', dedup: true);
@@ -950,6 +983,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
       });
       final shown = PreviewPage.open(context,
         post: outcome.data, rawImages: outcome.rawImages,
+        preferMissing: preferMissing,
         onSaved: () { if (mounted) _linkController.clear(); },
       );
       log('previewShown');
@@ -1552,77 +1586,22 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     }
   }
 
-  /// 48px leading thumbnail; reads local album asset without CDN requests.
+  /// 48px leading thumbnail sharing the unified fallback chain:
+  /// local thumbnail (with video frame fallback & failure TTL) -> cached cover ->
+  /// network cover -> neutral placeholder (never broken_image).
   Widget? _thumbOf(BuildContext context, HistoryRecord record) {
-    final locator = GalleryLocatorService.instance;
-
-    AssetEntity? asset;
-    for (final f in record.files) {
-      asset =
-          locator.getAssetById(f.mediaId) ??
-          locator.locateAsset(f, record.postId);
-      if (asset != null) break;
-    }
-
-    if (asset != null) {
-      return ClipRRect(
-        borderRadius: const BorderRadius.all(Radius.circular(8)),
-        child: Container(
-          width: 48,
-          height: 48,
-          color: SecondaryBg.beige(context),
-          child: Image(
-            image: AssetEntityImageProvider(
-              asset,
-              isOriginal: false,
-              thumbnailSize: LocalThumbnailTiers.small,
-            ),
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-              if (wasSynchronouslyLoaded) return child;
-              return AnimatedOpacity(
-                opacity: frame == null ? 0.0 : 1.0,
-                duration: const Duration(milliseconds: 200),
-                curve: Curves.easeOut,
-                child: child,
-              );
-            },
-            errorBuilder: (_, __, ___) => const Center(
-              child: Icon(Icons.broken_image, size: 24, color: Colors.grey),
-            ),
-          ),
-        ),
-      );
-    }
-
-    final allNotFound =
-        record.files.isNotEmpty &&
-        record.files.every((f) => f.status == FileStatus.notFound);
-
-    if (locator.isFullyAuthorized && locator.scanned && allNotFound) {
-      return Container(
+    return ClipRRect(
+      borderRadius: const BorderRadius.all(Radius.circular(8)),
+      child: SizedBox(
         width: 48,
         height: 48,
-        decoration: BoxDecoration(
-          color: Colors.grey.shade200,
-          borderRadius: const BorderRadius.all(Radius.circular(8)),
+        child: HistoryThumb(
+          record: record,
+          width: 48,
+          height: 48,
+          thumbnailSize: LocalThumbnailTiers.small,
+          fit: BoxFit.cover,
         ),
-        child: const Icon(Icons.broken_image, size: 24, color: Colors.grey),
-      );
-    }
-
-    return Container(
-      width: 48,
-      height: 48,
-      decoration: BoxDecoration(
-        color: SecondaryBg.beige(context),
-        borderRadius: const BorderRadius.all(Radius.circular(8)),
-      ),
-      child: const Icon(
-        Icons.photo_outlined,
-        size: 24,
-        color: AppTokens.textSecondary,
       ),
     );
   }

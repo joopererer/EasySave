@@ -372,7 +372,6 @@ class DriveUploadSchedulerTest {
         folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
         folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
         folderCache.putFolderId("f_media/x", "f_x", "f_media", "x")
-        folderCache.putFolderId("f_x/2023-11", "f_ym", "f_x", "2023-11")
 
         val sched = makeScheduler(
             mapOf("12" to ResolvedDriveSource(ByteArraySource(bytes), 300L, "video/mp4", "v.mp4")),
@@ -380,8 +379,8 @@ class DriveUploadSchedulerTest {
 
         // 1. findByAssetId -> empty
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        // 2-5. verifyCached 4 levels
-        repeat(4) {
+        // 2-4. verifyCached 3 levels
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
         }
         // 6. session init
@@ -436,7 +435,6 @@ class DriveUploadSchedulerTest {
             folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
             folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
             folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
-            folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
 
             val events = CopyOnWriteArrayList<DriveUploadProgressEvent>()
             val sched = makeScheduler(
@@ -448,10 +446,10 @@ class DriveUploadSchedulerTest {
                 eventsOut = events,
             )
 
-            // Queue responses for 3 sequential uploads (each: findByAssetId, 4 folder checks, init, put)
+            // Queue responses for 3 sequential uploads (each: findByAssetId, 3 folder checks, init, put)
             listOf(b1 to "d1", b2 to "d2", b3 to "d3").forEachIndexed { idx, (bytes, drvId) ->
                 server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-                repeat(4) {
+                repeat(3) {
                     server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
                 }
                 val sUrl = server.url("/upload/seq/$idx").toString()
@@ -535,19 +533,18 @@ class DriveUploadSchedulerTest {
                 expectedSize = 2048L,
                 uploadedBytes = 1024L,
                 state = DriveJobState.UPLOADING,
-                folderId = "f_ym",
+                folderId = "f_tt",
                 sessionUri = savedSessionUrl,
             ),
         )
 
         // 1. findByAssetId -> empty (not yet finished on Drive)
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        // 2. ensureMediaFolderPath -> verify 4 cached folders (or create if needed)
+        // 2. ensureMediaFolderPath -> verify 3 cached folders (or create if needed)
         folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
         folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
         folderCache.putFolderId("f_media/tiktok", "f_tt", "f_media", "tiktok")
-        folderCache.putFolderId("f_tt/2023-11", "f_ym", "f_tt", "2023-11")
-        repeat(4) {
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
         }
         // 3. offset probe on savedSessionUrl returns 308 Range: bytes=0-1023
@@ -640,7 +637,6 @@ class DriveUploadSchedulerTest {
         folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
         folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
         folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
-        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
 
         val validated = AtomicBoolean(true)
         val checker = object : NetworkCapabilityChecker {
@@ -649,8 +645,8 @@ class DriveUploadSchedulerTest {
 
         // 1. findByAssetId
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        // 2. 4 folder checks
-        repeat(4) {
+        // 2. 3 folder checks
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
         }
         // 3. session init
@@ -708,7 +704,6 @@ class DriveUploadSchedulerTest {
         folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
         folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
         folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
-        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
 
         val cleared = AtomicBoolean(false)
         val authCalls = AtomicInteger(0)
@@ -730,8 +725,8 @@ class DriveUploadSchedulerTest {
         server.enqueue(MockResponse.Builder().code(401).build())
         // 2. retry findByAssetId with fresh_tok -> 200
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        // 3. 4 folder checks
-        repeat(4) {
+        // 3. 3 folder checks
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
         }
         val sUrl = server.url("/upload/401/1").toString()
@@ -780,7 +775,7 @@ class DriveUploadSchedulerTest {
         }
 
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        repeat(4) {
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
         }
         val sUrl = server.url("/upload/wifi/1").toString()
@@ -824,10 +819,37 @@ class DriveUploadSchedulerTest {
     }
 
     @Test
+    fun `wifiOnly parks an active upload when the network becomes metered`() = runBlocking {
+        val unmetered = AtomicBoolean(true)
+        val checker = object : NetworkCapabilityChecker {
+            override fun isDefaultNetworkValidated() = true
+            override fun isDefaultNetworkUnmetered() = unmetered.get()
+        }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""")
+            .headersDelay(5, java.util.concurrent.TimeUnit.SECONDS).build())
+        val bytes = ByteArray(128)
+        val sched = makeScheduler(
+            mapOf("50" to ResolvedDriveSource(ByteArraySource(bytes), 128L, "image/jpeg", "wifi.jpg")),
+            networkChecker = checker,
+        )
+        val assetId = "xhs:wifi-switch#1:main"
+        sched.setWifiOnly(true)
+        sched.enqueue(listOf(DriveUploadJob(
+            assetId, "50", "xhs", "wifi-switch", 1, "main",
+            "wifi.jpg", "image/jpeg", 1700000000000L, 128L,
+        )))
+        waitUntil { jobStore.getJob(assetId)?.state == DriveJobState.UPLOADING }
+        unmetered.set(false)
+        sched.send(DriveSchedulerEvent.NetworkChanged(isAvailable = true))
+        waitUntil { jobStore.getJob(assetId)?.state == DriveJobState.WAITING_WIFI }
+        assertNull(jobStore.getJob(assetId)?.driveFileId)
+    }
+
+    @Test
     fun `storageQuotaExceeded pauses queue without retry loop`() = runBlocking {
         val bytes = ByteArray(128) { 5 }
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        repeat(4) {
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
         }
         server.enqueue(
@@ -861,7 +883,7 @@ class DriveUploadSchedulerTest {
         sched.awaitActorIdle()
         assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:pquota#1:main")?.state)
         assertEquals("storage_quota_exceeded", sched.queuePausedReason)
-        assertEquals(6, server.requestCount)
+        assertEquals(5, server.requestCount)
     }
 
     @Test
@@ -879,7 +901,7 @@ class DriveUploadSchedulerTest {
         }
 
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        repeat(4) {
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
         }
         val sUrl = server.url("/upload/reauth/1").toString()
@@ -936,9 +958,9 @@ class DriveUploadSchedulerTest {
 
         // 1. findByAssetId fails with network disconnect -> worker checks validated (false) -> waiting_network
         server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
-        // 2. After restore: findByAssetId succeeds -> 4 folder checks -> session init -> PUT
+        // 2. After restore: findByAssetId succeeds -> 3 folder checks -> session init -> PUT
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        repeat(4) {
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"fld_ok"}]}""").build())
         }
         val sUrl = server.url("/upload/prep/1").toString()
@@ -1125,11 +1147,10 @@ class DriveUploadSchedulerTest {
         folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
         folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
         folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
-        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
         // 1. findByAssetId
         server.enqueue(MockResponse(code = 200, body = """{"files":[]}"""))
-        // 2-5. verifyCached 4 levels
-        repeat(4) {
+        // 2-4. verifyCached 3 levels
+        repeat(3) {
             server.enqueue(MockResponse(code = 200, body = """{"id":"ok","trashed":false}"""))
         }
         // 6. resumable session init
@@ -1273,7 +1294,6 @@ class DriveUploadSchedulerTest {
         folderCache.putFolderId("root/EasySave", "f_root", "root", "EasySave")
         folderCache.putFolderId("f_root/media", "f_media", "f_root", "media")
         folderCache.putFolderId("f_media/xhs", "f_xhs", "f_media", "xhs")
-        folderCache.putFolderId("f_xhs/2023-11", "f_ym", "f_xhs", "2023-11")
 
         val sched = makeScheduler(
             mapOf("13" to ResolvedDriveSource(ByteArraySource(bytes), 300L, "image/jpeg", "c.jpg")),
@@ -1304,8 +1324,8 @@ class DriveUploadSchedulerTest {
         // All responses the re-backup worker needs, queued BEFORE the re-queue.
         // 1. findByAssetId -> the trashed file is not returned
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        // 2-5. verifyCached on the 4 cached folder levels
-        repeat(4) {
+        // 2-4. verifyCached on the 3 cached folder levels
+        repeat(3) {
             server.enqueue(MockResponse.Builder().code(200).body("""{"id":"ok","trashed":false}""").build())
         }
         // 6. fresh session init (new file, POST)
@@ -1366,5 +1386,53 @@ class DriveUploadSchedulerTest {
         assertNull(queued.driveFileId)
         // Queue is paused: no request went out.
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `restoreFromStore retains cloud missing jobs for locally deleted files`() = runBlocking {
+        val sched = DriveUploadScheduler(
+            jobStore = jobStore,
+            folderCache = folderCache,
+            apiClient = DriveApiClient(
+                apiBaseUrl = server.url("/"),
+                uploadBaseUrl = server.url("/upload"),
+            ),
+            tokenProvider = object : DriveTokenProvider {
+                override suspend fun getAccessToken() = "tok"
+                override suspend fun refreshAccessToken(failedToken: String) = "tok"
+            },
+            mediaResolver = { null },
+            networkChecker = object : NetworkCapabilityChecker {
+                override fun isDefaultNetworkValidated() = true
+            },
+            scope = scope,
+        )
+        sched.pauseQueue("user")
+        jobStore.upsertJob(
+            mediaJob("xhs:p_local_del#1:main", postId = "p_local_del").copy(
+                state = DriveJobState.CLOUD_MISSING,
+                reason = "cloud_missing",
+                localDeletedAt = 1_700_000_000_000L,
+            ),
+        )
+        jobStore.upsertJob(
+            mediaJob("xhs:p_hist_deleted#1:main", postId = "p_hist_deleted").copy(
+                state = DriveJobState.CLOUD_MISSING,
+                reason = "cloud_missing",
+            ),
+        )
+        jobStore.upsertJob(
+            mediaJob("xhs:p_keep#1:main", postId = "p_keep").copy(
+                state = DriveJobState.CLOUD_MISSING,
+                reason = "cloud_missing",
+            ),
+        )
+
+        sched.send(DriveSchedulerEvent.Restore)
+        sched.awaitActorIdle()
+
+        assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_local_del#1:main")?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_hist_deleted#1:main")?.state)
+        assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_keep#1:main")?.state)
     }
 }

@@ -3,12 +3,18 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
 import '../services/badge_style.dart';
+import '../services/drive_restore_catalog_service.dart';
+import '../services/drive_restore_dry_run.dart';
+import '../services/drive_upload_service.dart';
+import '../widgets/cloud_photo_backup_icon.dart';
+import '../widgets/drive_backup_badge.dart';
 import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
 import '../services/bubble_service.dart';
@@ -20,6 +26,7 @@ import '../services/provenance_pair.dart';
 import '../services/backup/saf_service.dart';
 import '../services/dev_download_failure.dart';
 import '../services/settings.dart';
+import '../services/frame_timing_log.dart';
 import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
@@ -58,6 +65,14 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   final _nicknames = <String, String>{};
   Set<String> _lastExpired = const {};
   bool _pendingBubbleEnable = false;
+  bool _runningRestoreDryRun = false;
+  CatalogSyncProgress? _restoreDryRunProgress;
+  RestoreDryRunResult? _restoreDryRunResult;
+  String? _restoreDryRunError;
+  bool _runningShadowRestore = false;
+  CatalogSyncProgress? _shadowRestoreProgress;
+  ShadowRestoreDiffReport? _shadowRestoreReport;
+  String? _shadowRestoreError;
 
   @override
   void initState() {
@@ -581,7 +596,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     // Show progress dialog
     final progressText = ValueNotifier<String>('准备中…');
     final cancelled = ValueNotifier<bool>(false);
-    final dialog = showDialog<void>(
+    showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (context) => AlertDialog(
@@ -1021,9 +1036,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
               children: [
                 ListTile(
                   key: const Key('mine_cloud_backup_entry'),
-                  leading: const Icon(Icons.backup_outlined),
+                  leading: const CloudPhotoBackupIcon(),
                   title: const Text('云备份'),
-                  subtitle: const Text('备份到 Google Drive'),
+                  subtitle: const Text('自动备份到 Google Drive'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
                     await Navigator.of(context).push(
@@ -1039,10 +1054,8 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   title: const Text('本地备份与恢复'),
                   subtitle: Text(
                     _settings.lastBackupTime != null
-                        ? '上次备份：${_formatBackupTime(_settings.lastBackupTime!)}'
-                        : (_settings.backupTreeUri != null
-                              ? '已设置备份目录'
-                              : '未设置备份目录'),
+                        ? '导出备份文件，或从文件恢复 · 上次：${_formatBackupTime(_settings.lastBackupTime!)}'
+                        : '导出备份文件，或从文件恢复',
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
@@ -1133,6 +1146,15 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     dense: true,
                   ),
                   SwitchListTile(
+                    title: const Text('记录帧耗时'),
+                    value: _settings.recordFrameTiming,
+                    onChanged: (enabled) async {
+                      setState(() => _settings.recordFrameTiming = enabled);
+                      FrameTimingLog.instance.setEnabled(enabled);
+                      await _saveSettings();
+                    },
+                  ),
+                  SwitchListTile(
                     key: const Key('simulate_download_failure'),
                     title: const Text('下一次下载模拟失败'),
                     subtitle: const Text(
@@ -1180,12 +1202,30 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   ListTile(
                     key: const Key('backup_badge_style_tile'),
                     title: const Text('备份角标样式'),
-                    subtitle: Text(
-                      switch (_settings.backupBadgeStyle) {
-                        BadgeStyle.a => 'A · 白云 + 彩色符号',
-                        BadgeStyle.b => 'B · 整朵云着色（默认）',
-                        BadgeStyle.c => 'C · 实心圆标',
-                      },
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          switch (_settings.backupBadgeStyle) {
+                            BadgeStyle.a => 'A · 白云 + 彩色符号',
+                            BadgeStyle.b => 'B · 整朵云着色（默认）',
+                            BadgeStyle.c => 'C · 实心圆标',
+                          },
+                        ),
+                        const SizedBox(height: 6),
+                        const Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            DriveBackupBadge(state: DriveBackupState.done),
+                            DriveBackupBadge(state: DriveBackupState.uploading),
+                            DriveBackupBadge(state: DriveBackupState.cloudMissing),
+                            DriveBackupBadge(state: DriveBackupState.cloudOnly),
+                            DriveBackupBadge(state: DriveBackupState.restoring),
+                          ],
+                        ),
+                      ],
                     ),
                     trailing: SegmentedButton<BadgeStyle>(
                       segments: const [
@@ -1234,11 +1274,395 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       );
                     },
                   ),
+                  ListTile(
+                    key: const Key('restore_dryrun_tile'),
+                    title: const Text('恢复预演（只读）'),
+                    subtitle: Text(
+                      _runningRestoreDryRun && _restoreDryRunProgress != null
+                          ? _restoreDryRunProgress!.displayLabel
+                          : '读取 Drive posts/*.json 与媒体清单，与本地历史和相册对比（不写入任何数据）',
+                    ),
+                    trailing: _runningRestoreDryRun
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.play_arrow_outlined),
+                    onTap: _runningRestoreDryRun ? null : _runRestoreDryRun,
+                  ),
+                  if (_restoreDryRunError != null)
+                    Padding(
+                      key: const Key('restore_dryrun_error'),
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          _restoreDryRunError!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_restoreDryRunResult != null)
+                    _RestoreDryRunStatsPanel(
+                      key: const Key('restore_dryrun_stats'),
+                      result: _restoreDryRunResult!,
+                      formatBytes: _formatBytes,
+                    ),
+                  ListTile(
+                    key: const Key('restore_shadow_button'),
+                    leading: const Icon(Icons.layers_outlined),
+                    title: const Text('恢复到影子库'),
+                    subtitle: Text(
+                      _runningShadowRestore && _shadowRestoreProgress != null
+                          ? _shadowRestoreProgress!.displayLabel
+                          : '重建至独立影子库 history_restore_shadow.db 并输出差异报告（不写真实库）',
+                    ),
+                    trailing: _runningShadowRestore
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.play_arrow_outlined),
+                    onTap: _runningShadowRestore ? null : _runShadowRestore,
+                  ),
+                  if (_shadowRestoreError != null)
+                    Padding(
+                      key: const Key('restore_shadow_error'),
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          _shadowRestoreError!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_shadowRestoreReport != null)
+                    _ShadowRestoreDiffPanel(
+                      key: const Key('restore_shadow_stats'),
+                      report: _shadowRestoreReport!,
+                    ),
                 ],
               ),
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Future<void> _runRestoreDryRun() async {
+    setState(() {
+      _runningRestoreDryRun = true;
+      _restoreDryRunProgress = const CatalogSyncProgress(stage: 'listing');
+      _restoreDryRunError = null;
+    });
+    try {
+      final result = await DriveRestoreDryRunService.run(
+        onProgress: (progress) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _restoreDryRunProgress = progress;
+          });
+        },
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _restoreDryRunResult = result;
+        _restoreDryRunProgress = null;
+        _runningRestoreDryRun = false;
+      });
+    } on PlatformException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      final message = switch (e.code) {
+        'not_signed_in' => '请先在「我的 → 云备份」连接 Google Drive',
+        'missing_scope' || 'needs_auth' => 'Google Drive 授权已失效，请重新授权后再试',
+        _ => e.message?.isNotEmpty == true ? e.message! : e.code,
+      };
+      setState(() {
+        _restoreDryRunError = message;
+        _restoreDryRunProgress = null;
+        _runningRestoreDryRun = false;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _restoreDryRunError = '预演失败：$e';
+        _restoreDryRunProgress = null;
+        _runningRestoreDryRun = false;
+      });
+    }
+  }
+
+  Future<void> _runShadowRestore() async {
+    setState(() {
+      _runningShadowRestore = true;
+      _shadowRestoreProgress = const CatalogSyncProgress(stage: 'listing');
+      _shadowRestoreError = null;
+    });
+    try {
+      final report = await DriveRestoreCatalogService.restoreToShadow(
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() {
+            _shadowRestoreProgress = progress;
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _shadowRestoreReport = report;
+        _shadowRestoreProgress = null;
+        _runningShadowRestore = false;
+      });
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      final message = switch (e.code) {
+        'not_signed_in' => '请先在「我的 → 云备份」连接 Google Drive',
+        'missing_scope' || 'needs_auth' => 'Google Drive 授权已失效，请重新授权后再试',
+        _ => e.message?.isNotEmpty == true ? e.message! : e.code,
+      };
+      setState(() {
+        _shadowRestoreError = message;
+        _shadowRestoreProgress = null;
+        _runningShadowRestore = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _shadowRestoreError = '影子库恢复失败：$e';
+        _shadowRestoreProgress = null;
+        _runningShadowRestore = false;
+      });
+    }
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+}
+
+class _RestoreDryRunStatsPanel extends StatelessWidget {
+  const _RestoreDryRunStatsPanel({
+    super.key,
+    required this.result,
+    required this.formatBytes,
+  });
+
+  final RestoreDryRunResult result;
+  final String Function(int) formatBytes;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final items = <(String, String)>[
+      ('posts_cloud', '${result.postsCloud}'),
+      ('posts_local', '${result.postsLocal}'),
+      ('posts_new', '${result.postsNew}'),
+      ('posts_local_deleted', '${result.postsLocalDeleted}'),
+      ('files_cloud', '${result.filesCloud}'),
+      ('files_in_gallery', '${result.filesInGallery}'),
+      ('files_cloud_only', '${result.filesCloudOnly}'),
+      ('files_orphan', '${result.filesOrphan}'),
+      (
+        'bytes_to_download',
+        '${result.bytesToDownload} (${formatBytes(result.bytesToDownload)})',
+      ),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  result.syncMode.isNotEmpty
+                      ? '预演结果（${result.syncMode} · ${result.elapsedMs}ms · 拉取 ${result.fetchedCount} / 缓存 ${result.cachedCount}）'
+                      : '预演结果（只读 · ${result.elapsedMs}ms）',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                if (result.galleryPermission == 'denied')
+                  Text(
+                    '仅匹配本应用相册文件',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            for (final (label, value) in items)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      label,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      value,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+            SelectableText(
+              result.toLogLine(),
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ShadowRestoreDiffPanel extends StatelessWidget {
+  const _ShadowRestoreDiffPanel({super.key, required this.report});
+
+  final ShadowRestoreDiffReport report;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final summary = <(String, String)>[
+      (
+        'shadow_posts',
+        '${report.shadowPosts}（正常 ${report.shadowActivePosts} / 隐藏 ${report.shadowDeletedPosts}）',
+      ),
+      (
+        'real_posts',
+        '${report.realActivePosts + report.realDeletedPosts}（正常 ${report.realActivePosts} / 隐藏 ${report.realDeletedPosts}）',
+      ),
+      ('shadow_files', '${report.shadowFiles}'),
+      ('新增 (added)', '${report.addedCount}'),
+      ('缺失 (missing)', '${report.missingCount}'),
+      ('状态不同 (status_diff)', '${report.statusDiffCount}'),
+      ('元数据不同 (meta_diff)', '${report.metaDiffCount}'),
+    ];
+    final sections = <(String, int, List<ShadowDiffItem>)>[
+      ('新增明细', report.addedCount, report.addedDetails),
+      ('缺失明细', report.missingCount, report.missingDetails),
+      ('状态不同明细', report.statusDiffCount, report.statusDiffDetails),
+      ('元数据不同明细', report.metaDiffCount, report.metaDiffDetails),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '影子库差异报告（${report.elapsedMs}ms）',
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            for (final (label, value) in summary)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      label,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      value,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            for (final (title, total, details) in sections)
+              if (details.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '$title（显示 ${details.length}/$total）',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final item in details)
+                  Text(
+                    item.toDisplayLine(),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                    ),
+                  ),
+              ],
+            const SizedBox(height: 8),
+            SelectableText(
+              report.toLogLine(),
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

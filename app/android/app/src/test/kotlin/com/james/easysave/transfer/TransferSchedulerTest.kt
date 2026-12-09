@@ -114,7 +114,7 @@ class TransferSchedulerTest {
     @Test
     fun testTransitionTable_allLegalTransitionsAllowed() {
         val legalTransitions = mapOf(
-            JobState.QUEUED to setOf(JobState.RUNNING, JobState.CANCELED),
+            JobState.QUEUED to setOf(JobState.RUNNING, JobState.WAITING_NETWORK, JobState.CANCELED),
             JobState.RUNNING to setOf(
                 JobState.PAUSED,
                 JobState.WAITING_NETWORK,
@@ -152,7 +152,7 @@ class TransferSchedulerTest {
         val allStates = JobState.entries
 
         val legalTransitions = mapOf(
-            JobState.QUEUED to setOf(JobState.RUNNING, JobState.CANCELED),
+            JobState.QUEUED to setOf(JobState.RUNNING, JobState.WAITING_NETWORK, JobState.CANCELED),
             JobState.RUNNING to setOf(
                 JobState.PAUSED,
                 JobState.WAITING_NETWORK,
@@ -892,6 +892,130 @@ class TransferSchedulerTest {
         assertEquals(JobState.RUNNING, scheduler.jobs[targetJobId]?.state)
 
         scheduler.shutdown()
+    }
+
+    @Test
+    fun restoreSpacePreflightUsesCombinedSizeAndTenPercent() {
+        val sizes = listOf(101L, 200L)
+        assertEquals(332L, DriveRestoreQueue.minimumSpace(sizes))
+        val rejected = runCatching { DriveRestoreQueue.requireSpace(sizes, 331L) }.exceptionOrNull()
+        assertEquals("storage_full", (rejected as DriveRestoreQueue.Rejected).code)
+        DriveRestoreQueue.requireSpace(sizes, 332L)
+    }
+
+    @Test
+    fun restoreWaitsOfflineAfterColdStartAndWakesWhenMonitorReattaches() = runBlocking {
+        val checker = TestNetworkChecker(isValidated = false)
+        val workerStarted = CompletableDeferred<Unit>()
+        fun newScheduler() = TransferScheduler(
+            store = store,
+            scope = testScope,
+            networkChecker = checker,
+            restoreWifiOnly = { false },
+            workerFactory = {
+                object : TransferWorker {
+                    override suspend fun execute(job: TransferJob, onProgress: suspend (Long, Long) -> Unit): WorkerResult {
+                        workerStarted.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                }
+            },
+        )
+        val job = TransferJob("drive-restore-cold-start")
+        val first = newScheduler()
+        first.send(SchedulerEvent.EnqueueRestore(listOf(job)))
+        pollUntil { first.notificationSnapshot.waitingNetworkCount == 1 }
+        assertFalse(first.notificationSnapshot.isIdle)
+        assertFalse(workerStarted.isCompleted)
+        first.shutdown()
+
+        val restarted = newScheduler()
+        val monitor = TransferNetworkMonitor(context, restarted, checker)
+        try {
+            restarted.handleRestoreFromStore()
+            pollUntil { restarted.notificationSnapshot.waitingNetworkCount == 1 }
+            assertFalse(workerStarted.isCompleted)
+            checker.isValidated = true
+            monitor.start()
+            pollUntil { workerStarted.isCompleted }
+        } finally {
+            monitor.stop()
+            restarted.shutdown()
+        }
+    }
+
+    @Test
+    fun socketFailureDuringDownloadWaitsForNetworkWithoutSpendingRetry() = runBlocking {
+        val checker = TestNetworkChecker()
+        val clock = TestTransferClock()
+        val started = CompletableDeferred<Unit>()
+        val disconnect = CompletableDeferred<Unit>()
+        val scheduler = TransferScheduler(
+            store = store,
+            scope = testScope,
+            networkChecker = checker,
+            clock = clock,
+            workerFactory = {
+                object : TransferWorker {
+                    override suspend fun execute(job: TransferJob, onProgress: suspend (Long, Long) -> Unit): WorkerResult {
+                        started.complete(Unit)
+                        disconnect.await()
+                        throw java.net.SocketException("test")
+                    }
+                }
+            },
+        )
+        val job = TransferJob("socket-disconnect")
+        try {
+            scheduler.send(SchedulerEvent.Enqueue(job))
+            pollUntil { started.isCompleted }
+            checker.isValidated = false
+            disconnect.complete(Unit)
+            pollUntil { clock.scheduledTasks.any { !it.isCancelled && it.delayMs == 2000L } }
+            clock.advanceTimeBy(2000L)
+            pollUntil { scheduler.notificationSnapshot.waitingNetworkCount == 1 }
+            assertEquals(0, scheduler.jobs[job.jobId]?.retryCount)
+        } finally {
+            scheduler.shutdown()
+        }
+    }
+
+    @Test
+    fun restoreWaitsForWifiAndCanCancelOnlyOneJob() = runBlocking {
+        var unmetered = false
+        val started = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val scheduler = TransferScheduler(
+            store = store,
+            scope = testScope,
+            networkChecker = object : NetworkCapabilityChecker {
+                override fun isDefaultNetworkValidated() = true
+                override fun isDefaultNetworkUnmetered() = unmetered
+            },
+            restoreWifiOnly = { true },
+            workerFactory = {
+                object : TransferWorker {
+                    override suspend fun execute(job: TransferJob, onProgress: suspend (Long, Long) -> Unit): WorkerResult {
+                        started.add(job.jobId)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                }
+            },
+        )
+        val first = TransferJob("drive-restore-test-first")
+        val second = TransferJob("drive-restore-test-second")
+        try {
+            scheduler.send(SchedulerEvent.EnqueueRestore(listOf(first, second)))
+            pollUntil { first.state == JobState.WAITING_NETWORK && second.state == JobState.WAITING_NETWORK }
+            assertTrue(started.isEmpty())
+            scheduler.send(SchedulerEvent.Cancel(first.jobId))
+            pollUntil { first.state == JobState.CANCELED }
+            unmetered = true
+            scheduler.send(SchedulerEvent.RestoreNetworkChanged)
+            pollUntil { second.jobId in started }
+            assertFalse(first.jobId in started)
+        } finally {
+            scheduler.shutdown()
+        }
     }
 
     // 18. Live 图成对收尾：两个都完成才一起进入收尾

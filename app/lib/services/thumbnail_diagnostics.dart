@@ -59,6 +59,15 @@ class ThumbnailRequest {
   /// Requests unresolved when this one was issued, including itself.
   final int concurrentAtIssue;
 
+  /// Whether this request counts towards the scroll-to-top probe. Decided at
+  /// issue time against the first-screen key set, because a request that was
+  /// not counted must not decrement the probe's pending count when it ends
+  /// (build 139).
+  bool countsForScrollTop = false;
+
+  /// Whether this request counts towards the scrollbar drag-settle probe.
+  bool countsForDragSettle = false;
+
   bool get resolved => ThumbnailDiagnostics.instance._open[id] == null;
 }
 
@@ -128,8 +137,18 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   int _totalDecodeErrors = 0;
   int _totalQueueTimeouts = 0;
   int _totalSystemTimeouts = 0;
+  int _heavyOpsInflight = 0;
 
   int get inflight => _open.length;
+  int get heavyOpsInflight => _heavyOpsInflight;
+
+  void beginHeavyOp() {
+    _heavyOpsInflight++;
+  }
+
+  void endHeavyOp() {
+    if (_heavyOpsInflight > 0) _heavyOpsInflight--;
+  }
 
   // Bookkeeping for the [ModeSwitch] timing line (v1.11 batch 3): how many
   // thumbnails found their decoded image in the cache, how many had to issue a
@@ -148,15 +167,203 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   );
 
   /// A thumbnail found its decoded image in the image cache.
-  void noteCacheHit() {
+  ///
+  /// [key] is the card-slot identity (`<recordId>|<mediaId>`) when the caller
+  /// knows it. While a scroll-to-top probe with a first-screen key set is
+  /// running, only keys of that set count towards the probe — the old
+  /// behaviour counted every request issued anywhere in the app (build 139).
+  void noteCacheHit({String? key}) {
     _hits++;
+    if (_scrollTopWatch != null && _scrollTopCounts(key)) {
+      _scrollTopHits++;
+      _scrollTopPending++;
+    }
+    if (_dragSettleWatch != null) {
+      _dragSettleMemHits++;
+      _dragSettleFirstMs ??= _dragSettleWatch!.elapsedMilliseconds;
+    }
     notifyListeners();
   }
 
-  /// A thumbnail had to issue a native request.
-  void noteCacheMiss() {
+  /// A thumbnail had to issue a native request. See [noteCacheHit] for [key].
+  void noteCacheMiss({String? key}) {
     _misses++;
+    if (_scrollTopWatch != null && _scrollTopCounts(key)) {
+      _scrollTopMisses++;
+      _scrollTopPending++;
+    }
+    if (_dragSettleWatch != null) {
+      _dragSettleMisses++;
+      _dragSettlePending++;
+    }
     notifyListeners();
+  }
+
+  /// Whether a cache note with [key] belongs to the running scroll-to-top
+  /// probe. Without a key set (old callers, tests) everything counts.
+  bool _scrollTopCounts(String? key) {
+    final keys = _scrollTopKeys;
+    if (keys == null) return true;
+    return key != null && keys.contains(key);
+  }
+
+  // Scroll-to-top probe (build 138): one line per tap on the back-to-top
+  // button,
+  //
+  //   [PERF] scroll_top first_screen_ms=<n> cache_hit=<n>/<n>
+  //
+  // first_screen_ms runs from the tap to the last first frame of the
+  // thumbnails the cards requested on the way (or to the deadline, with the
+  // count that never arrived). cache_hit counts those thumbnails that found
+  // their decoded image already in the image cache, over all of them.
+  Stopwatch? _scrollTopWatch;
+  int _scrollTopHits = 0;
+  int _scrollTopMisses = 0;
+  int _scrollTopPending = 0;
+  bool _scrollTopSettled = false;
+  Timer? _scrollTopDeadline;
+
+  /// Card-slot keys of the first screen for the running probe, when the page
+  /// could compute them. Null keeps the old count-everything behaviour.
+  Set<String>? _scrollTopKeys;
+
+  /// A thumbnail that never answers must not keep the line from appearing.
+  static const Duration scrollTopDeadline = Duration(seconds: 5);
+
+  // Scrollbar drag-settle probe (build 144):
+  //   [PERF] drag_settle visible=<n> mem_hit=<n> first_ms=<n> all_ms=<n>
+  Stopwatch? _dragSettleWatch;
+  int _dragSettleMemHits = 0;
+  int _dragSettleMisses = 0;
+  int _dragSettlePending = 0;
+  int? _dragSettleFirstMs;
+  bool _dragSettleReleased = false;
+  Timer? _dragSettleDeadline;
+
+  void dragSettleStarted() {
+    _dragSettleDeadline?.cancel();
+    _dragSettleWatch = Stopwatch()..start();
+    _dragSettleMemHits = 0;
+    _dragSettleMisses = 0;
+    _dragSettlePending = 0;
+    _dragSettleFirstMs = null;
+    _dragSettleReleased = false;
+    _dragSettleDeadline = Timer(scrollTopDeadline, _closeDragSettle);
+  }
+
+  void dragSettleWindowReleased() {
+    if (_dragSettleWatch == null) return;
+    _dragSettleReleased = true;
+    _maybeCloseDragSettle();
+  }
+
+  void _maybeCloseDragSettle() {
+    if (!_dragSettleReleased || _dragSettlePending > 0) return;
+    _closeDragSettle();
+  }
+
+  void _closeDragSettle() {
+    final watch = _dragSettleWatch;
+    if (watch == null) return;
+    _dragSettleWatch = null;
+    _dragSettleDeadline?.cancel();
+    _dragSettleDeadline = null;
+    final allMs = watch.elapsedMilliseconds;
+    final firstMs = _dragSettleFirstMs ?? allMs;
+    final visible = _dragSettleMemHits + _dragSettleMisses;
+    unawaited(
+      DevLog.write(
+        'PERF',
+        'drag_settle visible=$visible '
+            'mem_hit=$_dragSettleMemHits '
+            'first_ms=$firstMs '
+            'all_ms=$allMs',
+      ),
+    );
+  }
+
+  /// True while a scroll to the top is being measured.
+  bool get scrollTopMeasuring => _scrollTopWatch != null;
+
+  /// True while the running probe only counts its first-screen key set.
+  bool get scrollTopKeysActive => _scrollTopWatch != null && _scrollTopKeys != null;
+
+  /// True while a scroll-to-top probe is active and [key] belongs to its
+  /// first-screen key set.
+  bool isFirstScreenKey(String? key) =>
+      _scrollTopWatch != null && _scrollTopCounts(key);
+
+  /// Emits one `[PERF] first_screen_item` line for a card in the first screen
+  /// after scroll-to-top.
+  void logFirstScreenItem({
+    required String keyHash,
+    required String size,
+    required bool memHit,
+    required bool diskHit,
+    required int queuePos,
+    required int waitMs,
+    required int decodeMs,
+    required String path,
+  }) {
+    unawaited(
+      DevLog.write(
+        'PERF',
+        '[PERF] first_screen_item '
+            'key=$keyHash '
+            'size=$size '
+            'mem_hit=${memHit ? 'y' : 'n'} '
+            'disk_hit=${diskHit ? 'y' : 'n'} '
+            'queue_pos=$queuePos '
+            'wait_ms=$waitMs '
+            'decode_ms=$decodeMs '
+            'path=$path',
+      ),
+    );
+  }
+
+  /// The back-to-top button was tapped. [firstScreenKeys] are the card slots
+  /// of the first screen (`<recordId>|<mediaId>`); when given, cache_hit and
+  /// pending only cover those, not every request issued on the way (build
+  /// 139).
+  void scrollTopStarted([Set<String>? firstScreenKeys]) {
+    _scrollTopDeadline?.cancel();
+    _scrollTopWatch = Stopwatch()..start();
+    _scrollTopKeys = firstScreenKeys;
+    _scrollTopHits = 0;
+    _scrollTopMisses = 0;
+    _scrollTopPending = 0;
+    _scrollTopSettled = false;
+    _scrollTopDeadline = Timer(scrollTopDeadline, _closeScrollTop);
+  }
+
+  /// The scroll reached the top; every thumbnail of the first screen has been
+  /// requested by now.
+  void scrollTopSettled() {
+    if (_scrollTopWatch == null) return;
+    _scrollTopSettled = true;
+    _maybeCloseScrollTop();
+  }
+
+  void _maybeCloseScrollTop() {
+    if (!_scrollTopSettled || _scrollTopPending > 0) return;
+    _closeScrollTop();
+  }
+
+  void _closeScrollTop() {
+    final watch = _scrollTopWatch;
+    if (watch == null) return;
+    _scrollTopWatch = null;
+    _scrollTopKeys = null;
+    _scrollTopDeadline?.cancel();
+    _scrollTopDeadline = null;
+    unawaited(
+      DevLog.write(
+        'PERF',
+        '[PERF] scroll_top first_screen_ms=${watch.elapsedMilliseconds} '
+            'cache_hit=$_scrollTopHits/${_scrollTopHits + _scrollTopMisses} '
+            'pending=$_scrollTopPending',
+      ),
+    );
   }
 
   @visibleForTesting
@@ -169,13 +376,20 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   int get decodeErrors => _totalDecodeErrors;
 
   /// Registers a request that is about to be issued.
-  ThumbnailRequest begin(String key) {
+  ///
+  /// [countKey] is the card-slot identity used to decide whether this request
+  /// belongs to the running scroll-to-top probe's first-screen key set; the
+  /// logged [key] stays the thumbnail identity.
+  ThumbnailRequest begin(String key, {String? countKey}) {
     final request = ThumbnailRequest._(
       _nextId++,
       key,
       DateTime.now(),
       _open.length + 1,
     );
+    request.countsForScrollTop =
+        _scrollTopWatch != null && _scrollTopCounts(countKey);
+    request.countsForDragSettle = _dragSettleWatch != null;
     _open[request.id] = request;
     _issued++;
     if (_open.length > _maxInflight) _maxInflight = _open.length;
@@ -275,6 +489,20 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     _hits = 0;
     _misses = 0;
     _resolved = 0;
+    _scrollTopDeadline?.cancel();
+    _scrollTopDeadline = null;
+    _scrollTopWatch = null;
+    _scrollTopKeys = null;
+    _scrollTopPending = 0;
+    _dragSettleDeadline?.cancel();
+    _dragSettleDeadline = null;
+    _dragSettleWatch = null;
+    _dragSettleMemHits = 0;
+    _dragSettleMisses = 0;
+    _dragSettlePending = 0;
+    _dragSettleFirstMs = null;
+    _dragSettleReleased = false;
+    _heavyOpsInflight = 0;
   }
 
   /// Frees a request without recording an outcome (e.g. the card scrolled
@@ -283,6 +511,8 @@ class ThumbnailDiagnostics extends ChangeNotifier {
     if (request == null) return;
     if (_open.remove(request.id) != null) {
       _resolved++;
+      if (request.countsForScrollTop) _scrollTopClosed();
+      if (request.countsForDragSettle) _dragSettleClosed(resolvedFrame: false);
       _afterChange();
     }
   }
@@ -290,7 +520,29 @@ class ThumbnailDiagnostics extends ChangeNotifier {
   Duration? _resolve(ThumbnailRequest request) {
     if (_open.remove(request.id) == null) return null;
     _resolved++;
+    if (request.countsForScrollTop) _scrollTopClosed();
+    if (request.countsForDragSettle) _dragSettleClosed(resolvedFrame: true);
     return DateTime.now().difference(request.issuedAt);
+  }
+
+  void _dragSettleClosed({required bool resolvedFrame}) {
+    final watch = _dragSettleWatch;
+    if (watch == null) return;
+    if (resolvedFrame) {
+      _dragSettleFirstMs ??= watch.elapsedMilliseconds;
+    }
+    if (_dragSettlePending > 0) {
+      _dragSettlePending--;
+    }
+    _maybeCloseDragSettle();
+  }
+
+  /// A request of the scroll-to-top probe ended (frame, failure, timeout or
+  /// card gone), so it no longer holds the line back.
+  void _scrollTopClosed() {
+    if (_scrollTopWatch == null || _scrollTopPending <= 0) return;
+    _scrollTopPending--;
+    _maybeCloseScrollTop();
   }
 
   /// Keeps the periodic timer alive only while something is in flight, so the
@@ -327,7 +579,8 @@ class ThumbnailDiagnostics extends ChangeNotifier {
               'timeout=${_queueTimeouts + _systemTimeouts} '
               'queue=$_queueTimeouts system=$_systemTimeouts '
               'decode_fail=$_decodeErrors avg_ms=$average max_ms=$_maxMs '
-              'max_inflight=$_maxInflight inflight=$inflight',
+              'max_inflight=$_maxInflight inflight=$inflight '
+              'heavy_ops_inflight=$_heavyOpsInflight',
         ),
       );
       _ok = 0;

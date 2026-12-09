@@ -40,6 +40,7 @@ internal object NativeChannels {
         SharedPreviewBridge.register(context, messenger, background = background)
         ProvenancePairWriter.register(context, messenger)
         DownloadControl.register(messenger)
+        CrashReport.register(context, messenger)
         TransferChannels.register(context, messenger)
     }
 }

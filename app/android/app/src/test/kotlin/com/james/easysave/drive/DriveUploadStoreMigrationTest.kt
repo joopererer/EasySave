@@ -4,7 +4,10 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -70,6 +73,111 @@ class DriveUploadStoreMigrationTest {
                     queue_hidden INTEGER NOT NULL DEFAULT 0,
                     kind TEXT NOT NULL DEFAULT 'media',
                     md5 TEXT
+                )
+                """.trimIndent(),
+            )
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    }
+
+    /** The v6 schema: `drive_posts` has no `local_deleted_at` column yet. */
+    private class LegacyV6Helper(context: Context, name: String) :
+        SQLiteOpenHelper(context, name, null, 6) {
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE drive_upload_jobs (
+                    asset_id TEXT PRIMARY KEY,
+                    media_id TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    post_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    downloaded_at INTEGER NOT NULL,
+                    expected_size INTEGER NOT NULL,
+                    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL,
+                    reason TEXT,
+                    drive_file_id TEXT,
+                    folder_id TEXT,
+                    session_uri TEXT,
+                    updated_at INTEGER NOT NULL,
+                    queue_hidden INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL DEFAULT 'media',
+                    md5 TEXT,
+                    local_deleted_at INTEGER
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE drive_posts (
+                    post_key TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    post_id TEXT NOT NULL,
+                    source_url TEXT,
+                    title TEXT,
+                    author TEXT,
+                    ai_label TEXT,
+                    ai_label_source TEXT,
+                    downloaded_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    }
+
+    /** The v7 schema: `drive_posts` has `local_deleted_at`, before P2-1 cache tables. */
+    private class LegacyV7Helper(context: Context, name: String) :
+        SQLiteOpenHelper(context, name, null, 7) {
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE drive_upload_jobs (
+                    asset_id TEXT PRIMARY KEY,
+                    media_id TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    post_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    downloaded_at INTEGER NOT NULL,
+                    expected_size INTEGER NOT NULL,
+                    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL,
+                    reason TEXT,
+                    drive_file_id TEXT,
+                    folder_id TEXT,
+                    session_uri TEXT,
+                    updated_at INTEGER NOT NULL,
+                    queue_hidden INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL DEFAULT 'media',
+                    md5 TEXT,
+                    local_deleted_at INTEGER
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE drive_posts (
+                    post_key TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    post_id TEXT NOT NULL,
+                    source_url TEXT,
+                    title TEXT,
+                    author TEXT,
+                    ai_label TEXT,
+                    ai_label_source TEXT,
+                    downloaded_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    local_deleted_at INTEGER
                 )
                 """.trimIndent(),
             )
@@ -293,6 +401,137 @@ class DriveUploadStoreMigrationTest {
             // marker must not survive into the new upload.
             store.upsertJob(doneJob("xhs:p1#1:main").copy(state = DriveJobState.QUEUED, driveFileId = null, localDeletedAt = null))
             assertEquals(null, store.getJob("xhs:p1#1:main")?.localDeletedAt)
+        }
+    }
+
+    @Test
+    fun `migrates v6 to v7 adding local_deleted_at on drive_posts and preserves rows`() {
+        val context = RuntimeEnvironment.getApplication()
+        val dbName = "drive_mig_v6_${System.nanoTime()}.db"
+        LegacyV6Helper(context, dbName).use { v6 ->
+            v6.writableDatabase.execSQL(
+                """
+                INSERT INTO drive_posts (
+                    post_key, platform, post_id, source_url, title, author,
+                    ai_label, ai_label_source, downloaded_at, updated_at
+                ) VALUES (
+                    'xhs:p_v6', 'xhs', 'p_v6', 'https://www.xiaohongshu.com/explore/p_v6',
+                    '标题', '作者', 'AI 生成', 'platform', 1700000000000, 1700000000001
+                )
+                """.trimIndent(),
+            )
+        }
+
+        DriveUploadStore(context, dbName).use { store ->
+            val migrated = store.getPostMeta("xhs:p_v6")
+            assertNotNull(migrated)
+            assertEquals("标题", migrated?.title)
+            assertEquals("作者", migrated?.author)
+            assertEquals(null, migrated?.localDeletedAt)
+
+            val deletedAt = 1_700_200_000_000L
+            assertEquals(true, store.markPostLocalDeleted("xhs:p_v6", "xhs", "p_v6", deletedAt))
+            assertEquals(deletedAt, store.getPostMeta("xhs:p_v6")?.localDeletedAt)
+
+            // Refreshing post metadata later does not accidentally wipe local_deleted_at.
+            store.upsertPostMeta(
+                DrivePostMeta(
+                    postKey = "xhs:p_v6",
+                    platform = "xhs",
+                    postId = "p_v6",
+                    sourceUrl = "https://www.xiaohongshu.com/explore/p_v6",
+                    title = "新标题",
+                    author = "作者",
+                    downloadedAt = 1_700_000_000_000L,
+                    updatedAt = 1_700_250_000_000L,
+                ),
+            )
+            val refreshed = store.getPostMeta("xhs:p_v6")
+            assertEquals("新标题", refreshed?.title)
+            assertEquals(deletedAt, refreshed?.localDeletedAt)
+
+            // Explicit clear removes local_deleted_at and keeps metadata.
+            assertEquals(true, store.clearPostLocalDeleted("xhs:p_v6"))
+            assertEquals(false, store.clearPostLocalDeleted("xhs:p_v6"))
+            val cleared = store.getPostMeta("xhs:p_v6")
+            assertEquals(null, cleared?.localDeletedAt)
+            assertEquals("新标题", cleared?.title)
+
+            // Missing post row gets created on markPostLocalDeleted.
+            assertEquals(true, store.markPostLocalDeleted("xhs:p_new", "xhs", "p_new", deletedAt))
+            assertEquals(deletedAt, store.getPostMeta("xhs:p_new")?.localDeletedAt)
+        }
+    }
+
+    @Test
+    fun `migrates v7 to v8 creating post and remote media cache tables while preserving rows`() {
+        val context = RuntimeEnvironment.getApplication()
+        val dbName = "drive_mig_v7_${System.nanoTime()}.db"
+        LegacyV7Helper(context, dbName).use { v7 ->
+            v7.writableDatabase.execSQL(
+                """
+                INSERT INTO drive_posts (
+                    post_key, platform, post_id, title, downloaded_at, updated_at, local_deleted_at
+                ) VALUES ('xhs:p_v7', 'xhs', 'p_v7', '保留标题', 1700000000000, 1700000000001, 1700000005000)
+                """.trimIndent(),
+            )
+        }
+
+        DriveUploadStore(context, dbName).use { store ->
+            val preserved = store.getPostMeta("xhs:p_v7")
+            assertEquals("保留标题", preserved?.title)
+            assertEquals(1700000005000L, preserved?.localDeletedAt)
+
+            // Post cache CRUD + conditional invalidation.
+            val entry = DriveCachedPost(
+                driveFileId = "pf_1",
+                postKey = "xhs:p_v7",
+                modifiedTime = "2026-12-01T10:00:00Z",
+                md5Checksum = "abc123",
+                jsonContent = """{"postId":"p_v7"}""",
+                fetchedAt = 1_700_300_000_000L,
+            )
+            store.upsertPostCache(entry)
+            assertEquals(entry, store.getPostCache("pf_1"))
+
+            // Same modifiedTime + md5 leaves cached JSON untouched.
+            store.markPostCacheNeedsRefetch("pf_1", "xhs:p_v7", "2026-12-01T10:00:00Z", "abc123")
+            assertEquals(1_700_300_000_000L, store.getPostCache("pf_1")?.fetchedAt)
+            assertEquals("""{"postId":"p_v7"}""", store.getPostCache("pf_1")?.jsonContent)
+
+            // Changed modifiedTime marks row for refetch.
+            store.markPostCacheNeedsRefetch("pf_1", "xhs:p_v7", "2026-12-01T10:05:00Z", "def456")
+            assertEquals(0L, store.getPostCache("pf_1")?.fetchedAt)
+            assertEquals("", store.getPostCache("pf_1")?.jsonContent)
+
+            // Remote media cache batch upsert, trash toggle & delete.
+            store.replaceAllRemoteMediaCaches(
+                listOf(
+                    DriveCachedRemoteMedia(
+                        driveFileId = "mf_1",
+                        assetId = "xhs:p_v7#1:main",
+                        size = 4096L,
+                        md5 = "mmd5",
+                        modifiedTime = "2026-12-01T10:00:00Z",
+                        trashed = false,
+                        platform = "xhs",
+                        postId = "p_v7",
+                        itemIndex = 1,
+                        role = "main",
+                        updatedAt = 1_700_300_000_000L,
+                    ),
+                ),
+            )
+            assertEquals(1, store.getAllRemoteMediaCaches(includeTrashed = false).size)
+            assertEquals(1, store.markRemoteMediaTrashed("mf_1", trashed = true))
+            assertTrue(store.getAllRemoteMediaCaches(includeTrashed = false).isEmpty())
+            assertEquals(1, store.getAllRemoteMediaCaches(includeTrashed = true).size)
+            assertFalse(store.getRemoteMediaCache("mf_1")?.trashed == false)
+
+            assertEquals(1, store.deletePostCache("pf_1"))
+            assertNull(store.getPostCache("pf_1"))
+            assertEquals(1, store.deleteRemoteMediaCache("mf_1"))
+            assertNull(store.getRemoteMediaCache("mf_1"))
         }
     }
 }

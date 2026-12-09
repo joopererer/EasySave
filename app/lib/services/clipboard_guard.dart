@@ -1,6 +1,10 @@
 // Pure decisions behind the parse tab's clipboard prompt and stale-input
 // handling. Kept free of Flutter / database imports so they are unit-tested.
 
+import 'dart:convert';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../metadata/url_normalizer.dart';
 import 'links.dart';
 import 'site_registry.dart';
@@ -185,4 +189,199 @@ BubbleAction decideBubbleAction(
 
   // 3. Fresh parse needed
   return BubbleAction.parseFresh;
+}
+
+/// SharedPreferences key holding clipboard keys already handled/prompted.
+const String promptedClipsPrefsKey = 'clipboard_prompted_keys';
+
+/// SharedPreferences key holding short/submitted URLs currently being handled
+/// by the background bubble isolate (e.g. during parse before batch exists).
+const String activeBubbleLinksPrefsKey = 'clipboard_active_bubble_links';
+
+/// SharedPreferences key mapping active `batchId` -> normalized `linkKey` of
+/// the originally submitted URL (e.g. `https://xhslink.cn/o/...`).
+const String batchLinkAliasesPrefsKey = 'clipboard_batch_link_aliases';
+
+const int _bubbleActiveTtlMs = 30 * 60 * 1000;
+
+/// Reloads [SharedPreferences] and reads all previously prompted clipboard keys.
+Future<Set<String>> loadPromptedClipKeys({SharedPreferences? prefs}) async {
+  try {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    await p.reload();
+    return (p.getStringList(promptedClipsPrefsKey) ?? const <String>[]).toSet();
+  } catch (_) {
+    return <String>{};
+  }
+}
+
+/// Persists [key] into [promptedClipsPrefsKey] (capped at 500 entries).
+Future<void> rememberPromptedClipKey(
+  String? key, {
+  SharedPreferences? prefs,
+}) async {
+  if (key == null || key.isEmpty) return;
+  try {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    await p.reload();
+    final list = List<String>.from(
+      p.getStringList(promptedClipsPrefsKey) ?? const <String>[],
+    );
+    if (list.contains(key)) return;
+    list.add(key);
+    final trimmed = list.length > 500 ? list.sublist(list.length - 500) : list;
+    await p.setStringList(promptedClipsPrefsKey, trimmed);
+  } catch (_) {
+    // Best effort; in-memory state stays intact if plugin is absent.
+  }
+}
+
+Future<Map<String, int>> _readBubbleActiveMap(SharedPreferences p) async {
+  final raw = p.getString(activeBubbleLinksPrefsKey);
+  if (raw == null || raw.isEmpty) return <String, int>{};
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return <String, int>{};
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final out = <String, int>{};
+    for (final entry in decoded.entries) {
+      final k = entry.key?.toString() ?? '';
+      final exp = entry.value is num ? (entry.value as num).toInt() : 0;
+      if (k.isNotEmpty && exp > now) {
+        out[k] = exp;
+      }
+    }
+    return out;
+  } catch (_) {
+    return <String, int>{};
+  }
+}
+
+/// Marks [url] as actively being processed by the background bubble isolate.
+Future<void> markBubbleLinkActive(
+  String url, {
+  SharedPreferences? prefs,
+}) async {
+  final key = linkKey(url);
+  if (key.isEmpty) return;
+  try {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    await p.reload();
+    final map = await _readBubbleActiveMap(p);
+    map[key] = DateTime.now().millisecondsSinceEpoch + _bubbleActiveTtlMs;
+    await p.setString(activeBubbleLinksPrefsKey, jsonEncode(map));
+  } catch (_) {}
+}
+
+/// Clears the active-parse marker for [url] after background submit finishes.
+Future<void> clearBubbleLinkActive(
+  String url, {
+  SharedPreferences? prefs,
+}) async {
+  final key = linkKey(url);
+  if (key.isEmpty) return;
+  try {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    await p.reload();
+    final map = await _readBubbleActiveMap(p);
+    if (map.remove(key) != null) {
+      await p.setString(activeBubbleLinksPrefsKey, jsonEncode(map));
+    }
+  } catch (_) {}
+}
+
+Future<Map<String, String>> _readBatchAliases(SharedPreferences p) async {
+  final raw = p.getString(batchLinkAliasesPrefsKey);
+  if (raw == null || raw.isEmpty) return <String, String>{};
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return <String, String>{};
+    return {
+      for (final e in decoded.entries)
+        if (e.key != null && e.value != null && e.value.toString().isNotEmpty)
+          e.key.toString(): e.value.toString(),
+    };
+  } catch (_) {
+    return <String, String>{};
+  }
+}
+
+/// Associates a submitted URL's [linkKey] with [batchId] across isolates so an
+/// unresolved short link (e.g. `https://xhslink.cn/o/...`) still matches an
+/// active background batch whose canonical `postUrl` uses the full host.
+Future<void> recordBatchAliasUrl(
+  String batchId,
+  String? rawUrl, {
+  SharedPreferences? prefs,
+}) async {
+  if (batchId.isEmpty || rawUrl == null || rawUrl.isEmpty) return;
+  final key = linkKey(rawUrl);
+  if (key.isEmpty) return;
+  try {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    await p.reload();
+    final aliases = await _readBatchAliases(p);
+    aliases[batchId] = key;
+    if (aliases.length > 100) {
+      final drop = aliases.keys.take(aliases.length - 100).toList();
+      for (final k in drop) {
+        aliases.remove(k);
+      }
+    }
+    await p.setString(batchLinkAliasesPrefsKey, jsonEncode(aliases));
+  } catch (_) {}
+}
+
+/// Returns true if [link] (or [resolvedUrl]) matches either a non-terminal
+/// batch (by canonical identity, canonical URL, or recorded batch alias) or an
+/// active in-flight bubble submit in [SharedPreferences].
+Future<bool> matchesActiveBatchOrBubbleUrl(
+  String link, {
+  String? resolvedUrl,
+  required Iterable<({String batchId, String postUrl, bool isTerminal})> batches,
+  SharedPreferences? prefs,
+}) async {
+  final targetIdentity = postIdentityOfUrl(link, resolvedUrl: resolvedUrl);
+  final linkNorm = linkKey(link);
+  final resolvedNorm = resolvedUrl == null ? '' : linkKey(resolvedUrl);
+
+  SharedPreferences? p = prefs;
+  if (p == null) {
+    try {
+      p = await SharedPreferences.getInstance();
+      await p.reload();
+    } catch (_) {
+      p = null;
+    }
+  }
+  final aliases = p == null ? const <String, String>{} : await _readBatchAliases(p);
+
+  for (final b in batches) {
+    if (b.isTerminal) continue;
+    if (targetIdentity != null && postIdentityOfUrl(b.postUrl) == targetIdentity) {
+      return true;
+    }
+    final batchKey = linkKey(b.postUrl);
+    if (batchKey.isNotEmpty &&
+        (batchKey == linkNorm ||
+            (resolvedNorm.isNotEmpty && batchKey == resolvedNorm))) {
+      return true;
+    }
+    final aliasKey = aliases[b.batchId];
+    if (aliasKey != null &&
+        aliasKey.isNotEmpty &&
+        (aliasKey == linkNorm ||
+            (resolvedNorm.isNotEmpty && aliasKey == resolvedNorm))) {
+      return true;
+    }
+  }
+
+  if (p != null) {
+    final activeBubble = await _readBubbleActiveMap(p);
+    if (activeBubble.containsKey(linkNorm) ||
+        (resolvedNorm.isNotEmpty && activeBubble.containsKey(resolvedNorm))) {
+      return true;
+    }
+  }
+  return false;
 }

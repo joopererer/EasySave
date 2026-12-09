@@ -137,7 +137,6 @@ class HistoryBackfillService {
     var formatNotSupported = 0;
     var skippedVideo = 0;
     var skippedNoMediaId = 0;
-    var skippedNotFound = 0;
     var otherError = 0;
 
     // Collect all files needing backfill

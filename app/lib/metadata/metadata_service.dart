@@ -2,14 +2,10 @@
 // Orchestrator for provenance metadata operations in EasySave.
 // Delegates container parsing, formatting, and XMP read/write to package:provenance_dart.
 
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:provenance_dart/provenance_dart.dart' as pkg;
 export 'package:provenance_dart/provenance_dart.dart';
-
-import '../core/app_version.dart';
-import 'url_normalizer.dart';
 
 /// Metadata service for EasySave, bridging to package:provenance_dart.
 class MetadataService {

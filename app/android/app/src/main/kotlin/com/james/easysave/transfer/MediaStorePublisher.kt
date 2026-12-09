@@ -52,13 +52,29 @@ class MediaStorePublisher(private val context: Context) : MediaPublisher {
         displayName: String,
         mime: String,
         sourceFile: File,
+    ): PublishedHandle = insertPendingMedia(relativePath, displayName, mime, sourceFile, restored = false)
+
+    override fun insertPendingRestored(
+        relativePath: String,
+        displayName: String,
+        mime: String,
+        sourceFile: File,
+    ): PublishedHandle = insertPendingMedia(relativePath, displayName, mime, sourceFile, restored = true)
+
+    private fun insertPendingMedia(
+        relativePath: String,
+        displayName: String,
+        mime: String,
+        sourceFile: File,
+        restored: Boolean,
     ): PublishedHandle {
+        if (restored) require(DriveRestoreSource.isSafeRestoreName(displayName))
         val isSidecar = displayName.endsWith(".xmp")
         if (isSidecar) {
-            ExportNames.requireClean(displayName.removeSuffix(".xmp"))
+            if (!restored) ExportNames.requireClean(displayName.removeSuffix(".xmp"))
             require(mime == PairSavePolicy.SIDECAR_MIME) { "Invalid sidecar MIME: $mime" }
         } else {
-            ExportNames.requireClean(displayName)
+            if (!restored) ExportNames.requireClean(displayName)
             MediaImportPolicy.requireAllowed(mime)
         }
         check(!exists(relativePath, displayName)) { "Target filename already exists: $displayName" }
@@ -113,12 +129,29 @@ class MediaStorePublisher(private val context: Context) : MediaPublisher {
         md5: String,
         size: Long,
         mime: String,
+    ): PublishedMedia = publishMedia(handle, md5, size, mime, null)
+
+    override fun publishRestored(
+        handle: PublishedHandle,
+        md5: String,
+        size: Long,
+        mime: String,
+        originalTime: Long,
+    ): PublishedMedia = publishMedia(handle, md5, size, mime, originalTime.takeIf { it > 0 })
+
+    private fun publishMedia(
+        handle: PublishedHandle,
+        md5: String,
+        size: Long,
+        mime: String,
+        originalTime: Long?,
     ): PublishedMedia {
         val isMain = Looper.myLooper() == Looper.getMainLooper()
         if (Build.VERSION.SDK_INT < 29) {
             @Suppress("DEPRECATION")
             val parent = File(Environment.getExternalStorageDirectory(), handle.relativePath)
             val target = File(parent, handle.displayName)
+            if (originalTime != null) target.setLastModified(originalTime)
             val latch = java.util.concurrent.CountDownLatch(1)
             var scanUri: Uri? = null
             MediaScannerConnection.scanFile(context, arrayOf(target.path), arrayOf(mime)) { _, uri ->
@@ -149,14 +182,14 @@ class MediaStorePublisher(private val context: Context) : MediaPublisher {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: handle.displayName
 
-        val updateCount = resolver.update(uri, ContentValues().apply { put("is_pending", 0) }, null, null)
+        val updateCount = resolver.update(uri, publishValues(originalTime), null, null)
         check(updateCount == 1) { "Failed to unmark is_pending" }
 
-        val video = !mime.startsWith("image/")
+        val video = mime.startsWith("video/")
         val duration = if (video) {
             val numericId = handle.mediaId.toLongOrNull()
             val path = legacyPathOf(uri)
-            if (path != null) {
+            if (path != null && originalTime == null) {
                 val latch = java.util.concurrent.CountDownLatch(1)
                 runCatching {
                     MediaScannerConnection.scanFile(context, arrayOf(path), arrayOf(mime)) { _, _ ->
@@ -198,6 +231,14 @@ class MediaStorePublisher(private val context: Context) : MediaPublisher {
             put(MediaStore.Video.Media.DURATION, meta.durationMs)
             if (meta.width > 0) put(MediaStore.Video.Media.WIDTH, meta.width)
             if (meta.height > 0) put(MediaStore.Video.Media.HEIGHT, meta.height)
+        }
+    }
+
+    internal fun publishValues(originalTime: Long?): ContentValues = ContentValues().apply {
+        put(MediaStore.MediaColumns.IS_PENDING, 0)
+        if (originalTime != null) {
+            put(MediaStore.MediaColumns.DATE_TAKEN, originalTime)
+            put(MediaStore.MediaColumns.DATE_MODIFIED, originalTime / 1000)
         }
     }
 

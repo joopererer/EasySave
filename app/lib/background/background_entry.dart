@@ -12,16 +12,19 @@ import '../core/dev_log.dart';
 import '../core/error_copy.dart';
 import '../core/models.dart';
 import '../core/media_request.dart';
+import '../services/crash_report.dart';
 import '../services/media_request_policy.dart';
 import '../services/site_registry.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
 import '../services/download_claims.dart';
+import '../services/clipboard_guard.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/links.dart';
 import '../services/network_status.dart';
 import '../services/parse_service.dart';
+import '../services/preview_hd_cache.dart';
 import '../services/preview_resources.dart';
 import '../services/shared_preview_cache.dart';
 import '../services/settings.dart';
@@ -90,13 +93,23 @@ Future<DownloadBatch> Function(
 })?
 backgroundStartBatchForTesting;
 
+/// When set, the select-mode flow uses this to produce panel items instead of
+/// going through the real gallery-lookup + media-policy construction (which
+/// requires native plugins unavailable in unit tests).
+@visibleForTesting
+List<Map<String, Object?>> Function(ParsedPost post)?
+    backgroundSelectPanelItemsForTesting;
+
 /// Pending "选择下载" panel: completed by the native panel's result callback.
 Completer<List<int>?>? _selectCompleter;
+ParsedPost? _activeSelectPost;
+final Map<int, PreviewHdCancelToken> _bubbleHdTokens = {};
 
 /// Entry point executed by [HostService]'s FlutterEngine (see `backgroundMain`
 /// in `main.dart`).
 void backgroundEntry() {
   WidgetsFlutterBinding.ensureInitialized();
+  CrashReport.install();
   // This isolate owns the batches it starts: it is the only one allowed to
   // save them to the album and write their history record (the main isolate
   // reads the same SharedPreferences snapshots and must ignore them).
@@ -116,7 +129,49 @@ void backgroundEntry() {
             : [for (final e in raw) (e as num).toInt()];
         final c = _selectCompleter;
         _selectCompleter = null;
+        _activeSelectPost = null;
+        for (final t in _bubbleHdTokens.values) {
+          t.cancel();
+        }
+        _bubbleHdTokens.clear();
         if (c != null && !c.isCompleted) c.complete(picked);
+        break;
+      case 'loadPreviewHd':
+        final args = (call.arguments as Map?) ?? const {};
+        final idx = (args['index'] as num?)?.toInt() ?? -1;
+        final post = _activeSelectPost;
+        if (post == null || idx < 0 || idx >= post.items.length) return null;
+        final item = post.items[idx];
+        if (item.type == 'video' || (item.isGif ?? false)) return null;
+        _bubbleHdTokens.remove(idx)?.cancel();
+        final token = PreviewHdCancelToken();
+        _bubbleHdTokens[idx] = token;
+        try {
+          final res = await PreviewHdCache.instance.loadHdImage(
+            platform: post.platform,
+            postId: post.id,
+            itemIndex: idx + 1,
+            item: item,
+            cancelToken: token,
+            entry: 'bubble',
+          );
+          return res.entry?.file.path;
+        } finally {
+          if (identical(_bubbleHdTokens[idx], token)) {
+            _bubbleHdTokens.remove(idx);
+          }
+        }
+      case 'cancelPreviewHd':
+        final args = (call.arguments as Map?) ?? const {};
+        final idx = (args['index'] as num?)?.toInt();
+        if (idx != null) {
+          _bubbleHdTokens.remove(idx)?.cancel();
+        } else {
+          for (final t in _bubbleHdTokens.values) {
+            t.cancel();
+          }
+          _bubbleHdTokens.clear();
+        }
         break;
       case 'mediaPolicyRejected':
         final values = call.arguments as Map? ?? const {};
@@ -290,6 +345,7 @@ Future<void> _beginBatch(
     settings,
     onBatchReady: (batch) {
       queued = batch;
+      unawaited(recordBatchAliasUrl(batch.batchId, url));
       unawaited(
         _announceBatchStarted(
           channel,
@@ -477,6 +533,12 @@ Future<void> _handleSubmit(
   for (final raw in urls) {
     final url = raw.trim();
     if (url.isEmpty) continue;
+    unawaited(
+      markBubbleLinkActive(url).timeout(
+        backgroundNativeTimeout,
+        onTimeout: () {},
+      ),
+    );
     final started = DateTime.now();
     final sw = Stopwatch()..start();
     try {
@@ -520,6 +582,11 @@ Future<void> _handleSubmit(
         }
         final completer = Completer<List<int>?>();
         _selectCompleter = completer;
+        List<Map<String, Object?>> panelItems;
+        final testPanelItems = backgroundSelectPanelItemsForTesting;
+        if (testPanelItems != null) {
+          panelItems = testPanelItems(post);
+        } else {
         // Which items of this post were already downloaded (so the panel can
         // mark them and the user can just fetch what is missing).
         final savedIdx = <int>{};
@@ -581,7 +648,7 @@ Future<void> _handleSubmit(
           };
         }
 
-        final panelItems = <Map<String, Object?>>[];
+        panelItems = <Map<String, Object?>>[];
         for (var i = 0; i < post.items.length; i++) {
           final item = post.items[i];
           final identity = thumbnailIdentity(
@@ -650,6 +717,8 @@ Future<void> _handleSubmit(
             if (savedAssets[i] != null) 'savedMediaId': savedAssets[i],
           });
         }
+        } // else (real panel items construction)
+        _activeSelectPost = post;
         await _invoke(channel, 'showSelectPanel', {
           'stickyPreview': settings.bubblePreviewSticky,
           'postUrl': url,
@@ -705,6 +774,7 @@ Future<void> _handleSubmit(
         selected: false,
       );
       anyStarted = true;
+      unawaited(clearBubbleLinkActive(url));
     } on TimeoutException {
       await _log(
         channel,
@@ -781,6 +851,13 @@ Future<void> _handleSubmit(
         safeMessage,
       );
       await _error(channel, url, ParseErrorCode.invalidPage, safeMessage);
+    } finally {
+      unawaited(
+        clearBubbleLinkActive(url).timeout(
+          backgroundNativeTimeout,
+          onTimeout: () {},
+        ),
+      );
     }
   }
 

@@ -111,6 +111,10 @@ class TransferService : Service() {
                 },
                 transfersDir = java.io.File(appContext.filesDir, "transfers"),
                 publisher = MediaStorePublisher(appContext),
+                restoreWifiOnly = {
+                    appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        .getBoolean("flutter.driveWifiOnly", true)
+                },
             )
             // 启动时恢复
             scheduler.handleRestoreFromStore()
@@ -146,6 +150,8 @@ class TransferService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        createNotificationChannel()
+        startForegroundNotification()
         instance = this
         // build 113: event-sink registries (TransferChannels / DriveUploadChannels /
         // DrivePrototypeBridge) and sharedScheduler are process-level singletons,
@@ -154,7 +160,7 @@ class TransferService : Service() {
         // receiving events across stopSelf() -> restart cycles. onDestroy must
         // never clear them.
         scheduler = getOrCreateScheduler(this)
-        com.james.easysave.drive.DriveUploadChannels.getOrCreateScheduler(this)
+        com.james.easysave.drive.DriveUploadChannels.startDriveMaintenance(this, serviceScope)
         com.james.easysave.drive.DriveUploadChannels.maybeRunStartupReconcile(this)
 
         val checker = sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(applicationContext).also {
@@ -164,8 +170,7 @@ class TransferService : Service() {
             start()
         }
 
-        createNotificationChannel()
-        startForegroundNotification()
+        checkCombinedIdle()
         TransferLog.i("TransferService created")
     }
 
@@ -177,7 +182,7 @@ class TransferService : Service() {
             return START_NOT_STICKY
         }
         com.james.easysave.drive.DrivePrototypeBridge.handleServiceIntent(this, intent, serviceScope)
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -372,10 +377,13 @@ class TransferService : Service() {
 
             val activeParts = mutableListOf<String>()
             if (dlSnap.activeCount > 0) {
+                val operation = if (dlSnap.restoringCount > 0) "从云端恢复" else "下载"
                 activeParts.add(
-                    if (dlWaiting)
-                        "等待网络 · 下载 $dlDoneCount/$dlTotalCount（联网后自动继续）"
-                    else "正在下载 $dlDoneCount/$dlTotalCount",
+                    when {
+                        dlSnap.restoreWaitingWifi -> "等待 Wi-Fi · $operation $dlDoneCount/$dlTotalCount"
+                        dlWaiting -> "等待网络 · $operation $dlDoneCount/$dlTotalCount（联网后自动继续）"
+                        else -> "正在$operation $dlDoneCount/$dlTotalCount"
+                    },
                 )
             }
             if (ulSummary.activeCount > 0) {
@@ -458,12 +466,12 @@ class TransferService : Service() {
         checkCombinedIdle()
     }
 
+    private fun canStopWhenIdle(): Boolean = scheduler.notificationSnapshot.isIdle &&
+        (com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()?.notificationSnapshot?.isIdle != false)
+
     fun checkCombinedIdle() {
         mainHandler.post {
-            val dlIdle = scheduler.notificationSnapshot.isIdle
-            val driveScheduler = com.james.easysave.drive.DriveUploadChannels.getSchedulerOrNull()
-            val ulIdle = driveScheduler == null || driveScheduler.notificationSnapshot.isIdle
-            val combinedIdle = dlIdle && ulIdle
+            val combinedIdle = canStopWhenIdle()
             if (combinedIdle) {
                 MainThreadLagMonitor.stop()
                 // Refresh right away so the "传输中 x/y" line is replaced by
@@ -473,6 +481,8 @@ class TransferService : Service() {
                 if (idleRunnable == null) {
                     TransferLog.i("No active transfer tasks, 60s idle countdown started")
                     val runnable = Runnable {
+                        idleRunnable = null
+                        if (!canStopWhenIdle()) return@Runnable
                         TransferLog.i("idle stop: 60s idle timeout reached without active tasks → stopSelf")
                         MainThreadLagMonitor.stop()
                         stopForeground(STOP_FOREGROUND_REMOVE)

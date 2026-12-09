@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:easysave/services/download_manager.dart';
+import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/site_registry.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -79,6 +80,69 @@ void main() {
          ..mediaId = 'media-$index',
     ],
   );
+
+  test('Drive index repair previews and fixes only an exact Drive file identity', () async {
+    final post = record([fileRow(2).copyWith(driveFileId: 'drive-id')]);
+    await db.upsert(post);
+    final backup = DriveUploadJobStatus(
+      assetId: 'xhs:${post.postId}#1:main', mediaId: '', platform: 'xhs',
+      postId: post.postId, itemIndex: 1, role: 'main', fileName: 'different.jpg',
+      mimeType: 'image/jpeg', downloadedAt: 1, expectedSize: 1,
+      uploadedBytes: 1, state: DriveBackupState.done, driveFileId: 'drive-id',
+    );
+    expect(await db.repairDriveItemIndexes([backup], dryRun: true), (checked: 1, fixed: 1));
+    expect((await db.getByPostId(post.postId))!.files.single.itemIndex, 2);
+    expect(await db.repairDriveItemIndexes([backup], dryRun: false), (checked: 1, fixed: 1));
+    expect((await db.getByPostId(post.postId))!.files.single.itemIndex, 1);
+    expect(await db.repairDriveItemIndexes([backup], dryRun: false), (checked: 1, fixed: 0));
+  });
+
+  test('clipboard completeness requires every original media item locally', () {
+    HistoryRecord post(List<HistoryFile> files, {bool deleted = false}) =>
+        HistoryRecord(
+          platform: 'xhs', postId: 'clip-post', postUrl: '',
+          fileCount: files.length, createdAt: DateTime(2026), isDeleted: deleted,
+          itemsJson: '[{"type":"image"},{"type":"image"}]', files: files,
+        );
+    expect(post([fileRow(1)]).hasCompleteLocalMedia, isFalse);
+    expect(post([fileRow(1), fileRow(2, status: FileStatus.cloudOnly)])
+        .hasCompleteLocalMedia, isFalse);
+    expect(post([fileRow(1), fileRow(2)], deleted: true).hasCompleteLocalMedia, isFalse);
+    expect(post([fileRow(1), fileRow(2)]).hasCompleteLocalMedia, isTrue);
+  });
+
+  test('Drive restore updates only the matching asset on a deleted post', () async {
+    final post = record([
+      fileRow(1, status: FileStatus.cloudOnly),
+      fileRow(2, status: FileStatus.deleted),
+    ]);
+    await db.upsert(post);
+    final before = (await db.getByPostId(post.postId, platform: 'xhs'))!;
+    await db.delete(before.id!, preserveFilesAsDeleted: true);
+
+    Future<bool> restore(String assetId) => db.recordDriveRestore(
+      platform: post.platform,
+      postId: post.postId,
+      assetId: assetId,
+      driveFileId: 'drive-file',
+      mediaId: 'new-media-id',
+      filename: 'original-2.jpg',
+      startedAt: DateTime.now().millisecondsSinceEpoch + 1000,
+    );
+
+    expect(await restore('xhs:${post.postId}#9:main'), isFalse);
+    expect(await restore('xhs:${post.postId}#1:main'), isTrue);
+    expect(await restore('xhs:${post.postId}#1:main'), isTrue);
+    final after = (await db.getById(before.id!))!;
+    expect(after.isDeleted, isFalse);
+    expect(after.fileCount, 1);
+    expect(after.files, hasLength(2));
+    expect(after.files.first.status, FileStatus.found);
+    expect(after.files.first.mediaId, 'new-media-id');
+    expect(after.files.first.driveFileId, 'drive-file');
+    expect(after.files.first.savedAt, before.files.first.savedAt);
+    expect(after.files.last.status, FileStatus.deleted);
+  });
 
   test('deleting a post clears its file rows so nothing can be restored', () async {
     await db.upsert(record([fileRow(1), fileRow(2), fileRow(3)]));

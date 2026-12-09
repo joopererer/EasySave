@@ -41,6 +41,7 @@ import 'network_status.dart';
 import 'image_decode_probe.dart';
 import 'media_content_type.dart';
 import 'mp4_audio_probe.dart';
+import 'preview_hd_cache.dart';
 import 'transfer_headers.dart';
 import 'storage_guard.dart';
 import 'auth.dart';
@@ -941,11 +942,10 @@ class DownloadBatch {
         continue;
       }
       final transferring =
-          j.state == JobState.active ||
-          j.isFinishing ||
-          j.transferState == 'running' ||
-          j.transferState == 'finishing' ||
-          j.transferState == 'waiting_pair';
+          !j.isFinishing &&
+          (j.state == JobState.active ||
+           j.transferState == 'running' ||
+           j.transferState == 'waiting_pair');
       if (!transferring) continue;
       final total = j.expectedBytes ?? 0;
       if (total > 0) {
@@ -1865,6 +1865,7 @@ class DownloadManager extends ChangeNotifier {
       if (owner == DownloadBatch.sourceMain) {
         _subscribeTransferEvents();
         unawaited(reconcileTransferHistoryPending());
+        unawaited(_refreshDriveRestoreState());
         unawaited(_cleanOrphanTransferParts());
       }
     });
@@ -1924,6 +1925,9 @@ class DownloadManager extends ChangeNotifier {
     final oldType = _lastNetworkType;
     if (oldType == newType) return;
     _lastNetworkType = newType;
+    if (owner == DownloadBatch.sourceMain) {
+      unawaited(_refreshDriveRestoreState());
+    }
 
     unawaited(
       DevLog.write(
@@ -2794,6 +2798,100 @@ class DownloadManager extends ChangeNotifier {
     ], existing);
   }
 
+  /// Preflight / adoption for re-download & conflicting batches.
+  ///
+  /// Adopts unsettled terminal batches or stalled foreign batches (`action=adopt`)
+  /// so re-download can proceed, or logs `action=prompt` when an active batch
+  /// is still processing [postId].
+  Future<({bool proceed, String? blockerBatchId, String action})>
+  prepareRedownload(String platform, String postId) async {
+    final normPlatform = platform.trim().toLowerCase();
+    final normPostId = postId.trim();
+    if (normPlatform.isEmpty || normPostId.isEmpty) {
+      return (proceed: true, blockerBatchId: null, action: 'none');
+    }
+    if (prepareStartForTesting != null) {
+      await prepareStartForTesting!();
+    } else {
+      await init();
+    }
+    final candidates = <String, DownloadBatch>{};
+    for (final b in await liveBatches()) {
+      if (b.platform.trim().toLowerCase() == normPlatform &&
+          b.postId.trim() == normPostId) {
+        candidates[b.batchId] = b;
+      }
+    }
+    for (final b in _batches.values) {
+      if (b.platform.trim().toLowerCase() == normPlatform &&
+          b.postId.trim() == normPostId) {
+        candidates.putIfAbsent(b.batchId, () => b);
+      }
+    }
+
+    var adoptedAny = false;
+    String? lastAdoptedId;
+    for (final b in candidates.values) {
+      if (b.isTerminal &&
+          b.historyWritten &&
+          (b.source == DownloadManager.owner || b.settledBy != null)) {
+        await DownloadClaims.release(b.batchId);
+        continue;
+      }
+
+      var canAdopt = b.isTerminal ||
+          (b.source != DownloadManager.owner &&
+              await _isStalledForeignBatch(b));
+      if (!canAdopt && b.usesNewTransferPipeline) {
+        try {
+          await _syncTransferBatchFromServiceSnapshot(b);
+          if (b.isTerminal) canAdopt = true;
+        } catch (_) {}
+      }
+
+      if (canAdopt) {
+        if (!b.isTerminal) {
+          for (final j in b.jobs) {
+            if (!j.isTerminal) {
+              j.state = j.saved ? JobState.done : JobState.canceled;
+              j.transferState = j.saved ? 'done' : 'canceled';
+            }
+          }
+        }
+        _batches[b.batchId] = b;
+        await _persist(b);
+        await _afterTerminal(
+          b,
+          recovered: true,
+          reason: 'redownload_adopt',
+          fromTransferPipeline: b.usesNewTransferPipeline,
+          transferTrigger: 'redownload_adopt',
+        );
+        await DownloadClaims.release(b.batchId);
+        adoptedAny = true;
+        lastAdoptedId = b.batchId;
+        unawaited(
+          DevLog.write(
+            'V16DL',
+            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=adopt',
+          ),
+        );
+      } else {
+        unawaited(
+          DevLog.write(
+            'V16DL',
+            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=prompt',
+          ),
+        );
+        return (proceed: false, blockerBatchId: b.batchId, action: 'prompt');
+      }
+    }
+    if (adoptedAny) {
+      return (proceed: true, blockerBatchId: lastAdoptedId, action: 'adopt');
+    }
+    return (proceed: true, blockerBatchId: null, action: 'none');
+  }
+
   Future<DownloadBatch> startBatch(
     ParsedPost post,
     List<int> selected, {
@@ -2879,13 +2977,44 @@ class DownloadManager extends ChangeNotifier {
             ..usesNewTransferPipeline = useNewPipeline,
       ],
     );
-    final accepted = (await _reserve(batch, batch.jobs)).toSet();
+    final plannedJobs = List<DownloadJob>.of(batch.jobs);
+    var accepted = (await _reserve(batch, batch.jobs)).toSet();
     batch.jobs.removeWhere(
       (j) => !accepted.contains(
         downloadIdentity(batch.platform, batch.postId, j.itemIndex, j.isImage),
       ),
     );
-    if (batch.jobs.isEmpty) throw AlreadyDownloading();
+    if (batch.jobs.isEmpty) {
+      final resolved = await prepareRedownload(batch.platform, batch.postId);
+      if (resolved.proceed) {
+        batch.jobs
+          ..clear()
+          ..addAll(plannedJobs);
+        accepted = (await _reserve(batch, batch.jobs)).toSet();
+        batch.jobs.removeWhere(
+          (j) => !accepted.contains(
+            downloadIdentity(
+              batch.platform,
+              batch.postId,
+              j.itemIndex,
+              j.isImage,
+            ),
+          ),
+        );
+      }
+      if (batch.jobs.isEmpty) {
+        if (resolved.action != 'prompt') {
+          unawaited(
+            DevLog.write(
+              'V16DL',
+              'redownload_blocked post=${batch.postId} '
+                  'by_batch=${resolved.blockerBatchId ?? "claim"} action=prompt',
+            ),
+          );
+        }
+        throw AlreadyDownloading(resolved.blockerBatchId);
+      }
+    }
     try {
       if (prepareStartForTesting != null) {
         await prepareStartForTesting!();
@@ -2942,31 +3071,47 @@ class DownloadManager extends ChangeNotifier {
       (db) => writePlaceholderHistory(db, batch),
       stage: 'placeholder',
     );
-    for (final job in batch.jobs) {
-      // One failing enqueue must not strand the remaining jobs in `queued`
-      // (that kept the batch non-terminal forever, e.g. stuck at ~50%).
-      try {
-        if (batch.usesNewTransferPipeline) {
-          await _enqueueViaTransferService(batch, job);
-        } else {
-          await _enqueueAttempt(batch, job, source: 'start');
+    final previewStats = <int>[0, 0]; // [hit, miss]
+    _batchPreviewReuseStats[batchId] = previewStats;
+    try {
+      for (final job in batch.jobs) {
+        // One failing enqueue must not strand the remaining jobs in `queued`
+        // (that kept the batch non-terminal forever, e.g. stuck at ~50%).
+        try {
+          if (batch.usesNewTransferPipeline) {
+            await _enqueueViaTransferService(batch, job);
+          } else {
+            await _enqueueAttempt(batch, job, source: 'start');
+          }
+        } catch (e) {
+          _log('enqueue failed ${job.key}: $e');
+          job.state = JobState.failed;
+          if (batch.usesNewTransferPipeline) {
+            job.transferState = 'failed';
+            job.error = '启动失败，点重试';
+          } else {
+            job.error = '加入下载队列失败';
+          }
+        } finally {
+          _enqueuingTransferJobs.remove(job.key);
         }
-      } catch (e) {
-        _log('enqueue failed ${job.key}: $e');
-        job.state = JobState.failed;
-        if (batch.usesNewTransferPipeline) {
-          job.transferState = 'failed';
-          job.error = '启动失败，点重试';
-        } else {
-          job.error = '加入下载队列失败';
-        }
-      } finally {
-        _enqueuingTransferJobs.remove(job.key);
       }
+    } finally {
+      _batchPreviewReuseStats.remove(batchId);
+    }
+    if (previewStats[0] > 0 || previewStats[1] > 0) {
+      _log('preview_reuse hit=${previewStats[0]} miss=${previewStats[1]}');
     }
     await _persist(batch);
     notifyListeners();
-    if (batch.isTerminal) await _afterTerminal(batch, recovered: false);
+    if (batch.isTerminal) {
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'enqueue_terminal',
+      );
+    }
     return batch;
   }
 
@@ -4696,7 +4841,12 @@ class DownloadManager extends ChangeNotifier {
       job.state = JobState.failed;
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
 
@@ -4722,7 +4872,12 @@ class DownloadManager extends ChangeNotifier {
       job.state = JobState.failed;
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
 
@@ -5327,7 +5482,12 @@ class DownloadManager extends ChangeNotifier {
       _settledBatchIds.remove(batch.batchId);
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     _log(
@@ -5712,7 +5872,12 @@ class DownloadManager extends ChangeNotifier {
           : '该资源地址不在允许范围内';
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     if (isStorageFullError(diagnostic) ||
@@ -6445,6 +6610,7 @@ class DownloadManager extends ChangeNotifier {
         final needsSnapshotSync = batch.jobs.any(
           (j) =>
               j.state == JobState.done &&
+              (j.transferJobId != null && j.transferJobId!.isNotEmpty) &&
               ((j.mediaId == null || j.mediaId!.isEmpty) ||
                   (j.savedTitle == null || j.savedTitle!.isEmpty) ||
                   (j.relativePath == null || j.relativePath!.isEmpty) ||
@@ -6494,22 +6660,38 @@ class DownloadManager extends ChangeNotifier {
       if (batch.usesNewTransferPipeline) {
         final ackFiles = <Map<String, Object?>>[];
         for (final j in batch.jobs) {
-          final transferJobId = j.transferJobId;
           final mediaId = j.mediaId;
-          if (transferJobId == null ||
-              transferJobId.isEmpty ||
-              j.state != JobState.done) {
+          if (j.state != JobState.done ||
+              !j.saved ||
+              mediaId == null ||
+              mediaId.trim().isEmpty) {
             continue;
           }
-          if (mediaId == null || mediaId.trim().isEmpty) continue;
+          final rawTransferId = j.transferJobId;
+          final isAssoc = rawTransferId == null || rawTransferId.isEmpty;
+          final ackJobId = isAssoc
+              ? 'assoc:${batch.batchId}:${j.key}'
+              : rawTransferId;
+          final assocName = (j.savedTitle?.isNotEmpty == true)
+              ? j.savedTitle
+              : j.filename;
+          final assocMime = j.isImage
+              ? 'image/jpeg'
+              : (j.filename.toLowerCase().endsWith('.mov')
+                  ? 'video/quicktime'
+                  : 'video/mp4');
           ackFiles.add(
             TransferClient.historyFileAckPayload(
-              jobId: transferJobId,
+              jobId: ackJobId,
               mediaId: mediaId,
               platform: batch.platform,
               postId: batch.postId,
               itemIndex: j.itemIndex,
               role: driveRoleOf(j),
+              fileName: isAssoc ? assocName : null,
+              mimeType: isAssoc ? assocMime : null,
+              expectedSize: isAssoc ? j.fileBytes : null,
+              downloadedAt: isAssoc ? batch.startedAt : null,
             ),
           );
         }
@@ -6551,12 +6733,19 @@ class DownloadManager extends ChangeNotifier {
       // (discardEmptyPlaceholder is not called on terminal batches).
       final db = await HistoryDb.instance();
       final locator = GalleryLocatorService.instance;
+      final publishedIds = <String>[
+        for (final j in batch.jobs)
+          if (j.state == JobState.done &&
+              j.mediaId != null &&
+              j.mediaId!.trim().isNotEmpty)
+            j.mediaId!.trim(),
+      ];
+      if (publishedIds.isNotEmpty) {
+        locator.markPublished(publishedIds);
+      }
       if (batch.usesNewTransferPipeline) {
-        for (final j in batch.jobs) {
-          final mid = j.mediaId;
-          if (j.state == JobState.done && mid != null && mid.isNotEmpty) {
-            unawaited(locator.getAssetByIdAsync(mid));
-          }
+        for (final mid in publishedIds) {
+          unawaited(locator.getAssetByIdAsync(mid));
         }
       }
       if (locator.hasAccess) {
@@ -6714,7 +6903,12 @@ class DownloadManager extends ChangeNotifier {
       );
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     if (job.state != JobState.failed && job.state != JobState.canceled) return;
@@ -6743,7 +6937,12 @@ class DownloadManager extends ChangeNotifier {
           ..errorCode = null;
         await _persist(batch);
         notifyListeners();
-        await _afterTerminal(batch, recovered: false);
+        await _afterTerminal(
+          batch,
+          recovered: false,
+          fromTransferPipeline: batch.usesNewTransferPipeline,
+          transferTrigger: 'retry_album',
+        );
         return;
       }
     } catch (e) {
@@ -6856,7 +7055,12 @@ class DownloadManager extends ChangeNotifier {
       }
       await _persist(batch);
       notifyListeners();
-      await _afterTerminal(batch, recovered: false);
+      await _afterTerminal(
+        batch,
+        recovered: false,
+        fromTransferPipeline: batch.usesNewTransferPipeline,
+        transferTrigger: 'cancel',
+      );
       return;
     }
     // 3a: Await any job currently in the finishing stage
@@ -7531,9 +7735,16 @@ class DownloadManager extends ChangeNotifier {
           );
       if (!allSaved) continue;
 
+      // Rule 6: transfer-pipeline batches have no engine ownership, so
+      // historyWritten == true already means settled (settledBy is only set
+      // for legacy batches). Treating foreign bubble batches with
+      // historyWritten == true as unsettled caused _repairUnsettledSavedBatches
+      // to re-run _afterTerminal -> ackHistoryWritten on every startup/resume.
       final isSettled =
           batch.historyWritten &&
-          (batch.source == DownloadManager.owner || batch.settledBy != null);
+          (batch.usesNewTransferPipeline ||
+              batch.source == DownloadManager.owner ||
+              batch.settledBy != null);
       bool needsRepair = !isSettled;
       if (isSettled) {
         // If already marked settled, only repair if HistoryDb actually has an empty placeholder (files=0)
@@ -7568,7 +7779,13 @@ class DownloadManager extends ChangeNotifier {
         batch.historyWritten = false;
         batch.settledBy = null;
         _batches[batch.batchId] = batch;
-        await _afterTerminal(batch, recovered: true, reason: 'settle_repair');
+        await _afterTerminal(
+          batch,
+          recovered: true,
+          reason: 'settle_repair',
+          fromTransferPipeline: batch.usesNewTransferPipeline,
+          transferTrigger: 'settle_repair',
+        );
         repaired = true;
       }
     }
@@ -7580,7 +7797,11 @@ class DownloadManager extends ChangeNotifier {
   /// startup and when returning to the foreground.
   Future<void> reconcile() async {
     if (!_ready) {
+      if (prepareStartForTesting != null) {
+      await prepareStartForTesting!();
+    } else {
       await init();
+    }
     }
     if (_reconcileFuture != null) {
       await _reconcileFuture;
@@ -7824,7 +8045,12 @@ class DownloadManager extends ChangeNotifier {
     if (batch.isTerminal) {
       if (!batch.historyWritten ||
           (batch.source != DownloadManager.owner && batch.settledBy == null)) {
-        await _afterTerminal(batch, recovered: true);
+        await _afterTerminal(
+          batch,
+          recovered: true,
+          fromTransferPipeline: batch.usesNewTransferPipeline,
+          transferTrigger: 'reconcile_legacy',
+        );
         changed = true;
       }
     }
@@ -7985,6 +8211,8 @@ class DownloadManager extends ChangeNotifier {
       );
       // Backfill jobs that changed while the bridge was down.
       unawaited(syncTransferBatchesFromSnapshot());
+      unawaited(_refreshDriveRestoreState());
+      unawaited(reconcileTransferHistoryPending());
     });
   }
 
@@ -8321,6 +8549,8 @@ class DownloadManager extends ChangeNotifier {
     return true;
   }
 
+  final Map<String, List<int>> _batchPreviewReuseStats = {};
+
   Future<void> _enqueueViaTransferService(
     DownloadBatch batch,
     DownloadJob job, {
@@ -8384,6 +8614,7 @@ class DownloadManager extends ChangeNotifier {
               ..mediaId = existing.id
               ..savedTitle = existing.title
               ..relativePath = existing.relativePath
+              ..fileBytes = albumSize
               ..assetId = read?.assetId
               ..provenanceItemCount = read?.itemCount
               ..provenanceCapturedBy = read?.capturedBy
@@ -8391,6 +8622,7 @@ class DownloadManager extends ChangeNotifier {
               ..transferState = 'done'
               ..progress = 1.0
               ..saved = true;
+            GalleryLocatorService.instance.markPublished([existing.id]);
             await _persist(batch);
             notifyListeners();
             return;
@@ -8486,29 +8718,84 @@ class DownloadManager extends ChangeNotifier {
       ),
     );
 
-    try {
-      await _transferClient.enqueue(
-        jobId: transferJobId,
-        direction: 'download',
-        category: category,
-        batchId: batch.batchId,
-        pairId: schedulerPairId,
-        url: authorized.uri.toString(),
-        headers: authorized.headers,
-        cookie: authorized.cookie,
-        allowedCookieDomains: cookieDomains,
-        policyHosts: mediaHosts,
-        mime: mime,
-        policyKey: batch.platform,
-        provenance: provenance.toJson(),
-        batchTotalCount: batch.jobs.length,
-        // Explicit identity columns: the auto-backup reads them from
-        // transfer.db, so they must not depend on the provenance JSON shape.
+    String? localSourcePath;
+    if (job.isImage && index == 0) {
+      final lookup = await PreviewHdCache.instance.lookupWithDiagnostics(
         platform: batch.platform,
         postId: batch.postId,
         itemIndex: job.itemIndex,
-        role: driveRoleOf(job),
+        candidateUrl: candidateUrl,
       );
+      final stats = _batchPreviewReuseStats[batch.batchId];
+      if (lookup.entry != null) {
+        localSourcePath = lookup.entry!.file.path;
+        if (stats != null) stats[0]++;
+      } else {
+        if (stats != null) stats[1]++;
+        final missKey = PreviewHdCache.shortHash(
+          PreviewHdCache.buildKey(
+            platform: batch.platform,
+            postId: batch.postId,
+            itemIndex: job.itemIndex,
+            candidateUrl: candidateUrl,
+          ),
+        );
+        _log(
+          'preview_reuse_miss key=$missKey '
+          'reason=${lookup.missReason ?? 'unknown'} '
+          'preview=(${lookup.previewFields}) '
+          'save=(${lookup.saveFields})',
+        );
+      }
+    }
+
+    try {
+      if (localSourcePath != null) {
+        await _transferClient.enqueueWithLocalSource(
+          jobId: transferJobId,
+          direction: 'download',
+          category: category,
+          batchId: batch.batchId,
+          pairId: schedulerPairId,
+          url: authorized.uri.toString(),
+          headers: authorized.headers,
+          cookie: authorized.cookie,
+          allowedCookieDomains: cookieDomains,
+          policyHosts: mediaHosts,
+          mime: mime,
+          policyKey: batch.platform,
+          provenance: provenance.toJson(),
+          batchTotalCount: batch.jobs.length,
+          platform: batch.platform,
+          postId: batch.postId,
+          itemIndex: job.itemIndex,
+          role: driveRoleOf(job),
+          localSourcePath: localSourcePath,
+        );
+      } else {
+        await _transferClient.enqueue(
+          jobId: transferJobId,
+          direction: 'download',
+          category: category,
+          batchId: batch.batchId,
+          pairId: schedulerPairId,
+          url: authorized.uri.toString(),
+          headers: authorized.headers,
+          cookie: authorized.cookie,
+          allowedCookieDomains: cookieDomains,
+          policyHosts: mediaHosts,
+          mime: mime,
+          policyKey: batch.platform,
+          provenance: provenance.toJson(),
+          batchTotalCount: batch.jobs.length,
+          // Explicit identity columns: the auto-backup reads them from
+          // transfer.db, so they must not depend on the provenance JSON shape.
+          platform: batch.platform,
+          postId: batch.postId,
+          itemIndex: job.itemIndex,
+          role: driveRoleOf(job),
+        );
+      }
     } catch (e) {
       await DevLog.write(
         'V16DL',
@@ -8538,6 +8825,11 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> _handleTransferEvent(TransferEvent event) async {
+    if (event.jobId.startsWith('drive-restore-')) {
+      if (event is TransferCompletedEvent) await reconcileTransferHistoryPending();
+      if (event is TransferStateChangeEvent) await _refreshDriveRestoreState();
+      return;
+    }
     var found = _findTransferJob(event.jobId);
     if (found == null) {
       await _reloadMissingBatchesFromPrefs();
@@ -8579,12 +8871,13 @@ class DownloadManager extends ChangeNotifier {
         ..error = null
         ..errorCode = null
         ..lastProgressAt = now;
-      if (event.mediaId != null &&
-          event.mediaId!.isNotEmpty &&
-          GalleryLocatorService.instance.hasAccess) {
-        unawaited(
-          GalleryLocatorService.instance.getAssetByIdAsync(event.mediaId),
-        );
+      if (event.mediaId != null && event.mediaId!.trim().isNotEmpty) {
+        GalleryLocatorService.instance.markPublished([event.mediaId!.trim()]);
+        if (GalleryLocatorService.instance.hasAccess) {
+          unawaited(
+            GalleryLocatorService.instance.getAssetByIdAsync(event.mediaId),
+          );
+        }
       }
       await _persist(batch);
       notifyListeners();
@@ -9182,12 +9475,17 @@ class DownloadManager extends ChangeNotifier {
         record = await db.getByPostId(batch.postId, platform: batch.platform);
       }
       final locator = GalleryLocatorService.instance;
+      final claimedIds = <String>[
+        for (final j in batch.jobs)
+          if (j.mediaId != null && j.mediaId!.trim().isNotEmpty)
+            j.mediaId!.trim(),
+      ];
+      if (claimedIds.isNotEmpty) {
+        locator.markPublished(claimedIds);
+      }
       if (locator.hasAccess) {
-        for (final j in batch.jobs) {
-          final mId = j.mediaId;
-          if (mId != null && mId.isNotEmpty) {
-            await locator.getAssetByIdAsync(mId);
-          }
+        for (final mId in claimedIds) {
+          await locator.getAssetByIdAsync(mId);
         }
         if (record != null) {
           await locator.preloadMediaIds([record]);
@@ -9247,6 +9545,53 @@ class DownloadManager extends ChangeNotifier {
       }
 
       for (final snap in pending) {
+        final assetId = snap.driveAssetId;
+        if (assetId != null) {
+          final platform = snap.platform;
+          final postId = snap.postId;
+          final itemIndex = snap.itemIndex;
+          final driveFileId = snap.driveFileId;
+          final mediaId = snap.mediaId;
+          final title = snap.title;
+          if (platform == null || postId == null || itemIndex == null ||
+              driveFileId == null || driveFileId.isEmpty || mediaId == null ||
+              mediaId.isEmpty || title == null || title.isEmpty) {
+            continue;
+          }
+          final role = assetId.split(':').last;
+          if (DriveBackupCoordinator.badgeKey(platform, postId, itemIndex, role) != assetId) {
+            continue;
+          }
+          db ??= await HistoryDb.instance();
+          final written = role == 'xmp' || await db.recordDriveRestore(
+            platform: platform,
+            postId: postId,
+            assetId: assetId,
+            driveFileId: driveFileId,
+            mediaId: mediaId,
+            filename: title,
+            startedAt: snap.createdAt,
+            relativePath: snap.relativePath,
+            size: snap.fileSize,
+            md5: snap.md5,
+          );
+          if (!written) continue;
+          if (role != 'xmp') {
+            GalleryLocatorService.instance.markPublished([mediaId]);
+          }
+          ackIds.add(snap.jobId);
+          ackFiles.add(TransferClient.historyFileAckPayload(
+            jobId: snap.jobId,
+            mediaId: mediaId,
+            platform: platform,
+            postId: postId,
+            itemIndex: itemIndex,
+            role: role,
+            assetId: assetId,
+            driveFileId: driveFileId,
+          ));
+          continue;
+        }
         final bId = snap.batchId;
         if (bId != null && bId.isNotEmpty) {
           byBatch.putIfAbsent(bId, () => <TransferJobSnapshot>[]).add(snap);
@@ -9316,6 +9661,28 @@ class DownloadManager extends ChangeNotifier {
     } catch (e) {
       _log('reconcileTransferHistoryPending failed: $e');
     }
+  }
+
+  Future<void> _refreshDriveRestoreState() async {
+    try {
+      final snapshots = await _transferClient.snapshot();
+      DriveBackupCoordinator.instance.updateRestoringAssets({
+        for (final job in snapshots)
+          if (job.driveAssetId != null &&
+              !const {'done', 'failed', 'canceled', 'interrupted'}.contains(job.state))
+            job.driveAssetId!,
+      }, waitingWifi: {
+        for (final job in snapshots)
+          if (job.driveAssetId != null && job.waitingWifi) job.driveAssetId!,
+      }, waitingNetwork: {
+        for (final job in snapshots)
+          if (job.driveAssetId != null && job.state == 'waiting_network' &&
+              !job.waitingWifi) job.driveAssetId!,
+      }, activeCount: snapshots.where((job) =>
+          job.driveAssetId != null &&
+          !const {'done', 'failed', 'canceled', 'interrupted'}.contains(job.state)
+      ).length);
+    } catch (_) {}
   }
 
   @visibleForTesting

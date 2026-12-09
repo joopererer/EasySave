@@ -398,8 +398,8 @@ class HistoryRebuildService {
         if (existingItem == null) {
           itemMap[key] = awx;
         } else {
-          final tExisting = existingItem.provenance.capturedAt ?? existingItem.asset.createDateTime;
-          final tCurrent = awx.provenance.capturedAt ?? awx.asset.createDateTime;
+          final tExisting = existingItem.provenance.capturedAt;
+          final tCurrent = awx.provenance.capturedAt;
           if (tCurrent.isBefore(tExisting)) {
             itemMap[key] = awx;
           }
@@ -416,8 +416,8 @@ class HistoryRebuildService {
       // Find the earliest captured asset across the group for the record header
       _AssetWithXmp earliestAwx = resolvedAssets.first;
       for (final awx in resolvedAssets.skip(1)) {
-        final tEarliest = earliestAwx.provenance.capturedAt ?? earliestAwx.asset.createDateTime;
-        final tCurrent = awx.provenance.capturedAt ?? awx.asset.createDateTime;
+        final tEarliest = earliestAwx.provenance.capturedAt;
+        final tCurrent = awx.provenance.capturedAt;
         if (tCurrent.isBefore(tEarliest)) {
           earliestAwx = awx;
         }
@@ -426,7 +426,7 @@ class HistoryRebuildService {
       // Build history files
       final files = <HistoryFile>[];
       for (final awx in resolvedAssets) {
-        final savedAtTime = awx.provenance.capturedAt ?? awx.asset.createDateTime;
+        final savedAtTime = awx.provenance.capturedAt;
         final isPaired = (awx.asset.type == AssetType.image && pairedImageIds.contains(awx.asset.id)) ||
             (awx.asset.type == AssetType.video && pairedVideoAssets.contains(awx.asset.id));
         final pairId = isPaired
@@ -533,7 +533,7 @@ class HistoryRebuildService {
             return (a.isImage ? 0 : 1).compareTo(b.isImage ? 0 : 1);
           });
 
-        final earliestTime = earliestAwx.provenance.capturedAt ?? earliestAwx.asset.createDateTime;
+        final earliestTime = earliestAwx.provenance.capturedAt;
         final recordCreatedAt = earliestTime.isBefore(existing.createdAt) ? earliestTime : existing.createdAt;
 
         final mergedRecord = HistoryRecord(
@@ -558,7 +558,7 @@ class HistoryRebuildService {
         DevLog.write(_logTag, 'Merged record: $platform:$sourceId'); // i18n:ignore 日志
       } else {
         final firstProv = earliestAwx.provenance;
-        final recordCreatedAt = firstProv.capturedAt ?? earliestAwx.asset.createDateTime;
+        final recordCreatedAt = firstProv.capturedAt;
         final record = HistoryRecord(
           platform: platform,
           postId: sourceId,
@@ -616,13 +616,6 @@ class _AssetWithXmp {
   final XmpProvenance provenance;
 
   _AssetWithXmp(this.asset, this.path, this.provenance);
-}
-
-class _CandidateVideo {
-  final AssetEntity asset;
-  final XmpProvenance? provenance;
-
-  _CandidateVideo(this.asset, this.provenance);
 }
 
 class _FileDiag {

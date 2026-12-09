@@ -27,6 +27,7 @@ class HistoryScrollKey {
     required this.view,
     required this.author,
     required this.platform,
+    this.backup = 'all',
     required this.query,
     required this.sort,
     required this.creatorSort,
@@ -37,19 +38,23 @@ class HistoryScrollKey {
   final String view;
   final String? author;
   final String platform;
+  final String backup;
   final String query;
   final String sort;
   final String creatorSort;
   final bool creatorSortDescending;
 
-  /// No author, no platform, no search: the list as it opened.
+  /// No author, no platform, no backup filter, no search: the list as it opened.
   bool get unfiltered =>
-      author == null && platform == 'all' && query.trim().isEmpty;
+      author == null &&
+      platform == 'all' &&
+      backup == 'all' &&
+      query.trim().isEmpty;
 
   /// The map key. The search is trimmed and lower-cased, so "cat" and " Cat "
   /// are one position.
   String get id =>
-      '$view\u0000${author ?? ''}\u0000$platform\u0000'
+      '$view\u0000${author ?? ''}\u0000$platform\u0000$backup\u0000'
       '${query.trim().toLowerCase()}\u0000$sort\u0000'
       '$creatorSort\u0000${creatorSortDescending ? 1 : 0}';
 

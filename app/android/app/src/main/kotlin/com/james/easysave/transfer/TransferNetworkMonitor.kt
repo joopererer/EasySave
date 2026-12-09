@@ -76,12 +76,14 @@ class TransferNetworkMonitor(
             val count = totalRegisterCount.incrementAndGet()
             TransferLog.i("[XFER] net_callback register count=$count")
             callback = cb
+            checkAndDispatch()
         } catch (t: Throwable) {
             TransferLog.e("registerDefaultNetworkCallback failed: ${t.message}", t)
         }
     }
 
     fun checkAndDispatch(networkSwitched: Boolean = false) {
+        scheduler.send(SchedulerEvent.RestoreNetworkChanged)
         val isValidated = networkChecker.isDefaultNetworkValidated()
         if (!isValidated) {
             wasOffline = true
@@ -89,6 +91,7 @@ class TransferNetworkMonitor(
             com.james.easysave.drive.DrivePrototypeBridge.onNetworkChanged(isAvailable = false)
             com.james.easysave.drive.DriveUploadChannels.onNetworkChanged(isAvailable = false)
         } else {
+            com.james.easysave.drive.DriveUploadChannels.maybeRunStartupReconcile(context)
             if (wasOffline) {
                 // 从「无可用」变为「可用」：通知调度器网络恢复（需稳定 3 秒后重排）
                 wasOffline = false
@@ -102,7 +105,8 @@ class TransferNetworkMonitor(
                 com.james.easysave.drive.DriveUploadChannels.onNetworkChanged(isAvailable = true)
             } else {
                 // 原来就可用，初次回调或未断网变动：不算恢复，不唤醒
-                TransferLog.i("net_callback online without disconnect -> no recovery needed")
+                // Metering can change without a different default Network.
+                com.james.easysave.drive.DriveUploadChannels.onNetworkChanged(isAvailable = true)
             }
         }
     }

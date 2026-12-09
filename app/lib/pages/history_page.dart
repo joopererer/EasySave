@@ -20,32 +20,40 @@ import '../core/models.dart';
 import '../services/auth.dart';
 import '../services/creator_sort.dart';
 import '../services/download_manager.dart';
+import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_backfill_service.dart';
 import '../services/history_db.dart';
+import '../services/frame_timing_log.dart';
 import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
 import '../services/history_io.dart';
 import '../services/history_scroll_memory.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
+import '../services/local_thumbnail_tiers.dart';
 import '../services/media_delete_service.dart';
 import '../services/network_status.dart';
 import '../services/parse_service.dart';
 import '../services/perf_trace.dart';
 import '../services/settings.dart';
 import '../services/site_registry.dart';
+import '../services/local_thumbnail_queue.dart';
+import '../services/thumbnail_diagnostics.dart';
+import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/history_filter_bar.dart';
+import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
 import 'download_queue_page.dart';
 import 'upload_queue_page.dart';
@@ -70,18 +78,225 @@ Widget historyGroupSliver({
   );
 }
 
+String historyItemCountRange(int count) => count >= 10 ? '10 项以上'
+    : count >= 5 ? '5–9 项' : count >= 2 ? '2–4 项' : '1 项';
+
+enum HistorySelectionActionKind { download, share, backup, redownload, delete }
+
+/// One button of the multi-select bar: what it does, its label, and the
+/// positions in the selection it runs on.
+@visibleForTesting
+class HistorySelectionAction {
+  const HistorySelectionAction(this.kind, this.label, this.targetIndices);
+
+  final HistorySelectionActionKind kind;
+  final String label;
+  final List<int> targetIndices;
+}
+
+/// Decides which buttons the multi-select bar offers.
+///
+/// [recoverable] says per selected item whether its media is still on this
+/// device or in Drive; [cloudOnly] whether it has files that only exist in
+/// Drive. A post that lost both cannot be shared or backed up, only parsed
+/// again or removed.
+///
+/// An action no selected item can run is left out. When only part of the
+/// selection can run it, the label carries that count and the action is bound
+/// to those items, so a tap never silently skips posts. Post-level actions
+/// ([HistorySelectionActionKind.backup], [HistorySelectionActionKind.delete])
+/// are only offered while the posts view is active.
+@visibleForTesting
+List<HistorySelectionAction> historySelectionActions({
+  required List<bool> recoverable,
+  required List<bool> cloudOnly,
+  required bool cloudOnlyFilter,
+  required bool postMode,
+}) {
+  final total = recoverable.length;
+  if (total == 0) return const [];
+  String label(String name, int count) =>
+      count == total ? name : '$name ($count)';
+  final kept = [for (var i = 0; i < total; i++) if (recoverable[i]) i];
+  final lost = [for (var i = 0; i < total; i++) if (!recoverable[i]) i];
+  final cloud = [for (var i = 0; i < total; i++) if (cloudOnly[i]) i];
+  return [
+    if (cloudOnlyFilter && cloud.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.download,
+        label('下载', cloud.length),
+        cloud,
+      ),
+    if (kept.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.share,
+        label('分享', kept.length),
+        kept,
+      ),
+    if (postMode && kept.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.backup,
+        label('备份', kept.length),
+        kept,
+      ),
+    if (lost.isNotEmpty)
+      HistorySelectionAction(
+        HistorySelectionActionKind.redownload,
+        label('重下', lost.length),
+        lost,
+      ),
+    if (postMode)
+      HistorySelectionAction(
+        HistorySelectionActionKind.delete,
+        '删除',
+        List.unmodifiable(List.generate(total, (i) => i)),
+      ),
+  ];
+}
+
+/// The icon of a multi-select action. The selection bar and every long-press
+/// menu of a card read it here, so one action never shows two icons.
+IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
+    switch (kind) {
+      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
+      HistorySelectionActionKind.share => Icons.share,
+      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
+      HistorySelectionActionKind.redownload => Icons.refresh,
+      HistorySelectionActionKind.delete => Icons.delete_outline,
+    };
+
+/// One row of a card's long-press menu: an icon and a label, like the
+/// buttons of the selection bar. [destructive] rows (delete) are painted in
+/// the error color.
+class HistoryMenuTile extends StatelessWidget {
+  const HistoryMenuTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.destructive = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool destructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = destructive ? Theme.of(context).colorScheme.error : null;
+    return ListTile(
+      leading: Icon(icon, color: color),
+      title: Text(label),
+      textColor: color,
+      iconColor: color,
+      onTap: onTap,
+    );
+  }
+}
+
+/// Bottom bar of the history multi-select mode, one button per action.
+class HistorySelectionBar extends StatelessWidget {
+  const HistorySelectionBar({
+    super.key,
+    required this.actions,
+    required this.onAction,
+  });
+
+  final List<HistorySelectionAction> actions;
+  final ValueChanged<HistorySelectionAction> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SafeArea(
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        decoration: BoxDecoration(
+          color: Theme.of(context).cardColor,
+          boxShadow: AppTokens.cardShadow,
+        ),
+        child: Row(
+          children: [
+            for (var i = 0; i < actions.length; i++) ...[
+              if (i > 0) const SizedBox(width: 8),
+              Expanded(child: _button(context, scheme, actions[i])),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _button(
+    BuildContext context,
+    ColorScheme scheme,
+    HistorySelectionAction action,
+  ) {
+    final destructive = action.kind == HistorySelectionActionKind.delete;
+    final shape = const StadiumBorder();
+    final padding = const EdgeInsets.symmetric(vertical: 12);
+    final icon = Icon(historySelectionActionIcon(action.kind), size: 18);
+    // The bar may hold four or five buttons on a narrow phone; the label
+    // shrinks instead of overflowing.
+    final label = FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(action.label, maxLines: 1, softWrap: false),
+    );
+    if (destructive) {
+      return FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor: AppTokens.primary,
+          shape: shape,
+          padding: padding,
+        ),
+        icon: icon,
+        label: label,
+        onPressed: () => onAction(action),
+      );
+    }
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: SecondaryBg.beige(context),
+        foregroundColor: scheme.onSurface,
+        side: BorderSide(color: scheme.outline.withValues(alpha: 0.6)),
+        shape: shape,
+        padding: padding,
+      ),
+      icon: icon,
+      label: label,
+      onPressed: () => onAction(action),
+    );
+  }
+}
+
+enum BackupStatusFilter {
+  all('全部'),
+  backedUp('已备份'),
+  unbacked('未备份'),
+  cloudMissing('云端缺失'),
+  cloudOnly('仅在云端');
+
+  const BackupStatusFilter(this.label);
+  final String label;
+}
+
 class HistoryPage extends StatefulWidget {
   const HistoryPage({
     super.key,
     this.onGoParse,
+    this.onRedownloadPost,
     this.onSelectionModeChanged,
+    this.deletedSourceResolver = resolveDeletedSource,
   });
 
   final VoidCallback? onGoParse;
+  final ValueChanged<String>? onRedownloadPost;
 
   /// Notifies the shell to hide its bottom navigation while multi-select is
   /// active (the page renders its own action bar in that state).
   final ValueChanged<bool>? onSelectionModeChanged;
+  final Future<DeletedSource> Function(HistoryRecord) deletedSourceResolver;
 
   @override
   State<HistoryPage> createState() => HistoryPageState();
@@ -120,6 +335,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String _query = '';
   final _searchController = TextEditingController();
   String _platform = 'all';
+  BackupStatusFilter _backupFilter = BackupStatusFilter.all;
+  bool _showDeleted = false;
   String? _author;
 
   bool _selectionMode = false;
@@ -147,6 +364,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   /// One key per card, so the card the user was looking at can be found again
   /// after a data update reorders the list.
+  final Map<String, DateTime> _anchorDates = {};
   final Map<String, GlobalKey> _anchors = <String, GlobalKey>{};
 
   /// A position waiting for the target list to exist and have a height.
@@ -178,6 +396,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     GalleryLocatorService.instance.addListener(_onLocatorChanged);
     HostBridge.historyRevision.addListener(_onHostHistoryChanged);
+    DriveBackupCoordinator.instance.addListener(_onBackupStateChanged);
     DownloadManager.instance.addListener(_refreshDownloads);
     unawaited(DriveBackupCoordinator.instance.ensureInitialized());
     // Connectivity only changes what the cards say while a batch waits.
@@ -217,16 +436,33 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Timer? _downloadPoll;
   bool _refreshingDownloads = false;
 
-  /// Unfinished batches (placeholder cards + queue badge).
-  List<DownloadBatch> _unfinished = const [];
-
-  /// postId -> 0..1 for posts that are being downloaded right now.
-  Map<String, double> _downloadProgress = const {};
-
   /// postId -> unfinished batch, for the pause / cancel controls on a card.
   Map<String, DownloadBatch> _downloadBatches = const {};
-  Set<String> _lastFinishing = const {};
-  Map<String, String?> _lastStatus = const {};
+
+  /// What a card shows about the download of its post, per postId. A poll
+  /// that changes nothing for a post leaves its notifier alone, so only the
+  /// cards whose download actually moved rebuild (v1.15 build 139).
+  final Map<String, ValueNotifier<_DownloadCardState>> _downloadStates = {};
+  final Set<String> _downloadActivePostIds = {};
+
+  /// Count of unfinished batches, for the queue badge.
+  final ValueNotifier<int> _unfinishedCount = ValueNotifier<int>(0);
+
+  /// The current record of one post, per postId. A history upsert that only
+  /// changes an existing post replaces the record and notifies just that
+  /// card, not the grid.
+  final Map<String, ValueNotifier<HistoryRecord>> _recordStates = {};
+
+  /// Item count behind the app bar subtitle; it moves while files arrive
+  /// without the grid itself being rebuilt.
+  final ValueNotifier<int> _itemCount = ValueNotifier<int>(0);
+
+  /// A structural change (a post added, removed or moved) waits here, so a
+  /// burst of upserts during a download lands as one grid rebuild.
+  static const Duration _structuralWindow = Duration(milliseconds: 500);
+  List<HistoryRecord>? _pendingStructuralRecords;
+  Timer? _structuralTimer;
+  DateTime? _lastStructuralFlush;
 
   bool _isPaused(String postId) => _downloadBatches[postId]?.isPaused ?? false;
   bool _isFailed(String postId) => _downloadBatches[postId]?.isTerminal == true &&
@@ -237,12 +473,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// original link.
   bool _recordFailed(HistoryRecord record) =>
       _downloadBatches[record.postId] == null && record.downloadError != null;
-
-  bool _isStalled(String postId) =>
-      _downloadBatches[postId]?.isStalledAt(
-        DateTime.now().millisecondsSinceEpoch,
-      ) ??
-      false;
 
   /// Pause, resume or (when stalled) restart the download of [postId].
   Future<void> _toggleDownload(String postId) async {
@@ -310,42 +540,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       if (!mounted) return;
       final unfinished = [for (final b in all)
         if (!b.cancelledByDeletion && (!b.isTerminal || b.failedCount > 0)) b];
-      final progress = <String, double>{
-        for (final b in unfinished) b.postId: b.progress,
-      };
-      final pausedNow = {
-        for (final b in unfinished)
-          if (b.isPaused) b.postId,
-      };
-      final finishingNow = {
-        for (final b in unfinished)
-          for (final j in b.jobs)
-            if (j.isFinishing) '${b.postId}:${j.savingPhase}',
-      };
-      final statusNow = {
-        for (final b in unfinished) b.postId: b.statusText,
-      };
-      final changed = progress.length != _downloadProgress.length ||
-          unfinished.length != _unfinished.length ||
-          pausedNow.length !=
-              _downloadBatches.values.where((b) => b.isPaused).length ||
-          progress.entries.any(
-            (e) => (_downloadProgress[e.key] ?? -1) != e.value,
-          ) ||
-          !setEquals(finishingNow, _lastFinishing) ||
-          !mapEquals(statusNow, _lastStatus);
-      if (changed) {
-        setState(() {
-          _markHiddenModesPending();
-          _unfinished = unfinished;
-          _downloadProgress = progress;
-          _downloadBatches = {for (final b in unfinished) b.postId: b};
-          _lastFinishing = finishingNow;
-          _lastStatus = statusNow;
-        });
-      } else {
-        // Same numbers, but keep the batch objects fresh for the actions.
-        _downloadBatches = {for (final b in unfinished) b.postId: b};
+      // Fresh objects for the pause / cancel actions; this alone rebuilds
+      // nothing. Only a card whose download state changed is notified.
+      _downloadBatches = {for (final b in unfinished) b.postId: b};
+      _unfinishedCount.value = unfinished.length;
+      final offline = !NetworkStatus.instance.online;
+      final activeIds = {for (final b in unfinished) b.postId};
+      for (final postId in _downloadActivePostIds.difference(activeIds)) {
+        final state = _downloadStates[postId];
+        if (state != null) state.value = const _DownloadCardState.none();
+      }
+      _downloadActivePostIds
+        ..clear()
+        ..addAll(activeIds);
+      for (final b in unfinished) {
+        _downloadStateOf(b.postId).value =
+            _DownloadCardState.of(b, offline: offline);
       }
     } catch (_) {
       // Progress display is best effort.
@@ -353,6 +563,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _refreshingDownloads = false;
     }
   }
+
+  ValueNotifier<_DownloadCardState> _downloadStateOf(String postId) =>
+      _downloadStates.putIfAbsent(
+        postId,
+        () => ValueNotifier<_DownloadCardState>(const _DownloadCardState.none()),
+      );
+
+  ValueNotifier<HistoryRecord> _recordStateOf(HistoryRecord record) =>
+      _recordStates.putIfAbsent(
+        record.postId,
+        () => ValueNotifier<HistoryRecord>(record),
+      );
 
   @override
   void dispose() {
@@ -365,11 +587,21 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     GalleryLocatorService.instance.removeListener(_onLocatorChanged);
     HostBridge.historyRevision.removeListener(_onHostHistoryChanged);
+    DriveBackupCoordinator.instance.removeListener(_onBackupStateChanged);
     _listenedDb?.removeListener(_onDbChanged);
     _listenedDb = null;
     DownloadManager.instance.removeListener(_refreshDownloads);
     NetworkStatus.instance.removeListener(_refreshDownloads);
     _downloadPoll?.cancel();
+    _structuralTimer?.cancel();
+    _unfinishedCount.dispose();
+    _itemCount.dispose();
+    for (final notifier in _downloadStates.values) {
+      notifier.dispose();
+    }
+    for (final notifier in _recordStates.values) {
+      notifier.dispose();
+    }
     _searchController.dispose();
     super.dispose();
   }
@@ -379,6 +611,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _onHostHistoryChanged() {
     if (!mounted) return;
     unawaited(_reload());
+  }
+
+  void _onBackupStateChanged() {
+    if (!mounted) return;
+    if (_showDeleted || _backupFilter != BackupStatusFilter.all) {
+      setState(() {});
+    }
   }
 
   @override
@@ -392,6 +631,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Future<void> _init() async {
+    unawaited(_checkDriveChanges());
     final settings = await AppSettings.load();
     if (!mounted) return;
     setState(() {
@@ -459,15 +699,28 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Reload from DB; called by the shell every time the tab becomes visible.
   Future<void> reload() async {
     if (!mounted) return;
+    unawaited(_checkDriveChanges());
     await _reload();
+  }
+
+  Future<void> _checkDriveChanges() async {
+    try {
+      await DriveUploadService.reconcile();
+    } catch (_) {}
   }
 
   final _historyRefresh = HistoryRefreshController();
   Future<void> _reload() => _historyRefresh.refresh(_reloadRecords, () async {
     final locator = GalleryLocatorService.instance;
     if (locator.hasAccess) {
-      HistoryDb.logRefreshTrigger('*', 'media-refresh');
-      await locator.preloadMediaIds(_records);
+      await LocalThumbnailQueue.instance.waitUntilIdleForHeavyOp();
+      ThumbnailDiagnostics.instance.beginHeavyOp();
+      try {
+        HistoryDb.logRefreshTrigger('*', 'media-refresh');
+        await locator.preloadMediaIds(_records);
+      } finally {
+        ThumbnailDiagnostics.instance.endHeavyOp();
+      }
       if (mounted) setState(() {});
     }
   });
@@ -481,67 +734,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _dbError = null;
       });
     }
-    // New or deleted records must not move the list: the card under the top
-    // edge is held where it is (v1.11 batch 3). A read that changes nothing
-    // restores the same offset, so pull-to-refresh is unchanged.
-    final anchor = _captureAnchor();
-    final offset = _activeOffset;
     // Only a read that started before a delete committed can still return the
     // deleted rows (v1.11 build 59).
     final readStartedAt = DateTime.now();
     try {
       final records = await retryHistoryRead(
-          () => HistoryDb.instance().then((db) => db.recent(limit: 10000)),
+          () => HistoryDb.instance().then(
+            (db) => _showDeleted
+                ? db.getAllIncludingDeletedReadOnly()
+                : db.recent(limit: 10000),
+          ),
           deadline: _historyRefresh.deadline);
       if (!mounted) return;
-      final oldPostIds = _records.map((r) => r.postId).toSet();
-      final hadRecordsBefore = _records.isNotEmpty;
-      final newRecords = dropDeletedRecords(
-        records,
-        ids: _suppressedIds(readStartedAt),
-        postKeys: _suppressedPostKeys(readStartedAt),
-      );
-      final incomingPostIds = newRecords.map((r) => r.postId).toSet();
-      final addedPostIds = incomingPostIds.difference(oldPostIds);
-
-      final isAwayFromTop = _isAwayFromTop(offset);
-      final isUserScrolling =
-          _activeAttached &&
-          _activeController.hasClients &&
-          _activeController.position.isScrollingNotifier.value;
-      final shouldAutoScrollToTop =
-          hadRecordsBefore &&
-          addedPostIds.isNotEmpty &&
-          !isAwayFromTop &&
-          !isUserScrolling;
-
-      setState(() {
-        _markHiddenModesPending();
-        _records = newRecords;
-        if (hadRecordsBefore && isAwayFromTop && addedPostIds.isNotEmpty) {
-          _pendingNewPostIds.addAll(addedPostIds);
-        } else if (!isAwayFromTop) {
-          _pendingNewPostIds.clear();
-        }
-        _loading = false;
-        _dbError = null;
-      });
+      final newRecords = _showDeleted
+          ? records
+          : dropDeletedRecords(
+              records,
+              ids: _suppressedIds(readStartedAt),
+              postKeys: _suppressedPostKeys(readStartedAt),
+            );
+      _applyRecords(newRecords);
       // Reads are serialised (one refresh at a time), so a delete older than
       // this read has served its purpose and can no longer be needed.
       _forgetDeletionsBefore(readStartedAt);
-      if (shouldAutoScrollToTop) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            unawaited(_scrollToTop());
-          }
-        });
-      } else {
-        _scheduleScroll(
-          offset,
-          anchorKey: anchor?.key,
-          anchorDelta: anchor?.top ?? 0,
-        );
-      }
       // A quiet, read-only pass over stills the album already holds: a HEIC
       // this device cannot decode is marked so its card can say so. It runs
       // once per session, one file at a time, and never opens a decode path
@@ -557,12 +772,203 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
   }
 
+  /// Applies a read. A post added, removed or moved is structural and
+  /// rebuilds the grid, at most once per [_structuralWindow]; a change to
+  /// existing records only rebuilds the cards whose post changed.
+  void _applyRecords(List<HistoryRecord> newRecords) {
+    if (!mounted) return;
+    final old = _records;
+    var structural = old.length != newRecords.length;
+    if (!structural) {
+      for (var i = 0; i < old.length; i++) {
+        if (old[i].postId != newRecords[i].postId) {
+          structural = true;
+          break;
+        }
+      }
+    }
+    if (structural || _pendingStructuralRecords != null) {
+      // While a structural refresh is pending, the latest read wins.
+      _scheduleStructuralRecords(newRecords);
+      return;
+    }
+    // Same posts in the same order: swap the records without a grid rebuild
+    // and notify only the cards whose content changed.
+    _records = newRecords;
+    if (_loading || _dbError != null) {
+      setState(() {
+        _loading = false;
+        _dbError = null;
+      });
+    }
+    _syncRecordStates(newRecords);
+    _updateItemCount();
+  }
+
+  /// Keeps one notifier per post and moves only the changed ones, so a card
+  /// rebuilt by the grid still shows the record it had.
+  void _syncRecordStates(List<HistoryRecord> records) {
+    final byId = {for (final r in records) r.postId: r};
+    for (final postId in _recordStates.keys.toList()) {
+      // Dropping the map entry only forgets it; a card still on screen keeps
+      // the notifier it was given until the grid rebuild replaces it.
+      if (!byId.containsKey(postId)) {
+        _recordStates.remove(postId);
+        _downloadStates.remove(postId);
+      }
+    }
+    for (final record in records) {
+      final notifier = _recordStateOf(record);
+      final current = notifier.value;
+      if (!identical(current, record) &&
+          !mapEquals(current.toMap(), record.toMap())) {
+        notifier.value = record;
+      }
+    }
+  }
+
+  void _updateItemCount() {
+    _itemCount.value = _filtered.fold<int>(
+      0,
+      (sum, r) => sum + savedMediaEntryCount(r.catalogFiles),
+    );
+  }
+
+  void _scheduleStructuralRecords(List<HistoryRecord> records) {
+    _pendingStructuralRecords = records;
+    if (_structuralTimer != null) return;
+    final last = _lastStructuralFlush;
+    final elapsed = last == null ? null : DateTime.now().difference(last);
+    if (elapsed == null || elapsed >= _structuralWindow) {
+      _flushStructuralRecords();
+      return;
+    }
+    _structuralTimer = Timer(
+      _structuralWindow - elapsed,
+      _flushStructuralRecords,
+    );
+  }
+
+  void _flushStructuralRecords() {
+    _structuralTimer = null;
+    final newRecords = _pendingStructuralRecords;
+    _pendingStructuralRecords = null;
+    if (!mounted || newRecords == null) return;
+    _lastStructuralFlush = DateTime.now();
+    final oldPostIds = _records.map((r) => r.postId).toSet();
+    final addedPostIds =
+        newRecords.map((r) => r.postId).toSet().difference(oldPostIds);
+    final hadRecordsBefore = _records.isNotEmpty;
+    final offset = _activeOffset;
+    final isAwayFromTop = _isAwayFromTop(offset);
+    final isUserScrolling =
+        _activeAttached &&
+        _activeController.hasClients &&
+        _activeController.position.isScrollingNotifier.value;
+    final shouldAutoScrollToTop =
+        hadRecordsBefore &&
+        addedPostIds.isNotEmpty &&
+        !isAwayFromTop &&
+        !isUserScrolling;
+    // New or deleted records must not move the list: the card under the top
+    // edge is held where it is (v1.11 batch 3). A read that changes nothing
+    // restores the same offset, so pull-to-refresh is unchanged.
+    final anchor = _captureAnchor();
+    setState(() {
+      _markHiddenModesPending();
+      _records = newRecords;
+      if (hadRecordsBefore && isAwayFromTop && addedPostIds.isNotEmpty) {
+        _pendingNewPostIds.addAll(addedPostIds);
+      } else if (!isAwayFromTop) {
+        _pendingNewPostIds.clear();
+      }
+      _loading = false;
+      _dbError = null;
+    });
+    _syncRecordStates(newRecords);
+    _updateItemCount();
+    if (shouldAutoScrollToTop) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_scrollToTop());
+        }
+      });
+    } else {
+      _scheduleScroll(
+        offset,
+        anchorKey: anchor?.key,
+        anchorDelta: anchor?.top ?? 0,
+      );
+    }
+  }
+
   // ---------------------------------------------------------------- filtering
+
+  bool _matchesBackupState(
+    DriveBackupState state, {
+    required bool hasCloudOnly,
+  }) {
+    switch (_backupFilter) {
+      case BackupStatusFilter.all:
+        return true;
+      case BackupStatusFilter.backedUp:
+        return state == DriveBackupState.done;
+      case BackupStatusFilter.cloudMissing:
+        return state == DriveBackupState.cloudMissing;
+      case BackupStatusFilter.cloudOnly:
+        return state == DriveBackupState.cloudOnly || hasCloudOnly;
+      case BackupStatusFilter.unbacked:
+        return state != DriveBackupState.done &&
+            state != DriveBackupState.cloudMissing &&
+            state != DriveBackupState.cloudOnly &&
+            !hasCloudOnly;
+    }
+  }
+
+  bool _matchesBackupFilter(HistoryRecord r) {
+    if (_backupFilter == BackupStatusFilter.all) return true;
+    if (_backupFilter == BackupStatusFilter.cloudOnly) {
+      return r.files.any((file) => _inCloudOnlyFilter(r, file));
+    }
+    final state = DriveBackupCoordinator.instance.statusForRecord(r);
+    return _matchesBackupState(state, hasCloudOnly: r.cloudOnlyFiles.isNotEmpty);
+  }
+
+  bool _mediaEntryMatchesBackupFilter(HistoryRecord r, SavedMediaEntry entry) {
+    if (_backupFilter == BackupStatusFilter.all) return true;
+    if (_backupFilter == BackupStatusFilter.cloudOnly) {
+      return [entry.image, entry.video].whereType<HistoryFile>()
+          .any((file) => _inCloudOnlyFilter(r, file));
+    }
+    final state = DriveBackupCoordinator.instance.statusForFile(r, entry.cover);
+    return _matchesBackupState(
+      state,
+      hasCloudOnly: isCloudOnlyHistoryFile(entry.cover),
+    );
+  }
+
+  bool _inCloudOnlyFilter(HistoryRecord record, HistoryFile file) {
+    final drive = DriveBackupCoordinator.instance;
+    if (isCloudOnlyHistoryFile(file)) {
+      return !drive.isCloudMissingForAsset(
+        DriveBackupCoordinator.assetIdForFile(record, file),
+      );
+    }
+    if (!isMissingHistoryFile(file) &&
+        (!_showDeleted || !isDeletedHistoryFile(file))) {
+      return false;
+    }
+    final locator = GalleryLocatorService.instance;
+    return drive.cloudFileId(record, file) != null &&
+        locator.getAssetById(file.mediaId) == null &&
+        locator.locateAsset(file, record.postId) == null;
+  }
 
   List<HistoryRecord> get _filtered {
     final q = _query.trim().toLowerCase();
     return _records.where((r) {
       if (_platform != 'all' && !SiteRegistry.current.sameSite(r.platform, _platform)) return false;
+      if (!_matchesBackupFilter(r)) return false;
       if (_author != null && (r.authorName ?? '') != _author) return false;
       if (q.isNotEmpty) {
         final title = (r.title ?? '').toLowerCase();
@@ -576,11 +982,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _clearFilters() {
     setState(() {
       _platform = 'all';
+      _backupFilter = BackupStatusFilter.all;
+      _showDeleted = false;
       _author = null;
       _query = '';
       _searchOpen = false;
       _searchController.clear();
     });
+    unawaited(_reload());
     _afterPositionKeyChange();
   }
 
@@ -593,6 +1002,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     view: _view.name,
     author: _author,
     platform: _platform,
+    backup: _backupFilter.name,
     query: _query,
     sort: _sort.name,
     creatorSort: _creatorSort.name,
@@ -763,23 +1173,160 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ? controller.position.viewportDimension
         : 800.0;
 
-    if (offset > 20 * viewportHeight) {
-      // C3: Very far (> 20 screens): fast jump near top, then smooth scroll
-      controller.jumpTo(2 * viewportHeight);
-      await controller.animateTo(
-        0.0,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOutCubic,
-      );
-    } else {
-      // Smooth scroll to top, duration <= 500ms
-      final durationMs = (offset / (4 * viewportHeight) * 300).clamp(200, 450).toInt();
+    // Jump to one screen below the top, then animate the last screen. Animating
+    // the whole way builds every card it passes and decodes its thumbnails,
+    // which evicts the first screen from the image cache right before the
+    // user gets there.
+    final start = offset < viewportHeight ? offset : viewportHeight;
+    final diagnostics = ThumbnailDiagnostics.instance;
+    final preloadSize = _view == HistoryView.creators
+        ? LocalThumbnailTiers.small
+        : LocalThumbnailTiers.medium;
+    // Only the slots the first screen will show count towards cache_hit —
+    // build 138 measured 167/824 because every card built on the way was
+    // counted too (build 139).
+    diagnostics.scrollTopStarted(_firstScreenKeys());
+    // Preload in parallel without blocking the scroll jump/animation;
+    // awaiting sequential getAssetByIdAsync calls before jumpTo inflated
+    // first_screen_ms by 500-700ms even on 100% cache hit.
+    unawaited(
+      _firstScreenAssets().then((firstAssets) {
+        if (firstAssets.isNotEmpty && mounted) {
+          return VerifiedAssetImage.preloadFirstScreen(
+            context,
+            firstAssets,
+            thumbnailSize: preloadSize,
+          );
+        }
+      }),
+    );
+    if (offset > start) controller.jumpTo(start);
+    // Short: the remaining distance is at most one screen.
+    final durationMs = (start / viewportHeight * 300).clamp(120, 300).toInt();
+    try {
       await controller.animateTo(
         0.0,
         duration: Duration(milliseconds: durationMs),
         curve: Curves.easeOutCubic,
       );
+    } finally {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        diagnostics.scrollTopSettled();
+      });
     }
+  }
+
+  /// Card-slot keys (`<recordId>|<mediaId>`) of the first screen of the
+  /// current mode, in display order, capped at 12 — a generous first screen
+  /// on any phone. Slots whose record has no id or whose file has no local
+  /// media id are skipped: their thumbs cannot match a key anyway.
+  Set<String> _firstScreenKeys() {
+    final keys = <String>{};
+    switch (_view) {
+      case HistoryView.posts:
+        for (final r in _filtered.take(12)) {
+          final key = _coverSlotKey(r);
+          if (key != null) keys.add(key);
+        }
+      case HistoryView.all:
+        for (final group in _groupMedia(_filtered)) {
+          for (final ref in group.media) {
+            if (keys.length >= 16) break;
+            final key = _mediaSlotKey(ref.record, ref.itemIndex);
+            if (key != null) keys.add(key);
+          }
+          if (keys.length >= 16) break;
+        }
+      case HistoryView.creators:
+        for (final group in _creatorGroups(_filtered)) {
+          for (final ref in group.thumbs) {
+            if (keys.length >= 12) break;
+            final key = _mediaSlotKey(ref.record, ref.itemIndex);
+            if (key != null) keys.add(key);
+          }
+          if (keys.length >= 12) break;
+        }
+    }
+    return keys;
+  }
+
+  /// Resolves up to 12 first-screen [AssetEntity] objects matching [_firstScreenKeys]
+  /// for the active view mode, so `preloadFirstScreen` warms the exact same slots.
+  Future<List<AssetEntity>> _firstScreenAssets() async {
+    final assets = <AssetEntity>[];
+    final locator = GalleryLocatorService.instance;
+
+    Future<void> addMedia(HistoryRecord r, int itemIndex) async {
+      if (r.id == null) return;
+      for (final f in r.files) {
+        if (f.itemIndex == itemIndex && f.mediaId != null && f.mediaId!.isNotEmpty) {
+          final entity = locator.getAssetById(f.mediaId) ??
+              await locator.getAssetByIdAsync(f.mediaId);
+          if (entity != null) assets.add(entity);
+          return;
+        }
+      }
+    }
+
+    switch (_view) {
+      case HistoryView.posts:
+        for (final r in _filtered.take(12)) {
+          if (r.id == null) continue;
+          final candidates = _showDeleted ? r.visibleFilesWithDeleted : r.visibleFiles;
+          for (final f in candidates) {
+            final entity = locator.getAssetById(f.mediaId) ??
+                await locator.getAssetByIdAsync(f.mediaId) ??
+                locator.locateAsset(f, r.postId);
+            if (entity != null) {
+              assets.add(entity);
+              break;
+            }
+          }
+        }
+      case HistoryView.all:
+        for (final group in _groupMedia(_filtered)) {
+          for (final ref in group.media) {
+            if (assets.length >= 16) break;
+            await addMedia(ref.record, ref.itemIndex);
+          }
+          if (assets.length >= 16) break;
+        }
+      case HistoryView.creators:
+        for (final group in _creatorGroups(_filtered)) {
+          for (final ref in group.thumbs) {
+            if (assets.length >= 12) break;
+            await addMedia(ref.record, ref.itemIndex);
+          }
+          if (assets.length >= 12) break;
+        }
+    }
+    return assets;
+  }
+
+  /// Key of the slot [HistoryThumb] fills for a specific file of [r].
+  String? _mediaSlotKey(HistoryRecord r, int itemIndex) {
+    if (r.id == null) return null;
+    for (final f in r.files) {
+      if (f.itemIndex == itemIndex && f.mediaId != null && f.mediaId!.isNotEmpty) {
+        return '${r.id}|${f.mediaId}';
+      }
+    }
+    return null;
+  }
+
+  /// Key of the cover slot [HistoryThumb] fills for [r] (no itemIndex): the
+  /// first visible file the gallery locator resolves to an asset, mirroring
+  /// the widget's own lookup.
+  String? _coverSlotKey(HistoryRecord r) {
+    if (r.id == null) return null;
+    final locator = GalleryLocatorService.instance;
+    final candidates = _showDeleted ? r.visibleFilesWithDeleted : r.visibleFiles;
+    for (final f in candidates) {
+      final asset = locator.getAssetById(f.mediaId) ??
+          locator.locateAsset(f, r.postId);
+      if (asset != null) return '${r.id}|${asset.id}';
+    }
+    return null;
   }
 
   Widget _buildScrollToTopButton() {
@@ -954,8 +1501,29 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Wraps a card with the key the anchor rules find it by (v1.11 batch 3).
   /// The card keeps its own key, so nothing about the list's own diffing
   /// changes.
-  Widget _anchored(String itemKey, Widget child) =>
-      KeyedSubtree(key: _anchors.putIfAbsent(itemKey, GlobalKey.new), child: child);
+  Widget _anchored(String itemKey, DateTime date, Widget child) {
+    _anchorDates[itemKey] = date;
+    return KeyedSubtree(
+      key: _anchors.putIfAbsent(itemKey, GlobalKey.new),
+      child: child,
+    );
+  }
+
+  String? _visibleScrollMonth() {
+    if (_view == HistoryView.creators) return null;
+    final key = _captureAnchor()?.key;
+    final date = _anchorDates[key];
+    final record = _records.where((r) =>
+        key == _postKey(r) || key?.startsWith('m${r.id}:') == true).firstOrNull;
+    return switch (_sort) {
+      HistorySort.latest || HistorySort.earliest =>
+        date == null ? null : '${date.year} 年 ${date.month} 月',
+      HistorySort.type => record == null ? null : postKindLabel(record),
+      HistorySort.author => record?.authorName ?? '未知作者',
+      HistorySort.mostFiles => record == null ? null :
+        historyItemCountRange(savedMediaEntryCount(record.savedFiles)),
+    };
+  }
 
   // -------------------------------------------------------------- selection
 
@@ -973,54 +1541,128 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     widget.onSelectionModeChanged?.call(true);
   }
 
+  /// Opens a card's long-press menu: one [HistoryMenuTile] per row.
+  void _showCardMenu(List<Widget> Function(BuildContext sheetContext) rows) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: rows(sheetContext),
+        ),
+      ),
+    );
+  }
+
   void _handleCardLongPress(HistoryRecord record, String key) {
     if (_selectionMode) {
       _enterSelection(key);
       return;
     }
+    if (!_canRecoverRecord(record)) {
+      // Same actions, icons and order as the selection bar offers for a post
+      // that lost both copies (redownload, then delete); multi-select last.
+      _showCardMenu((sheetContext) => [
+        HistoryMenuTile(
+          icon: historySelectionActionIcon(HistorySelectionActionKind.redownload),
+          label: '重下',
+          onTap: () {
+            Navigator.pop(sheetContext);
+            unawaited(_reparse(record));
+          },
+        ),
+        HistoryMenuTile(
+          icon: historySelectionActionIcon(HistorySelectionActionKind.delete),
+          label: '删除',
+          destructive: true,
+          onTap: () {
+            Navigator.pop(sheetContext);
+            unawaited(_deleteRecords([record]));
+          },
+        ),
+        HistoryMenuTile(
+          icon: Icons.checklist,
+          label: '多选',
+          onTap: () {
+            Navigator.pop(sheetContext);
+            _enterSelection(key);
+          },
+        ),
+      ]);
+      return;
+    }
     final batch = _downloadBatches[record.postId];
     final isDownloading = batch != null && !batch.isTerminal;
     if (!isDownloading) {
+      if (_backupFilter != BackupStatusFilter.cloudOnly &&
+          record.files.any((file) => _inCloudOnlyFilter(record, file))) {
+        // Selection-bar order (download, then delete); multi-select last.
+        _showCardMenu((sheetContext) => [
+          HistoryMenuTile(
+            icon: historySelectionActionIcon(HistorySelectionActionKind.download),
+            label: '全部下载到本机',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_restoreCloudFiles([
+                for (final file in record.files)
+                  if (_inCloudOnlyFilter(record, file)) (record, file),
+              ]));
+            },
+          ),
+          HistoryMenuTile(
+            icon: historySelectionActionIcon(HistorySelectionActionKind.delete),
+            label: '删除',
+            destructive: true,
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_deleteRecords([record]));
+            },
+          ),
+          HistoryMenuTile(
+            icon: Icons.checklist,
+            label: '多选',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              _enterSelection(key);
+            },
+          ),
+        ]);
+        return;
+      }
       _enterSelection(key);
       return;
     }
     final paused = _isPaused(record.postId);
     final failed = _isFailed(record.postId) || _recordFailed(record);
     final toggleLabel = failed ? '重试' : (paused ? '继续下载' : '暂停下载');
-    showModalBottomSheet(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(failed ? Icons.refresh : (paused ? Icons.play_arrow : Icons.pause)),
-              title: Text(toggleLabel),
-              onTap: () {
-                Navigator.pop(ctx);
-                _toggleDownload(record.postId);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.close),
-              title: const Text('取消下载'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _cancelDownload(record.postId);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.checklist),
-              title: const Text('多选'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _enterSelection(key);
-              },
-            ),
-          ],
-        ),
+    _showCardMenu((sheetContext) => [
+      HistoryMenuTile(
+        icon: failed
+            ? historySelectionActionIcon(HistorySelectionActionKind.redownload)
+            : (paused ? Icons.play_arrow : Icons.pause),
+        label: toggleLabel,
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _toggleDownload(record.postId);
+        },
       ),
-    );
+      HistoryMenuTile(
+        icon: Icons.close,
+        label: '取消下载',
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _cancelDownload(record.postId);
+        },
+      ),
+      HistoryMenuTile(
+        icon: Icons.checklist,
+        label: '多选',
+        onTap: () {
+          Navigator.pop(sheetContext);
+          _enterSelection(key);
+        },
+      ),
+    ]);
   }
 
   Future<void> _backupRecords(List<HistoryRecord> records) async {
@@ -1143,6 +1785,40 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   // ----------------------------------------------------------------- actions
 
+  Future<void> _restoreCloudFiles(List<(HistoryRecord, HistoryFile)> files) async {
+    if (files.isEmpty) return;
+    String message;
+    try {
+      final ids = await TransferClient().enqueueDriveRestore([
+        for (final (record, file) in files)
+          {
+            'platform': record.platform,
+            'postId': record.postId,
+            'itemIndex': file.itemIndex,
+            'role': DriveBackupCoordinator.roleForFile(file),
+            'live': file.pairId != null,
+            'filename': file.filename,
+            'savedAt': file.savedAt,
+            'mime': file.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(file),
+          },
+      ]);
+      message = ids.isEmpty ? '没有可恢复的文件' : '已加入从云端恢复队列';
+    } on PlatformException catch (error) {
+      message = switch (error.code) {
+        'storage_full' => '存储空间不足，恢复未开始',
+        'cloud_missing' => '云端文件已删除',
+        'needs_auth' => '请重新连接 Google Drive',
+        'missing_metadata' => '恢复所需的云端文件信息不完整',
+        _ => '无法开始从云端恢复',
+      };
+    } catch (_) {
+      message = '无法开始从云端恢复';
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   Future<void> _openOriginal(String url) async {
     final uri = Uri.tryParse(url);
     if (uri != null) {
@@ -1174,10 +1850,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       final outcome = await parsePostOutcome(record.postUrl, source: 'history_refresh', forceRefresh: true);
       if (!mounted) return;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      unawaited(PreviewPage.open(context,
+      // Awaited so a multi-select "重下" opens the next post only after this
+      // preview page closes.
+      await PreviewPage.open(context,
           post: outcome.data,
           rawImages: outcome.rawImages,
-      ));
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -1257,6 +1935,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
     try {
       final record0 = record;
+      final effectiveFiles =
+          _showDeleted ? record0.visibleFilesWithDeleted : record0.visibleFiles;
+      final targetFiles = highlightItemIndex != null
+          ? effectiveFiles
+                .where((f) => f.itemIndex == highlightItemIndex)
+                .toList()
+          : effectiveFiles;
+      final browsingDeleted = _showDeleted &&
+          (record0.isDeleted || targetFiles.any(isDeletedHistoryFile));
       final post = record0.toPost();
       // Everything the browser may show: present files **and** the ones the
       // album confirmed as gone. A post whose files all left the device still
@@ -1265,29 +1952,34 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       final isDownloading = _downloadBatches.containsKey(record0.postId);
       final built = await savedBrowserItems(
         record: record0,
-        files: record0.visibleFiles,
+        files: effectiveFiles,
         post: post,
         highlightItemIndex: highlightItemIndex,
         allowRemoteFallback: isDownloading,
       );
       final items = built.items;
       final initial = built.initial;
+      ParsedPost? checkedPost;
 
-      if (items.isEmpty) {
+      final targetItems = highlightItemIndex == null
+          ? items
+          : items.where((item) => item.itemIndex == highlightItemIndex);
+      if (items.isEmpty || (highlightItemIndex == null &&
+          !targetItems.any((item) => item.canRecover ||
+              (!item.isDeleted && !item.missing && item.hasPreview) ||
+              item.cloudDriveFileId != null))) {
+        if (!mounted) return;
         logOpenNoViewable(record0);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: const Text('未找到可查看的媒体文件'),
-              action: SnackBarAction(
-                label: '重新下载',
-                onPressed: () {
-                  unawaited(redownloadRecordItems(context, record0, const {0}));
-                },
-              ),
+        final redownload = widget.onRedownloadPost;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('未找到可查看的媒体文件'),
+            action: redownload == null ? null : SnackBarAction(
+              label: '重新下载',
+              onPressed: () => redownload(record0.postUrl),
             ),
-          );
-        }
+          ),
+        );
         return;
       }
 
@@ -1309,6 +2001,25 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             aiLabelSource: record0.aiLabelSource,
             onRedownloadItems: (indices) =>
                 redownloadRecordItems(browserContext, record0, indices),
+            onCheckDeletedSource: browsingDeleted
+                ? (item) async {
+                    final source = await widget.deletedSourceResolver(record0);
+                    checkedPost = source.post;
+                    if (source.post case final post?
+                        when !preselectableIndices(post, {item.index}).contains(item.index)) {
+                      return '原帖中已找不到这项内容';
+                    }
+                    return source.reason;
+                  }
+                : null,
+            onRedownloadDeletedItem: browsingDeleted
+                ? (index) async {
+                    if (!browserContext.mounted) return null;
+                    return downloadDeletedItems(
+                      browserContext, record0, indices: {index}, parsed: checkedPost,
+                    );
+                  }
+                : null,
             onDeleteItem: (item, {required bool deleteAlbumFiles}) =>
                 _deleteBrowserItem(
                   record0,
@@ -1351,11 +2062,30 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
             },
             hasDriveBackup: DriveBackupCoordinator.instance.hasAnyDriveBackup(record0),
+            onRestoreRefresh: () async {
+              final id = record0.id;
+              if (id == null) return null;
+              final db = await HistoryDb.instance();
+              final fresh = await db.getById(id);
+              if (fresh == null) return null;
+              final rebuilt = await savedBrowserItems(
+                record: fresh,
+                files: _showDeleted ? fresh.visibleFilesWithDeleted : fresh.visibleFiles,
+                post: fresh.toPost(),
+                allowRemoteFallback: false,
+              );
+              return GalleryBrowserRefresh(items: rebuilt.items);
+            },
+            onRecoverItem: (item) => _recoverFiles(
+              record0,
+              record0.files.where((file) => file.itemIndex == item.itemIndex &&
+                  (item.type == 'live' || file.isImage == item.isImage)),
+            ),
             onDeleteDriveItems: (deletedItems, {required bool deleteDriveBackup}) async {
               final assetIds = <String>[];
               for (final item in deletedItems) {
                 final matchingFiles = record0.files.where(
-                  (f) => f.itemIndex == item.index || f.itemIndex == item.index + 1,
+                  (f) => f.itemIndex == item.itemIndex,
                 );
                 for (final f in matchingFiles) {
                   assetIds.addAll(DriveBackupCoordinator.instance.assetIdsForFile(record0, f));
@@ -1376,8 +2106,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 }
                 // Deleting a single item keeps the posts JSON but rewrites it
                 // so its `files` array reflects the choice above.
-                await DriveBackupCoordinator.instance
-                    .upsertPostJsonFor(record0.platform, record0.postId);
+                if (!deleteDriveBackup) {
+                  await DriveBackupCoordinator.instance
+                      .upsertPostJsonFor(record0.platform, record0.postId);
+                }
                 await DriveBackupCoordinator.instance.refresh();
               } catch (_) {}
             },
@@ -1418,12 +2150,51 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     },
   );
 
+  List<Map<String, String>> _drivePostRefsForRecords(List<HistoryRecord> records) {
+    final posts = <Map<String, String>>[];
+    final seen = <String>{};
+    for (final r in records) {
+      final platform = DriveBackupCoordinator.canonicalPlatform(r.platform);
+      final postId = r.postId.trim();
+      if (!DriveBackupCoordinator.allowedPlatforms.contains(platform) ||
+          postId.isEmpty) {
+        continue;
+      }
+      final key = '$platform:$postId';
+      if (seen.add(key)) {
+        posts.add({'platform': platform, 'postId': postId});
+      }
+    }
+    return posts;
+  }
+
+  Future<void> _markPostsLocalDeletedBestEffort(List<HistoryRecord> records) async {
+    final posts = _drivePostRefsForRecords(records);
+    if (posts.isEmpty) return;
+    try {
+      await DriveUploadService.markPostsLocalDeleted(posts);
+    } catch (_) {}
+  }
+
+  Future<void> _clearPostsLocalDeletedBestEffort(List<HistoryRecord> records) async {
+    final posts = _drivePostRefsForRecords(records);
+    if (posts.isEmpty) return;
+    try {
+      await DriveUploadService.clearPostsLocalDeleted(posts);
+    } catch (_) {}
+  }
+
   /// Every item of the post was deleted and the user agreed to drop the record.
   Future<void> _deleteWholeRecord(HistoryRecord record) async {
     final db = await HistoryDb.instance();
     await deleteRecordForGood(
       record,
-      delete: (fresh) => _deleteDatabaseRecords(db, [fresh]),
+      delete: (fresh) async {
+        final deleted = await _deleteDatabaseRecords(db, [fresh]);
+        if (deleted) {
+          await _markPostsLocalDeletedBestEffort([fresh]);
+        }
+      },
     );
   }
 
@@ -1490,6 +2261,43 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Future<void> _deleteRecords(List<HistoryRecord> records) async {
     final ids = records.map((r) => r.id).whereType<int>().toList();
     if (ids.isEmpty) return;
+    if (records.every((record) => record.isDeleted)) {
+      var deleteCloud = false;
+      // Offer the cloud option only while Drive still holds a file for the
+      // post; a post whose backup was already trashed settles with the
+      // tombstone alone.
+      final hasCloud = records.any(
+        (record) => DriveBackupCoordinator.instance.hasAnyDriveBackup(record),
+      );
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => StatefulBuilder(builder: (context, update) =>
+          AlertDialog(
+            title: const Text('从记录中移除'),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Text('从记录中移除，此操作不可恢复'),
+              if (hasCloud) CheckboxListTile(
+                value: deleteCloud,
+                title: const Text('同时删除云端'),
+                onChanged: (value) => update(() => deleteCloud = value ?? false),
+              ),
+            ]),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+              TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('移除')),
+            ],
+          )),
+      );
+      if (confirmed != true) return;
+      if (deleteCloud) {
+        await DriveUploadService.deleteDriveBackups([
+          for (final record in records)
+            ...DriveBackupCoordinator.instance.assetIdsForRecord(record),
+        ]);
+      }
+      await _deleteDatabaseRecords(await HistoryDb.instance(), records);
+      return;
+    }
 
     // The sheet reports what the user actually saved for these posts, not just
     // the rows that already carry a located album id: build 46 offered
@@ -1520,8 +2328,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
     if (result == null || !mounted) return;
 
-    Future<String?> maybeDeleteDriveBackups() async {
-      if (!result.deleteDriveBackup) return null;
+    Future<String?> syncDriveAfterDelete() async {
+      if (!result.deleteDriveBackup) {
+        await _markPostsLocalDeletedBestEffort(records);
+        return null;
+      }
       final assetIds = <String>[
         for (final r in records) ...DriveBackupCoordinator.instance.assetIdsForRecord(r),
       ];
@@ -1537,22 +2348,32 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
     }
 
+    final preserveFiles = !result.deleteDriveBackup;
     final db = await HistoryDb.instance();
     if (!result.deleteFiles) {
-      if (!await _deleteDatabaseRecords(db, records)) return;
-      final driveProblem = await maybeDeleteDriveBackups();
+      if (!await _deleteDatabaseRecords(
+        db,
+        records,
+        preserveFilesAsDeleted: preserveFiles,
+      )) {
+        return;
+      }
+      final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             driveProblem ?? '已删除 ${records.length} 条记录',
           ),
-          action: driveProblem == null
+          action: driveProblem == null && !result.deleteDriveBackup
               ? SnackBarAction(
                   label: '撤销',
                   onPressed: () async {
                     for (final record in records) {
                       await db.reinsert(record, reason: 'undo');
+                    }
+                    if (!result.deleteDriveBackup) {
+                      await _clearPostsLocalDeletedBestEffort(records);
                     }
                     await _reload();
                   },
@@ -1570,8 +2391,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final media = await resolveDeletableMedia(records);
     if (!mounted) return;
     if (media.isEmpty) {
-      if (!await _deleteDatabaseRecords(db, records)) return;
-      final driveProblem = await maybeDeleteDriveBackups();
+      if (!await _deleteDatabaseRecords(
+        db, records, preserveFilesAsDeleted: preserveFiles,
+      )) {
+        return;
+      }
+      final driveProblem = await syncDriveAfterDelete();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -1595,8 +2420,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
       return;
     }
-    if (!await _deleteDatabaseRecords(db, records)) return;
-    final driveProblem = await maybeDeleteDriveBackups();
+    if (!await _deleteDatabaseRecords(
+      db, records, preserveFilesAsDeleted: preserveFiles,
+    )) {
+      return;
+    }
+    final driveProblem = await syncDriveAfterDelete();
     if (!mounted) return;
     final problem = outcome.problem;
     final deletedItems = deletableItemCountFor(records, media);
@@ -1614,9 +2443,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   // ------------------------------------------------------------- grouping
-  Future<bool> _deleteDatabaseRecords(HistoryDb db, List<HistoryRecord> records) async {
+  Future<bool> _deleteDatabaseRecords(
+    HistoryDb db,
+    List<HistoryRecord> records, {
+    bool preserveFilesAsDeleted = false,
+  }) async {
     try {
-      await deleteHistoryRecords(db, records);
+      await deleteHistoryRecords(
+        db,
+        records,
+        preserveFilesAsDeleted: preserveFilesAsDeleted,
+      );
       if (mounted) {
         final committedAt = DateTime.now();
         final ids = records.map((record) => record.id).whereType<int>().toSet();
@@ -1746,7 +2583,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   List<_MediaGroup> _groupMedia(List<HistoryRecord> records) {
     final all = <HistThumbRef>[];
     for (final r in records) {
-      for (final entry in pairSavedMedia(r.savedFiles)) {
+      final sourceFiles =
+          _showDeleted ? r.catalogFilesWithDeleted : r.catalogFiles;
+      for (final entry in pairSavedMedia(sourceFiles)) {
+        if (!_mediaEntryMatchesBackupFilter(r, entry)) continue;
         all.add(HistThumbRef(r, entry.itemIndex));
       }
     }
@@ -1811,9 +2651,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
   }
 
-  DateTime _fileSavedAt(HistThumbRef ref) {
-    for (final f in ref.record.savedFiles) {
-      if (f.itemIndex == ref.itemIndex) {
+  final _mediaSavedDates = Expando<DateTime>();
+
+  DateTime _fileSavedAt(HistThumbRef ref) =>
+      _mediaSavedDates[ref] ??= _readMediaSavedAt(ref);
+
+  DateTime _readMediaSavedAt(HistThumbRef ref) {
+    for (final f in ref.record.catalogFiles) {
+      if (f.itemIndex == ref.itemIndex && f.savedAt > 0) {
         return DateTime.fromMillisecondsSinceEpoch(f.savedAt);
       }
     }
@@ -1979,8 +2824,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _queueButton() {
-    final count = _unfinished.length;
-    return _queueCircleButton(
+    return ValueListenableBuilder<int>(
+      valueListenable: DriveBackupCoordinator.instance.activeRestoreCount,
+      builder: (context, restoring, _) => ValueListenableBuilder<int>(
+        valueListenable: _unfinishedCount,
+        builder: (context, unfinished, _) {
+          final count = unfinished + restoring;
+          return _queueCircleButton(
       key: const Key('download_queue_button'),
       icon: Icons.download_for_offline_outlined,
       tooltip: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
@@ -1993,28 +2843,35 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         unawaited(_reload());
       },
       count: count,
+          );
+        },
+      ),
     );
   }
 
   PreferredSizeWidget _appBar() {
-    final filtered = _filtered;
-    final itemCount = filtered.fold<int>(
-      0,
-      (sum, r) => sum + savedMediaEntryCount(r.savedFiles),
-    );
     return AppBar(
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const Text('历史'),
-          Text(
-            '${filtered.length} 个帖子 · $itemCount 项',
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppTokens.textSecondary,
-              fontWeight: FontWeight.normal,
-            ),
+          const Text('已保存'),
+          // Files keep arriving while a download runs, but that no longer
+          // rebuilds the page: the count listens to its own notifier and
+          // re-reads the filter, so both stay in step (v1.15 build 139).
+          ValueListenableBuilder<int>(
+            valueListenable: _itemCount,
+            builder: (context, itemCount, _) {
+              final filtered = _filtered;
+              return Text(
+                '${filtered.length} 个帖子 · $itemCount 项',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTokens.textSecondary,
+                  fontWeight: FontWeight.normal,
+                ),
+              );
+            },
           ),
         ],
       ),
@@ -2032,6 +2889,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           }),
         ),
         _platformMenu(),
+        _backupStatusMenu(),
         if (_view == HistoryView.creators)
           _creatorSortMenu()
         else
@@ -2065,16 +2923,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               );
             },
           ),
-        if (_records.isNotEmpty)
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert, size: 20),
-            onSelected: (v) {
-              if (v == 'clear') _confirmClearAll();
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'clear', child: Text('清空历史记录')),
-            ],
-          ),
         const SizedBox(width: 4),
       ],
     );
@@ -2103,89 +2951,74 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  /// The selected items: whole posts, or single media items in the "all" grid.
+  List<_SelectionTarget> _selectionTargets() {
+    if (_view == HistoryView.all) {
+      return [
+        for (final ref in _selectedMedia) _SelectionTarget(ref.record, ref.itemIndex),
+      ];
+    }
+    return [for (final record in _selectedRecords) _SelectionTarget(record, null)];
+  }
+
   Widget _selectionBottomBar() {
-    final scheme = Theme.of(context).colorScheme;
-    return SafeArea(
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
-          boxShadow: AppTokens.cardShadow,
-        ),
-        child: Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  backgroundColor: SecondaryBg.beige(context),
-                  foregroundColor: scheme.onSurface,
-                  side: BorderSide(
-                    color: scheme.outline.withValues(alpha: 0.6),
-                  ),
-                  shape: const StadiumBorder(),
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.share, size: 18),
-                label: const Text('分享'),
-                onPressed: _selected.isEmpty
-                    ? null
-                    : () {
-                        if (_view == HistoryView.all) {
-                          _shareMedia(_selectedMedia);
-                        } else {
-                          _shareRecords(_selectedRecords);
-                        }
-                      },
-              ),
-            ),
-            if (_view == HistoryView.posts) ...[
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    backgroundColor: SecondaryBg.beige(context),
-                    foregroundColor: scheme.onSurface,
-                    side: BorderSide(
-                      color: scheme.outline.withValues(alpha: 0.6),
-                    ),
-                    shape: const StadiumBorder(),
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                  label: const Text('备份到 Drive'),
-                  onPressed: _selected.isEmpty
-                      ? null
-                      : () async {
-                          final records = _selectedRecords;
-                          _exitSelection();
-                          await _backupRecords(records);
-                        },
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppTokens.primary,
-                    shape: const StadiumBorder(),
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  icon: const Icon(Icons.delete_outline, size: 18),
-                  label: const Text('删除'),
-                  onPressed: _selected.isEmpty
-                      ? null
-                      : () async {
-                          final records = _selectedRecords;
-                          _exitSelection();
-                          await _deleteRecords(records);
-                        },
-                ),
-              ),
-            ],
-          ],
-        ),
+    final targets = _selectionTargets();
+    return HistorySelectionBar(
+      actions: historySelectionActions(
+        recoverable: [
+          for (final target in targets) _canRecoverFiles(target.record, target.files),
+        ],
+        cloudOnly: [
+          for (final target in targets)
+            target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
+        ],
+        cloudOnlyFilter: _backupFilter == BackupStatusFilter.cloudOnly,
+        postMode: _view != HistoryView.all,
       ),
+      onAction: (action) => _runSelectionAction(action.kind, [
+        for (final i in action.targetIndices) targets[i],
+      ]),
     );
+  }
+
+  Future<void> _runSelectionAction(
+    HistorySelectionActionKind kind,
+    List<_SelectionTarget> targets,
+  ) async {
+    // A media selection can hold several items of one post; post-level
+    // actions run once per post.
+    final records = <HistoryRecord>[];
+    for (final target in targets) {
+      if (!records.contains(target.record)) records.add(target.record);
+    }
+    _exitSelection();
+    switch (kind) {
+      case HistorySelectionActionKind.download:
+        await _restoreCloudFiles([
+          for (final target in targets)
+            for (final file in target.files)
+              if (_inCloudOnlyFilter(target.record, file)) (target.record, file),
+        ]);
+      case HistorySelectionActionKind.share:
+        if (_view == HistoryView.all) {
+          await _shareMedia([
+            for (final target in targets)
+              HistThumbRef(target.record, target.itemIndex!),
+          ]);
+        } else {
+          await _shareRecords(records);
+        }
+      case HistorySelectionActionKind.backup:
+        await _backupRecords(records);
+      case HistorySelectionActionKind.redownload:
+        // One post at a time: each parse opens its preview page, and the
+        // next one starts only after that page closes.
+        for (final record in records) {
+          await _reparse(record);
+        }
+      case HistorySelectionActionKind.delete:
+        await _deleteRecords(records);
+    }
   }
 
   Widget _permissionBanners() {
@@ -2431,6 +3264,27 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _afterPositionKeyChange();
           },
         ),
+      if (_backupFilter != BackupStatusFilter.all)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_backup'),
+          prefix: '备份：',
+          label: _backupFilter.label,
+          onClear: () {
+            setState(() => _backupFilter = BackupStatusFilter.all);
+            _afterPositionKeyChange();
+          },
+        ),
+      if (_showDeleted)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_deleted'),
+          prefix: '状态：',
+          label: '显示已删除',
+          onClear: () {
+            setState(() => _showDeleted = false);
+            unawaited(_reload());
+            _afterPositionKeyChange();
+          },
+        ),
     ];
     return HistoryFilterBar(tags: tags);
   }
@@ -2524,6 +3378,207 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         icon: Icons.filter_list,
         active: _platform != 'all',
       ),
+    );
+  }
+
+  Widget _backupStatusMenu() {
+    return PopupMenuButton<Object>(
+      key: const ValueKey('backup-status-filter'),
+      tooltip: '备份状态筛选',
+      onSelected: (v) {
+        if (v == '__toggle_deleted__') {
+          setState(() => _showDeleted = !_showDeleted);
+          unawaited(_reload());
+          _afterPositionKeyChange();
+          return;
+        }
+        if (v is BackupStatusFilter && v != _backupFilter) {
+          setState(() => _backupFilter = v);
+          _afterPositionKeyChange();
+        }
+      },
+      itemBuilder: (_) => [
+        for (final f in BackupStatusFilter.values)
+          PopupMenuItem<Object>(
+            value: f,
+            child: Text(f == _backupFilter ? '${f.label}（当前）' : f.label),
+          ),
+        const PopupMenuDivider(),
+        PopupMenuItem<Object>(
+          key: const ValueKey('toggle_show_deleted'),
+          value: '__toggle_deleted__',
+          child: Semantics(
+            checked: _showDeleted,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 28,
+                  child: IgnorePointer(
+                    child: ExcludeSemantics(
+                      child: Checkbox(
+                        value: _showDeleted,
+                        onChanged: (_) {},
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Text('显示已删除'),
+              ],
+            ),
+          ),
+        ),
+      ],
+      child: _toolbarButtonInner(
+        icon: Icons.cloud_outlined,
+        active: _backupFilter != BackupStatusFilter.all || _showDeleted,
+      ),
+    );
+  }
+
+  /// Whether any of [files] is on this device or still in Drive.
+  bool _canRecoverFiles(HistoryRecord record, Iterable<HistoryFile> files) {
+    final locator = GalleryLocatorService.instance;
+    return files.any((f) {
+      if (isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f)) return true;
+      final localPresent = locator.hasAccess
+          ? (locator.getAssetById(f.mediaId) != null ||
+              locator.locateAsset(f, record.postId) != null)
+          : null;
+      return HistoryDb.canRecoverFile(record, f, localPresent: localPresent);
+    });
+  }
+
+  bool _canRecoverRecord(HistoryRecord record) =>
+      _canRecoverFiles(record, record.files);
+
+  Future<void> _recoverRecord(HistoryRecord record) async {
+    await _recoverFiles(record, record.files);
+  }
+
+  Future<FileStatus?> _recoverFiles(
+    HistoryRecord record,
+    Iterable<HistoryFile> files,
+  ) async {
+    final id = record.id;
+    if (id == null) return null;
+    final db = await HistoryDb.instance();
+    final locator = GalleryLocatorService.instance;
+    final cloud = <(HistoryRecord, HistoryFile)>[];
+    var local = false;
+    for (final file in files) {
+      final asset = locator.hasAccess
+          ? await locator.getAssetByIdAsync(file.mediaId) ??
+              await locator.locateAssetAsync(file, record.postId, platform: record.platform)
+          : null;
+      if (asset != null) {
+        local = await db.unhideRestoredFile(
+          id, file.itemIndex, file.isImage, localPresent: true,
+        ) || local;
+      } else if (DriveBackupCoordinator.instance.cloudFileId(record, file) != null &&
+          !DriveBackupCoordinator.instance.isRestoringAsset(
+            DriveBackupCoordinator.assetIdForFile(record, file),
+          )) {
+        cloud.add((record, file));
+      }
+    }
+    if (local) {
+      unawaited(_clearPostsLocalDeletedBestEffort([record]));
+    }
+    if (cloud.isNotEmpty) {
+      await _restoreCloudFiles(cloud);
+    } else if (!local && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('本机和云端均无文件，无法找回')),
+      );
+    }
+    return local ? FileStatus.found : null;
+  }
+
+  Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
+    final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
+    if (!_showDeleted || (!record.isDeleted && deletedFileCount == 0)) {
+      return card;
+    }
+    if (!record.isDeleted) {
+      return Stack(
+        children: [
+          card,
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: IgnorePointer(
+              child: Container(
+                key: Key('deleted_files_badge_${record.postId}'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '含 $deletedFileCount 个已删除',
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    final restoreLabel = DriveBackupCoordinator.instance.restoreActionLabel(record);
+    final canRecover = restoreLabel == null && _canRecoverRecord(record);
+    return Stack(
+      children: [
+        Opacity(opacity: 0.55, child: card),
+        if (record.id != null)
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Material(
+              color: canRecover
+                  ? Theme.of(context).colorScheme.primaryContainer
+                  : Theme.of(context).colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(14),
+              elevation: 2,
+              child: InkWell(
+                key: Key('unhide_post_${record.postId}'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: restoreLabel != null
+                    ? null
+                    : canRecover
+                    ? () => _recoverRecord(record)
+                    : () {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('本机和云端均无文件，无法找回')),
+                        );
+                      },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    restoreLabel ?? (canRecover ? '找回' : '无法找回'),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: canRecover
+                          ? Theme.of(context).colorScheme.onPrimaryContainer
+                          : Theme.of(context).disabledColor,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -2660,20 +3715,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _buildModeView(HistoryView view) {
+    FrameTimingLog.instance.gridBuilt();
     final controller = _modeScroll.putIfAbsent(
       view,
       () => _newController(view),
     );
-    switch (view) {
-      case HistoryView.posts:
-        return _layout == HistoryLayout.waterfall
-            ? _postsWaterfall(controller)
-            : _postsList(controller);
-      case HistoryView.all:
-        return _allWaterfall(controller);
-      case HistoryView.creators:
-        return _creators(controller);
-    }
+    final child = switch (view) {
+      HistoryView.posts => _layout == HistoryLayout.waterfall
+          ? _postsWaterfall(controller)
+          : _postsList(controller),
+      HistoryView.all => _allWaterfall(controller),
+      HistoryView.creators => _creators(controller),
+    };
+    return HistoryFastScrollbar(
+      controller: controller,
+      visibleMonth: _visibleScrollMonth,
+      child: child,
+    );
   }
 
   /// Data changed. Every hidden mode now owes itself a rebuild, which it gets
@@ -2801,7 +3859,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         await _reload();
         historyBackground('refresh-scan', () async {
           final locator = GalleryLocatorService.instance;
-          if (locator.hasAccess) await locator.scanAlbum(force: true);
+          if (locator.hasAccess) {
+            await LocalThumbnailQueue.instance.waitUntilIdleForHeavyOp();
+            ThumbnailDiagnostics.instance.beginHeavyOp();
+            try {
+              await locator.scanAlbum(force: true);
+            } finally {
+              ThumbnailDiagnostics.instance.endHeavyOp();
+            }
+          }
           if (mounted) setState(() {});
         }, timeout: const Duration(seconds: 5), deadline: _historyRefresh.deadline);
       },
@@ -2858,38 +3924,62 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   final key = _postKey(record);
                   return _wrapFirstRow(
                     gi == 0 && index == 0,
-                    _anchored(key, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
+                    _anchored(key, record.createdAt, _highlightWrapper(record.postId, ValueListenableBuilder<DriveBackupState>(
                   valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
-                  builder: (context, driveState, _) {
-                    DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId, driveState);
-                    return WaterfallPostCard(
-                  key: ValueKey('wf-${record.id}'),
+                  builder: (context, driveState, _) =>
+                      // A history write or a download tick lands on this post's
+                      // own notifiers, so the card refreshes without the grid
+                      // being rebuilt (v1.15 build 139).
+                      ValueListenableBuilder<HistoryRecord>(
+                    valueListenable: _recordStateOf(record),
+                    builder: (context, record, _) =>
+                        ValueListenableBuilder<_DownloadCardState>(
+                      valueListenable: _downloadStateOf(record.postId),
+                      builder: (context, dl, _) {
+                    final effectiveDriveState = record.isDeleted
+                        ? DriveBackupCoordinator.instance.statusForRecord(record)
+                        : (driveState == DriveBackupState.none &&
+                                record.visibleFiles.isNotEmpty &&
+                                record.visibleFiles.every(isCloudOnlyHistoryFile))
+                            ? DriveBackupState.cloudOnly
+                            : driveState;
+                    DriveBackupCoordinator.instance.noteCardBuild(
+                      record.platform,
+                      record.postId,
+                      effectiveDriveState,
+                    );
+                    return _wrapDeletedCard(
+                      record,
+                      WaterfallPostCard(
+                        key: ValueKey('wf-${record.id}'),
                   record: record,
+                  showDeleted: _showDeleted,
                   selectionMode: _selectionMode,
                   selected: _selected.contains(key),
-                  driveBackupState: driveState,
-                  downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
-                  downloadBatch: _downloadBatches[record.postId],
-                  downloadPaused: _isPaused(record.postId),
-                  downloadUserPaused: _downloadBatches[record.postId]?.isUserPaused ?? false,
-                  downloadStatusText: _downloadBatches[record.postId]?.statusText,
-                  downloadStalled: _isStalled(record.postId),
-                  downloadWaitingForNetwork:
-                      !NetworkStatus.instance.online ||
-                      (_downloadBatches[record.postId]?.waitingForNetwork ??
-                          false),
-                  downloadFailed: _isFailed(record.postId) || _recordFailed(record),
-                  downloadIsFinishing: _downloadBatches[record.postId]?.jobs.any((j) => j.isFinishing) ?? false,
-                  downloadSavingPhase: _downloadBatches[record.postId]?.jobs.cast<DownloadJob?>().firstWhere((j) => j?.isFinishing == true, orElse: () => null)?.savingPhase,
-                  downloadFailureReason: _downloadBatches[record.postId]?.failureReason ?? record.downloadError,
-                  onToggleDownload: _recordFailed(record) ? () => _reparse(record) : _downloadBatches[record.postId]?.supportsPause == false && !_isFailed(record.postId) ? null : () => _toggleDownload(record.postId),
+                  driveBackupState: effectiveDriveState,
+                  downloadProgress: dl.progress ?? (_recordFailed(record) ? 0 : null),
+                  downloadPaused: dl.paused,
+                  downloadUserPaused: dl.userPaused,
+                  downloadStatusText: dl.statusText,
+                  downloadStalled: dl.stalled,
+                  downloadWaitingForNetwork: dl.waitingForNetwork,
+                  downloadFailed: dl.failed || _recordFailed(record),
+                  downloadIsFinishing: dl.isFinishing,
+                  downloadSavingPhase: dl.savingPhase,
+                  downloadFailureReason: dl.failureReason ?? record.downloadError,
+                  downloadTransferState: dl.transferState,
+                  downloadTotalKnown: dl.totalKnown,
+                  onToggleDownload: _recordFailed(record) ? () => _reparse(record) : !dl.supportsPause && !dl.failed ? null : () => _toggleDownload(record.postId),
                   onTapQueue: _openDownloadQueue,
                   onCancelDownload: () => _cancelDownload(record.postId),
                   onTap: () => _openRecord(record),
                   onLongPress: () => _handleCardLongPress(record, key),
                   onToggleSelect: () => _toggleSelection(key),
+                      ),
                     );
-                  },
+                      },
+                    ),
+                  ),
                 ))));
               },
               ),
@@ -2925,6 +4015,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       gi == 0 && index == 0,
                       _anchored(
                     key,
+                    record.createdAt,
                     _highlightWrapper(
                       record.postId,
                       Padding(
@@ -2961,24 +4052,47 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       },
                       child: ValueListenableBuilder<DriveBackupState>(
                         valueListenable: DriveBackupCoordinator.instance.postStateListenable(record.platform, record.postId),
-                        builder: (context, driveState, _) {
-                          DriveBackupCoordinator.instance.noteCardBuild(record.platform, record.postId, driveState);
-                          return ListPostRow(
-                        record: record,
+                        builder: (context, driveState, _) =>
+                            // Same as the waterfall: this row follows its own
+                            // record and download notifiers (v1.15 build 139).
+                            ValueListenableBuilder<HistoryRecord>(
+                          valueListenable: _recordStateOf(record),
+                          builder: (context, record, _) =>
+                              ValueListenableBuilder<_DownloadCardState>(
+                            valueListenable: _downloadStateOf(record.postId),
+                            builder: (context, dl, _) {
+                          final effectiveDriveState = record.isDeleted
+                              ? DriveBackupCoordinator.instance.statusForRecord(record)
+                              : (driveState == DriveBackupState.none &&
+                                      record.visibleFiles.isNotEmpty &&
+                                      record.visibleFiles.every(isCloudOnlyHistoryFile))
+                                  ? DriveBackupState.cloudOnly
+                                  : driveState;
+                          DriveBackupCoordinator.instance.noteCardBuild(
+                            record.platform,
+                            record.postId,
+                            effectiveDriveState,
+                          );
+                          return _wrapDeletedCard(
+                            record,
+                            ListPostRow(
+                              record: record,
+                              showDeleted: _showDeleted,
                         selectionMode: _selectionMode,
                         selected: _selected.contains(key),
-                        driveBackupState: driveState,
-                        downloadProgress: _downloadProgress[record.postId] ?? (_recordFailed(record) ? 0 : null),
-                  downloadBatch: _downloadBatches[record.postId],
-                        downloadPaused: _isPaused(record.postId),
-                        downloadUserPaused: _downloadBatches[record.postId]?.isUserPaused ?? false,
-                        downloadStatusText: _downloadBatches[record.postId]?.statusText,
-                        downloadStalled: _isStalled(record.postId),
-                  downloadFailed: _isFailed(record.postId) || _recordFailed(record),
-                  downloadIsFinishing: _downloadBatches[record.postId]?.jobs.any((j) => j.isFinishing) ?? false,
-                  downloadSavingPhase: _downloadBatches[record.postId]?.jobs.cast<DownloadJob?>().firstWhere((j) => j?.isFinishing == true, orElse: () => null)?.savingPhase,
-                  downloadFailureReason: _downloadBatches[record.postId]?.failureReason ?? record.downloadError,
-                        onToggleDownload: _recordFailed(record) ? () => _reparse(record) : _downloadBatches[record.postId]?.supportsPause == false && !_isFailed(record.postId) ? null : () => _toggleDownload(record.postId),
+                        driveBackupState: effectiveDriveState,
+                        downloadProgress: dl.progress ?? (_recordFailed(record) ? 0 : null),
+                        downloadPaused: dl.paused,
+                        downloadUserPaused: dl.userPaused,
+                        downloadStatusText: dl.statusText,
+                        downloadStalled: dl.stalled,
+                  downloadFailed: dl.failed || _recordFailed(record),
+                  downloadIsFinishing: dl.isFinishing,
+                  downloadSavingPhase: dl.savingPhase,
+                  downloadFailureReason: dl.failureReason ?? record.downloadError,
+                  downloadTransferState: dl.transferState,
+                  downloadTotalKnown: dl.totalKnown,
+                        onToggleDownload: _recordFailed(record) ? () => _reparse(record) : !dl.supportsPause && !dl.failed ? null : () => _toggleDownload(record.postId),
                         onTapQueue: _openDownloadQueue,
                         onCancelDownload: () =>
                             _cancelDownload(record.postId),
@@ -2987,8 +4101,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         onToggleSelect: () => _toggleSelection(key),
                         onReparse: () => _reparse(record),
                         onOpenOriginal: () => _openOriginal(record.postUrl),
+                            ),
                           );
-                        },
+                            },
+                          ),
+                        ),
                       ),
                     ),
                   ))));
@@ -3005,6 +4122,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _allWaterfall(ScrollController controller) {
     final groups = _groupMedia(_filtered);
+    if (groups.isEmpty) {
+      return _emptyFiltered();
+    }
     return _refreshWrapper(
       KeyedSubtree(
         key: _scrollContainerKey,
@@ -3031,10 +4151,28 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 itemBuilder: (context, index) {
                   final ref = groups[gi].media[index];
                   final key = _mediaKey(ref.record, ref.itemIndex);
+                  final itemFiles = ref.record.files
+                      .where((f) => f.itemIndex == ref.itemIndex)
+                      .toList();
+                  final isDeletedItem =
+                      ref.record.isDeleted || itemFiles.any(isDeletedHistoryFile);
+                  final locator = GalleryLocatorService.instance;
+                  final canRecoverItem = _showDeleted && isDeletedItem && itemFiles.any((f) {
+                    final localPresent = locator.hasAccess
+                        ? (locator.getAssetById(f.mediaId) != null ||
+                            locator.locateAsset(f, ref.record.postId) != null)
+                        : null;
+                    return HistoryDb.canRecoverFile(
+                      ref.record,
+                      f,
+                      localPresent: localPresent,
+                    );
+                  });
                   return _wrapFirstRow(
                     gi == 0 && index == 0,
                     _anchored(
                   key,
+                  _fileSavedAt(ref),
                   _highlightWrapper(
                     ref.record.postId,
                     AllMediaCard(
@@ -3043,6 +4181,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       itemIndex: ref.itemIndex,
                       selectionMode: _selectionMode,
                       selected: _selected.contains(key),
+                      isDeleted: _showDeleted && isDeletedItem,
+                      canRecover: canRecoverItem,
+                      onRecover: (_showDeleted && isDeletedItem && ref.record.id != null)
+                          ? () async { await _recoverFiles(ref.record, itemFiles); }
+                          : null,
                       onTap: () =>
                           _openRecord(ref.record, highlightItemIndex: ref.itemIndex),
                       onLongPress: () => _enterSelection(key),
@@ -3083,6 +4226,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               index == 0,
               _anchored(
             'c:${c.platform}:${c.authorName}',
+            DateTime.fromMillisecondsSinceEpoch(c.latestSavedMs),
             CreatorCard(
             authorName: c.authorName,
             platform: c.platform,
@@ -3139,6 +4283,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  // Entry removed from the app bar menu (see docs/tasks/HANDOFF.md); kept
+  // until full catalog cleanup is scheduled.
+  // ignore: unused_element
   Future<void> _confirmClearAll() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -3165,6 +4312,136 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       context,
     ).showSnackBar(const SnackBar(content: Text('历史记录已清空')));
   }
+}
+
+/// What one card shows about the download of its post.
+///
+/// The page polls the download manager every few seconds. Holding the result
+/// in a small comparable value per postId is what keeps a poll that moves one
+/// download from rebuilding every card on screen (v1.15 build 139).
+class _DownloadCardState {
+  const _DownloadCardState({
+    this.progress,
+    this.paused = false,
+    this.userPaused = false,
+    this.statusText,
+    this.stalled = false,
+    this.failed = false,
+    this.waitingForNetwork = false,
+    this.offline = false,
+    this.isFinishing = false,
+    this.savingPhase,
+    this.failureReason,
+    this.supportsPause = true,
+    this.transferState,
+    this.totalKnown = false,
+  });
+
+  /// A post with no unfinished download: the card shows no overlay at all.
+  const _DownloadCardState.none() : this();
+
+  factory _DownloadCardState.of(DownloadBatch batch, {required bool offline}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    DownloadJob? finishing;
+    for (final job in batch.jobs) {
+      if (job.isFinishing) {
+        finishing = job;
+        break;
+      }
+    }
+    return _DownloadCardState(
+      progress: batch.progress,
+      paused: batch.isPaused,
+      userPaused: batch.isUserPaused,
+      statusText: batch.statusText,
+      stalled: batch.isStalledAt(now),
+      failed: batch.isTerminal && batch.failedCount > 0,
+      waitingForNetwork: offline || batch.waitingForNetwork,
+      offline: offline,
+      isFinishing: finishing != null,
+      savingPhase: finishing?.savingPhase,
+      failureReason: batch.failureReason,
+      supportsPause: batch.supportsPause,
+      // Transfer-pipeline scalars: resolveDownloadStatus picks its new-pipeline
+      // branch (percent labels, storage-full, network-wait) from these alone,
+      // so the overlay no longer needs the batch object itself.
+      transferState: batchTransferState(batch),
+      totalKnown: batch.succeeded > 0 ||
+          batch.jobs.any(
+            (j) => (j.expectedBytes ?? 0) > 0 || (j.fileBytes ?? 0) > 0,
+          ),
+    );
+  }
+
+  final double? progress;
+  final bool paused;
+  final bool userPaused;
+  final String? statusText;
+  final bool stalled;
+  final bool failed;
+  final bool waitingForNetwork;
+  final bool offline;
+  final bool isFinishing;
+  final String? savingPhase;
+  final String? failureReason;
+  final bool supportsPause;
+
+  /// Aggregated transfer-pipeline state of the batch ('running', 'paused',
+  /// 'storage_full', ...); null for legacy-pipeline batches.
+  final String? transferState;
+
+  /// Whether the download total size is known, so the overlay can show a
+  /// percentage instead of a bare "下载中" label.
+  final bool totalKnown;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _DownloadCardState &&
+      progress == other.progress &&
+      paused == other.paused &&
+      userPaused == other.userPaused &&
+      statusText == other.statusText &&
+      stalled == other.stalled &&
+      failed == other.failed &&
+      waitingForNetwork == other.waitingForNetwork &&
+      offline == other.offline &&
+      isFinishing == other.isFinishing &&
+      savingPhase == other.savingPhase &&
+      failureReason == other.failureReason &&
+      supportsPause == other.supportsPause &&
+      transferState == other.transferState &&
+      totalKnown == other.totalKnown;
+
+  @override
+  int get hashCode => Object.hash(
+    progress,
+    paused,
+    userPaused,
+    statusText,
+    stalled,
+    failed,
+    waitingForNetwork,
+    offline,
+    isFinishing,
+    savingPhase,
+    failureReason,
+    supportsPause,
+    transferState,
+    totalKnown,
+  );
+}
+
+/// One entry of a multi-selection: a whole post ([itemIndex] null), or a
+/// single media item while the "all" grid is in selection mode.
+class _SelectionTarget {
+  const _SelectionTarget(this.record, this.itemIndex);
+
+  final HistoryRecord record;
+  final int? itemIndex;
+
+  Iterable<HistoryFile> get files => itemIndex == null
+      ? record.files
+      : record.files.where((f) => f.itemIndex == itemIndex);
 }
 
 class _PostGroup {

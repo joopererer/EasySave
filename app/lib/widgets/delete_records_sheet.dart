@@ -86,7 +86,7 @@ class _DeleteSheetState extends State<_DeleteSheet> {
             ),
             const SizedBox(height: 6),
             const Text(
-              '记录会从历史中移除，可以撤销。',
+              '记录会从已保存中移除，可以撤销。',
               style: TextStyle(fontSize: 12, color: AppTokens.textSecondary),
             ),
             const SizedBox(height: 16),

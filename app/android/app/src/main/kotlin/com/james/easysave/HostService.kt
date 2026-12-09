@@ -102,6 +102,44 @@ class HostService : Service() {
             }
             ContextCompat.startForegroundService(context, intent)
         }
+
+        @Volatile
+        private var selectActivityRef: java.lang.ref.WeakReference<android.app.Activity>? = null
+
+        /**
+         * Register the transparent Activity that hosts the select panel.
+         * Stored statically so registration succeeds even when [HostService]
+         * has not been created yet (cold-start share flow).
+         */
+        fun setSelectActivity(activity: android.app.Activity?) {
+            selectActivityRef = activity?.let { java.lang.ref.WeakReference(it) }
+        }
+
+        /**
+         * Clear the registered select Activity only if it matches [activity],
+         * so a finishing older instance cannot clobber a newer one.
+         */
+        fun clearSelectActivity(activity: android.app.Activity) {
+            if (selectActivityRef?.get() === activity) {
+                selectActivityRef = null
+            }
+        }
+
+        internal fun currentSelectActivity(): android.app.Activity? {
+            return selectActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+        }
+
+        /**
+         * Send a select result back to the Dart engine (used when the user
+         * presses back on the select Activity before picking anything).
+         */
+        fun notifySelectResult(indices: List<Int>?) {
+            val svc = instance ?: return
+            svc.handler.post {
+                val payload: Any? = indices?.let { mapOf("indices" to it.map { i -> i as Any }) }
+                svc.channel?.invokeMethod("selectResult", payload)
+            }
+        }
     }
 
     internal enum class EngineState {
@@ -139,6 +177,7 @@ class HostService : Service() {
     private var rebuildAfterRelease = false
     private var parseStartedForActiveRequest = false
     private var panelView: SelectPanelView? = null
+    private var panelHostActivity: android.app.Activity? = null
     private val pending = ArrayDeque<Map<String, Any?>>()
     private val handler = Handler(Looper.getMainLooper())
     private val idleRunnable = Runnable {
@@ -154,6 +193,7 @@ class HostService : Service() {
             code = "PARSE_STALLED",
             message = "解析失败，点按重试",
         )
+        unmountSelectPanel()
         releaseEngine(reason = "parse_stalled", stopService = false)
         ensureEngine()
     }
@@ -353,6 +393,7 @@ class HostService : Service() {
                             code,
                             args?.get("message") as? String,
                         )
+                        unmountSelectPanel()
                         result.success(null)
                     }
                     "historyChanged" -> {
@@ -431,6 +472,7 @@ class HostService : Service() {
                     }
                     "idle" -> {
                         resetIdleTimer()
+                        unmountSelectPanel()
                         result.success(null)
                     }
                     "stop" -> {
@@ -446,23 +488,40 @@ class HostService : Service() {
         handler.postDelayed(idleRunnable, IDLE_TIMEOUT_MS)
     }
 
-    /// Show the native "选择下载" panel as an overlay window. A FlutterView in
-    /// an overlay proved unreliable, so this is a plain Android view tree.
+    /// Show the native "选择下载" panel. When a select Activity is registered
+    /// (ShareToChooseActivity), the panel is mounted to that Activity's window
+    /// — no SYSTEM_ALERT_WINDOW required. Otherwise it falls back to a
+    /// TYPE_APPLICATION_OVERLAY window (bubble path).
     private fun showSelectPanel(items: List<Any?>, stickyPreview: Boolean = false, postUrl: String? = null,
         postTitle: String? = null, aiLabel: Map<*, *>? = null) {
         handler.post {
-            unmountSelectPanel()
+            removePanelViewOnly()
             try {
-                val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
-                }
-                val panel = SelectPanelView(this, stickyPreview = stickyPreview,
+                val act = currentSelectActivity()
+                val panelContext: Context = act ?: this
+                val panel = SelectPanelView(panelContext, stickyPreview = stickyPreview,
                     onPolicyRejected = { code, host, field, shape ->
                         handler.post {
                             channel?.invokeMethod("mediaPolicyRejected", mapOf("code" to code, "host" to host, "field" to field, "shape" to shape))
+                        }
+                    },
+                    onRequestPreviewHd = { idx, cb ->
+                        handler.post {
+                            val ch = channel
+                            if (ch == null) {
+                                cb(null)
+                            } else {
+                                ch.invokeMethod("loadPreviewHd", mapOf("index" to idx), object : MethodChannel.Result {
+                                    override fun success(res: Any?) = cb(res as? String)
+                                    override fun error(code: String, msg: String?, details: Any?) = cb(null)
+                                    override fun notImplemented() = cb(null)
+                                })
+                            }
+                        }
+                    },
+                    onCancelPreviewHd = { idx ->
+                        handler.post {
+                            channel?.invokeMethod("cancelPreviewHd", idx?.let { mapOf("index" to it) })
                         }
                     },
                     onOpenPreview = {
@@ -488,36 +547,79 @@ class HostService : Service() {
                     val payload: Any? = picked?.let { mapOf("indices" to it.map { i -> i as Any }) }
                     channel?.invokeMethod("selectResult", payload)
                 }
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    overlayType,
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    // Keep the number input visible above the keyboard.
-                    softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                if (act != null) {
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION,
+                        0,
+                        PixelFormat.TRANSLUCENT,
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    }
+                    act.windowManager.addView(panel, params)
+                    panelHostActivity = act
+                } else {
+                    val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WindowManager.LayoutParams.TYPE_PHONE
+                    }
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        overlayType,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    }
+                    (getSystemService(WINDOW_SERVICE) as WindowManager).addView(panel, params)
+                    panelHostActivity = null
                 }
-                (getSystemService(WINDOW_SERVICE) as WindowManager).addView(panel, params)
                 panelView = panel
                 panel.setPostMetadata(postTitle, aiLabel)
                 panel.setItems(items)
             } catch (e: Exception) {
                 NativeLog.e(TAG, "showSelectPanel failed: $e")
+                unmountSelectPanel()
                 channel?.invokeMethod("selectResult", null)
             }
         }
     }
 
-    private fun unmountSelectPanel() {
+    private fun removePanelViewOnly() {
         val p = panelView ?: return
         panelView = null
+        val hostAct = panelHostActivity
+        panelHostActivity = null
         try {
-            (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(p)
+            if (hostAct != null) {
+                hostAct.windowManager.removeView(p)
+            } else {
+                (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(p)
+            }
         } catch (_: Exception) {
         }
         p.release()
+    }
+
+    private fun finishSelectActivity() {
+        val act = currentSelectActivity() ?: return
+        clearSelectActivity(act)
+        if (act is ShareToChooseActivity) {
+            act.finishFromSelect()
+        } else {
+            act.finish()
+        }
+    }
+
+    private fun unmountSelectPanel() {
+        removePanelViewOnly()
+        finishSelectActivity()
     }
 
     private fun stopForegroundCompat() {

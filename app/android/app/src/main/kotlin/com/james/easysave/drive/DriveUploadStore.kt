@@ -63,7 +63,7 @@ enum class DriveJobState(val value: String) {
                     QUEUED, WAITING_NETWORK, UPLOADING, FAILED, CANCELLED
                 )
                 DONE, SKIPPED, CANCELLED -> to == QUEUED || to == CLOUD_MISSING
-                CLOUD_MISSING -> to == QUEUED
+                CLOUD_MISSING -> to == QUEUED || to == CANCELLED
                 FAILED -> to == QUEUED || to == CANCELLED
             }
         }
@@ -104,10 +104,13 @@ data class DriveUploadJob(
     /// user's decision). A fresh upload of the same assetId replaces the row
     /// and clears the marker.
     val localDeletedAt: Long? = null,
+    val addedAt: Long = updatedAt,
+    val completedAt: Long? = if (state.isTerminal) updatedAt else null,
 ) {
     companion object {
         const val KIND_MEDIA = "media"
         const val KIND_POST = "post"
+        const val KIND_DELETE = "delete"
     }
 }
 
@@ -129,11 +132,72 @@ data class DrivePostMeta(
     val aiLabelSource: String? = null,
     val downloadedAt: Long = 0L,
     val updatedAt: Long = System.currentTimeMillis(),
+    /**
+     * v1.15 P2-0a: set when the whole post was deleted locally without deleting
+     * its Drive backup; cleared on SnackBar undo or re-download (`ackHistoryWritten`).
+     */
+    val localDeletedAt: Long? = null,
 )
 
 interface DrivePostMetaStore {
     fun upsertPostMeta(meta: DrivePostMeta)
     fun getPostMeta(postKey: String): DrivePostMeta?
+    fun markPostLocalDeleted(postKey: String, platform: String, postId: String, deletedAt: Long): Boolean = false
+    fun clearPostLocalDeleted(postKey: String): Boolean = false
+}
+
+/**
+ * v1.15 P2-1: cached `posts/<platform>_<postId>.json` entry in `drive_post_cache`.
+ * `fetchedAt <= 0L` marks an entry invalidated by an incremental Drive change
+ * whose JSON body still needs to be downloaded on the next catalog sync.
+ */
+data class DriveCachedPost(
+    val driveFileId: String,
+    val postKey: String,
+    val modifiedTime: String? = null,
+    val md5Checksum: String? = null,
+    val jsonContent: String,
+    val fetchedAt: Long,
+)
+
+/**
+ * v1.15 P2-1: cached `kind=media` remote file metadata in `drive_remote_media_cache`.
+ */
+data class DriveCachedRemoteMedia(
+    val driveFileId: String,
+    val assetId: String,
+    val size: Long,
+    val md5: String? = null,
+    val modifiedTime: String? = null,
+    val trashed: Boolean = false,
+    val platform: String = "",
+    val postId: String = "",
+    val itemIndex: Int = 1,
+    val role: String = "main",
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+interface DriveCatalogCacheStore {
+    fun getPostCache(driveFileId: String): DriveCachedPost?
+    fun getAllPostCaches(): List<DriveCachedPost>
+    fun upsertPostCache(entry: DriveCachedPost)
+    fun markPostCacheNeedsRefetch(
+        driveFileId: String,
+        postKey: String,
+        modifiedTime: String? = null,
+        md5Checksum: String? = null,
+    )
+    fun deletePostCache(driveFileId: String): Int
+    fun retainPostCacheIds(validDriveFileIds: Set<String>): Int
+    fun clearPostCache()
+    fun getRemoteMediaCache(driveFileId: String): DriveCachedRemoteMedia?
+    fun getAllRemoteMediaCaches(includeTrashed: Boolean = false): List<DriveCachedRemoteMedia>
+    fun upsertRemoteMediaCache(entry: DriveCachedRemoteMedia)
+    fun upsertRemoteMediaCaches(entries: List<DriveCachedRemoteMedia>)
+    fun replaceAllRemoteMediaCaches(entries: List<DriveCachedRemoteMedia>)
+    fun markRemoteMediaTrashed(driveFileId: String, trashed: Boolean = true): Int
+    fun deleteRemoteMediaCache(driveFileId: String): Int
+    fun clearRemoteMediaCache()
 }
 
 data class DriveUploadSession(
@@ -183,6 +247,9 @@ interface DriveJobStore {
     /// scheduler state migrations never lose the marker. Returns the number of
     /// rows actually marked.
     fun markLocalDeleted(assetIds: Collection<String>, deletedAt: Long): Int = 0
+
+    /// v1.15 P2-0a: clears file-level local_deleted_at on re-download/undo.
+    fun clearLocalDeleted(assetIds: Collection<String>): Int = 0
 }
 
 /**
@@ -195,15 +262,18 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
     DriveSessionStore,
     DriveFolderCache,
     DriveJobStore,
-    DrivePostMetaStore {
+    DrivePostMetaStore,
+    DriveCatalogCacheStore {
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 9
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
         const val TABLE_POSTS = "drive_posts"
+        const val TABLE_POST_CACHE = "drive_post_cache"
+        const val TABLE_REMOTE_MEDIA_CACHE = "drive_remote_media_cache"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -230,6 +300,49 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         createFoldersTable(db)
         createJobsTable(db)
         createPostsTable(db)
+        createPostCacheTable(db)
+        createRemoteMediaCacheTable(db)
+    }
+
+    private fun createPostCacheTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_POST_CACHE (
+                drive_file_id TEXT PRIMARY KEY,
+                post_key TEXT NOT NULL,
+                modified_time TEXT,
+                md5_checksum TEXT,
+                json_content TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_drive_post_cache_post_key ON $TABLE_POST_CACHE(post_key)",
+        )
+    }
+
+    private fun createRemoteMediaCacheTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_REMOTE_MEDIA_CACHE (
+                drive_file_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                md5 TEXT,
+                modified_time TEXT,
+                trashed INTEGER NOT NULL DEFAULT 0,
+                platform TEXT NOT NULL DEFAULT '',
+                post_id TEXT NOT NULL DEFAULT '',
+                item_index INTEGER NOT NULL DEFAULT 1,
+                role TEXT NOT NULL DEFAULT 'main',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_drive_remote_media_asset_id ON $TABLE_REMOTE_MEDIA_CACHE(asset_id)",
+        )
     }
 
     private fun createPostsTable(db: SQLiteDatabase) {
@@ -245,7 +358,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 ai_label TEXT,
                 ai_label_source TEXT,
                 downloaded_at INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                local_deleted_at INTEGER
             )
             """.trimIndent(),
         )
@@ -289,7 +403,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 queue_hidden INTEGER NOT NULL DEFAULT 0,
                 kind TEXT NOT NULL DEFAULT 'media',
                 md5 TEXT,
-                local_deleted_at INTEGER
+                local_deleted_at INTEGER,
+                added_at INTEGER,
+                completed_at INTEGER
             )
             """.trimIndent(),
         )
@@ -308,7 +424,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 5) {
             // build 110: post JSON jobs + the MD5 needed to rebuild a post file's
             // entry after "清除已完成" dropped the local record.
-            val columns = jobColumns(db)
+            val columns = tableColumns(db, TABLE_JOBS)
             if ("kind" !in columns) {
                 db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN kind TEXT NOT NULL DEFAULT 'media'")
             }
@@ -320,17 +436,35 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 6) {
             // build 111 fix 4: local-deleted marker for items whose Drive copy
             // was kept while the local record was removed (NULL = present).
-            val columns = jobColumns(db)
+            val columns = tableColumns(db, TABLE_JOBS)
             if ("local_deleted_at" !in columns) {
                 db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN local_deleted_at INTEGER")
             }
         }
+        if (oldVersion < 7) {
+            // v1.15 P2-0a: post-level local_deleted_at when a whole post is
+            // deleted locally while keeping Drive backups.
+            createPostsTable(db)
+            val postColumns = tableColumns(db, TABLE_POSTS)
+            if ("local_deleted_at" !in postColumns) {
+                db.execSQL("ALTER TABLE $TABLE_POSTS ADD COLUMN local_deleted_at INTEGER")
+            }
+        }
+        if (oldVersion < 8) {
+            // v1.15 P2-1: local cache for cloud post JSONs and remote media listings.
+            createPostCacheTable(db)
+            createRemoteMediaCacheTable(db)
+        }
+        if (oldVersion < 9 && "added_at" !in tableColumns(db, TABLE_JOBS)) {
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN added_at INTEGER")
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN completed_at INTEGER")
+        }
     }
 
-    private fun jobColumns(db: SQLiteDatabase): Set<String> {
+    private fun tableColumns(db: SQLiteDatabase, table: String): Set<String> {
         val out = mutableSetOf<String>()
         try {
-            db.rawQuery("PRAGMA table_info($TABLE_JOBS)", null).use { c ->
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
                 while (c.moveToNext()) {
                     out.add(c.getString(c.getColumnIndexOrThrow("name")))
                 }
@@ -482,11 +616,18 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("kind", job.kind.ifBlank { DriveUploadJob.KIND_MEDIA })
             put("md5", job.md5)
             put("local_deleted_at", job.localDeletedAt)
+            put("added_at", job.addedAt)
+            put("completed_at", job.completedAt)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     override fun upsertPostMeta(meta: DrivePostMeta) {
+        val existingDeletedAt = if (meta.localDeletedAt == null) {
+            getPostMeta(meta.postKey)?.localDeletedAt
+        } else {
+            meta.localDeletedAt
+        }
         val cv = ContentValues().apply {
             put("post_key", meta.postKey)
             put("platform", meta.platform)
@@ -498,6 +639,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("ai_label_source", meta.aiLabelSource)
             put("downloaded_at", meta.downloadedAt)
             put("updated_at", meta.updatedAt)
+            if (existingDeletedAt != null) {
+                put("local_deleted_at", existingDeletedAt)
+            } else {
+                putNull("local_deleted_at")
+            }
         }
         writableDatabase.insertWithOnConflict(TABLE_POSTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -513,6 +659,12 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             null,
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
+            val delIdx = cursor.getColumnIndex("local_deleted_at")
+            val localDeletedAt = if (delIdx >= 0 && !cursor.isNull(delIdx)) {
+                cursor.getLong(delIdx)
+            } else {
+                null
+            }
             return DrivePostMeta(
                 postKey = cursor.getString(cursor.getColumnIndexOrThrow("post_key")),
                 platform = cursor.getString(cursor.getColumnIndexOrThrow("platform")),
@@ -524,8 +676,51 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 aiLabelSource = cursor.getString(cursor.getColumnIndexOrThrow("ai_label_source")),
                 downloadedAt = cursor.getLong(cursor.getColumnIndexOrThrow("downloaded_at")),
                 updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+                localDeletedAt = localDeletedAt,
             )
         }
+    }
+
+    override fun markPostLocalDeleted(
+        postKey: String,
+        platform: String,
+        postId: String,
+        deletedAt: Long,
+    ): Boolean {
+        val cv = ContentValues().apply {
+            put("local_deleted_at", deletedAt)
+            put("updated_at", deletedAt)
+        }
+        val updated = writableDatabase.update(
+            TABLE_POSTS,
+            cv,
+            "post_key = ?",
+            arrayOf(postKey),
+        )
+        if (updated > 0) return true
+        val insertCv = ContentValues().apply {
+            put("post_key", postKey)
+            put("platform", platform)
+            put("post_id", postId)
+            put("downloaded_at", 0L)
+            put("updated_at", deletedAt)
+            put("local_deleted_at", deletedAt)
+        }
+        writableDatabase.insertWithOnConflict(TABLE_POSTS, null, insertCv, SQLiteDatabase.CONFLICT_IGNORE)
+        return true
+    }
+
+    override fun clearPostLocalDeleted(postKey: String): Boolean {
+        val cv = ContentValues().apply {
+            putNull("local_deleted_at")
+            put("updated_at", System.currentTimeMillis())
+        }
+        return writableDatabase.update(
+            TABLE_POSTS,
+            cv,
+            "post_key = ? AND local_deleted_at IS NOT NULL",
+            arrayOf(postKey),
+        ) > 0
     }
 
     override fun getJob(assetId: String): DriveUploadJob? {
@@ -619,6 +814,21 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         )
     }
 
+    override fun clearLocalDeleted(assetIds: Collection<String>): Int {
+        if (assetIds.isEmpty()) return 0
+        val cv = ContentValues().apply {
+            putNull("local_deleted_at")
+            put("updated_at", System.currentTimeMillis())
+        }
+        val placeholders = assetIds.joinToString(",") { "?" }
+        return writableDatabase.update(
+            TABLE_JOBS,
+            cv,
+            "asset_id IN ($placeholders) AND local_deleted_at IS NOT NULL",
+            assetIds.toTypedArray(),
+        )
+    }
+
     private fun cursorToJob(cursor: android.database.Cursor): DriveUploadJob {
         return DriveUploadJob(
             assetId = cursor.getString(cursor.getColumnIndexOrThrow("asset_id")),
@@ -638,6 +848,13 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             folderId = cursor.getString(cursor.getColumnIndexOrThrow("folder_id")),
             sessionUri = cursor.getString(cursor.getColumnIndexOrThrow("session_uri")),
             updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+            addedAt = cursor.getColumnIndexOrThrow("added_at").let { column ->
+                if (cursor.isNull(column)) cursor.getLong(cursor.getColumnIndexOrThrow("updated_at"))
+                else cursor.getLong(column)
+            },
+            completedAt = cursor.getColumnIndexOrThrow("completed_at").let { column ->
+                if (cursor.isNull(column)) null else cursor.getLong(column)
+            },
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,
             kind = cursor.getString(cursor.getColumnIndexOrThrow("kind"))
                 ?: DriveUploadJob.KIND_MEDIA,
@@ -649,4 +866,254 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             },
         )
     }
+
+    // ---- v1.15 P2-1: drive_post_cache & drive_remote_media_cache ----
+
+    override fun getPostCache(driveFileId: String): DriveCachedPost? {
+        readableDatabase.query(
+            TABLE_POST_CACHE,
+            null,
+            "drive_file_id = ?",
+            arrayOf(driveFileId),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return cursorToCachedPost(cursor)
+        }
+    }
+
+    internal fun getPostCacheByKey(postKey: String): DriveCachedPost? =
+        readableDatabase.query(
+            TABLE_POST_CACHE, null, "post_key = ?", arrayOf(postKey),
+            null, null, "fetched_at DESC", "1",
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursorToCachedPost(cursor) else null
+        }
+
+    override fun getAllPostCaches(): List<DriveCachedPost> {
+        val list = mutableListOf<DriveCachedPost>()
+        readableDatabase.query(
+            TABLE_POST_CACHE,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "post_key ASC",
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(cursorToCachedPost(cursor))
+            }
+        }
+        return list
+    }
+
+    override fun upsertPostCache(entry: DriveCachedPost) {
+        val cv = ContentValues().apply {
+            put("drive_file_id", entry.driveFileId)
+            put("post_key", entry.postKey)
+            put("modified_time", entry.modifiedTime)
+            put("md5_checksum", entry.md5Checksum)
+            put("json_content", entry.jsonContent)
+            put("fetched_at", entry.fetchedAt)
+        }
+        writableDatabase.insertWithOnConflict(
+            TABLE_POST_CACHE,
+            null,
+            cv,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun markPostCacheNeedsRefetch(
+        driveFileId: String,
+        postKey: String,
+        modifiedTime: String?,
+        md5Checksum: String?,
+    ) {
+        val existing = getPostCache(driveFileId)
+        val unchanged = existing != null &&
+            existing.fetchedAt > 0L &&
+            existing.jsonContent.isNotEmpty() &&
+            (modifiedTime != null || md5Checksum != null) &&
+            existing.modifiedTime == modifiedTime &&
+            existing.md5Checksum == md5Checksum
+        if (unchanged) return
+        upsertPostCache(
+            DriveCachedPost(
+                driveFileId = driveFileId,
+                postKey = postKey.ifBlank { existing?.postKey.orEmpty() },
+                modifiedTime = modifiedTime,
+                md5Checksum = md5Checksum,
+                jsonContent = "",
+                fetchedAt = 0L,
+            ),
+        )
+    }
+
+    override fun deletePostCache(driveFileId: String): Int =
+        writableDatabase.delete(TABLE_POST_CACHE, "drive_file_id = ?", arrayOf(driveFileId))
+
+    override fun retainPostCacheIds(validDriveFileIds: Set<String>): Int {
+        val existing = getAllPostCaches()
+        var deleted = 0
+        writableDatabase.beginTransaction()
+        try {
+            for (row in existing) {
+                if (row.driveFileId !in validDriveFileIds) {
+                    deleted += writableDatabase.delete(
+                        TABLE_POST_CACHE,
+                        "drive_file_id = ?",
+                        arrayOf(row.driveFileId),
+                    )
+                }
+            }
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+        return deleted
+    }
+
+    override fun clearPostCache() {
+        writableDatabase.delete(TABLE_POST_CACHE, null, null)
+    }
+
+    override fun getRemoteMediaCache(driveFileId: String): DriveCachedRemoteMedia? {
+        readableDatabase.query(
+            TABLE_REMOTE_MEDIA_CACHE,
+            null,
+            "drive_file_id = ?",
+            arrayOf(driveFileId),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return cursorToRemoteMedia(cursor)
+        }
+    }
+
+    override fun getAllRemoteMediaCaches(includeTrashed: Boolean): List<DriveCachedRemoteMedia> {
+        val list = mutableListOf<DriveCachedRemoteMedia>()
+        val selection = if (includeTrashed) null else "trashed = 0"
+        readableDatabase.query(
+            TABLE_REMOTE_MEDIA_CACHE,
+            null,
+            selection,
+            null,
+            null,
+            null,
+            "asset_id ASC",
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(cursorToRemoteMedia(cursor))
+            }
+        }
+        return list
+    }
+
+    override fun upsertRemoteMediaCache(entry: DriveCachedRemoteMedia) {
+        writableDatabase.insertWithOnConflict(
+            TABLE_REMOTE_MEDIA_CACHE,
+            null,
+            remoteMediaValues(entry),
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun upsertRemoteMediaCaches(entries: List<DriveCachedRemoteMedia>) {
+        if (entries.isEmpty()) return
+        writableDatabase.beginTransaction()
+        try {
+            for (entry in entries) {
+                writableDatabase.insertWithOnConflict(
+                    TABLE_REMOTE_MEDIA_CACHE,
+                    null,
+                    remoteMediaValues(entry),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+    }
+
+    override fun replaceAllRemoteMediaCaches(entries: List<DriveCachedRemoteMedia>) {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete(TABLE_REMOTE_MEDIA_CACHE, null, null)
+            for (entry in entries) {
+                writableDatabase.insertWithOnConflict(
+                    TABLE_REMOTE_MEDIA_CACHE,
+                    null,
+                    remoteMediaValues(entry),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            writableDatabase.setTransactionSuccessful()
+        } finally {
+            writableDatabase.endTransaction()
+        }
+    }
+
+    override fun markRemoteMediaTrashed(driveFileId: String, trashed: Boolean): Int {
+        val cv = ContentValues().apply {
+            put("trashed", if (trashed) 1 else 0)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return writableDatabase.update(
+            TABLE_REMOTE_MEDIA_CACHE,
+            cv,
+            "drive_file_id = ?",
+            arrayOf(driveFileId),
+        )
+    }
+
+    override fun deleteRemoteMediaCache(driveFileId: String): Int =
+        writableDatabase.delete(TABLE_REMOTE_MEDIA_CACHE, "drive_file_id = ?", arrayOf(driveFileId))
+
+    override fun clearRemoteMediaCache() {
+        writableDatabase.delete(TABLE_REMOTE_MEDIA_CACHE, null, null)
+    }
+
+    private fun remoteMediaValues(entry: DriveCachedRemoteMedia): ContentValues = ContentValues().apply {
+        put("drive_file_id", entry.driveFileId)
+        put("asset_id", entry.assetId)
+        put("size", entry.size)
+        put("md5", entry.md5)
+        put("modified_time", entry.modifiedTime)
+        put("trashed", if (entry.trashed) 1 else 0)
+        put("platform", entry.platform)
+        put("post_id", entry.postId)
+        put("item_index", entry.itemIndex)
+        put("role", entry.role)
+        put("updated_at", entry.updatedAt)
+    }
+
+    private fun cursorToCachedPost(cursor: android.database.Cursor): DriveCachedPost = DriveCachedPost(
+        driveFileId = cursor.getString(cursor.getColumnIndexOrThrow("drive_file_id")),
+        postKey = cursor.getString(cursor.getColumnIndexOrThrow("post_key")),
+        modifiedTime = cursor.getString(cursor.getColumnIndexOrThrow("modified_time")),
+        md5Checksum = cursor.getString(cursor.getColumnIndexOrThrow("md5_checksum")),
+        jsonContent = cursor.getString(cursor.getColumnIndexOrThrow("json_content")),
+        fetchedAt = cursor.getLong(cursor.getColumnIndexOrThrow("fetched_at")),
+    )
+
+    private fun cursorToRemoteMedia(cursor: android.database.Cursor): DriveCachedRemoteMedia = DriveCachedRemoteMedia(
+        driveFileId = cursor.getString(cursor.getColumnIndexOrThrow("drive_file_id")),
+        assetId = cursor.getString(cursor.getColumnIndexOrThrow("asset_id")),
+        size = cursor.getLong(cursor.getColumnIndexOrThrow("size")),
+        md5 = cursor.getString(cursor.getColumnIndexOrThrow("md5")),
+        modifiedTime = cursor.getString(cursor.getColumnIndexOrThrow("modified_time")),
+        trashed = cursor.getInt(cursor.getColumnIndexOrThrow("trashed")) == 1,
+        platform = cursor.getString(cursor.getColumnIndexOrThrow("platform")),
+        postId = cursor.getString(cursor.getColumnIndexOrThrow("post_id")),
+        itemIndex = cursor.getInt(cursor.getColumnIndexOrThrow("item_index")),
+        role = cursor.getString(cursor.getColumnIndexOrThrow("role")),
+        updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+    )
 }

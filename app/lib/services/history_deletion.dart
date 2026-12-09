@@ -31,6 +31,7 @@ Future<void> deleteHistoryRecords(
   Future<void> Function(HistoryRecord)? cancelDownloads,
   Future<void> Function(HistoryRecord)? clearQueue,
   Duration maintenanceTimeout = const Duration(seconds: 2),
+  bool preserveFilesAsDeleted = false,
 }) async {
   for (final record in records) {
     if (record.id == null) continue;
@@ -47,7 +48,10 @@ Future<void> deleteHistoryRecords(
     );
     await historyStep(
       'delete-db',
-      () => db.delete(record.id!),
+      () => db.delete(
+        record.id!,
+        preserveFilesAsDeleted: preserveFilesAsDeleted,
+      ),
       timeout: const Duration(seconds: 8),
     );
     historyBackground('delete-queue', () async {

@@ -29,7 +29,6 @@ import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/history_scroll_memory.dart';
 import 'package:easysave/services/host_bridge.dart';
-import 'package:easysave/services/settings.dart';
 import 'package:easysave/services/thumbnail_diagnostics.dart';
 import 'package:easysave/widgets/history_cards.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';

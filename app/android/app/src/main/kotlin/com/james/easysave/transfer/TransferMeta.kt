@@ -21,6 +21,9 @@ data class TransferMeta(
     val policyKey: String? = null,
     val provenance: Map<String, Any?>? = null,
     val requiresCookie: Boolean = false,
+    val driveRestore: JSONObject? = null,
+    val restoreFailure: String? = null,
+    val localSourcePath: String? = null,
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -33,6 +36,9 @@ data class TransferMeta(
         if (policyKey != null) obj.put("policyKey", policyKey)
         if (provenance != null) obj.put("provenance", JSONObject(provenance))
         if (requiresCookie) obj.put("requiresCookie", true)
+        driveRestore?.let { obj.put("driveRestore", it) }
+        restoreFailure?.let { obj.put("restoreFailure", it) }
+        localSourcePath?.let { obj.put("localSourcePath", it) }
         return obj.toString()
     }
 
@@ -54,6 +60,9 @@ data class TransferMeta(
                     policyKey = if (obj.has("policyKey")) obj.optString("policyKey") else null,
                     provenance = provMap,
                     requiresCookie = obj.optBoolean("requiresCookie", false),
+                    driveRestore = obj.optJSONObject("driveRestore"),
+                    restoreFailure = obj.optString("restoreFailure").takeIf(String::isNotBlank),
+                    localSourcePath = obj.optString("localSourcePath").takeIf(String::isNotBlank),
                 )
             }.getOrNull()
         }

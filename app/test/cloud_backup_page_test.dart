@@ -3,6 +3,7 @@ import 'package:easysave/services/drive_prototype_service.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/settings.dart';
+import 'package:easysave/widgets/cloud_photo_backup_icon.dart';
 import 'package:easysave/widgets/delete_records_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -165,6 +166,40 @@ Widget _wrap(Widget child, {ThemeMode themeMode = ThemeMode.light}) {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  testWidgets('Backup all title and icon align with the Drive restore entry', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(412, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final gateway = _FakeCloudBackupGateway(
+      authState: DriveAuthState(signedIn: true, hasDriveScope: true),
+      records: [_sampleRecord('unbacked')],
+    );
+    await tester.pumpWidget(_wrap(CloudBackupPage(gateway: gateway)));
+    await tester.pumpAndSettle();
+
+    final button = find.byKey(const Key('cloud_backup_all_button'));
+    final title = find.text('备份全部未备份的帖子');
+    final subtitle = find.textContaining('1 个帖子 · 约 ');
+    final icon = find.descendant(
+      of: button,
+      matching: find.byType(CloudPhotoBackupIcon),
+    );
+    expect(tester.widget<Text>(title).maxLines, 1);
+    expect(
+      tester.getTopLeft(subtitle).dy,
+      greaterThan(tester.getTopLeft(title).dy),
+    );
+    expect(
+      tester.getTopLeft(title).dx,
+      tester.getTopLeft(find.text('从 Google Drive 恢复')).dx,
+    );
+    expect(
+      tester.getTopLeft(icon).dx,
+      tester.getTopLeft(find.byIcon(Icons.cloud_download_outlined)).dx,
+    );
   });
 
   testWidgets('CloudBackupPage disconnected state renders connect CTA and disabled switches',

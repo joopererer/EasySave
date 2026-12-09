@@ -16,6 +16,8 @@ void main() {
     ('等待网络', DriveBackupState.waitingNetwork),
     ('失败', DriveBackupState.failed),
     ('云端缺失', DriveBackupState.cloudMissing),
+    ('仅在云端', DriveBackupState.cloudOnly),
+    ('下载回手机', DriveBackupState.restoring),
   ];
 
   final backgrounds = <(String, Color, Color, ThemeData)>[
@@ -101,9 +103,9 @@ void main() {
     );
   }
 
-  testWidgets('DriveBackupBadge golden: 3 designs x 5 states x 3 backgrounds',
+  testWidgets('DriveBackupBadge golden: 3 designs x 8 states x 3 backgrounds',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(680, 1200));
+    await tester.binding.setSurfaceSize(const Size(780, 1200));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     for (final style in BadgeStyle.values) {

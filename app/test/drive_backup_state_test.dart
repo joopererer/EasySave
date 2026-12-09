@@ -416,6 +416,56 @@ void main() {
     expect(enqueued.single.assetId, 'xhs:p_auto#1:main');
   });
 
+  test('Drive restore missing event invalidates the displayed cloud copy', () async {
+    final controller = StreamController<DriveUploadEvent>.broadcast();
+    final coord = DriveBackupCoordinator.forTest(
+      eventStream: controller.stream,
+      snapshotLoader: () async => [],
+      queueStatusLoader: () async =>
+          DriveQueueStatus(pausedReason: null, wifiOnly: true),
+    );
+    addTearDown(() async {
+      coord.dispose();
+      await controller.close();
+    });
+    await coord.ensureInitialized();
+    final file = HistoryFile(
+      filename: 'original.jpg',
+      savedAt: 1,
+      itemIndex: 1,
+      status: FileStatus.deleted,
+      driveFileId: 'stale-drive-id',
+    );
+    final record = HistoryRecord(
+      platform: 'xhs', postId: 'p1', postUrl: '', fileCount: 0,
+      createdAt: DateTime(2026), files: [file],
+    );
+    const assetId = 'xhs:p1#1:main';
+    const cached = {assetId: 'stale-drive-id'};
+    expect(coord.cloudFileId(record, file, remoteMedia: cached), cached[assetId]);
+    var changed = false;
+    coord.addListener(() => changed = true);
+    controller.add(DriveUploadEvent(
+      type: 'job_state',
+      assetId: assetId,
+      state: DriveBackupState.cloudMissing,
+      uploadedBytes: 0,
+      totalBytes: 0,
+      driveFileId: cached[assetId],
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(changed, isTrue);
+    expect(coord.isCloudMissingForAsset(assetId), isTrue);
+    expect(coord.cloudFileId(record, file, remoteMedia: cached), isNull);
+    expect(coord.statusForFile(record, file), DriveBackupState.cloudMissing);
+    final cloudOnly = HistoryRecord(
+      platform: 'xhs', postId: 'p1', postUrl: '', fileCount: 0,
+      createdAt: DateTime(2026),
+      files: [file.copyWith(status: FileStatus.cloudOnly)],
+    );
+    expect(coord.statusForRecord(cloudOnly), DriveBackupState.cloudMissing);
+  });
+
   test('job_progress does not trigger badge state notifications and cancelled maps to none', () async {
     final controller = StreamController<DriveUploadEvent>.broadcast();
     final coord = DriveBackupCoordinator.forTest(
@@ -716,5 +766,105 @@ void main() {
     await controller.close();
     coord.dispose();
   });
+
+  test(
+    'badge replay (build121): 4 files queued -> uploading -> verifying -> done with interleaved catalog_sync_progress',
+    () async {
+      DevLog.resetRecentForTesting();
+      final controller = StreamController<DriveUploadEvent>.broadcast();
+      final coord = DriveBackupCoordinator.forTest(
+        eventStream: controller.stream,
+        snapshotLoader: () async => const <DriveUploadJobStatus>[],
+        queueStatusLoader: () async =>
+            DriveQueueStatus(pausedReason: null, wifiOnly: true),
+      );
+      await coord.ensureInitialized();
+
+      final badge = coord.postStateListenable('xhs', 'p27257280');
+      expect(badge.value, DriveBackupState.none);
+      final transitions = <DriveBackupState>[];
+      badge.addListener(() => transitions.add(badge.value));
+
+      void emitMedia(int index, DriveBackupState state) {
+        controller.add(
+          DriveUploadEvent(
+            type: 'job_state',
+            assetId: 'xhs:p27257280#$index:main',
+            state: state,
+            uploadedBytes: state == DriveBackupState.done ? 1024 : 0,
+            totalBytes: 1024,
+          ),
+        );
+      }
+
+      void emitCatalogSync(String stage, int completed, int total) {
+        controller.add(
+          DriveUploadEvent(
+            type: 'catalog_sync_progress',
+            assetId: '',
+            state: DriveBackupState.done,
+            uploadedBytes: completed,
+            totalBytes: total,
+            reason: stage,
+            kind: 'catalog',
+          ),
+        );
+      }
+
+      Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+      // 4 files queued + interleaved catalog_sync_progress
+      emitCatalogSync('listing', 0, 0);
+      for (var i = 1; i <= 4; i++) {
+        emitMedia(i, DriveBackupState.queued);
+      }
+      emitCatalogSync('fetching_json', 1, 2);
+      await settle();
+      expect(badge.value, DriveBackupState.queued);
+
+      // 4 files uploading -> verifying -> done sequentially
+      for (var i = 1; i <= 4; i++) {
+        emitMedia(i, DriveBackupState.uploading);
+        await settle();
+        expect(badge.value, DriveBackupState.uploading);
+
+        emitCatalogSync('fetching_json', 2, 2);
+        emitMedia(i, DriveBackupState.verifying);
+        await settle();
+        expect(badge.value, DriveBackupState.verifying);
+
+        emitMedia(i, DriveBackupState.done);
+        await settle();
+        expect(
+          badge.value,
+          i < 4 ? DriveBackupState.queued : DriveBackupState.done,
+        );
+      }
+
+      emitCatalogSync('comparing_local', 0, 0);
+      await settle();
+      expect(badge.value, DriveBackupState.done);
+
+      // Verify badge walked queued -> uploading -> verifying -> done and never
+      // regressed to none.
+      expect(transitions.contains(DriveBackupState.none), isFalse);
+      expect(transitions.first, DriveBackupState.queued);
+      expect(transitions.contains(DriveBackupState.uploading), isTrue);
+      expect(transitions.contains(DriveBackupState.verifying), isTrue);
+      expect(transitions.last, DriveBackupState.done);
+
+      final traceLines = DevLog.recentLines(200)
+          .where((l) => l.contains('[DRIVE] badge_trace '))
+          .toList();
+      expect(traceLines.any((l) => l.contains('step=recv')), isTrue);
+      expect(traceLines.any((l) => l.contains('step=mapped')), isTrue);
+      expect(traceLines.any((l) => l.contains('step=computed')), isTrue);
+      expect(traceLines.any((l) => l.contains('step=notified') && l.contains('changed=y')), isTrue);
+
+      await controller.close();
+      coord.dispose();
+      DevLog.resetRecentForTesting();
+    },
+  );
 }
 

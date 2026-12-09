@@ -133,6 +133,17 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
     }
 
     @Synchronized
+    internal fun insertRestoreJobs(jobs: List<TransferJob>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            jobs.forEach(::insertOrReplace)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun insertOrReplace(job: TransferJob) {
         val values = ContentValues().apply {
             put(COL_JOB_ID, job.jobId)

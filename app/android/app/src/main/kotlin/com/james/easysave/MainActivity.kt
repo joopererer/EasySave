@@ -193,6 +193,31 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "easysave/gesture_exclusion")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "setRects") {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val raw = call.arguments as? List<*> ?: emptyList<Any?>()
+                        val rects = raw.mapNotNull { item ->
+                            val m = item as? Map<*, *> ?: return@mapNotNull null
+                            val left = (m["left"] as? Number)?.toInt() ?: return@mapNotNull null
+                            val top = (m["top"] as? Number)?.toInt() ?: return@mapNotNull null
+                            val right = (m["right"] as? Number)?.toInt() ?: return@mapNotNull null
+                            val bottom = (m["bottom"] as? Number)?.toInt() ?: return@mapNotNull null
+                            if (right > left && bottom > top) {
+                                android.graphics.Rect(left, top, right, bottom)
+                            } else null
+                        }
+                        runOnUiThread {
+                            window?.decorView?.systemGestureExclusionRects = rects
+                        }
+                    }
+                    result.success(null)
+                } else {
+                    result.notImplemented()
+                }
+            }
+
         val mediaStore = MediaStoreBridge(applicationContext)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_CHANNEL,
             io.flutter.plugin.common.StandardMethodCodec.INSTANCE,

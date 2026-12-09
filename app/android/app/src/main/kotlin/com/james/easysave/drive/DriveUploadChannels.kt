@@ -18,7 +18,11 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -45,6 +49,7 @@ object DriveUploadChannels {
 
     @Volatile
     private var sharedScheduler: DriveUploadScheduler? = null
+    @Volatile private var sharedThumbnails: DriveCloudThumbnails? = null
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
@@ -59,8 +64,11 @@ object DriveUploadChannels {
      * run that baseline exactly once; this entry point just kicks it off in the
      * background without needing a Flutter engine.
      */
+    @Synchronized
     fun maybeRunStartupReconcile(context: Context) {
         if (startupReconcileStarted) return
+        val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(context.applicationContext)
+        if (!checker.isDefaultNetworkValidated()) return
         startupReconcileStarted = true
         val appContext = context.applicationContext
         scope.launch(Dispatchers.IO) {
@@ -68,7 +76,14 @@ object DriveUploadChannels {
                 val auth = DriveAuthManager.getInstance(appContext)
                 if (!auth.isSignedIn() || !auth.hasDriveScopeCached() || auth.needsReauth()) return@launch
                 runReconcile(appContext, force = false)
-            } catch (_: Throwable) {
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                startupReconcileStarted = false
+                throw cancelled
+            } catch (_: Exception) {
+                startupReconcileStarted = false
+                if (!checker.isDefaultNetworkValidated()) {
+                    DriveLog.d("[DRIVE] startup_reconcile state=waiting_network")
+                }
             }
         }
     }
@@ -87,6 +102,200 @@ object DriveUploadChannels {
     }
 
     /**
+     * v1.15 P2-0a: marks whole-post local deletion in `drive_posts` (when the
+     * user deletes local records without deleting Drive backups) and queues
+     * `kind=post` (`content_changed`) to write `"localDeleted": true` into the
+     * cloud post JSON.
+     */
+    suspend fun markPostsLocalDeleted(
+        context: Context,
+        posts: List<Pair<String, String>>,
+        nowMs: Long = System.currentTimeMillis(),
+        enqueuePostJson: Boolean = true,
+        storeOverride: DriveUploadStore? = null,
+        schedulerOverride: DriveUploadScheduler? = null,
+        checkAuth: (() -> Boolean)? = null,
+        startServiceFn: ((Context) -> Unit)? = null,
+        enqueuePostJsonFn: ((String, String, String) -> Boolean)? = null,
+    ): Pair<Int, Int> {
+        if (posts.isEmpty()) return 0 to 0
+        val appContext = context.applicationContext
+        val store = storeOverride ?: DriveUploadStore(appContext)
+        val sched = if (enqueuePostJsonFn == null) {
+            (schedulerOverride ?: getOrCreateScheduler(appContext)).also { it.awaitActorIdle() }
+        } else {
+            schedulerOverride
+        }
+        val jobsByPost = (sched?.jobs?.values?.toList() ?: store.getAllJobs())
+            .filter {
+                it.kind == DriveUploadJob.KIND_MEDIA &&
+                    it.state == DriveJobState.DONE &&
+                    !it.driveFileId.isNullOrBlank()
+            }
+            .groupBy { "${it.platform.trim().lowercase()}:${it.postId.trim()}" }
+        val authOk = checkAuth?.invoke() ?: run {
+            val auth = DriveAuthManager.getInstance(appContext)
+            auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        }
+
+        var marked = 0
+        var enqueued = 0
+        val seen = HashSet<String>()
+        for ((rawPlatform, rawPostId) in posts) {
+            val platform = rawPlatform.trim().lowercase()
+            val postId = rawPostId.trim()
+            if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS || postId.isEmpty()) continue
+            val postKey = NativePostJsonBuilder.postKey(platform, postId)
+            if (!seen.add(postKey)) continue
+            val hasMedia = jobsByPost[postKey]?.isNotEmpty() == true
+            val hasMeta = store.getPostMeta(postKey) != null
+            if (!hasMedia && !hasMeta) continue
+            if (store.markPostLocalDeleted(postKey, platform, postId, nowMs)) {
+                marked++
+                if (enqueuePostJson && authOk) {
+                    val q = enqueuePostJsonFn?.invoke(platform, postId, "content_changed")
+                        ?: sched?.enqueuePostJson(platform, postId, "content_changed")
+                        ?: false
+                    if (q) enqueued++
+                }
+            }
+        }
+        if (enqueued > 0) {
+            (startServiceFn ?: { ctx -> TransferService.startService(ctx) })(appContext)
+        }
+        DriveLog.d("[DRIVE] post_local_deleted marked=$marked enqueued=$enqueued")
+        return marked to enqueued
+    }
+
+    /**
+     * v1.15 P2-0a: clears `localDeleted` markers on whole posts (e.g. SnackBar undo)
+     * and queues `content_changed` post JSON rewrites for any affected posts.
+     */
+    suspend fun clearPostsLocalDeleted(
+        context: Context,
+        posts: List<Pair<String, String>>,
+        assetIds: Collection<String> = emptyList(),
+        storeOverride: DriveUploadStore? = null,
+        schedulerOverride: DriveUploadScheduler? = null,
+        checkAuth: (() -> Boolean)? = null,
+        startServiceFn: ((Context) -> Unit)? = null,
+        enqueuePostJsonFn: ((String, String, String) -> Boolean)? = null,
+    ): Pair<Int, Int> {
+        if (posts.isEmpty() && assetIds.isEmpty()) return 0 to 0
+        val appContext = context.applicationContext
+        val store = storeOverride ?: DriveUploadStore(appContext)
+        val sched = if (enqueuePostJsonFn == null) {
+            (schedulerOverride ?: getOrCreateScheduler(appContext)).also { it.awaitActorIdle() }
+        } else {
+            schedulerOverride
+        }
+        val clearedPosts = LinkedHashMap<String, Pair<String, String>>()
+        for ((rawPlatform, rawPostId) in posts) {
+            val platform = rawPlatform.trim().lowercase()
+            val postId = rawPostId.trim()
+            if (platform !in DriveUploadScheduler.ALLOWED_PLATFORMS || postId.isEmpty()) continue
+            val postKey = NativePostJsonBuilder.postKey(platform, postId)
+            if (store.clearPostLocalDeleted(postKey)) {
+                clearedPosts[postKey] = platform to postId
+            }
+        }
+        val cleanAssetIds = assetIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanAssetIds.isNotEmpty()) {
+            val jobsCleared = store.clearLocalDeleted(cleanAssetIds)
+            for (assetId in cleanAssetIds) {
+                val cur = sched?.jobs?.get(assetId) ?: store.getJob(assetId)
+                if (cur != null && (jobsCleared > 0 || cur.localDeletedAt != null)) {
+                    if (cur.localDeletedAt != null) {
+                        sched?.jobs?.set(assetId, cur.copy(localDeletedAt = null))
+                    }
+                    val postKey = NativePostJsonBuilder.postKey(cur.platform, cur.postId)
+                    clearedPosts[postKey] = cur.platform.trim().lowercase() to cur.postId.trim()
+                }
+            }
+        }
+        if (clearedPosts.isEmpty()) return 0 to 0
+
+        val authOk = checkAuth?.invoke() ?: run {
+            val auth = DriveAuthManager.getInstance(appContext)
+            auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        }
+        var enqueued = 0
+        if (authOk) {
+            for ((platform, postId) in clearedPosts.values) {
+                val q = enqueuePostJsonFn?.invoke(platform, postId, "content_changed")
+                    ?: sched?.enqueuePostJson(platform, postId, "content_changed")
+                    ?: false
+                if (q) enqueued++
+            }
+            if (enqueued > 0) {
+                (startServiceFn ?: { ctx -> TransferService.startService(ctx) })(appContext)
+            }
+        }
+        DriveLog.d("[DRIVE] post_local_deleted_cleared posts=${clearedPosts.size} enqueued=$enqueued")
+        return clearedPosts.size to enqueued
+    }
+
+    /**
+     * v1.15 P2-0a: clears any `localDeleted` marker when the same post is
+     * re-downloaded and acknowledged (`ackHistoryWritten`), and rewrites cloud JSON.
+     */
+    suspend fun clearLocalDeletedOnAck(
+        context: Context,
+        postMetas: List<DrivePostMeta>,
+        ackFiles: List<com.james.easysave.transfer.TransferChannels.AckHistoryFile> = emptyList(),
+        storeOverride: DriveUploadStore? = null,
+        schedulerOverride: DriveUploadScheduler? = null,
+        checkAuth: (() -> Boolean)? = null,
+        startServiceFn: ((Context) -> Unit)? = null,
+        enqueuePostJsonFn: ((String, String, String) -> Boolean)? = null,
+    ): Pair<Int, Int> {
+        val posts = LinkedHashSet<Pair<String, String>>()
+        for (meta in postMetas) {
+            val p = meta.platform.trim().lowercase()
+            val id = meta.postId.trim()
+            if (p.isNotBlank() && id.isNotBlank()) posts.add(p to id)
+        }
+        val assetIds = mutableListOf<String>()
+        for (f in ackFiles) {
+            val p = f.platform.trim().lowercase()
+            val id = f.postId.trim()
+            if (p.isNotBlank() && id.isNotBlank()) {
+                posts.add(p to id)
+                val role = f.role.trim().ifBlank { "main" }
+                assetIds.add(DriveApiClient.buildMediaAssetId(p, id, f.itemIndex, role))
+            }
+        }
+        if (posts.isEmpty() && assetIds.isEmpty()) return 0 to 0
+        return clearPostsLocalDeleted(
+            context = context,
+            posts = posts.toList(),
+            assetIds = assetIds,
+            storeOverride = storeOverride,
+            schedulerOverride = schedulerOverride,
+            checkAuth = checkAuth,
+            startServiceFn = startServiceFn,
+            enqueuePostJsonFn = enqueuePostJsonFn,
+        )
+    }
+
+    internal fun recordRestoreAck(context: Context, source: com.james.easysave.transfer.DriveRestoreSource, file: com.james.easysave.transfer.TransferChannels.AckHistoryFile): Boolean {
+        if (DriveAuthManager.getInstance(context).thumbnailAccountKey() != source.accountKey) return false
+        DriveUploadStore(context).use { store ->
+            val binding = DriveRestoreLedger(store).recordRestored(source, file) ?: return false
+            sharedScheduler?.onRestoreBindingChanged(binding)
+            return true
+        }
+    }
+
+    internal fun recordRestoreMissing(context: Context, source: com.james.easysave.transfer.DriveRestoreSource) {
+        if (DriveAuthManager.getInstance(context).thumbnailAccountKey() != source.accountKey) return
+        DriveUploadStore(context).use { store ->
+            val binding = DriveRestoreLedger(store).recordMissing(source) ?: return
+            getOrCreateScheduler(context).onRestoreBindingChanged(binding)
+        }
+    }
+
+    /**
      * Native auto-backup trigger called when TransferService history write is acknowledged
      * (works for both main UI and background bubble engines without depending on Dart channels).
      */
@@ -96,6 +305,7 @@ object DriveUploadChannels {
         store: com.james.easysave.transfer.TransferStore,
         ackFiles: List<com.james.easysave.transfer.TransferChannels.AckHistoryFile> = emptyList(),
         schedulerOverride: DriveUploadScheduler? = null,
+        driveStoreOverride: DriveUploadStore? = null,
         sidecarFinder: ((Context, String) -> Triple<String, String, Long>?)? = null,
         startServiceFn: ((Context) -> Unit)? = null,
         enqueueFn: ((List<DriveUploadJob>) -> Int)? = null,
@@ -117,28 +327,55 @@ object DriveUploadChannels {
         }
 
         val transfersDir = java.io.File(appContext.filesDir, "transfers")
+        val driveStore = driveStoreOverride ?: DriveUploadStore(appContext)
         val ackById = ackFiles.associateBy { it.jobId }
         val driveJobs = mutableListOf<DriveUploadJob>()
         val postIds = mutableSetOf<String>()
         var withMediaId = 0
         var withPlatform = 0
+        var alreadyDoneCount = 0
+
+        fun addIfNotAlreadyDone(candidate: DriveUploadJob) {
+            val existing = schedulerOverride?.jobs?.get(candidate.assetId)
+                ?: driveStore.getJob(candidate.assetId)
+            if (existing != null &&
+                existing.kind == DriveUploadJob.KIND_MEDIA &&
+                existing.state == DriveJobState.DONE &&
+                !existing.driveFileId.isNullOrBlank()
+            ) {
+                alreadyDoneCount++
+                if (existing.mediaId != candidate.mediaId && candidate.mediaId.isNotBlank()) {
+                    val refreshed = existing.copy(
+                        mediaId = candidate.mediaId,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    driveStore.upsertJob(refreshed)
+                    schedulerOverride?.jobs?.set(candidate.assetId, refreshed)
+                }
+                DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${candidate.assetId}")
+                return
+            }
+            driveJobs.add(candidate)
+        }
 
         for (jobId in jobIds) {
-            val tJob = store.getJob(jobId) ?: continue
+            val tJob = store.getJob(jobId)
             val ack = ackById[jobId]
+            if (tJob == null && ack == null) continue
 
             // Prefer the facts carried by the ack itself (the Dart history
             // writer knows platform / postId / itemIndex / role / mediaId for
             // every file it just wrote). transfer.db and <jobId>.meta are only
             // fallbacks for the paths that never produce an ack payload.
-            val mediaId = (ack?.mediaId?.takeIf { it.isNotBlank() } ?: tJob.mediaId)?.trim().orEmpty()
+            val mediaId = (ack?.mediaId?.takeIf { it.isNotBlank() } ?: tJob?.mediaId)?.trim().orEmpty()
             if (mediaId.isEmpty()) continue
             withMediaId++
 
-            var platform = (ack?.platform?.takeIf { it.isNotBlank() } ?: tJob.platform)?.trim()?.lowercase().orEmpty()
-            var postId = (ack?.postId?.takeIf { it.isNotBlank() } ?: tJob.postId)?.trim().orEmpty()
-            var itemIndex = ack?.itemIndex ?: tJob.itemIndex
-            var metaMime = tJob.mime?.takeIf { it.isNotBlank() }
+            var platform = (ack?.platform?.takeIf { it.isNotBlank() } ?: tJob?.platform)?.trim()?.lowercase().orEmpty()
+            var postId = (ack?.postId?.takeIf { it.isNotBlank() } ?: tJob?.postId)?.trim().orEmpty()
+            var itemIndex = ack?.itemIndex ?: tJob?.itemIndex ?: 1
+            var metaMime = ack?.mimeType?.takeIf { it.isNotBlank() }
+                ?: tJob?.mime?.takeIf { it.isNotBlank() }
 
             if (platform.isEmpty() || postId.isEmpty()) {
                 val metaFile = java.io.File(transfersDir, "$jobId.meta")
@@ -165,13 +402,21 @@ object DriveUploadChannels {
             }
             withPlatform++
             postIds.add(postId)
-            val mimeType = metaMime
-                ?: if (tJob.category == com.james.easysave.transfer.JobCategory.IMAGE) "image/jpeg" else "video/mp4"
             val role = ack?.role?.takeIf { it.isNotBlank() }
-                ?: if (!tJob.pairId.isNullOrBlank() && mimeType.startsWith("video/")) "live_video" else "main"
+                ?: if (!tJob?.pairId.isNullOrBlank() && (metaMime?.startsWith("video/") == true || tJob?.category == com.james.easysave.transfer.JobCategory.LARGE_FILE)) "live_video" else "main"
+            val mimeType = metaMime
+                ?: if (tJob?.category == com.james.easysave.transfer.JobCategory.IMAGE || role == "main") "image/jpeg" else "video/mp4"
             val assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, role)
-            val fileName = tJob.title?.takeIf { it.isNotBlank() } ?: "${postId}_$itemIndex"
-            driveJobs.add(
+            val fileName = ack?.fileName?.takeIf { it.isNotBlank() }
+                ?: tJob?.title?.takeIf { it.isNotBlank() }
+                ?: "${postId}_$itemIndex"
+            val downloadedAt = ack?.downloadedAt?.takeIf { it > 0L }
+                ?: tJob?.createdAt?.takeIf { it > 0L }
+                ?: System.currentTimeMillis()
+            val expectedSize = ack?.expectedSize?.takeIf { it > 0L }
+                ?: tJob?.fileSize
+                ?: 0L
+            addIfNotAlreadyDone(
                 DriveUploadJob(
                     assetId = assetId,
                     mediaId = mediaId,
@@ -181,8 +426,8 @@ object DriveUploadChannels {
                     role = role,
                     fileName = fileName,
                     mimeType = mimeType,
-                    downloadedAt = tJob.createdAt,
-                    expectedSize = tJob.fileSize,
+                    downloadedAt = downloadedAt,
+                    expectedSize = expectedSize,
                 ),
             )
             DriveLog.badgeKey(
@@ -195,7 +440,7 @@ object DriveUploadChannels {
                 val sidecar = (sidecarFinder ?: ::findSidecarMedia)(appContext, mediaId)
                 if (sidecar != null) {
                     val (xmpMediaId, xmpName, xmpSize) = sidecar
-                    driveJobs.add(
+                    addIfNotAlreadyDone(
                         DriveUploadJob(
                             assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, "xmp"),
                             mediaId = xmpMediaId,
@@ -205,7 +450,7 @@ object DriveUploadChannels {
                             role = "xmp",
                             fileName = xmpName,
                             mimeType = "application/rdf+xml",
-                            downloadedAt = tJob.createdAt,
+                            downloadedAt = downloadedAt,
                             expectedSize = xmpSize,
                         ),
                     )
@@ -217,12 +462,18 @@ object DriveUploadChannels {
         val ackCount = jobIds.count { ackById[it] != null }
         if (driveJobs.isEmpty()) {
             val detailReason = when {
+                alreadyDoneCount > 0 -> "already_backed_up"
                 withMediaId == 0 -> "missing_media_id"
                 withPlatform == 0 -> "missing_platform_or_post_id"
                 else -> "no_eligible_media"
             }
             DriveLog.autoEnqueueDetail(postLabel, jobIds.size, withMediaId, withPlatform, detailReason, ackCount)
-            DriveLog.autoEnqueue(postLabel, "native", 0, "no_eligible_media")
+            DriveLog.autoEnqueue(
+                postLabel,
+                "native",
+                0,
+                if (alreadyDoneCount > 0) "already_backed_up" else "no_eligible_media",
+            )
             return
         }
         val testHooks = autoEnqueueHooksForTesting
@@ -249,7 +500,12 @@ object DriveUploadChannels {
         DriveLog.autoEnqueue(postLabel, "native", enqueued, "none")
     }
 
-    private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult {
+    private val reconcileMutex = Mutex()
+
+    private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult =
+        reconcileMutex.withLock { reconcileLocked(context, force) }
+
+    private suspend fun reconcileLocked(context: Context, force: Boolean): ReconcileResult {
         val appContext = context.applicationContext
         val store = DriveUploadStore(appContext)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
@@ -325,6 +581,11 @@ object DriveUploadChannels {
                 }
                 if (queued > 0) TransferService.startService(appContext)
                 queued
+            },
+            catalogCache = store,
+            isLocalDeleted = { job ->
+                job.localDeletedAt != null ||
+                    historyCatalog.isLocallyDeleted(job.platform, job.postId, job.itemIndex, job.role)
             },
         )
         val res = reconciler.reconcile(force = force)
@@ -419,10 +680,16 @@ object DriveUploadChannels {
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
+        val thumbnails = DriveCloudThumbnails(
+            appContext, store, DriveApiClient(), auth.tokenProvider(appContext), checker,
+            auth::thumbnailAccountKey,
+            { sharedScheduler?.wifiOnly ?: initialWifiOnly },
+        )
         val postJsonBuilder = NativePostJsonBuilder(
             jobStore = store,
             postMetaStore = store,
             transferJobsProvider = { transferStore.getAllJobs() },
+            thumbIdFor = thumbnails::uploadedThumbId,
         )
         val scheduler = DriveUploadScheduler(
             jobStore = store,
@@ -452,7 +719,46 @@ object DriveUploadChannels {
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
+        sharedThumbnails = thumbnails
         return scheduler
+    }
+
+    fun startDriveMaintenance(context: Context, owner: CoroutineScope) {
+        val appContext = context.applicationContext
+        val scheduler = getOrCreateScheduler(appContext)
+        val thumbnails = sharedThumbnails ?: return
+        val auth = DriveAuthManager.getInstance(appContext)
+        val checker = TransferService.sharedNetworkChecker ?: AndroidNetworkCapabilityChecker(appContext)
+        owner.launch(Dispatchers.IO) {
+            var waitMs = 5_000L
+            while (isActive) {
+                delay(waitMs)
+                waitMs = 5_000L
+                if (!auth.hasDriveScopeCached() || auth.needsReauth()) continue
+                if (scheduler.snapshot().any { !it.state.isTerminal }) continue
+                val uploaded = try {
+                    thumbnails.backfillOne { job ->
+                        scheduler.enqueuePostJson(job.platform, job.postId, "cloud_thumb")
+                    }
+                } catch (_: java.io.IOException) {
+                    DriveLog.d("[DRIVE] cloud_thumb state=waiting_retry")
+                    false
+                }
+                if (!uploaded) waitMs = 60_000L
+            }
+        }
+        owner.launch(Dispatchers.IO) {
+            DriveUploadStore(appContext).use { store ->
+                val migration = DriveLayoutMigration(DriveApiClient(), auth.tokenProvider(appContext), store)
+                while (isActive) {
+                    val ready = auth.isSignedIn() && auth.hasDriveScopeCached() &&
+                        !auth.needsReauth() && checker.isDefaultNetworkValidated() &&
+                        (!scheduler.wifiOnly || checker.isDefaultNetworkUnmetered())
+                    val clean = ready && migration.run()
+                    delay(if (clean) 6 * 60 * 60 * 1000L else 60 * 1000L)
+                }
+            }
+        }
     }
 
     fun onNetworkChanged(isAvailable: Boolean) {
@@ -517,6 +823,19 @@ object DriveUploadChannels {
             // Drive event channel when a native side actually exists (widget
             // tests have no plugin and would get a MissingPluginException).
             "ping" -> result.success(true)
+            "loadCloudThumbnail" -> {
+                val assetId = call.argument<String>("assetId").orEmpty()
+                val driveFileId = call.argument<String>("driveFileId").orEmpty()
+                val thumbnails = sharedThumbnails
+                if (assetId.isBlank() || driveFileId.isBlank() || thumbnails == null) {
+                    result.success(null)
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val bytes = runCatching { thumbnails.load(assetId, driveFileId) }.getOrNull()
+                    mainHandler.post { result.success(bytes) }
+                }
+            }
             "enqueueUpload" -> {
                 val filesRaw = (call.arguments as? Map<*, *>)?.get("files") as? List<*> ?: emptyList<Any?>()
                 scope.launch(Dispatchers.IO) {
@@ -652,24 +971,42 @@ object DriveUploadChannels {
             }
             "deleteDriveBackups" -> {
                 val assetIds = call.argument<List<*>>("assetIds")?.mapNotNull { it as? String } ?: emptyList()
+                val tasks = assetIds.distinct().filterNot { it.startsWith("delete:") }.mapNotNull { target ->
+                    val key = target.removePrefix("post:")
+                    val platform = key.substringBefore(':')
+                    val postId = key.substringAfter(':', "").substringBeforeLast('#')
+                    if (postId.isBlank()) return@mapNotNull null
+                    DriveUploadJob(
+                        assetId = "delete:$target",
+                        mediaId = target,
+                        platform = platform,
+                        postId = postId,
+                        itemIndex = 0,
+                        role = "delete",
+                        fileName = "移到 Drive 回收站",
+                        mimeType = "",
+                        downloadedAt = System.currentTimeMillis(),
+                        expectedSize = 0L,
+                        kind = DriveUploadJob.KIND_DELETE,
+                    )
+                }
+                if (tasks.isNotEmpty()) TransferService.startService(context)
                 scope.launch(Dispatchers.IO) {
-                    val api = DriveApiClient()
-                    val tp = DriveAuthManager.getInstance(context).tokenProvider(context)
-                    var deleted = 0
-                    var failed = 0
-                    for (assetId in assetIds.distinct()) {
-                        try {
-                            if (api.deleteByAssetId(assetId, tp)) {
-                                deleted++
-                            }
-                            DriveUploadStore(context).deleteJob(assetId)
-                            scheduler.jobs.remove(assetId)
-                        } catch (_: Throwable) {
-                            failed++
+                    try {
+                        scheduler.enqueue(tasks)
+                        scheduler.awaitActorIdle()
+                        val persisted = DriveUploadStore(context).use { store ->
+                            tasks.count { store.getJob(it.assetId) != null }
                         }
-                    }
-                    mainHandler.post {
-                        result.success(mapOf("deleted" to deleted, "failed" to failed))
+                        DriveLog.d("[DRIVE] cloud_delete queued=$persisted")
+                        mainHandler.post {
+                            result.success(mapOf("queued" to persisted, "failed" to (assetIds.distinct().size - persisted)))
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        DriveLog.w("[DRIVE] cloud_delete state=enqueue_failed")
+                        mainHandler.post { result.error("cloud_delete_enqueue_failed", null, null) }
                     }
                 }
             }
@@ -697,20 +1034,82 @@ object DriveUploadChannels {
                     }
                 }
             }
+            "markPostsLocalDeleted" -> {
+                val postsRaw = (call.arguments as? Map<*, *>)?.get("posts") as? List<*> ?: emptyList<Any?>()
+                val posts = postsRaw.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val platform = (map["platform"] as? String)?.trim().orEmpty()
+                    val postId = (map["postId"] as? String)?.trim().orEmpty()
+                    if (platform.isBlank() || postId.isBlank()) null else platform to postId
+                }
+                if (posts.isEmpty()) {
+                    result.success(mapOf("marked" to 0, "enqueued" to 0))
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val (marked, enqueued) = markPostsLocalDeleted(
+                        context = context,
+                        posts = posts,
+                        schedulerOverride = scheduler,
+                    )
+                    mainHandler.post {
+                        result.success(mapOf("marked" to marked, "enqueued" to enqueued))
+                    }
+                }
+            }
+            "clearPostsLocalDeleted" -> {
+                val postsRaw = (call.arguments as? Map<*, *>)?.get("posts") as? List<*> ?: emptyList<Any?>()
+                val posts = postsRaw.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val platform = (map["platform"] as? String)?.trim().orEmpty()
+                    val postId = (map["postId"] as? String)?.trim().orEmpty()
+                    if (platform.isBlank() || postId.isBlank()) null else platform to postId
+                }
+                if (posts.isEmpty()) {
+                    result.success(mapOf("cleared" to 0, "enqueued" to 0))
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val (cleared, enqueued) = clearPostsLocalDeleted(
+                        context = context,
+                        posts = posts,
+                        schedulerOverride = scheduler,
+                    )
+                    mainHandler.post {
+                        result.success(mapOf("cleared" to cleared, "enqueued" to enqueued))
+                    }
+                }
+            }
             "reconcile" -> {
                 val force = call.argument<Boolean>("force") ?: false
                 scope.launch(Dispatchers.IO) {
-                    val res = runReconcile(context.applicationContext, force = force)
-                    mainHandler.post {
-                        result.success(mapOf(
-                            "mode" to res.mode,
-                            "checked" to res.checked,
-                            "missing" to res.missing,
-                            "requeued" to res.requeued,
-                            "driveListed" to res.driveListed,
-                            "adopted" to res.adopted,
-                            "orphan" to res.orphan,
-                        ))
+                    // build 137: the reconciler only catches DriveApiException,
+                    // so an OkHttp DNS / connect failure (IOException) used to
+                    // escape this coroutine and kill the process when the app
+                    // started in airplane mode. Report it as waiting_network
+                    // instead; the throttle timestamp is left untouched so the
+                    // next foreground / network change retries.
+                    try {
+                        val res = runReconcile(context.applicationContext, force = force)
+                        mainHandler.post {
+                            result.success(mapOf(
+                                "mode" to res.mode,
+                                "checked" to res.checked,
+                                "missing" to res.missing,
+                                "requeued" to res.requeued,
+                                "driveListed" to res.driveListed,
+                                "adopted" to res.adopted,
+                                "orphan" to res.orphan,
+                            ))
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: java.io.IOException) {
+                        DriveLog.d("[DRIVE] reconcile state=waiting_network")
+                        mainHandler.post { result.error("waiting_network", "等待网络", null) }
+                    } catch (e: Exception) {
+                        DriveLog.w("[DRIVE] reconcile state=failed")
+                        mainHandler.post { result.error("reconcile_failed", e.message, null) }
                     }
                 }
             }
@@ -789,15 +1188,178 @@ object DriveUploadChannels {
             "snapshot" -> {
                 val list = scheduler.snapshot().map { jobToMap(it) }
                 result.success(list)
-            }            "getQueueStatus" -> {
-                val list = scheduler.snapshot().map { jobToMap(it) }
-                result.success(
-                    mapOf(
-                        "pausedReason" to scheduler.queuePausedReason,
-                        "wifiOnly" to scheduler.wifiOnly,
-                        "jobs" to list,
-                    ),
-                )
+            }
+            "getQueueStatus" -> {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val list = scheduler.snapshot().map { jobToMap(it) }
+                        val remoteMedia = DriveUploadStore(context.applicationContext).use { store ->
+                            store.getAllRemoteMediaCaches()
+                                .filter { it.assetId.isNotBlank() }
+                                .associate { it.assetId to it.driveFileId }
+                        }
+                        mainHandler.post {
+                            result.success(
+                                mapOf(
+                                    "pausedReason" to scheduler.queuePausedReason,
+                                    "wifiOnly" to scheduler.wifiOnly,
+                                    "jobs" to list,
+                                    "remoteMedia" to remoteMedia,
+                                ),
+                            )
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post { result.error("queue_status_failed", e.message, null) }
+                    }
+                }
+            }
+            "syncRestoreCatalog", "fetchRestoreDryRunSnapshot" -> {
+                val appContext = context.applicationContext
+                val auth = DriveAuthManager.getInstance(appContext)
+                if (!auth.isSignedIn()) {
+                    result.error("not_signed_in", "未连接 Google 账号", null)
+                    return
+                }
+                if (!auth.hasDriveScopeCached()) {
+                    result.error("missing_scope", "未授权 Google Drive 权限", null)
+                    return
+                }
+                if (auth.needsReauth()) {
+                    result.error("needs_auth", "需要重新授权 Google Drive", null)
+                    return
+                }
+                val forceFull = call.argument<Boolean>("forceFull") ?: false
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val store = DriveUploadStore(appContext)
+                        val prefs = SharedPreferencesReconcilePrefs(
+                            appContext.getSharedPreferences(
+                                "FlutterSharedPreferences",
+                                Context.MODE_PRIVATE,
+                            ),
+                        )
+                        val syncer = DriveCatalogSyncer(
+                            api = DriveApiClient(),
+                            tokenProvider = auth.tokenProvider(appContext),
+                            cacheStore = store,
+                            prefs = prefs,
+                        )
+                        val syncRes = syncer.sync(forceFull = forceFull) { progress ->
+                            broadcastCatalogProgress(
+                                stage = progress.stage,
+                                completed = progress.completed,
+                                total = progress.total,
+                            )
+                        }
+                        val postJsons = syncRes.posts.map { cp ->
+                            mapOf(
+                                "driveFileId" to cp.driveFileId,
+                                "postKey" to cp.postKey,
+                                "modifiedTime" to cp.modifiedTime,
+                                "md5Checksum" to cp.md5Checksum,
+                                "fetchedAt" to cp.fetchedAt,
+                                "json" to cp.jsonContent,
+                            )
+                        }
+                        val mediaList = syncRes.media.map { mf ->
+                            mapOf(
+                                "assetId" to mf.assetId,
+                                "fileId" to mf.driveFileId,
+                                "size" to mf.size,
+                                "md5Checksum" to mf.md5,
+                                "modifiedTime" to mf.modifiedTime,
+                                "platform" to mf.platform,
+                                "postId" to mf.postId,
+                                "itemIndex" to mf.itemIndex,
+                                "role" to mf.role,
+                            )
+                        }
+                        mainHandler.post {
+                            result.success(
+                                mapOf(
+                                    "mode" to syncRes.mode,
+                                    "fetched" to syncRes.fetched,
+                                    "cached" to syncRes.cached,
+                                    "postJsons" to postJsons,
+                                    "mediaFiles" to mediaList,
+                                    "elapsedMs" to syncRes.elapsedMs,
+                                ),
+                            )
+                        }
+                    } catch (e: DriveApiException) {
+                        mainHandler.post {
+                            result.error(e.code, e.message, null)
+                        }
+                    } catch (t: Throwable) {
+                        mainHandler.post {
+                            result.error("dryrun_failed", t.message ?: t.javaClass.simpleName, null)
+                        }
+                    }
+                }
+            }
+            "registerRestoredDriveFiles" -> {
+                val appContext = context.applicationContext
+                val rawFiles = call.argument<List<Map<String, Any?>>>("files") ?: emptyList()
+                scope.launch(Dispatchers.IO) {
+                    val store = DriveUploadStore(appContext)
+                    val sched = getSchedulerOrNull()
+                    var registered = 0
+                    val now = System.currentTimeMillis()
+                    for (m in rawFiles) {
+                        val assetId = (m["assetId"] as? String)?.trim().orEmpty()
+                        val driveFileId = (m["driveFileId"] as? String)?.trim().orEmpty()
+                        val platform = (m["platform"] as? String)?.trim()?.lowercase().orEmpty()
+                        val postId = (m["postId"] as? String)?.trim().orEmpty()
+                        if (assetId.isEmpty() || driveFileId.isEmpty() || platform.isEmpty() || postId.isEmpty()) {
+                            continue
+                        }
+                        val expectedSize = (m["expectedSize"] as? Number)?.toLong() ?: 0L
+                        val job = DriveUploadJob(
+                            assetId = assetId,
+                            mediaId = (m["mediaId"] as? String)?.trim().orEmpty(),
+                            platform = platform,
+                            postId = postId,
+                            itemIndex = (m["itemIndex"] as? Number)?.toInt() ?: 1,
+                            role = (m["role"] as? String)?.trim()?.ifEmpty { "main" } ?: "main",
+                            fileName = (m["fileName"] as? String)?.trim().orEmpty(),
+                            mimeType = (m["mimeType"] as? String)?.trim()?.ifEmpty { "application/octet-stream" }
+                                ?: "application/octet-stream",
+                            downloadedAt = (m["downloadedAt"] as? Number)?.toLong() ?: now,
+                            expectedSize = expectedSize,
+                            uploadedBytes = expectedSize,
+                            state = DriveJobState.DONE,
+                            driveFileId = driveFileId,
+                            queueHidden = true,
+                            kind = DriveUploadJob.KIND_MEDIA,
+                            md5 = (m["md5"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+                            updatedAt = now,
+                        )
+                        val existing = store.getJob(assetId)
+                        if (existing == null) {
+                            if (sched != null) {
+                                if (sched.registerAdopted(job)) registered++
+                            } else {
+                                store.upsertJob(job)
+                                registered++
+                            }
+                        } else if (existing.state != DriveJobState.DONE || existing.driveFileId.isNullOrBlank()) {
+                            val updated = existing.copy(
+                                state = DriveJobState.DONE,
+                                queueHidden = true,
+                                driveFileId = driveFileId,
+                                md5 = job.md5 ?: existing.md5,
+                                expectedSize = if (expectedSize > 0) expectedSize else existing.expectedSize,
+                                uploadedBytes = if (expectedSize > 0) expectedSize else existing.uploadedBytes,
+                                mediaId = job.mediaId.ifEmpty { existing.mediaId },
+                                updatedAt = now,
+                            )
+                            store.upsertJob(updated)
+                            registered++
+                        }
+                    }
+                    DriveLog.d("[DRIVE] restore_register count=$registered total=${rawFiles.size}")
+                    mainHandler.post { result.success(registered) }
+                }
             }
             else -> result.notImplemented()
         }
@@ -813,6 +1375,9 @@ object DriveUploadChannels {
         "fileName" to job.fileName,
         "mimeType" to job.mimeType,
         "downloadedAt" to job.downloadedAt,
+        "updatedAt" to job.updatedAt,
+        "addedAt" to job.addedAt,
+        "completedAt" to job.completedAt,
         "expectedSize" to job.expectedSize,
         "uploadedBytes" to job.uploadedBytes,
         "state" to job.state.value,
@@ -822,6 +1387,25 @@ object DriveUploadChannels {
         "kind" to job.kind,
         "md5" to job.md5,
     )
+
+    private fun broadcastCatalogProgress(stage: String, completed: Int, total: Int) {
+        val payload = mapOf(
+            "type" to "catalog_sync_progress",
+            "assetId" to "",
+            "state" to DriveJobState.DONE.value,
+            "uploadedBytes" to completed.toLong(),
+            "totalBytes" to total.toLong(),
+            "reason" to stage,
+            "driveFileId" to null,
+            "pausedReason" to null,
+            "nativeMs" to System.currentTimeMillis(),
+            "kind" to "catalog",
+            "stage" to stage,
+            "completed" to completed,
+            "total" to total,
+        )
+        broadcastPayload(payload, eventLabel = "catalog_sync_progress")
+    }
 
     private fun broadcastEvent(event: DriveUploadProgressEvent) {
         val payload = mapOf(
@@ -836,6 +1420,10 @@ object DriveUploadChannels {
             "nativeMs" to event.nativeMs,
             "kind" to event.kind,
         )
+        broadcastPayload(payload, eventLabel = event.type)
+    }
+
+    private fun broadcastPayload(payload: Map<String, Any?>, eventLabel: String) {
         mainHandler.post {
             // build 113: a sink that throws is a dead engine connection. Remove
             // it from the process-level registry so a later Dart re-subscribe
@@ -847,7 +1435,7 @@ object DriveUploadChannels {
                     sink.success(payload)
                 } catch (t: Throwable) {
                     eventSinks.remove(sink)
-                    DriveLog.w("[DRIVE] event_bridge state=sink_dropped event=${event.type} error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
+                    DriveLog.w("[DRIVE] event_bridge state=sink_dropped event=$eventLabel error=${t.javaClass.simpleName} remaining=${eventSinks.size}")
                 }
             }
         }

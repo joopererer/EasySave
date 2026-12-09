@@ -6,6 +6,7 @@ import com.james.easysave.transfer.JobState
 import com.james.easysave.transfer.TransferJob
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -35,10 +36,40 @@ class NativePostJsonBuilderTest {
     private class FakePostMetaStore : DrivePostMetaStore {
         val map = LinkedHashMap<String, DrivePostMeta>()
         override fun upsertPostMeta(meta: DrivePostMeta) {
-            map[meta.postKey] = meta
+            val prevDeleted = map[meta.postKey]?.localDeletedAt
+            map[meta.postKey] = if (meta.localDeletedAt == null && prevDeleted != null) {
+                meta.copy(localDeletedAt = prevDeleted)
+            } else {
+                meta
+            }
         }
 
         override fun getPostMeta(postKey: String): DrivePostMeta? = map[postKey]
+
+        override fun markPostLocalDeleted(
+            postKey: String,
+            platform: String,
+            postId: String,
+            deletedAt: Long,
+        ): Boolean {
+            val cur = map[postKey]
+            map[postKey] = cur?.copy(localDeletedAt = deletedAt, updatedAt = deletedAt)
+                ?: DrivePostMeta(
+                    postKey = postKey,
+                    platform = platform,
+                    postId = postId,
+                    updatedAt = deletedAt,
+                    localDeletedAt = deletedAt,
+                )
+            return true
+        }
+
+        override fun clearPostLocalDeleted(postKey: String): Boolean {
+            val cur = map[postKey] ?: return false
+            if (cur.localDeletedAt == null) return false
+            map[postKey] = cur.copy(localDeletedAt = null)
+            return true
+        }
     }
 
     private fun mediaJob(
@@ -89,7 +120,10 @@ class NativePostJsonBuilderTest {
                 downloadedAt = 1_700_000_500_000L,
             ),
         )
-        val builder = NativePostJsonBuilder(FakeJobStore(jobs), meta)
+        val builder = NativePostJsonBuilder(
+            FakeJobStore(jobs), meta,
+            thumbIdFor = { job -> "thumb-1".takeIf { job.assetId == "xhs:p1#1:main" } },
+        )
 
         val json = JSONObject(builder.build("xhs", "p1")!!)
 
@@ -112,6 +146,8 @@ class NativePostJsonBuilderTest {
         assertEquals("main", files.getJSONObject(2).getString("role"))
         assertEquals(2, files.getJSONObject(2).getInt("itemIndex"))
         assertEquals("drv_xhs:p1#1:main", files.getJSONObject(0).getString("driveFileId"))
+        assertEquals("thumb-1", files.getJSONObject(0).getString("thumbDriveFileId"))
+        assertFalse(files.getJSONObject(1).has("thumbDriveFileId"))
         assertEquals("md5_xhs:p1#1:main", files.getJSONObject(0).getString("md5"))
         assertEquals(100L, files.getJSONObject(0).getLong("size"))
         assertEquals("image/jpeg", files.getJSONObject(0).getString("mime"))
@@ -214,5 +250,37 @@ class NativePostJsonBuilderTest {
         val files = JSONObject(builder.build("xhs", "p1")!!).getJSONArray("files")
         assertEquals(1, files.length())
         assertEquals("xhs:p1#1:main", files.getJSONObject(0).getString("assetId"))
+    }
+
+    @Test
+    fun `post-level localDeleted is written to json and removed once cleared`() {
+        val jobs = mutableListOf<DriveUploadJob>(
+            mediaJob("xhs:p1#1:main", 1, "main"),
+            mediaJob("xhs:p1#2:main", 2, "main"),
+        )
+        val meta = FakePostMetaStore()
+        meta.upsertPostMeta(
+            DrivePostMeta(
+                postKey = "xhs:p1",
+                platform = "xhs",
+                postId = "p1",
+                title = "post title",
+                downloadedAt = 1_700_000_000_000L,
+            ),
+        )
+        val deletedAt = 1_700_300_000_000L
+        meta.markPostLocalDeleted("xhs:p1", "xhs", "p1", deletedAt)
+
+        val builder = NativePostJsonBuilder(FakeJobStore(jobs), meta)
+        val deletedJson = JSONObject(builder.build("xhs", "p1")!!)
+        assertEquals(true, deletedJson.getBoolean("localDeleted"))
+        assertEquals(deletedAt, deletedJson.getLong("localDeletedAt"))
+        assertEquals(2, deletedJson.getJSONArray("files").length())
+
+        meta.clearPostLocalDeleted("xhs:p1")
+        val clearedJson = JSONObject(builder.build("xhs", "p1")!!)
+        assertEquals(false, clearedJson.has("localDeleted"))
+        assertEquals(false, clearedJson.has("localDeletedAt"))
+        assertEquals("post title", clearedJson.getString("title"))
     }
 }

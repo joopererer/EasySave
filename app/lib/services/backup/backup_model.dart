@@ -43,7 +43,8 @@ enum BackupFileStatus {
   unknown,
   inDevice,
   missing,
-  deleted;
+  deleted,
+  cloudOnly;
 
   static BackupFileStatus parse(Object? value) {
     switch (value) {
@@ -55,6 +56,8 @@ enum BackupFileStatus {
         return BackupFileStatus.missing;
       case 'deleted':
         return BackupFileStatus.deleted;
+      case 'cloudOnly':
+        return BackupFileStatus.cloudOnly;
       default:
         return BackupFileStatus.unknown;
     }

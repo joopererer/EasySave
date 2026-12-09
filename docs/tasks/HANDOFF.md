@@ -3,19 +3,20 @@
 > 给接手的 agent 会话：先读这一页，再读 `docs/roadmap.md` 与对应版本的
 > `docs/tasks/*-evidence.md`。这里的约定与约束优先级高于任何“看起来更快”的做法。
 
-## 1. 当前状态（截至 v1.14.0 发布）
+## 1. 当前状态（截至 v1.15.0 发布）
 
-- **App**：仓库内 `pubspec.yaml` 为 `1.14.0+116`（v1.14.0，versionCode 116），`app/lib/core/app_version.dart` 默认版本为 `1.14.0`。
-- **包名（applicationId）**：`com.joopererer.easysave`（`app/android/app/build.gradle.kts` 中 `namespace` 与 Kotlin 源码包路径仍保持 `com.james.easysave`，原因：Android 构建中 `applicationId` 与代码 `namespace` 相互独立，保持 Kotlin 包名不变可避免大量类引用、ProGuard 规则与既有测试路径改动）。可直接覆盖安装 v1.13.0。
+- **App**：仓库内 `pubspec.yaml` 为 `1.15.0+147`（v1.15.0，versionCode 147），`app/lib/core/app_version.dart` 默认版本为 `1.15.0`。
+- **包名（applicationId）**：`com.joopererer.easysave`（`app/android/app/build.gradle.kts` 中 `namespace` 与 Kotlin 源码包路径仍保持 `com.james.easysave`，原因：Android 构建中 `applicationId` 与代码 `namespace` 相互独立，保持 Kotlin 包名不变可避免大量类引用、ProGuard 规则与既有测试路径改动）。可直接覆盖安装 v1.13.0 / v1.14.0。
 - **下载与云端传输链路**：`TransferService` 为默认统一传输服务（下载与 Google Drive 上传共用同一后台服务与合并通知）；「开发者选项」仍保留「使用旧下载链路（回退用）」开关（默认关闭）。
-- **Google Drive 云备份（v2.0 阶段 1）**：已完成登录授权（`drive.file` 范围）、默认关闭的自动备份、仅 Wi-Fi 策略、可续传上传队列、A/B/C 三套角标、Drive 网页删除对账补传、`posts/<platform>_<postId>.json` 写入与删除同步清理。
+- **Google Drive 云备份与恢复（v2.0 阶段 1–2）**：已完成登录授权（`drive.file` 范围）、自动备份、仅 Wi-Fi 策略、可续传上传队列、A/B/C 三套角标、Drive 网页删除（移入回收站）识别、平台子目录归档（媒体 `EasySave/media/<platform>/`，去掉月份一层；缩略图 `EasySave/thumbs/<platform>/`；帖子信息 `EasySave/posts/`）；**v1.15.0 新增**增量目录同步、「从 Google Drive 恢复」页面与按需恢复队列（遵守仅 Wi-Fi）、删除帖子时云端移入回收站、「仅在云端」筛选、「显示已删除」恢复与 Drive 云端缩略图。
+- **高清预览与保存复用（v1.15.0）**：`PreviewHdCache`（无全局索引的每条目独立 `.json` + `.bin` 原子写盘，约 300MB LRU / 24h TTL）在主界面与悬浮球「选择下载」间共享；保存命中时由原生 `TransferService` 直接复用本地文件落盘（写入一致 XMP、触发 `ackHistoryWritten` 与 Drive 自动备份、同步悬浮球/通知/队列进度）。
 - **内置 parser**：仓库 `app/assets/parser/` 为 **1.4.17 / manifestVersion 14**，
   bundle sha256 `f49a8928542842b2f6c1d1730c61815500d8c4ce790e50f4dc8be1bbd207eca1`。
 - **parser 发布状态**：已发布。`master` 上的 merge commit
   `fdc9386` 打了 annotated tag `parser-v1.4.17`，Release 资产与
   `spec/v2/manifest.json` 已由 CI 更新，`tools/verify_v2_channel.mjs` 校验通过。
-- **versionCode 规则**：v1.14.0 正式包使用 **versionCode 116**（dev 验证包曾用到 114，RC1 曾用到 115）。**下一个正式 versionCode 必须 ≥ 117**。
-- **App 发布状态**：v1.14.0 准备就绪（versionCode 116，待真机按 `docs/tasks/v1.14.md` 回归清单验证通过后再打 tag 推送）。
+- **versionCode 规则**：v1.15.0 正式包使用 **versionCode 147**（v1.14.0 为 116，v1.15 开发/验证包用到 117–146）。**下一个正式 versionCode 必须 ≥ 148**。
+- **App 发布状态**：v1.15.0 准备就绪（versionCode 147，待验证通过后按需合入 `master`、打 tag 与推送）。
 
 ## 2. 分支与发布流程
 
@@ -72,8 +73,10 @@
 - Node 由 fnm 管理；每条命令先执行：
   `fnm env --use-on-cd --shell powershell | Out-String | Invoke-Expression`
   （`fnm` 在 `%LOCALAPPDATA%\Microsoft\WinGet\Links`，不在默认 PATH 时先补上）。
-- `JAVA_HOME` 只在需要时**进程内**指向 `D:\Program Files\Java\jdk-21`，
+- `JAVA_HOME` 只在需要时**进程内**指向 `D:\Program Files\Android\Android Studio\jbr`，
   不要写进用户环境变量。
+- `GRADLE_USER_HOME` 设为 `D:\dev-cache\gradle`。
+- IDE 沙箱需要对 `D:\dev-cache` 与 `D:\Android\Sdk` 有读写权限；磁盘空间不足时停下来报告，不要修改临时目录或在仓库内创建临时目录。
 - **所有文本文件必须 LF**（`.gitattributes` 为 `* text=auto eol=lf`）。
   PowerShell 的 `Set-Content`/`Add-Content`/`Out-File` 可能写成 CRLF，
   写完要检查并转换，否则 `git status` 会出现大量噪音。
@@ -107,11 +110,13 @@
 2. **事件通道韧性**：跨引擎 EventChannel 在服务空闲停止/引擎销毁后可能静默断开；`TransferChannels` / `DriveUploadChannels` / `DrivePrototypeBridge` 需清理抛错的死 sink，Dart 侧订阅在 `onError`/`onDone` 指数退避重订阅并在重订阅及切回前台时拉取快照补齐。
 3. **跨次去重以不可变标识为准**：因 provenance 写入下载时间戳会导致 MD5 变化，Drive 去重统一以 `appProperties.assetId`（`<platform>:<postId>#<itemIndex>:<role>`）为准，`badgeKey` 与原生 `buildMediaAssetId` 保持单一规则。
 
-### 6.2 已知遗留问题（v1.13 延续至 v1.14，待下版修复）
+### 6.2 已修复与已知技术债
 
-- **现象**：个别视频下载完成后立即打开，可能显示「不在本机」，但系统相册可正常播放；重启 App 后恢复正常。
-- **根因证据（build101_4 日志）**：`is_present_false reason=unreadable_ids`；`GalleryLocatorService._unreadableIds` 为无 TTL 的内存永久黑名单，且不随重新下载或行改写清除。
-- **修复方向**：黑名单加 TTL；在 `onFilesRewritten` 与下载发布新 `mediaId` 时清除；记入黑名单前确认非 pending / 刚发布窗口；`isPresent` 命中黑名单时用原生 `checkMediaPresent` 复核一次并补测试。
+- **已修复（v1.15.0 / build 118）**：`GalleryLocatorService._unreadableIds` 导致的刚下载视频偶发误显「不在本机」问题已通过增加 TTL、在 `onFilesRewritten` / 发布新 `mediaId` 时清理及原生 `checkMediaPresent` 复核修复。
+- **技术债与待办（详见 `docs/roadmap.md` 技术债章节）**：
+  - 缩略图加载与相册重操作共用 `photo_manager` 原生线程池导致偶发阻塞，以及看门狗排队/解码超时拆分；
+  - `SelectPanelSavedPreviewTest` 使用固定 `Thread.sleep(300)` 的异步等待竞态；
+  - `ProvenanceEmbedderTest` 约 1.4GB 大临时文件构造。
 
 ### 6.3 下一个版本（v1.14 之后）可以移除的旧代码清单
 
@@ -121,15 +126,12 @@
 2. `app/lib/services/download_manager.dart` 中的旧链路轮次与并发补丁代码：`round`、轮次抢占（`round_preempt`）、过期任务采纳（`adopt_stale_complete`）、僵尸任务二次取消（`zombie_task`）、`auto_resume` 退避定时器、`ResumableDownloadStore` 临时文件接管与 `_cleanupTransferOrphanLegacyTasks`；
 3. `app/lib/services/download_manager.dart` 中的 `_migrateLegacyBatchIfNeeded` 一次性迁移逻辑；
 4. `app/lib/pages/mine_page.dart`（开发者选项）与 `app/lib/services/settings.dart` 中的「使用旧下载链路（回退用）」（`useLegacyPipeline`）与「断网不自动续传（停在『点继续』）」（`manualResumeOnlyOnDisconnect`）开关及相关分支。
+5. `app/lib/pages/history_page.dart` 中的 `_confirmClearAll`（原「清空历史记录」菜单入口已于 v1.15 收尾移除：按 catalog 原则整库清空风险过大，入口已下线但保留实现待统一评估清理）。
 
-### 6.4 v1.14 之后的演进计划
+### 6.4 v1.15 之后的演进计划
 
-1. **热修/近期修复**：修复上述 `GalleryLocatorService._unreadableIds` 导致刚下载视频偶发显示「不在本机」的问题。
-2. **第二阶段（v2.0 阶段 2）：备份清单同步与从 Google Drive 换机恢复**
-   - 实现 `EasySave/manifest/index.json` 汇总索引与增量同步；
-   - 新手机登录同一 Google 账号授权后，读取清单与 `posts/<platform>_<postId>.json` 重建历史记录，并关联本地已存在的同 MD5 媒体；
-   - 未在本机的媒体标为「仅在云端」，支持按需下载或全量下载到本地相册（复用 `TransferService` 断点续传）及 Drive 缩略图预览。
-3. **第三阶段（v2.0 阶段 3–4）：仅在云端与释放手机空间**
-   - 已确认备份至 Google Drive 的媒体支持手动删除本地相册副本并保留历史记录与「仅在云端」状态，释放手机存储空间；
+1. **已完成（v1.15.0）**：`GalleryLocatorService._unreadableIds` 误判修复；v2.0 阶段 2（Drive 目录增量同步、换机恢复、仅在云端筛选、云端缩略图、高清预览与保存复用、滚动条与已保存页启动/滑动优化）。
+2. **下一步：v1.16「释放空间」（v2.0 阶段 3）**：
+   - 已确认备份至 Google Drive 的媒体支持手动删除本机相册副本并保留历史记录与「仅在云端」状态，释放手机存储空间；
    - 后续按规则自动释放空间。
-4. **更远期规划**：实况照片合成为系统动态照片（先小米 MicroVideo）、历史页标签与分类目录、新平台评估（见 `docs/roadmap.md`）。
+3. **更远期规划**：实况照片合成为系统动态照片（先小米 MicroVideo）、历史页标签与分类目录、新平台评估（见 `docs/roadmap.md`）。

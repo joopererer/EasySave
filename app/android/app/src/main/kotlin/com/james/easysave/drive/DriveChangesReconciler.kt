@@ -118,7 +118,7 @@ class SharedPreferencesReconcilePrefs(
  * - Incremental changes honour `removed` (emptied trash sends no `file`), and
  *   a trashed file that is restored flips back to done.
  * - The first pass after an upgrade always runs a full baseline (epoch bump),
- *   ignoring the 6-hour throttle, and then re-queues the posts JSON backfill.
+ *   ignoring the normal throttle, and then re-queues the posts JSON backfill.
  *
  * Runs on the native side next to [DriveUploadScheduler] and obeys the same
  * network policy.
@@ -142,16 +142,20 @@ class DriveChangesReconciler(
     private val localFacts: ((platform: String, postId: String, itemIndex: Int, role: String) -> LocalMediaLookup)? = null,
     /** Queues the native post JSON task for the given `platform to postId` pairs. */
     private val postJsonEnqueue: ((List<Pair<String, String>>, String) -> Int)? = null,
+    /** v1.15 P2-1: keeps drive_post_cache / drive_remote_media_cache coherent when changes.list consumes the shared cursor. */
+    private val catalogCache: DriveCatalogCacheStore? = null,
+    /** Returns true when the job's item or post was already deleted locally. */
+    private val isLocalDeleted: ((DriveUploadJob) -> Boolean)? = null,
 ) {
     companion object {
         const val PREF_START_PAGE_TOKEN = "drive_reconcile_start_page_token"
         const val PREF_LAST_MS = "drive_reconcile_last_ms"
         const val PREF_EPOCH = "drive_reconcile_epoch"
-        const val MIN_INTERVAL_MS = 6L * 3600L * 1000L
+        const val MIN_INTERVAL_MS = 60_000L
 
         /**
          * Bump when reconciliation semantics change so the first pass after an
-         * upgrade runs one full baseline regardless of the 6-hour throttle.
+         * upgrade runs one full baseline regardless of the normal throttle.
          * 2 = build 110 (two-way baseline + `removed` handling).
          * 3 = build 111 (history_db-first matching + orphan reason split).
          */
@@ -161,7 +165,7 @@ class DriveChangesReconciler(
     }
 
     /**
-     * Runs one reconciliation pass. [force] bypasses the 6-hour throttle
+     * Runs one reconciliation pass. [force] bypasses the one-minute throttle
      * (manual "立即检查" on the cloud-backup page). An upgrade always forces a
      * full baseline once.
      */
@@ -169,7 +173,7 @@ class DriveChangesReconciler(
         val start = nowMs()
         val last = prefs.getLong(PREF_LAST_MS, 0L)
         val token = prefs.getString(PREF_START_PAGE_TOKEN)
-        // An upgrade must run one full baseline even inside the 6-hour window.
+        // An upgrade must run one full baseline even inside the throttle window.
         // A never-reconciled install (no timestamp) is not an upgrade: its first
         // pass is a baseline anyway, and a stale token there should still take
         // the changes.list -> 410 -> baseline path.
@@ -265,6 +269,26 @@ class DriveChangesReconciler(
         if (!newToken.isNullOrBlank()) {
             prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
+        if (catalogCache != null && prefs.getLong(DriveCatalogSyncer.PREF_CATALOG_CACHE_SEEDED, 0L) == 1L) {
+            val now = nowMs()
+            catalogCache.replaceAllRemoteMediaCaches(
+                media.map { rf ->
+                    DriveCachedRemoteMedia(
+                        driveFileId = rf.fileId,
+                        assetId = rf.assetId,
+                        size = rf.size,
+                        md5 = rf.md5Checksum,
+                        modifiedTime = rf.modifiedTime,
+                        trashed = false,
+                        platform = rf.props["platform"].orEmpty().ifBlank { platformOf(rf.assetId) },
+                        postId = rf.props["postId"].orEmpty().ifBlank { postIdOf(rf.assetId) },
+                        itemIndex = rf.props["itemIndex"]?.toIntOrNull() ?: 1,
+                        role = rf.props["role"].orEmpty().ifBlank { "main" },
+                        updatedAt = now,
+                    )
+                },
+            )
+        }
         val ms = nowMs() - start
         DriveLog.reconcileBaseline(
             localChecked = tracked.size,
@@ -306,7 +330,59 @@ class DriveChangesReconciler(
         val toMissing = mutableListOf<DriveUploadJob>()
         val affectedPosts = LinkedHashSet<Pair<String, String>>()
 
+        val cache = if (catalogCache != null &&
+            prefs.getLong(DriveCatalogSyncer.PREF_CATALOG_CACHE_SEEDED, 0L) == 1L
+        ) {
+            catalogCache
+        } else {
+            null
+        }
+        val now = nowMs()
+
         for (change in page.changes) {
+            if (change.file?.kind == "thumb") continue
+            if (cache != null) {
+                val rf = change.file
+                val isPost = rf?.kind == DriveUploadJob.KIND_POST ||
+                    (rf == null && cache.getPostCache(change.fileId) != null)
+                val isMedia = rf?.kind == DriveUploadJob.KIND_MEDIA ||
+                    (rf == null && cache.getRemoteMediaCache(change.fileId) != null)
+                if (change.removed || change.trashed) {
+                    if (isPost) cache.deletePostCache(change.fileId)
+                    if (isMedia) {
+                        if (change.removed) {
+                            cache.deleteRemoteMediaCache(change.fileId)
+                        } else {
+                            cache.markRemoteMediaTrashed(change.fileId, trashed = true)
+                        }
+                    }
+                } else if (rf != null) {
+                    if (isPost) {
+                        cache.markPostCacheNeedsRefetch(
+                            driveFileId = rf.fileId,
+                            postKey = rf.assetId,
+                            modifiedTime = rf.modifiedTime,
+                            md5Checksum = rf.md5Checksum,
+                        )
+                    } else if (isMedia) {
+                        cache.upsertRemoteMediaCache(
+                            DriveCachedRemoteMedia(
+                                driveFileId = rf.fileId,
+                                assetId = rf.assetId,
+                                size = rf.size,
+                                md5 = rf.md5Checksum,
+                                modifiedTime = rf.modifiedTime,
+                                trashed = false,
+                                platform = rf.props["platform"].orEmpty().ifBlank { platformOf(rf.assetId) },
+                                postId = rf.props["postId"].orEmpty().ifBlank { postIdOf(rf.assetId) },
+                                itemIndex = rf.props["itemIndex"]?.toIntOrNull() ?: 1,
+                                role = rf.props["role"].orEmpty().ifBlank { "main" },
+                                updatedAt = now,
+                            ),
+                        )
+                    }
+                }
+            }
             // Post JSON files only matter for the post task queue, never for badges.
             val job = change.assetId?.let { byAsset[it] } ?: byFileId[change.fileId]
             if (job == null) {
@@ -394,6 +470,17 @@ class DriveChangesReconciler(
         var requeued = 0
         val auto = autoBackup()
         for (job in missing) {
+            if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) {
+                if (job.state != DriveJobState.CLOUD_MISSING) {
+                    scheduler.markJobState(
+                        job.assetId,
+                        DriveJobState.CLOUD_MISSING,
+                        reason = "local_deleted_cloud_missing",
+                        driveFileId = null,
+                    )
+                }
+                continue
+            }
             val localPresent = try {
                 mediaResolver(job.mediaId) != null
             } catch (_: Throwable) {

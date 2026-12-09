@@ -17,7 +17,13 @@ enum DriveBackupState {
   /// (deleted, in the trash, or size mismatch). Kept assetId, cleared
   /// driveFileId. Auto-backup re-queues it; otherwise the badge shows
   /// "云端缺失" and offers "重新备份".
-  cloudMissing;
+  cloudMissing,
+
+  /// Restored from Drive catalog while the media file lives only on Drive.
+  cloudOnly,
+
+  /// Currently downloading a `cloudOnly` item back to the local album.
+  restoring;
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -41,6 +47,10 @@ enum DriveBackupState {
         return DriveBackupState.cancelled;
       case 'cloud_missing':
         return DriveBackupState.cloudMissing;
+      case 'cloud_only':
+        return DriveBackupState.cloudOnly;
+      case 'restoring':
+        return DriveBackupState.restoring;
       default:
         return DriveBackupState.none;
     }
@@ -118,6 +128,9 @@ class DriveUploadJobStatus {
     this.queueHidden = false,
     this.kind = 'media',
     this.md5,
+    this.updatedAt = 0,
+    this.addedAt = 0,
+    this.completedAt,
   });
 
   final String assetId;
@@ -129,6 +142,9 @@ class DriveUploadJobStatus {
   final String fileName;
   final String mimeType;
   final int downloadedAt;
+  final int updatedAt;
+  final int addedAt;
+  final int? completedAt;
   final int expectedSize;
   final int uploadedBytes;
   final DriveBackupState state;
@@ -158,6 +174,9 @@ class DriveUploadJobStatus {
       fileName: map['fileName'] as String? ?? '',
       mimeType: map['mimeType'] as String? ?? 'application/octet-stream',
       downloadedAt: (map['downloadedAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (map['updatedAt'] as num?)?.toInt() ?? 0,
+      addedAt: (map['addedAt'] as num?)?.toInt() ?? 0,
+      completedAt: (map['completedAt'] as num?)?.toInt(),
       expectedSize: (map['expectedSize'] as num?)?.toInt() ?? 0,
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
       state: DriveBackupState.fromValue(map['state'] as String?),
@@ -186,6 +205,9 @@ class DriveUploadJobStatus {
       fileName: fileName,
       mimeType: mimeType,
       downloadedAt: downloadedAt,
+      updatedAt: updatedAt,
+      addedAt: addedAt,
+      completedAt: completedAt,
       expectedSize: expectedSize ?? this.expectedSize,
       uploadedBytes: uploadedBytes ?? this.uploadedBytes,
       state: state ?? this.state,
@@ -247,14 +269,44 @@ class DriveUploadEvent {
   }
 }
 
+class CatalogSyncProgress {
+  const CatalogSyncProgress({
+    required this.stage,
+    this.completed = 0,
+    this.total = 0,
+  });
+
+  /// Native catalog sync stage or a restore-plan preparation stage.
+  final String stage;
+  final int completed;
+  final int total;
+
+  String get displayLabel {
+    switch (stage) {
+      case 'listing':
+        return '列出文件…';
+      case 'fetching_json':
+        return total > 0 ? '拉取 JSON（$completed/$total）' : '拉取 JSON…';
+      case 'comparing_local':
+        return '对比本地…';
+      case 'building_summary':
+        return '生成摘要…';
+      default:
+        return '同步中…';
+    }
+  }
+}
+
 class DriveQueueStatus {
   DriveQueueStatus({
     required this.pausedReason,
     required this.wifiOnly,
+    this.remoteMedia = const {},
   });
 
   final String? pausedReason;
   final bool wifiOnly;
+  final Map<String, String> remoteMedia;
 }
 
 class DriveUploadService {
@@ -301,6 +353,17 @@ class DriveUploadService {
         .where((e) => e is Map)
         .map((e) => DriveUploadEvent.fromMap(e as Map<Object?, Object?>));
   }
+
+  /// v1.15 P2-1: stream of native cloud catalog sync stage progress events.
+  static Stream<CatalogSyncProgress> get catalogSyncEvents => events
+      .where((e) => e.type == 'catalog_sync_progress')
+      .map(
+        (e) => CatalogSyncProgress(
+          stage: e.reason ?? 'listing',
+          completed: e.uploadedBytes,
+          total: e.totalBytes,
+        ),
+      );
 
   static Future<int> enqueueUpload(List<DriveUploadRequestItem> files) async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('enqueueUpload', {
@@ -373,11 +436,47 @@ class DriveUploadService {
     return (res?['marked'] as num?)?.toInt() ?? 0;
   }
 
+  /// v1.15 P2-0a: whole-post delete where the user kept the Drive backup.
+  /// Marks `drive_posts.local_deleted_at` and enqueues `kind=post`
+  /// (`content_changed`) so cloud `posts/*.json` records `localDeleted: true`.
+  static Future<Map<String, int>> markPostsLocalDeleted(
+    List<Map<String, String>> posts,
+  ) async {
+    if (posts.isEmpty) return const {'marked': 0, 'enqueued': 0};
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'markPostsLocalDeleted',
+      {'posts': posts},
+    );
+    return {
+      'marked': (res?['marked'] as num?)?.toInt() ?? 0,
+      'enqueued': (res?['enqueued'] as num?)?.toInt() ?? 0,
+    };
+  }
+
+  /// v1.15 P2-0a: clears post-level `localDeleted` markers (e.g. SnackBar undo)
+  /// and re-enqueues `kind=post` (`content_changed`) for affected posts.
+  static Future<Map<String, int>> clearPostsLocalDeleted(
+    List<Map<String, String>> posts,
+  ) async {
+    if (posts.isEmpty) return const {'cleared': 0, 'enqueued': 0};
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'clearPostsLocalDeleted',
+      {'posts': posts},
+    );
+    return {
+      'cleared': (res?['cleared'] as num?)?.toInt() ?? 0,
+      'enqueued': (res?['enqueued'] as num?)?.toInt() ?? 0,
+    };
+  }
+
   static Future<DriveQueueStatus> getQueueStatus() async {
     final res = await _channel.invokeMapMethod<Object?, Object?>('getQueueStatus');
     return DriveQueueStatus(
       pausedReason: res?['pausedReason'] as String?,
       wifiOnly: res?['wifiOnly'] as bool? ?? true,
+      remoteMedia: Map<String, String>.from(
+        (res?['remoteMedia'] as Map?) ?? const {},
+      ),
     );
   }
 
@@ -447,6 +546,40 @@ class DriveUploadService {
       if (postId != null) 'postId': postId,
     });
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  /// v1.15 P2-1: syncs Drive `posts/*.json` & `kind=media` into the local SQLite
+  /// cache (`drive_post_cache` + `drive_remote_media_cache`) using incremental
+  /// Changes API when available, and returns the cached snapshot.
+  static Future<Map<String, dynamic>> syncRestoreCatalog({
+    bool forceFull = false,
+  }) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'syncRestoreCatalog',
+      {'forceFull': forceFull},
+    );
+    return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  /// Read-only snapshot of Drive `posts/*.json` and `kind=media` files for the
+  /// v1.15 restore dry-run in Developer Options. Reuses [syncRestoreCatalog].
+  static Future<Map<String, dynamic>> fetchRestoreDryRunSnapshot({
+    bool forceFull = false,
+  }) =>
+      syncRestoreCatalog(forceFull: forceFull);
+
+  /// v1.15 P2-2b: registers restored Drive files into `drive_upload.db` as
+  /// `DONE` + `queueHidden = true` with `driveFileId`/`md5`/`size` so auto-backup
+  /// never re-uploads already-backed-up restored items.
+  static Future<int> registerRestoredDriveFiles(
+    List<Map<String, Object?>> files,
+  ) async {
+    if (files.isEmpty) return 0;
+    final res = await _channel.invokeMethod<int>(
+      'registerRestoredDriveFiles',
+      {'files': files},
+    );
+    return res ?? 0;
   }
 }
 

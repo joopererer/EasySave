@@ -8,7 +8,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'package:easysave/core/models.dart';
 import 'package:easysave/metadata/metadata_service.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_backfill_service.dart';

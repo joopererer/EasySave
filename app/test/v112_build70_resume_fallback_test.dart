@@ -257,10 +257,7 @@ void main() {
       expect(logs.any((l) => l.contains('network_change from=cellular to=wifi action=observe')), isTrue);
       expect(batch.jobs[0].state, equals(JobState.active));
 
-      int enqueued = 0;
-      dm.enqueueForTesting = (b, j) async {
-        enqueued++;
-      };
+      dm.enqueueForTesting = (b, j) async {};
 
       // Connection drops later: triggers standard auto-resume
       final update = TaskStatusUpdate(

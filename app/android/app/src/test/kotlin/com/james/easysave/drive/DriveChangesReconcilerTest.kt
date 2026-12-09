@@ -231,6 +231,27 @@ class DriveChangesReconcilerTest {
     }
 
     @Test
+    fun `incremental parent change keeps a tracked file backed up`() = runBlocking {
+        seedJob("xhs:p1#1:main", "101")
+        prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """{"changes":[{"removed":false,"file":{"id":"drv1","parents":["platform-folder"],"appProperties":{"assetId":"xhs:p1#1:main","kind":"media"},"size":"100","trashed":false}}],"newStartPageToken":"tok_1"}""",
+                )
+                .build(),
+        )
+
+        val result = reconciler().reconcile(force = false)
+
+        assertEquals(0, result.missing)
+        assertEquals(0, result.requeued)
+        assertEquals(DriveJobState.DONE, jobStore.getJob("xhs:p1#1:main")?.state)
+        assertEquals("tok_1", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+    }
+
+    @Test
     fun `incremental changes detects trashed file and requeues when present`() = runBlocking {
         seedJob("xhs:p1#1:main", "101")
         localPresent.add("101")
@@ -611,5 +632,82 @@ class DriveChangesReconcilerTest {
         assertEquals(0, res.missing)
         assertEquals(0, res.requeued)
         assertEquals("tok_1", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+    }
+
+    @Test
+    fun `baseline missing file with localDeletedAt stays cloud missing`() = runBlocking {
+        jobStore.upsertJob(
+            DriveUploadJob(
+                assetId = "xhs:pdel#1:main",
+                mediaId = "101",
+                platform = "xhs",
+                postId = "pdel",
+                itemIndex = 1,
+                role = "main",
+                fileName = "1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 100L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_gone",
+                localDeletedAt = 1_700_000_100_000L,
+            ),
+        )
+        enqueueBaseline(filesJson = "")
+
+        val res = reconciler().reconcile(force = true)
+
+        assertEquals("baseline", res.mode)
+        assertEquals(0, res.requeued)
+        val job = jobStore.getJob("xhs:pdel#1:main")
+        assertEquals(DriveJobState.CLOUD_MISSING, job?.state)
+        assertEquals("local_deleted_cloud_missing", job?.reason)
+    }
+
+    @Test
+    fun `changes missing file detected as locally deleted remains cloud missing`() = runBlocking {
+        jobStore.upsertJob(
+            DriveUploadJob(
+                assetId = "xhs:pdel2#1:main",
+                mediaId = "102",
+                platform = "xhs",
+                postId = "pdel2",
+                itemIndex = 1,
+                role = "main",
+                fileName = "2.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 100L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_xhs:pdel2#1:main",
+            ),
+        )
+        prefs.putLong(DriveChangesReconciler.PREF_EPOCH, DriveChangesReconciler.RECONCILE_EPOCH)
+        prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """{"changes":[{"removed":true,"fileId":"drv_xhs:pdel2#1:main"}],"newStartPageToken":"tok_1"}""",
+                )
+                .build(),
+        )
+
+        val r = DriveChangesReconciler(
+            api = api(),
+            tokenProvider = tokenProvider,
+            jobStore = jobStore,
+            scheduler = sink,
+            mediaResolver = { null },
+            prefs = prefs,
+            autoBackup = { true },
+            nowMs = { clock },
+            isLocalDeleted = { it.postId == "pdel2" },
+        )
+        val res = r.reconcile(force = false)
+
+        assertEquals(0, res.requeued)
+        val job = jobStore.getJob("xhs:pdel2#1:main")
+        assertEquals(DriveJobState.CLOUD_MISSING, job?.state)
     }
 }

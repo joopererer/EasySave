@@ -1,9 +1,21 @@
 import 'package:flutter/material.dart';
 
+import '../theme/app_theme.dart';
+
 class AiLabelBadge extends StatelessWidget {
-  const AiLabelBadge({super.key, required this.text, this.source});
+  const AiLabelBadge({
+    super.key,
+    required this.text,
+    this.source,
+    this.onMedia = false,
+  });
   final String? text;
   final String? source;
+
+  /// True when painted directly on top of a photo/video thumbnail (uses a dark
+  /// translucent scrim + white text); false on card/AppBar surfaces where light
+  /// and dark themes use high-contrast surface tokens.
+  final bool onMedia;
 
   @override
   Widget build(BuildContext context) {
@@ -15,13 +27,21 @@ class AiLabelBadge extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 4),
           decoration: BoxDecoration(
-            color: Colors.transparent,
-            border: Border.all(color: Theme.of(context).colorScheme.primary, width: 2),
+            color: AiBadgePalette.background(context, onMedia: onMedia),
+            border: Border.all(
+              color: AiBadgePalette.border(context),
+              width: 2,
+            ),
             borderRadius: BorderRadius.circular(8),
           ),
-          child: const Text('AI', style: TextStyle(
-            color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600,
-          )),
+          child: Text(
+            'AI',
+            style: TextStyle(
+              color: AiBadgePalette.text(context, onMedia: onMedia),
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
         ),
         onTap: () => showDialog<void>(
           context: context,

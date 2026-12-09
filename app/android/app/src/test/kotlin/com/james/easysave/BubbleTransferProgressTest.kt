@@ -15,6 +15,34 @@ import org.junit.Test
 class BubbleTransferProgressTest {
 
     @Test
+    fun cloudRestoreNeverAppearsInBubbleProgress() {
+        // A cloud restore is a download job whose id starts with "drive-restore-".
+        val restore = TransferJob(
+            jobId = "drive-restore-137",
+            direction = Direction.DOWNLOAD,
+            state = JobState.RUNNING,
+            batchId = "drive-restore-137",
+        )
+        val (snapshot, tracked) = BubbleTransferProgress.compute(listOf(restore))
+        assertEquals(BubbleState.IDLE, snapshot.state)
+        assertNull(tracked)
+    }
+
+    @Test
+    fun tapDuringDownloadStillChecksTheClipboard() {
+        val job = TransferJob(
+            jobId = "j1",
+            direction = Direction.DOWNLOAD,
+            state = JobState.RUNNING,
+            batchId = "b1",
+        )
+        val (snapshot, _) = BubbleTransferProgress.compute(listOf(job))
+        assertEquals(BubbleState.BUSY, snapshot.state)
+        assertTrue(BubbleTransferProgress.tapChecksClipboard(snapshot.state))
+        assertFalse(BubbleTransferProgress.tapChecksClipboard(BubbleState.ERROR))
+    }
+
+    @Test
     fun singleFileBatch_hidesInnerRingAndShowsOverallPercent() {
         val job = TransferJob(
             jobId = "j1",
@@ -191,6 +219,77 @@ class BubbleTransferProgressTest {
         val rgb = BubbleTransferProgress.INNER_TRACK_COLOR and 0x00FFFFFF
         assertEquals(0, rgb)
         assertTrue("Track alpha $alpha should be 20%-25% (51..64)", alpha in 51..64)
+    }
+
+    @Test
+    fun finishingJob_doesNotAdvanceOverallProgressBeyondDoneCount() {
+        // FINISHING = download complete, post-processing. Must not inflate outer ring.
+        val j1 = TransferJob(
+            jobId = "j1",
+            direction = Direction.DOWNLOAD,
+            state = JobState.DONE,
+            batchId = "b-fin",
+            category = JobCategory.IMAGE,
+            bytesRead = 1000L,
+            totalBytes = 1000L,
+            fileSize = 1000L,
+        )
+        val j2 = TransferJob(
+            jobId = "j2",
+            direction = Direction.DOWNLOAD,
+            state = JobState.FINISHING,
+            batchId = "b-fin",
+            category = JobCategory.LARGE_FILE,
+            bytesRead = 9500L,
+            totalBytes = 10000L,
+        )
+        val j3 = TransferJob(
+            jobId = "j3",
+            direction = Direction.DOWNLOAD,
+            state = JobState.QUEUED,
+            batchId = "b-fin",
+            category = JobCategory.IMAGE,
+        )
+        val (snap, _) = BubbleTransferProgress.compute(listOf(j1, j2, j3))
+        assertEquals(1, snap.doneCount)
+        assertEquals(3, snap.totalCount)
+        // Overall = doneCount / totalCount = 1/3. FINISHING contributes 0.
+        assertEquals(1.0f / 3.0f, snap.overallProgress, 0.001f)
+        // Outer ring must not exceed (doneCount+1)/totalCount ceiling.
+        assertTrue(
+            "overall ${snap.overallProgress} should be <= (doneCount+1)/totalCount",
+            snap.overallProgress <= (snap.doneCount + 1).toFloat() / snap.totalCount,
+        )
+    }
+
+    @Test
+    fun concurrentWithFinishing_overallDoesNotExceedDoneRatio() {
+        // 2 done + 1 finishing + 1 running. Overall = (2 + running_ratio) / 4.
+        val jobs = listOf(
+            TransferJob(
+                jobId = "d1", direction = Direction.DOWNLOAD, state = JobState.DONE,
+                batchId = "b-mix", bytesRead = 1000L, totalBytes = 1000L, fileSize = 1000L,
+            ),
+            TransferJob(
+                jobId = "d2", direction = Direction.DOWNLOAD, state = JobState.DONE,
+                batchId = "b-mix", bytesRead = 1000L, totalBytes = 1000L, fileSize = 1000L,
+            ),
+            TransferJob(
+                jobId = "f1", direction = Direction.DOWNLOAD, state = JobState.FINISHING,
+                batchId = "b-mix", bytesRead = 990L, totalBytes = 1000L,
+            ),
+            TransferJob(
+                jobId = "r1", direction = Direction.DOWNLOAD, state = JobState.RUNNING,
+                batchId = "b-mix", bytesRead = 250L, totalBytes = 1000L,
+            ),
+        )
+        val (snap, _) = BubbleTransferProgress.compute(jobs)
+        assertEquals(2, snap.doneCount)
+        assertEquals(4, snap.totalCount)
+        // Overall = (2 + 0.25) / 4 = 0.5625. FINISHING contributes 0.
+        assertEquals(0.5625f, snap.overallProgress, 0.001f)
+        // Count display = 2/4 = 50%. Outer ring = 56.25%. Gap <= 1 file.
+        assertTrue(snap.overallProgress <= (snap.doneCount + 1).toFloat() / snap.totalCount)
     }
 
     @Test

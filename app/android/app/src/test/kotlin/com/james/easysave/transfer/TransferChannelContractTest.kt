@@ -315,6 +315,54 @@ class TransferChannelContractTest {
         scheduler.send(SchedulerEvent.Cancel(jobId))
     }
 
+    /**
+     * build 138: getJobFileInfo used to SHA-256 the whole .part file on the
+     * main thread. The handler now runs on IO and replies through the main
+     * looper; the reply shape must stay the same for the self-check page.
+     */
+    @Test
+    fun getJobFileInfo_partFile_isHashedOffMainThread() {
+        val context = RuntimeEnvironment.getApplication()
+        val jobId = "contract_part_hash"
+        val transfersDir = File(context.filesDir, "transfers").apply { mkdirs() }
+        val partFile = File(transfersDir, "$jobId.part")
+        partFile.writeText("hello")
+
+        val info = messenger.call("getJobFileInfo", mapOf("jobId" to jobId)) as Map<*, *>
+
+        assertEquals(true, info["exists"])
+        assertEquals(5L, info["size"])
+        assertEquals("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", info["sha256"])
+        assertEquals(info["sha256"], info["partSha256"])
+        assertEquals(partFile.absolutePath, info["path"])
+    }
+
+    @Test
+    fun getJobFileInfo_unknownJob_reportsMissing() {
+        val info = messenger.call("getJobFileInfo", mapOf("jobId" to "contract_no_such_job")) as Map<*, *>
+        assertEquals(mapOf("exists" to false), info)
+    }
+
+    @Test
+    fun deleteJobFile_removesPartAndMeta() {
+        val context = RuntimeEnvironment.getApplication()
+        val jobId = "contract_delete_me"
+        val transfersDir = File(context.filesDir, "transfers").apply { mkdirs() }
+        val partFile = File(transfersDir, "$jobId.part").apply { writeText("partial") }
+        val metaFile = File(transfersDir, "$jobId.meta").apply { writeText("{}") }
+
+        assertEquals(true, messenger.call("deleteJobFile", mapOf("jobId" to jobId)))
+        assertTrue("part file must be gone", !partFile.exists())
+        assertTrue("meta file must be gone", !metaFile.exists())
+    }
+
+    @Test
+    fun claimMigration_claimsOncePerBatch() {
+        assertEquals(false, messenger.call("claimMigration", mapOf("batchId" to "")))
+        assertEquals(true, messenger.call("claimMigration", mapOf("batchId" to "contract_mig_batch")))
+        assertEquals(false, messenger.call("claimMigration", mapOf("batchId" to "contract_mig_batch")))
+    }
+
     private fun JSONArray.asStrings(): List<String> =
         (0 until length()).map { getString(it) }
 }

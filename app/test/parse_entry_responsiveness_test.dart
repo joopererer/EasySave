@@ -140,6 +140,7 @@ void main() {
       expect(find.byType(PreviewPage), findsOneWidget);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 300));
     }
   });
 }

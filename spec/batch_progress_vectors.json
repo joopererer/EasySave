@@ -72,6 +72,22 @@
       "expectedShowInnerRing": true,
       "expectedInnerProgress": 0.0,
       "expectedDisplayPercent": 0
+    },
+    {
+      "name": "multi_file_finishing_does_not_advance_overall",
+      "batchTotalCount": 3,
+      "previousOverallProgress": 0.0,
+      "jobs": [
+        { "jobId": "j1", "state": "done", "bytesRead": 1000, "totalBytes": 1000 },
+        { "jobId": "j2", "state": "finishing", "bytesRead": 950, "totalBytes": 1000 },
+        { "jobId": "j3", "state": "queued", "bytesRead": 0, "totalBytes": 0 }
+      ],
+      "expectedOverallProgress": 0.333333,
+      "expectedTotalCount": 3,
+      "expectedDoneCount": 1,
+      "expectedShowInnerRing": true,
+      "expectedInnerProgress": 0.95,
+      "expectedDisplayPercent": 95
     }
   ]
 }

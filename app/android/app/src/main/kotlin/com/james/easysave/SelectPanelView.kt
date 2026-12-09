@@ -69,6 +69,8 @@ class SelectPanelView(
     private val stickyPreview: Boolean = false,
     private val onPolicyRejected: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     private val onOpenPreview: () -> Unit = {},
+    private val onRequestPreviewHd: ((Int, (String?) -> Unit) -> Unit)? = null,
+    private val onCancelPreviewHd: ((Int?) -> Unit)? = null,
     private val onResult: (List<Int>?) -> Unit,
 ) : FrameLayout(context) {
 
@@ -1115,6 +1117,10 @@ class SelectPanelView(
 
     private fun showPreview(index: Int) {
         if (index !in cells.indices) return
+        val prevIndex = previewIndex
+        if (prevIndex >= 0 && prevIndex != index) {
+            onCancelPreviewHd?.invoke(prevIndex)
+        }
         cancelHoldPreview()
         previewIndex = index
         val generation = ++previewGeneration
@@ -1218,7 +1224,21 @@ class SelectPanelView(
             if (cell.saved && !cell.video && savedId != null) {
                 loadSavedImage(savedId, generation)
             } else {
-                loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
+                val hasHdBridge = onRequestPreviewHd != null && !cell.video
+                val thumbReqs = listOf(cell.thumbRequest) + cell.thumbFallbacks
+                if (hasHdBridge && thumbReqs.any { !it.requiresAppPreview }) {
+                    loadImage(thumbReqs, generation, keepProgress = true)
+                    onRequestPreviewHd?.invoke(index) { hdPath ->
+                        if (!previewCurrent(generation)) return@invoke
+                        if (hdPath != null) {
+                            loadLocalHdFile(hdPath, generation, cell)
+                        } else {
+                            loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
+                        }
+                    }
+                } else {
+                    loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
+                }
             }
         }
     }
@@ -1253,6 +1273,31 @@ class SelectPanelView(
                 } else if (cell != null) {
                     NativeLog.w(TAG, "local preview unavailable, using network")
                     previewProgress?.visibility = View.VISIBLE
+                    loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
+                }
+            }
+        }
+    }
+
+    private fun loadLocalHdFile(hdPath: String, generation: Int, cell: Cell) {
+        val target = previewImage ?: return
+        val maxDim = resources.displayMetrics.widthPixels.coerceAtLeast(resources.displayMetrics.heightPixels)
+        pool.execute {
+            val bitmap = runCatching {
+                val uri = android.net.Uri.fromFile(java.io.File(hdPath))
+                NativeLocalBitmap.decode(context, uri, maxDim)
+            }.getOrNull()
+            main.post {
+                if (!previewCurrent(generation)) return@post
+                if (bitmap != null) {
+                    val parent = target.parent as? View
+                    val fit = stillLetterbox(bitmap.width, bitmap.height,
+                        parent?.width ?: target.width, parent?.height ?: target.height)
+                    target.scaleType = ImageView.ScaleType.FIT_CENTER
+                    if (fit != null) target.layoutParams = LayoutParams(fit.width, fit.height, Gravity.CENTER)
+                    target.setImageBitmap(bitmap)
+                    previewProgress?.visibility = View.GONE
+                } else {
                     loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
                 }
             }
@@ -1443,6 +1488,10 @@ class SelectPanelView(
     }
 
     private fun hidePreview() {
+        val prevIndex = previewIndex
+        if (prevIndex >= 0) {
+            onCancelPreviewHd?.invoke(prevIndex)
+        }
         cancelHoldPreview()
         previewIndex = -1
         previewGeneration++

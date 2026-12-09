@@ -477,21 +477,10 @@ class OverlayService : Service() {
         if (isHalfHidden) {
             slideOut(immediate = false)
         }
-        // Busy state: tap toasts current progress, does not re-trigger.
-        if (bubble?.state == BubbleState.BUSY) {
-            val total = bubble?.total ?: 0
-            val done = bubble?.done ?: 0
-            val pct = bubble?.displayPercent
-            val msg = when {
-                total > 0 && pct != null -> "正在下载 ($done/$total · $pct%)"
-                total > 0 -> "正在下载 ($done/$total)"
-                else -> "正在下载中…"
-            }
-            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
-            return
-        }
-        // Error state: tap opens the same error page as a manual parse.
-        if (bubble?.state == BubbleState.ERROR) {
+        // Error state: tap opens the same error page as a manual parse. While
+        // downloads run the tap still reads the clipboard, so a new link can
+        // be queued instead of only reporting progress.
+        if (!BubbleTransferProgress.tapChecksClipboard(bubble?.state ?: BubbleState.IDLE)) {
             lastError?.let { openErrorPage(it); return }
         }
         ClipboardReaderActivity.listener = { text ->

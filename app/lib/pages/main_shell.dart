@@ -1,4 +1,4 @@
-// Bottom-navigation shell: 解析 / 历史 / 我的.
+// Bottom-navigation shell: 解析 / 已保存 / 我的.
 
 import 'dart:async';
 
@@ -165,8 +165,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
       DownloadManager.instance.ensureTransferEventsSubscribed();
       DownloadManager.instance.reconcile();
-      // P1-4: reconcile with Drive when the app returns to the foreground
-      // (native 6h throttle keeps this cheap).
+      // Check Drive changes when the app returns to the foreground.
       unawaited(_reconcileDriveOnResume());
       // Also re-check the parser channel: updates are only fetched in the
       // foreground, and "returned to the app" is the moment a new release can
@@ -210,6 +209,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 HistoryPage(
                   key: _historyKey,
                   onGoParse: () => _select(0),
+                  onRedownloadPost: (link) {
+                    _select(0);
+                    unawaited(_parseKey.currentState?.redownloadHistoryPost(link));
+                  },
                   onSelectionModeChanged: (active) {
                     if (mounted) setState(() => _historySelectionMode = active);
                   },
@@ -229,7 +232,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               onTap: _select,
               items: const [
                 BottomNavigationBarItem(icon: Icon(Icons.search), label: '解析'),
-                BottomNavigationBarItem(icon: Icon(Icons.history), label: '历史'),
+                BottomNavigationBarItem(icon: Icon(Icons.history), label: '已保存'),
                 BottomNavigationBarItem(icon: Icon(Icons.person), label: '我的'),
               ],
             ),

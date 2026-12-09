@@ -164,6 +164,25 @@ void main() {
     // 2. New pipeline DownloadBatch -> TransferCompletedEvent
     dm.useNewTransferPipelineForTesting = true;
     final newPost = _xVideoPost('2122697609731260512_new');
+    await testDb.upsert(HistoryRecord(
+      platform: newPost.platform,
+      postId: newPost.id,
+      postUrl: newPost.url,
+      createdAt: DateTime(2026),
+      fileCount: 0,
+      isDeleted: true,
+      files: [
+        HistoryFile(
+          filename: '${newPost.id}_1.mp4',
+          savedAt: 1000,
+          itemIndex: 1,
+          isImage: false,
+          status: FileStatus.deleted,
+        ),
+      ],
+    ));
+    final deleted = await testDb.getByPostId(newPost.id, platform: newPost.platform);
+    expect(deleted?.isDeleted, isTrue);
     final newBatch = await dm.startBatch(
       newPost,
       const [0],
@@ -200,7 +219,12 @@ void main() {
 
     final newRec = await testDb.getByPostId(newPost.id);
     expect(newRec, isNotNull);
-    final newFile = newRec!.files.single;
+    expect(newRec!.id, deleted!.id);
+    expect(newRec.isDeleted, isFalse);
+    final allRecords = await testDb.getAllIncludingDeletedReadOnly();
+    expect(allRecords.where((record) =>
+        record.platform == newPost.platform && record.postId == newPost.id), hasLength(1));
+    final newFile = newRec.files.single;
 
     // Field-by-field parity (except mediaId & savedAt; assetId is non-null UUID)
     expect(newFile.filename, legacyFile.filename);

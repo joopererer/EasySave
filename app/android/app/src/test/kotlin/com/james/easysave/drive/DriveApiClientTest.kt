@@ -2,9 +2,14 @@ package com.james.easysave.drive
 
 import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -85,6 +90,97 @@ class DriveApiClientTest {
         val data = ByteArray(sizeBytes) { i -> ((i * 31 + 7) and 0xFF).toByte() }
         file.writeBytes(data)
         return file
+    }
+
+    @Test
+    fun `cloud deletion trashes all matching files across pages`() = runBlocking {
+        val token = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"main"}],"nextPageToken":"next"}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"thumb"}]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("{}").build())
+        server.enqueue(MockResponse.Builder().code(410).build())
+        assertEquals(1, createClient().trashByAssetId("x:42#1:main", token))
+        assertEquals("GET", server.takeRequest().method)
+        assertTrue(server.takeRequest().url.queryParameter("pageToken") == "next")
+        for (id in listOf("main", "thumb")) {
+            val request = server.takeRequest()
+            assertEquals("PATCH", request.method)
+            assertTrue(request.url.encodedPath.endsWith("/files/$id"))
+            assertEquals("""{"trashed":true}""", request.body?.utf8())
+        }
+    }
+
+    @Test
+    fun `cloud deletion uses the post key for whole-post JSON`() = runBlocking {
+        val token = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[{"id":"post-json"}]}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("{}").build())
+
+        assertEquals(1, createClient().trashByAssetId("post:x:42", token))
+        val query = server.takeRequest().url.queryParameter("q").orEmpty()
+        assertTrue(query.contains("key='postKey' and value='x:42'"))
+        assertTrue(query.contains("key='kind' and value='post'"))
+        assertEquals("/drive/v3/files/post-json", server.takeRequest().url.encodedPath)
+    }
+
+    @Test
+    fun `new media uploads to the platform while a month move is in flight`() = runBlocking {
+        val token = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        val cache = InMemoryDriveFolderCache()
+        cache.putFolderId("root/EasySave", "root-id", "root", "EasySave")
+        cache.putFolderId("root-id/media", "media-id", "root-id", "media")
+        val moveStarted = CompletableDeferred<Unit>()
+        val uploadFinished = CompletableDeferred<Unit>()
+        val migrationApi = DriveApiClient(
+            apiBaseUrl = server.url("/"),
+            client = OkHttpClient.Builder().addInterceptor { chain ->
+                if (chain.request().method == "PATCH") {
+                    moveStarted.complete(Unit)
+                    runBlocking { withTimeout(10_000) { uploadFinished.await() } }
+                }
+                chain.proceed(chain.request())
+            }.build(),
+        )
+        for (body in listOf(
+            """{"files":[{"id":"root-id"}]}""", """{"files":[{"id":"media-id"}]}""",
+            """{"files":[{"id":"platform"}]}""", """{"files":[{"id":"month","name":"2026-11"}]}""",
+            """{"files":[{"id":"old"}]}""", "{}", """{"files":[]}""", """{"files":[]}""",
+        )) server.enqueue(MockResponse.Builder().code(200).body(body).build())
+        server.enqueue(MockResponse.Builder().code(204).build())
+        repeat(3) { server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build()) }
+        val migration = async(Dispatchers.IO) { DriveLayoutMigration(migrationApi, token, cache).run() }
+        withTimeout(10_000) { moveStarted.await() }
+        MockWebServer().use { upload ->
+            upload.start()
+            val file = writeTempFile("new.jpg", 32)
+            val md5 = DriveApiClient.computeFileMd5(file)
+            upload.enqueue(MockResponse.Builder().code(200)
+                .addHeader("Location", upload.url("/upload/session").toString()).build())
+            upload.enqueue(MockResponse.Builder().code(200)
+                .body("""{"id":"new","md5Checksum":"$md5","size":"32"}""").build())
+            val api = DriveApiClient(apiBaseUrl = upload.url("/"), uploadBaseUrl = upload.url("/upload"))
+            try {
+                val destination = api.ensureMediaFolderPath("xhs", token, cache)
+                assertEquals("platform", destination)
+                val result = api.uploadFileResumable(
+                    "new-upload", file, "new.jpg", "image/jpeg", destination, "xhs:new#1:main", token,
+                )
+                assertEquals("new", result.driveFileId)
+                assertTrue(upload.takeRequest().body?.utf8()?.contains("\"platform\"") == true)
+            } finally {
+                uploadFinished.complete(Unit)
+            }
+        }
+        assertTrue(migration.await())
     }
 
     @Test
@@ -731,9 +827,6 @@ class DriveApiClientTest {
         // 5. Search & create xhs under new_media
         server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_xhs"}""").build())
-        // 6. Search & create 2026-11 under new_xhs
-        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
-        server.enqueue(MockResponse.Builder().code(200).body("""{"id":"new_ym"}""").build())
 
         val tokenProvider = object : DriveTokenProvider {
             override suspend fun getAccessToken() = "tok_1"
@@ -742,15 +835,74 @@ class DriveApiClientTest {
 
         val leafId = createClient().ensureMediaFolderPath(
             platform = "xhs",
-            yearMonth = "2026-11",
             tokenProvider = tokenProvider,
             folderCache = folderCache,
             verifyCached = true,
         )
 
-        assertEquals("new_ym", leafId)
+        assertEquals("new_xhs", leafId)
         assertEquals("new_root", folderCache.getFolderId("root/EasySave"))
-        assertEquals("new_ym", folderCache.getFolderId("new_xhs/2026-11"))
+        assertEquals("new_xhs", folderCache.getFolderId("new_media/xhs"))
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test
+    fun `layout migration resumes unmodified files and ignores files already at the platform level`() = runBlocking {
+        val cache = InMemoryDriveFolderCache()
+        cache.putFolderId("platform/2026-11", "month", "platform", "2026-11")
+        val tokens = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "token"
+            override suspend fun refreshAccessToken(failedToken: String) = "token"
+        }
+        fun reply(body: String, code: Int = 200) {
+            server.enqueue(MockResponse.Builder().code(code).body(body).build())
+        }
+        fun begin(month: String) {
+            reply("""{"files":[{"id":"root-id"}]}""")
+            reply("""{"files":[{"id":"media-id"}]}""")
+            reply("""{"files":[{"id":"platform"}]}""")
+            reply(month)
+        }
+        fun remainingPlatforms() = repeat(3) { reply("""{"files":[]}""") }
+        val month = """{"files":[{"id":"month","name":"2026-11"}]}"""
+        val empty = """{"files":[]}"""
+        val api = createClient()
+        val migration = DriveLayoutMigration(api, tokens, cache)
+
+        begin(month)
+        reply("""{"files":[{"id":"a"},{"id":"b"}]}""")
+        reply("{}")
+        reply("{}", 400)
+        remainingPlatforms()
+        assertEquals(false, migration.run())
+        assertEquals("month", cache.getFolderId("platform/2026-11"))
+
+        // A new upload now resolves to the same parent that receives the old files.
+        cache.putFolderId("root/EasySave", "root-id", "root", "EasySave")
+        cache.putFolderId("root-id/media", "media-id", "root-id", "media")
+        assertEquals("platform", api.ensureMediaFolderPath("xhs", tokens, cache))
+
+        begin(month)
+        reply("""{"files":[{"id":"b"}]}""")
+        reply("{}")
+        reply(empty)
+        reply(empty)
+        reply("", 204)
+        remainingPlatforms()
+        assertEquals(true, DriveLayoutMigration(api, tokens, cache).run())
+        assertEquals(null, cache.getFolderId("platform/2026-11"))
+
+        begin(empty)
+        remainingPlatforms()
+        assertEquals(true, migration.run())
+
+        val requests = List(server.requestCount) { server.takeRequest() }
+        val moves = requests.filter { it.method == "PATCH" }
+        assertEquals(listOf("a", "b", "b"), moves.map { it.url.encodedPath.substringAfterLast('/') })
+        assertEquals(listOf("platform"), moves.map { it.url.queryParameter("addParents") }.distinct())
+        assertEquals(listOf("month"), moves.map { it.url.queryParameter("removeParents") }.distinct())
+        assertEquals(listOf("{}"), moves.map { it.body?.utf8() }.distinct())
+        assertEquals(1, requests.count { it.method == "DELETE" })
     }
 
     @Test
@@ -836,7 +988,7 @@ class DriveApiClientTest {
         val fields = first.url.queryParameter("fields") ?: ""
         assertTrue(fields.contains("removed"))
         assertTrue(fields.contains("fileId"))
-        assertTrue(fields.contains("file(id,trashed,size,md5Checksum,appProperties)"))
+        assertTrue(fields.contains("file(id,trashed,size,md5Checksum,modifiedTime,appProperties)"))
         assertTrue(fields.contains("nextPageToken"))
         assertTrue(fields.contains("newStartPageToken"))
         assertEquals("p1", first.url.queryParameter("pageToken"))
@@ -844,7 +996,7 @@ class DriveApiClientTest {
     }
 
     @Test
-    fun `deleteByAssetId deletes matching non-trashed Drive file`() = runBlocking {
+    fun `trashByAssetId moves the matching Drive file to the trash`() = runBlocking {
         server.enqueue(
             MockResponse.Builder()
                 .code(200)
@@ -858,12 +1010,13 @@ class DriveApiClientTest {
             override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
         }
 
-        val deleted = createClient().deleteByAssetId("xhs:p9#1:main", tokenProvider)
-        assertTrue(deleted)
+        val trashed = createClient().trashByAssetId("xhs:p9#1:main", tokenProvider)
+        assertEquals(1, trashed)
         val searchReq = server.takeRequest()
         val delReq = server.takeRequest()
         assertEquals("GET", searchReq.method)
-        assertEquals("DELETE", delReq.method)
+        assertEquals("PATCH", delReq.method)
+        assertEquals("""{"trashed":true}""", delReq.body?.utf8())
         assertTrue(delReq.url.encodedPath.contains("drv_del_1"))
     }
 
@@ -1006,5 +1159,101 @@ class DriveApiClientTest {
         // Request 2: the single chunk goes to the fresh session URI.
         val chunkReq = server.takeRequest()
         assertTrue(chunkReq.url.encodedPath.endsWith("session/done_fresh"))
+    }
+
+    @Test
+    fun `listPostFiles paginates kind=post and downloadFileText retries 401 and caps size`() = runBlocking {
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """
+                    {
+                      "nextPageToken": "page_2",
+                      "files": [
+                        {
+                          "id": "post_drv_1",
+                          "size": "120",
+                          "md5Checksum": "aaa",
+                          "modifiedTime": "2026-12-01T10:00:00.000Z",
+                          "trashed": false,
+                          "appProperties": {"kind": "post", "postKey": "xhs:111", "schema": "1"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body(
+                    """
+                    {
+                      "files": [
+                        {
+                          "id": "post_drv_2",
+                          "size": "150",
+                          "md5Checksum": "bbb",
+                          "trashed": false,
+                          "appProperties": {"kind": "post", "postKey": "instagram:222", "schema": "1"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        // downloadFileText: 401 -> refresh -> 200
+        server.enqueue(MockResponse.Builder().code(401).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"schema":1,"platform":"xhs","postId":"111","files":[]}""")
+                .build(),
+        )
+        // downloadFileText exceeding maxBytes fails cleanly
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("0123456789ABCDEF")
+                .build(),
+        )
+
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+
+        val client = createClient()
+        val posts = client.listPostFiles(tokenProvider)
+        assertEquals(2, posts.size)
+        assertEquals("xhs:111", posts[0].assetId)
+        assertEquals("post_drv_1", posts[0].fileId)
+        assertEquals("2026-12-01T10:00:00.000Z", posts[0].modifiedTime)
+        assertEquals("instagram:222", posts[1].assetId)
+
+        val req1 = server.takeRequest()
+        assertTrue(req1.url.queryParameter("q")?.contains("kind' and value='post'") == true)
+        assertTrue(req1.url.queryParameter("fields")?.contains("modifiedTime") == true)
+        val req2 = server.takeRequest()
+        assertEquals("page_2", req2.url.queryParameter("pageToken"))
+
+        val jsonText = client.downloadFileText("post_drv_1", tokenProvider)
+        assertTrue(jsonText.contains(""""postId":"111""""))
+
+        val dlReq1 = server.takeRequest()
+        assertEquals("media", dlReq1.url.queryParameter("alt"))
+        assertEquals("Bearer tok_1", dlReq1.headers["Authorization"])
+        val dlReq2 = server.takeRequest()
+        assertEquals("Bearer tok_2", dlReq2.headers["Authorization"])
+
+        try {
+            client.downloadFileText("post_drv_2", tokenProvider, maxBytes = 8L)
+            fail("Expected file_too_large")
+        } catch (e: DriveApiException) {
+            assertEquals("file_too_large", e.code)
+        }
     }
 }

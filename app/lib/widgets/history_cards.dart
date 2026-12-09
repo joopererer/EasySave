@@ -10,15 +10,17 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
 import '../pages/download_queue_page.dart';
-import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
+import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
+import '../services/frame_timing_log.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../theme/app_theme.dart';
 import 'ai_label_badge.dart';
+import 'cloud_thumbnail.dart';
 import 'drive_backup_badge.dart';
 import 'shared.dart';
 import 'verified_asset_image.dart';
@@ -45,10 +47,20 @@ String formatSavedAt(DateTime time) {
 /// Built from the rows the browser may show, so a post whose first file left
 /// the device still points at that same item (its placeholder) instead of
 /// silently jumping to another one.
-MediaItem? coverItemFor(HistoryRecord record) {
+final _coverItems = Expando<({MediaItem? item})>();
+final _allMediaItems = Expando<Map<int, MediaItem?>>();
+final _parsedPosts = Expando<ParsedPost>();
+
+ParsedPost _parsedPost(HistoryRecord record) =>
+    _parsedPosts[record] ??= record.toPost();
+
+MediaItem? coverItemFor(HistoryRecord record) =>
+    (_coverItems[record] ??= (item: _buildCoverItem(record))).item;
+
+MediaItem? _buildCoverItem(HistoryRecord record) {
   final entries = pairSavedMedia(record.savedFiles);
   final isCoverLive = entries.isNotEmpty && entries.first.isLive;
-  final post = record.toPost();
+  final post = _parsedPost(record);
   if (post.items.isEmpty) {
     if (entries.isNotEmpty) {
       final first = entries.first;
@@ -134,10 +146,15 @@ double allMediaCardHeight(MediaItem? item, double width) =>
     width / aspectRatioFor(item);
 
 /// The media item an [AllMediaCard] shows for [itemIndex].
-MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) {
-  final entries = pairSavedMedia(record.savedFiles);
+MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) =>
+    (_allMediaItems[record] ??= {}).putIfAbsent(
+      itemIndex, () => _buildAllMediaItem(record, itemIndex),
+    );
+
+MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
+  final entries = pairSavedMedia(record.catalogFiles);
   final matchingEntry = entries.where((e) => e.itemIndex == itemIndex).firstOrNull;
-  final post = record.toPost();
+  final post = _parsedPost(record);
   final visible = record.visibleFiles;
   final is1Based = visible.isNotEmpty &&
       visible.every((f) => f.itemIndex > 0);
@@ -186,6 +203,7 @@ class HistoryThumb extends StatelessWidget {
     this.height,
     this.brokenIconSize = 24,
     this.thumbnailSize = LocalThumbnailTiers.medium,
+    this.showDeleted = false,
   });
 
   final HistoryRecord record;
@@ -199,12 +217,14 @@ class HistoryThumb extends StatelessWidget {
   /// 3). The default is the history cover; a cell in the creator card's 2×2
   /// grid asks for [LocalThumbnailTiers.small].
   final ThumbnailSize thumbnailSize;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
     final locator = GalleryLocatorService.instance;
-    final items = record.toPost().items;
+    final items = _parsedPost(record).items;
     final visible = record.visibleFiles;
+    final candidates = showDeleted ? record.visibleFilesWithDeleted : visible;
     final index = itemIndex == null
         ? 0
         : (visible.every((f) => f.itemIndex > 0)
@@ -216,7 +236,7 @@ class HistoryThumb extends StatelessWidget {
 
     AssetEntity? asset;
     HistoryFile? matched;
-    for (final f in visible) {
+    for (final f in candidates) {
       if (itemIndex != null && f.itemIndex != itemIndex) continue;
       matched ??= f;
       asset =
@@ -236,22 +256,71 @@ class HistoryThumb extends StatelessWidget {
     final coverMissing =
         asset == null && matched != null && isMissingHistoryFile(matched);
 
+    final allNotFound =
+        visible.isNotEmpty && visible.every((f) => f.status == FileStatus.notFound);
+    final missing =
+        coverMissing ||
+        (locator.isFullyAuthorized && locator.scanned && allNotFound);
+
+    final isVideo = remote?.type == 'video' || matched?.isImage == false;
+    final neutralPlaceholder = ColoredBox(
+      color: missing
+          ? (Theme.of(context).brightness == Brightness.dark
+                ? Colors.white10
+                : Colors.grey.shade200)
+          : SecondaryBg.thumbPlaceholder(context),
+      child: Center(
+        child: Icon(
+          isVideo ? Icons.videocam_outlined : Icons.photo_outlined,
+          size: brokenIconSize,
+          color: AppTokens.textSecondary,
+        ),
+      ),
+    );
+
+    final hasRemoteCover =
+        remote != null &&
+        (urlsFor(remote).isNotEmpty || (remote.thumbnailUrl?.isNotEmpty ?? false));
+    final fallbackCover = (!coverMissing && hasRemoteCover)
+        ? CoverImage(
+            item: remote,
+            platform: record.platform,
+            fit: fit,
+            width: width,
+            height: height,
+            placeholder: neutralPlaceholder,
+            errorPlaceholder: neutralPlaceholder,
+          )
+        : neutralPlaceholder;
+
+    if (asset == null && matched != null &&
+        (isCloudOnlyHistoryFile(matched) || isDeletedHistoryFile(matched))) {
+      final coordinator = DriveBackupCoordinator.instance;
+      final id = coordinator.cloudFileId(record, matched);
+      if (id != null) {
+        return CloudThumbnail(
+          assetId: DriveBackupCoordinator.assetIdForFile(record, matched),
+          driveFileId: id,
+          fit: fit,
+          placeholder: neutralPlaceholder,
+        );
+      }
+    }
+
     if (asset != null && !undecodable) {
       return _withDecodeWarning(
         VerifiedAssetImage(
           asset,
-          fallback: CoverImage(
-            item: remote ?? MediaItem(type: 'image', url: ''),
-            platform: (record.platform),
-            fit: fit,
-            width: width,
-            height: height,
-          ),
+          fallback: fallbackCover,
+          placeholder: neutralPlaceholder,
           isOriginal: false,
           thumbnailSize: thumbnailSize,
           fit: fit,
           width: width,
           height: height,
+          // Slot identity for the scroll-to-top first-screen probe; records
+          // that are not in the DB yet (no id) cannot be matched (build 139).
+          diagnosticsKey: record.id != null ? '${record.id}|${asset.id}' : null,
         ),
         record: record,
         itemIndex: itemIndex,
@@ -260,15 +329,9 @@ class HistoryThumb extends StatelessWidget {
       );
     }
 
-    if (!coverMissing && remote != null && remote.url.startsWith('http')) {
+    if (!coverMissing && hasRemoteCover) {
       return _withDecodeWarning(
-        CoverImage(
-          item: remote,
-          platform: (record.platform),
-          fit: fit,
-          width: width,
-          height: height,
-        ),
+        fallbackCover,
         record: record,
         itemIndex: itemIndex,
         width: width,
@@ -285,27 +348,8 @@ class HistoryThumb extends StatelessWidget {
       return ShimmerBox(width: width, height: height);
     }
 
-    final allNotFound =
-        visible.isNotEmpty && visible.every((f) => f.status == FileStatus.notFound);
-    final missing =
-        coverMissing ||
-        (locator.isFullyAuthorized && locator.scanned && allNotFound);
-
     return _withDecodeWarning(
-      ColoredBox(
-        color: missing
-            ? (Theme.of(context).brightness == Brightness.dark
-                  ? Colors.white10
-                  : Colors.grey.shade200)
-            : SecondaryBg.beige(context),
-        child: Center(
-          child: Icon(
-            missing ? Icons.broken_image : Icons.photo_outlined,
-            size: brokenIconSize,
-            color: AppTokens.textSecondary,
-          ),
-        ),
-      ),
+      neutralPlaceholder,
       record: record,
       itemIndex: itemIndex,
       width: width,
@@ -364,7 +408,6 @@ class DownloadingOverlay extends StatelessWidget {
   const DownloadingOverlay({
     super.key,
     required this.progress,
-    this.batch,
     this.compact = false,
     this.paused = false,
     this.userPaused,
@@ -376,13 +419,14 @@ class DownloadingOverlay extends StatelessWidget {
     this.savingPhase,
     this.partial = false,
     this.failureReason,
+    this.transferState,
+    this.totalKnown,
     this.onTogglePause,
     this.onTapQueue,
     this.onCancel,
   });
 
   final double progress;
-  final DownloadBatch? batch;
   final bool compact;
 
   /// The user paused the download: shows a play icon and "已暂停".
@@ -414,6 +458,13 @@ class DownloadingOverlay extends StatelessWidget {
   /// Short failure reason ("存储空间不足", "空间不足", "HTTP 403", ...) shown in the label.
   final String? failureReason;
 
+  /// Aggregated transfer-pipeline state of the download ('running', 'paused',
+  /// 'storage_full', ...); non-null selects the new-pipeline status branch.
+  final String? transferState;
+
+  /// Whether the total size is known, so a running download shows a percentage.
+  final bool? totalKnown;
+
   /// Pause / resume (retry when [stalled]); null hides the control.
   final VoidCallback? onTogglePause;
 
@@ -427,7 +478,6 @@ class DownloadingOverlay extends StatelessWidget {
   Widget build(BuildContext context) {
     final pct = (progress.clamp(0.0, 1.0) * 100).round();
     final status = resolveDownloadStatus(
-      batch: batch,
       progress: progress,
       statusText: statusText,
       failureReason: failureReason,
@@ -439,6 +489,8 @@ class DownloadingOverlay extends StatelessWidget {
       stalled: stalled,
       failed: failed,
       partial: partial,
+      transferState: transferState,
+      totalKnown: totalKnown,
     );
 
     final String label = status.label;
@@ -930,7 +982,6 @@ class WaterfallPostCard extends StatelessWidget {
     this.onLongPress,
     this.onToggleSelect,
     this.downloadProgress,
-    this.downloadBatch,
     this.downloadPaused = false,
     this.downloadUserPaused = false,
     this.downloadStatusText,
@@ -940,11 +991,14 @@ class WaterfallPostCard extends StatelessWidget {
     this.downloadIsFinishing = false,
     this.downloadSavingPhase,
     this.downloadFailureReason,
+    this.downloadTransferState,
+    this.downloadTotalKnown,
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
     this.driveBackupState,
     this.driveBackupProgress,
+    this.showDeleted = false,
   });
 
   final HistoryRecord record;
@@ -956,7 +1010,6 @@ class WaterfallPostCard extends StatelessWidget {
 
   /// 0..1 while a download of this post is running, null otherwise.
   final double? downloadProgress;
-  final DownloadBatch? downloadBatch;
   final bool downloadPaused;
   final bool downloadUserPaused;
   final String? downloadStatusText;
@@ -972,17 +1025,27 @@ class WaterfallPostCard extends StatelessWidget {
 
   final String? downloadFailureReason;
 
+  /// Transfer-pipeline scalars forwarded to the overlay so it can resolve the
+  /// new-pipeline status (percent label, storage-full, network-wait) without
+  /// holding the DownloadBatch itself.
+  final String? downloadTransferState;
+  final bool? downloadTotalKnown;
+
   /// Pause / resume (retry when stalled) and cancel of the running download.
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
   final DriveBackupState? driveBackupState;
   final double? driveBackupProgress;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     final cover = coverItemFor(record);
-    final itemCount = savedMediaEntryCount(record.savedFiles);
+    final itemCount = savedMediaEntryCount(
+      showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
+    );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final radius = BorderRadius.circular(20);
 
@@ -1018,7 +1081,7 @@ class WaterfallPostCard extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    HistoryThumb(record: record, fit: BoxFit.cover),
+                    HistoryThumb(record: record, fit: BoxFit.cover, showDeleted: showDeleted),
                     // Bottom dark gradient with platform tag + title.
                     Positioned(
                       left: 0,
@@ -1047,6 +1110,7 @@ class WaterfallPostCard extends StatelessWidget {
                                 AiLabelBadge(
                                   text: record.aiLabel,
                                   source: record.aiLabelSource,
+                                  onMedia: true,
                                 ),
                               ],
                             ),
@@ -1078,7 +1142,6 @@ class WaterfallPostCard extends StatelessWidget {
                         bottom: 0,
                         child: DownloadingOverlay(
                           progress: downloadProgress!,
-                          batch: downloadBatch,
                           paused: downloadPaused,
                           userPaused: downloadUserPaused,
                           statusText: downloadStatusText,
@@ -1088,6 +1151,8 @@ class WaterfallPostCard extends StatelessWidget {
                           isFinishing: downloadIsFinishing,
                           savingPhase: downloadSavingPhase,
                           failureReason: downloadFailureReason,
+                          transferState: downloadTransferState,
+                          totalKnown: downloadTotalKnown,
                           partial: record.savedFiles.isNotEmpty,
                           // Hidden in multi-select so taps keep selecting.
                           onTogglePause: selectionMode
@@ -1209,7 +1274,6 @@ class ListPostRow extends StatelessWidget {
     this.onLongPress,
     this.onToggleSelect,
     this.downloadProgress,
-    this.downloadBatch,
     this.downloadPaused = false,
     this.downloadUserPaused = false,
     this.downloadStatusText,
@@ -1218,11 +1282,14 @@ class ListPostRow extends StatelessWidget {
     this.downloadIsFinishing = false,
     this.downloadSavingPhase,
     this.downloadFailureReason,
+    this.downloadTransferState,
+    this.downloadTotalKnown,
     this.onToggleDownload,
     this.onTapQueue,
     this.onCancelDownload,
     this.driveBackupState,
     this.driveBackupProgress,
+    this.showDeleted = false,
   });
 
   final HistoryRecord record;
@@ -1236,7 +1303,6 @@ class ListPostRow extends StatelessWidget {
 
   /// 0..1 while a download of this post is running, null otherwise.
   final double? downloadProgress;
-  final DownloadBatch? downloadBatch;
   final bool downloadPaused;
   final bool downloadUserPaused;
   final String? downloadStatusText;
@@ -1245,18 +1311,26 @@ class ListPostRow extends StatelessWidget {
   final bool downloadIsFinishing;
   final String? downloadSavingPhase;
   final String? downloadFailureReason;
+
+  /// Transfer-pipeline scalars forwarded to the overlay (see WaterfallPostCard).
+  final String? downloadTransferState;
+  final bool? downloadTotalKnown;
   final VoidCallback? onToggleDownload;
   final VoidCallback? onTapQueue;
   final VoidCallback? onCancelDownload;
   final DriveBackupState? driveBackupState;
   final double? driveBackupProgress;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     final cover = coverItemFor(record);
     // Items, never files: a Live photo's still and clip are one item, and this
     // number is what the row says (v1.11 build 59).
-    final itemCount = savedMediaEntryCount(record.savedFiles);
+    final itemCount = savedMediaEntryCount(
+      showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
+    );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final badge = listTypeBadge(cover);
 
@@ -1282,7 +1356,7 @@ class ListPostRow extends StatelessWidget {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      HistoryThumb(record: record, fit: BoxFit.cover),
+                      HistoryThumb(record: record, fit: BoxFit.cover, showDeleted: showDeleted),
                       if (downloadProgress != null)
                         Positioned(
                           left: 0,
@@ -1290,7 +1364,6 @@ class ListPostRow extends StatelessWidget {
                           bottom: 0,
                           child: DownloadingOverlay(
                             progress: downloadProgress!,
-                            batch: downloadBatch,
                             compact: true,
                             paused: downloadPaused,
                             userPaused: downloadUserPaused,
@@ -1300,6 +1373,8 @@ class ListPostRow extends StatelessWidget {
                             isFinishing: downloadIsFinishing,
                             savingPhase: downloadSavingPhase,
                             failureReason: downloadFailureReason,
+                            transferState: downloadTransferState,
+                            totalKnown: downloadTotalKnown,
                             partial: record.savedFiles.isNotEmpty,
                             onTogglePause: selectionMode
                                 ? null
@@ -1467,6 +1542,9 @@ class AllMediaCard extends StatelessWidget {
     this.selected = false,
     this.onLongPress,
     this.onToggleSelect,
+    this.isDeleted = false,
+    this.canRecover = false,
+    this.onRecover,
   });
 
   final HistoryRecord record;
@@ -1476,9 +1554,13 @@ class AllMediaCard extends StatelessWidget {
   final bool selected;
   final VoidCallback? onLongPress;
   final VoidCallback? onToggleSelect;
+  final bool isDeleted;
+  final bool canRecover;
+  final VoidCallback? onRecover;
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     final item = allMediaItemFor(record, itemIndex);
     final radius = BorderRadius.circular(16);
     final badge = listTypeBadge(item);
@@ -1493,11 +1575,65 @@ class AllMediaCard extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              HistoryThumb(
-                record: record,
-                itemIndex: itemIndex,
-                fit: BoxFit.cover,
+              Opacity(
+                opacity: isDeleted ? 0.55 : 1.0,
+                child: HistoryThumb(
+                  record: record,
+                  itemIndex: itemIndex,
+                  fit: BoxFit.cover,
+                  showDeleted: isDeleted,
+                ),
               ),
+              if (isDeleted)
+                const Positioned(
+                  top: 6,
+                  right: 6,
+                  child: _TranslucentBadge(label: '已删除'),
+                ),
+              if (isDeleted && !selectionMode && onRecover != null)
+                Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: ValueListenableBuilder<DriveBackupState>(
+                    valueListenable: DriveBackupCoordinator.instance.postStateListenable(
+                      record.platform, record.postId,
+                    ),
+                    builder: (context, _, _) {
+                      final label = DriveBackupCoordinator.instance.restoreActionLabel(
+                        record, itemIndex: itemIndex,
+                      );
+                    return Material(
+                    color: canRecover
+                        ? Theme.of(context).colorScheme.primaryContainer
+                        : Theme.of(context).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      key: Key('unhide_media_${record.postId}_$itemIndex'),
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: canRecover && label == null ? onRecover : null,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          label ?? (canRecover ? '找回' : '无法找回'),
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: canRecover
+                                ? Theme.of(context)
+                                    .colorScheme
+                                    .onPrimaryContainer
+                                : Theme.of(context).disabledColor,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                    },
+                  ),
+                ),
               if (badge != null)
                 Positioned(
                   top: 6,
@@ -1519,6 +1655,7 @@ class AllMediaCard extends StatelessWidget {
                   child: AiLabelBadge(
                     text: record.aiLabel,
                     source: record.aiLabelSource,
+                    onMedia: true,
                   ),
                 ),
               if (selectionMode)
@@ -1574,23 +1711,58 @@ class CreatorCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           ClipRRect(
             borderRadius: BorderRadius.circular(20),
-            child: GridView.count(
-              crossAxisCount: 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 1,
-              crossAxisSpacing: 1,
-              children: [
-                for (var i = 0; i < 4; i++)
-                  _CreatorCell(ref: i < thumbs.length ? thumbs[i] : null),
-              ],
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: Column(
+                children: [
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.isNotEmpty ? thumbs[0] : null,
+                          ),
+                        ),
+                        const SizedBox(width: 1),
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.length > 1 ? thumbs[1] : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.length > 2 ? thumbs[2] : null,
+                          ),
+                        ),
+                        const SizedBox(width: 1),
+                        Expanded(
+                          child: _CreatorCell(
+                            ref: thumbs.length > 3 ? thumbs[3] : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 8),

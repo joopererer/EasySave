@@ -1,17 +1,22 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'background/background_entry.dart' as bg;
+import 'core/dev_log.dart';
 import 'pages/main_shell.dart';
 import 'services/album_name_registry.dart';
 import 'services/backup/startup_backup_coordinator.dart';
 import 'services/bubble_service.dart';
 import 'services/download_manager.dart';
+import 'services/crash_report.dart';
 import 'services/drive_backup_state.dart';
+import 'services/frame_timing_log.dart';
 import 'services/gallery_locator_service.dart';
 import 'services/heic_self_check.dart';
 import 'services/host_bridge.dart';
+import 'services/history_db.dart';
 import 'services/live_badge_repair_service.dart';
 import 'services/network_status.dart';
 import 'services/preview_route_observer.dart';
@@ -29,6 +34,14 @@ void backgroundMain() {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Local thumbnails decode at 160 px (media grid) or 400 px (waterfall
+  // cover), about 100 KB and 640 KB each. Flutter's 100 MB default keeps some
+  // 160 covers; one and a half times that lets the first screens of a long
+  // list stay in the cache while the cards next to them decode.
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 320 << 20;
+  CrashReport.install();
+  await CrashReport.reportPrevious();
+  FrameTimingLog.instance.setEnabled((await AppSettings.load()).recordFrameTiming);
   // Let the native HostService tell us when the background engine wrote
   // history, and pick up an error notification tapped at cold start.
   HostBridge.init();
@@ -45,6 +58,7 @@ Future<void> main() async {
   // the history page — otherwise a badge waits for the next page refresh when
   // the app is opened while the bubble engine is still uploading.
   unawaited(DriveBackupCoordinator.instance.ensureInitialized());
+  unawaited(_repairDriveIndexesOnce());
   await ParserManager.instance.init(canUpdate: true);
   unawaited(ParserManager.instance.checkForUpdates(trigger: 'startup'));
   // v1.8: Cold-start backup evaluation (ensures empty history check runs before auto-backup)
@@ -71,6 +85,23 @@ Future<void> main() async {
       }
     });
   });
+}
+
+Future<void> _repairDriveIndexesOnce() async {
+  const key = 'driveItemIndexRepair135';
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(key) == true) return;
+    final coordinator = DriveBackupCoordinator.instance;
+    if (!await coordinator.refresh() || coordinator.allJobs.isEmpty) return;
+    final db = await HistoryDb.instance();
+    final backups = coordinator.allJobs;
+    final dry = await db.repairDriveItemIndexes(backups, dryRun: true);
+    await DevLog.write('DRIVE', '[DRIVE] item_index_repair_preview checked=${dry.checked} fixed=${dry.fixed}');
+    final result = await db.repairDriveItemIndexes(backups, dryRun: false);
+    await DevLog.write('DRIVE', '[DRIVE] item_index_repair checked=${result.checked} fixed=${result.fixed}');
+    await prefs.setBool(key, true);
+  } catch (_) {}
 }
 
 class EasySaveApp extends StatelessWidget {

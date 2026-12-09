@@ -25,6 +25,7 @@ class FakeMediaPublisher : MediaPublisher {
     )
 
     val entries = mutableMapOf<String, Entry>()
+    val restoredTimes = mutableMapOf<String, Long>()
     private var idCounter = 1000
 
     override fun exists(relativePath: String, displayName: String): Boolean {
@@ -40,13 +41,33 @@ class FakeMediaPublisher : MediaPublisher {
         displayName: String,
         mime: String,
         sourceFile: File,
-    ): PublishedHandle {
+    ): PublishedHandle = insert(relativePath, displayName, mime, restored = false)
+
+    override fun insertPendingRestored(
+        relativePath: String,
+        displayName: String,
+        mime: String,
+        sourceFile: File,
+    ): PublishedHandle = insert(relativePath, displayName, mime, restored = true)
+
+    override fun publishRestored(
+        handle: PublishedHandle,
+        md5: String,
+        size: Long,
+        mime: String,
+        originalTime: Long,
+    ): PublishedMedia {
+        restoredTimes[handle.mediaId] = originalTime
+        return publish(handle, md5, size, mime)
+    }
+
+    private fun insert(relativePath: String, displayName: String, mime: String, restored: Boolean): PublishedHandle {
         val isSidecar = displayName.endsWith(".xmp")
         if (isSidecar) {
-            ExportNames.requireClean(displayName.removeSuffix(".xmp"))
+            if (!restored) ExportNames.requireClean(displayName.removeSuffix(".xmp"))
             require(mime == PairSavePolicy.SIDECAR_MIME) { "Invalid sidecar MIME: $mime" }
         } else {
-            ExportNames.requireClean(displayName)
+            if (!restored) ExportNames.requireClean(displayName)
             MediaImportPolicy.requireAllowed(mime)
         }
         check(!exists(relativePath, displayName)) { "Target filename already exists: $displayName" }
@@ -104,6 +125,10 @@ class FakeMediaPublisher : MediaPublisher {
         if (entry != null && entry.isPending) {
             entries.remove(mediaId)
         }
+    }
+
+    override fun deleteRestored(mediaId: String) {
+        entries.remove(mediaId)
     }
 
     override fun openSeekableInput(mediaId: String): SeekableInput {

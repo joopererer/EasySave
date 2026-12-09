@@ -496,13 +496,19 @@ void main() {
         expect(find.text('下载中 42% · 0/1 项'), findsOneWidget);
         expect(find.text('下载中 42%'), findsOneWidget);
 
-        // DownloadingOverlay (History card)
+        // DownloadingOverlay (History card): the page passes the batch as
+        // scalars, mirroring _DownloadCardState.of (transferState aggregated
+        // from jobs, totalKnown from expectedBytes).
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
               body: DownloadingOverlay(
                 progress: batch.progress,
-                batch: batch,
+                paused: batch.isPaused,
+                userPaused: batch.isUserPaused,
+                statusText: batch.statusText,
+                transferState: 'running',
+                totalKnown: true,
               ),
             ),
           ),
