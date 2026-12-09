@@ -5,9 +5,24 @@
 
 ## 当前版本
 
-- App：**v1.12.1**（versionCode 81）。下一版 **v2.0**。
+- App：**v1.15.0**（versionCode 147）。下一版 **v1.16（释放空间）**。
 - 内置 parser：**1.4.17**（manifestVersion 14）。
-- versionCode 规则：正式 App 的下一个 versionCode 须 ≥ 82。
+- versionCode 规则：正式 App 的下一个 versionCode 须 ≥ 148。
+
+## v1.15（已完成）
+
+- [x] 从 Google Drive 恢复：云端目录增量同步与本地缓存、`CloudRestorePage`、按需/批量恢复到本机相册（走 `TransferService` 统一传输队列，支持断点续传）及平台子目录归档（`EasySave/<platform>/`）。
+- [x] 「仅在云端」筛选与「显示已删除」开关：区分本地缺失与云端可恢复状态，云端有备份直接恢复，双端缺失引导重新解析预览。
+- [x] 云端缩略图：Drive 云端缩略图加载、视频取帧与失败冷却缓存。
+- [x] 高清预览与保存复用：大图后台加载保存同款高清候选（200ms 淡入、保持缩放平移、邻页预取与滑动取消），无全局索引并发安全的 `PreviewHdCache`（~300MB LRU / 24h TTL）跨主界面与悬浮球共享，命中后经原生传输引擎复用本地文件落盘（完整 XMP、历史确认与 Drive 自动备份）。
+- [x] 分享「选择下载」优化：改用 `TYPE_APPLICATION` 关联共享 Activity，修复悬浮选择面板闪退/无响应问题。
+- [x] 快速滚动条与已保存页优化：放大抓取热区与系统手势排除、1:1 跟随拖动、1.5 秒后收起并隐藏标签；离线冷启动延迟重操作、拖动占位框、回到顶部缩略图优先队列、图标化工具栏与创作者 2×2 封面修复。
+- [x] 修复 `_unreadableIds` 导致的视频「不在本机」误判、统一剪贴板去重、修复部分 Live 图配对与重新下载路径。
+
+## v1.16（下一步：释放空间）
+
+- [ ] 对已确认备份到 Google Drive 的媒体，支持手动删除本机相册副本并保留历史记录与「仅在云端」状态，释放手机存储空间。
+- [ ] 支持按规则（如按时间、相册或已备份校验）筛选与批量释放空间。
 
 ## v1.11
 
@@ -115,7 +130,6 @@
       可能需要登录时提供「去登录」，不要只给「重试」。
 - [ ] **TikTok `REGION_RESTRICTED`** 文案改为说明「该内容在当前地区不可用，登录无法解决」，
       避免用户尝试登录。
-- [ ] **技术债：`SelectPanelSavedPreviewTest` 异步等待竞态**：`app/android/app/src/test/kotlin/com/james/easysave/SelectPanelSavedPreviewTest.kt` 使用固定 `Thread.sleep(300)` 等待后台解码线程投递到主线程，在并发测试或高 CPU 负载下可能超时导致断言失败；后续应改为轮询等待条件（或可控的同步/latch 机制）。
 
 ---
 
@@ -447,11 +461,17 @@ Cookie 只在内存中传递，不写入日志、诊断信息或备份。
 - **微信视频号**：视频加密，只能在 PC 端通过代理实现，不符合本项目架构，**不要尝试实现**。
 - **YouTube**：EasySave 不内置下载，统一交给 Seal 处理（见 v1.2）。原因：需要 JS 运行时和 PO Token，Seal 在 Android 上 2026 年仍频繁出现 403 和机器人验证；内置 yt-dlp 会让 APK 增加数十 MB；违反 YouTube 条款和应用商店政策。**不要尝试内置 yt-dlp 或 youtubedl-android**。
 
-## 技术债（缩略图性能 · build 146 记录）
+## 技术债（v1.15 收尾汇总）
 
-- [ ] 缩略图加载与相册重操作解耦、排队与解码超时分离
-  - **诊断结论**：已保存页的缩略图解码（AssetEntityImageProvider）、单条资产查询（getAssetByIdAsync）、相册刷新（efresh-media / preloadMediaIds）、相册扫描（efresh-scan / scanAlbum）、queryFixedMedia、HistoryRebuildService 与 Saver 均共用 photo_manager 插件的同一个原生线程池。build 145 日志中 ThumbStat 出现长期 ok=0、inflight=83–85 不降且伴随 efresh-media-failed ms=5005 / efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即计入 inflight，而 _armWatchdogTimer() 在 build 143 改为拿到队列槽位进入 _attachProviderStream() 才启动；当原生线程池被重操作阻塞时，队列中等待的 ~80 个请求从未启动超时计时器，导致 inflight 永久挂起。
+- [ ] **缩略图加载与相册重操作解耦、排队与解码超时分离**（build 146 记录）
+  - **诊断结论**：已保存页的缩略图解码（AssetEntityImageProvider）、单条资产查询（getAssetByIdAsync）、相册刷新（
+efresh-media / preloadMediaIds）、相册扫描（
+efresh-scan / scanAlbum）、queryFixedMedia、HistoryRebuildService 与 Saver 均共用 photo_manager 插件的同一个原生线程池。build 145 日志中 ThumbStat 出现长期 ok=0、inflight=83–85 不降且伴随 
+efresh-media-failed ms=5005 / 
+efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即计入 inflight，而 _armWatchdogTimer() 在 build 143 改为拿到队列槽位进入 _attachProviderStream() 才启动；当原生线程池被重操作阻塞时，队列中等待的 ~80 个请求从未启动超时计时器，导致 inflight 永久挂起。
   - **ContentResolver.loadThumbnail() 替代方案评估（未实现，供后续立项参考）**：Android 10+ 改用 ContentResolver.loadThumbnail(uri, Size, CancellationSignal)（Android 9 及以下回退 MediaStore.Images/Video.Thumbnails），配合自建支持优先级与取消的线程池及应用私有磁盘缩略图缓存。
     - 涉及改动文件：原生侧 NativeChannels.kt、NativeThumbBitmaps.kt / NativeLocalBitmap.kt、ThumbnailQueues.kt；Dart 侧 VerifiedAssetImage（自定义 ImageProvider 替代 AssetEntityImageProvider）、LocalThumbnailQueue。
     - 三项主要风险：1）快速滑出视口取消 CancellationSignal 与写盘缓存的竞态（必须先写临时文件再原子重命名，防止半截损坏）；2）mediaId 到图片/视频 ContentUri 的映射、视频首帧与 EXIF 旋转一致性，以及部分厂商 ROM 系统媒体服务 IPC 限流（并发度仍需控制在 4–6）；3）与 PreviewHdCache、SharedPreviewCache 叠加后的磁盘总预算与 LRU 淘汰协调。
   - **待办（超时拆分）**：build 146 为防止 inflight 永久卡住，已暂时将 5 秒看门狗改回在 _startWatchdogAdmitted()（进入队列时）启动；后续应将「排队等待超时」与「原生解码超时」拆开计时与上报，避免启动或突发请求排队时误报 queue_timeout。
+- [ ] **SelectPanelSavedPreviewTest 异步等待竞态**：pp/android/app/src/test/kotlin/com/james/easysave/SelectPanelSavedPreviewTest.kt 使用固定 Thread.sleep(300) 等待后台解码线程投递到主线程，在并发测试或高 CPU 负载下可能超时导致断言失败；后续应改为轮询等待条件（或可控的同步/latch 机制）。
+- [ ] **ProvenanceEmbedderTest 1.4GB 临时文件开销**：pp/test/provenance_embedder_test.dart 在测试大文件/边界场景时会构造约 1.4GB 的临时文件，占用较高磁盘 I/O 与空间；后续可改为稀疏文件、流式校验或更轻量的边界测试设计。
