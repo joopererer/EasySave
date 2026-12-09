@@ -12,6 +12,7 @@ import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
 import 'drive_upload_service.dart' show DriveUploadJobStatus;
+import 'gallery_locator_service.dart';
 import 'media_header_service.dart';
 import 'site_registry.dart';
 
@@ -172,7 +173,8 @@ class HistoryFile {
     driveFileId:
         map['drive_file_id'] as String? ?? map['driveFileId'] as String?,
     mimeType: map['mime_type'] as String? ?? map['mimeType'] as String?,
-    freedAt: (map['freed_at'] as num?)?.toInt() ?? (map['freedAt'] as num?)?.toInt(),
+    freedAt:
+        (map['freed_at'] as num?)?.toInt() ?? (map['freedAt'] as num?)?.toInt(),
   );
 
   HistoryFile copyWith({
@@ -758,7 +760,11 @@ class HistoryRecord {
       final image = local.any((file) => file.isImage);
       final video = local.any((file) => !file.isImage);
       final type = items[index].type;
-      if (type == 'live' ? !image || !video : type == 'video' ? !video : !image) {
+      if (type == 'live'
+          ? !image || !video
+          : type == 'video'
+          ? !video
+          : !image) {
         return false;
       }
     }
@@ -1499,6 +1505,7 @@ class HistoryDb {
     bool userSave = false,
     int? downloadStartedAt,
     String source = 'unspecified',
+    Future<bool> Function(String mediaId)? isMediaPresent,
   }) async {
     validateHistoryFiles(record.files);
     DevLog.write(
@@ -1506,18 +1513,52 @@ class HistoryDb {
       'history write post=${record.postId} files=${record.files.length} '
           'restoreDeleted=$restoreDeleted',
     );
+    final isRecovery = source == 'download-recovery';
+    final locator = GalleryLocatorService.instance;
+    final presenceProbe =
+        isMediaPresent ?? (locator.canVerifyPresence ? locator.isPresent : null);
+    final validMediaIds = <String>{};
+    if (isRecovery && presenceProbe != null) {
+      final preExisting =
+          await _getByPostUrl(_db, record.postUrl, includeDeleted: true) ??
+          await _getByPostId(
+            _db,
+            record.postId,
+            includeDeleted: true,
+            platform: record.platform,
+          );
+      final candidateIds = <String>{
+        for (final f in record.files)
+          if (f.mediaId != null && f.mediaId!.isNotEmpty) f.mediaId!,
+        if (preExisting != null)
+          for (final f in preExisting.files)
+            if (f.mediaId != null && f.mediaId!.isNotEmpty) f.mediaId!,
+      };
+      for (final id in candidateIds) {
+        try {
+          if (await presenceProbe(id)) {
+            validMediaIds.add(id);
+          }
+        } catch (_) {}
+      }
+    }
     HistoryRecord? committedRecord;
     HistoryRecord? existingSnapshot;
     var mergedKept = 0;
     var mergedDropped = 0;
     final writtenCount = await _writeTransaction<int?>((txn) async {
-      final removed = await txn.query('removed_posts',
-          where: 'platform = ? AND post_id = ?',
-          whereArgs: [record.platform, record.postId]);
+      final removed = await txn.query(
+        'removed_posts',
+        where: 'platform = ? AND post_id = ?',
+        whereArgs: [record.platform, record.postId],
+      );
       if (removed.isNotEmpty) {
         if (!userSave) return null;
-        await txn.delete('removed_posts', where: 'platform = ? AND post_id = ?',
-            whereArgs: [record.platform, record.postId]);
+        await txn.delete(
+          'removed_posts',
+          where: 'platform = ? AND post_id = ?',
+          whereArgs: [record.platform, record.postId],
+        );
       }
       if (downloadStartedAt != null) {
         final barriers = await txn.query(
@@ -1560,7 +1601,10 @@ class HistoryDb {
                 (f) =>
                     isSavedHistoryFile(f) ||
                     isDeletedHistoryFile(f) ||
-                    isCloudOnlyHistoryFile(f),
+                    isCloudOnlyHistoryFile(f) ||
+                    (isRecovery &&
+                        (f.status == FileStatus.notFound ||
+                            f.status == FileStatus.unknown)),
               );
         final carriedKeys = <String>{};
         final fileMap = <String, HistoryFile>{};
@@ -1573,8 +1617,42 @@ class HistoryDb {
           }
           fileMap[key] = f;
         }
+        final existingByKey = <String, HistoryFile>{
+          for (final f in existing.files) '${f.itemIndex}_${f.isImage}': f,
+        };
         for (final f in record.files) {
-          fileMap['${f.itemIndex}_${f.isImage}'] = f;
+          final key = '${f.itemIndex}_${f.isImage}';
+          if (isRecovery) {
+            final cur = existingByKey[key];
+            final incomingId = f.mediaId?.trim() ?? '';
+            final incomingValid = incomingId.isNotEmpty &&
+                (presenceProbe == null || validMediaIds.contains(incomingId));
+            if (cur != null) {
+              if (cur.status == FileStatus.cloudOnly ||
+                  cur.status == FileStatus.deleted) {
+                continue;
+              }
+              if (cur.status == FileStatus.found &&
+                  cur.mediaId != null &&
+                  cur.mediaId!.isNotEmpty &&
+                  (presenceProbe == null ||
+                      validMediaIds.contains(cur.mediaId!))) {
+                continue;
+              }
+              if ((cur.status == FileStatus.unknown ||
+                      cur.status == FileStatus.notFound ||
+                      cur.status == FileStatus.found) &&
+                  incomingValid) {
+                fileMap[key] = f;
+              }
+              continue;
+            }
+            if (incomingValid || f.status != FileStatus.found) {
+              fileMap[key] = f;
+            }
+            continue;
+          }
+          fileMap[key] = f;
         }
         final sortedFiles = fileMap.values.toList()
           ..sort((a, b) {
@@ -1610,6 +1688,15 @@ class HistoryDb {
             ? record.createdAt
             : existing.createdAt;
 
+        final resolvedDownloadError =
+            isRecovery &&
+                record.files.isEmpty &&
+                mergedFiles.any(
+                  (f) =>
+                      isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f),
+                )
+            ? null
+            : record.downloadError;
         final mergedRecord = HistoryRecord(
           id: existing.id,
           platform: record.platform,
@@ -1641,7 +1728,7 @@ class HistoryDb {
           isDeleted: restoreDeleted ? false : existing.isDeleted,
           // The newest write states the download outcome: a placeholder or a
           // successful save clears it, a failed terminal write or restore sets it.
-          downloadError: record.downloadError,
+          downloadError: resolvedDownloadError,
         );
         final nextMap = mergedRecord.toMap();
         final prevMap = existing.toMap();
@@ -1783,7 +1870,8 @@ class HistoryDb {
       if (barriers.isNotEmpty) return null;
       final files = List<HistoryFile>.of(record.files);
       final index = files.indexWhere(
-        (file) => DriveBackupCoordinator.assetIdForFile(record, file) == assetId,
+        (file) =>
+            DriveBackupCoordinator.assetIdForFile(record, file) == assetId,
       );
       if (index < 0) return null;
       final original = files[index];
@@ -2449,9 +2537,11 @@ class HistoryDb {
     await _writeTransaction<void>((txn) async {
       await txn.delete('history_records');
       for (final record in records) {
-        final removed = await txn.query('removed_posts',
-            where: 'platform = ? AND post_id = ?',
-            whereArgs: [record.platform, record.postId]);
+        final removed = await txn.query(
+          'removed_posts',
+          where: 'platform = ? AND post_id = ?',
+          whereArgs: [record.platform, record.postId],
+        );
         if (removed.isNotEmpty) continue;
         final map = record.toMap()
           ..remove('id')
@@ -2520,12 +2610,19 @@ class HistoryDb {
           final hasLocal =
               isLocalPresent?.call(f) ??
               (f.mediaId != null && f.mediaId!.isNotEmpty);
-          final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
+          final driveId = DriveBackupCoordinator.instance.cloudFileId(
+            existing,
+            f,
+          );
           if (hasLocal) {
-            nextFiles.add(f.copyWith(status: FileStatus.found, clearFreedAt: true));
+            nextFiles.add(
+              f.copyWith(status: FileStatus.found, clearFreedAt: true),
+            );
             recoveredAny = true;
           } else if (driveId != null) {
-            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId));
+            nextFiles.add(
+              f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId),
+            );
             recoveredAny = true;
           } else {
             nextFiles.add(f);
@@ -2602,12 +2699,19 @@ class HistoryDb {
                 (localPresent == true && f.status != FileStatus.found))) {
           final hasLocal =
               localPresent ?? (f.mediaId != null && f.mediaId!.isNotEmpty);
-          final driveId = DriveBackupCoordinator.instance.cloudFileId(existing, f);
+          final driveId = DriveBackupCoordinator.instance.cloudFileId(
+            existing,
+            f,
+          );
           if (hasLocal) {
-            nextFiles.add(f.copyWith(status: FileStatus.found, clearFreedAt: true));
+            nextFiles.add(
+              f.copyWith(status: FileStatus.found, clearFreedAt: true),
+            );
             changed = true;
           } else if (driveId != null) {
-            nextFiles.add(f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId));
+            nextFiles.add(
+              f.copyWith(status: FileStatus.cloudOnly, driveFileId: driveId),
+            );
             changed = true;
           } else {
             nextFiles.add(f);
@@ -2785,13 +2889,18 @@ class HistoryDb {
     final byDriveId = <String, List<DriveUploadJobStatus>>{};
     for (final backup in backups) {
       final id = backup.driveFileId;
-      if (id == null || id.isEmpty || backup.isPostJson || backup.itemIndex < 1) {
+      if (id == null ||
+          id.isEmpty ||
+          backup.isPostJson ||
+          backup.itemIndex < 1) {
         continue;
       }
       byDriveId.putIfAbsent(id, () => []).add(backup);
     }
 
-    Future<({int checked, int fixed})> inspect(DatabaseExecutor database) async {
+    Future<({int checked, int fixed})> inspect(
+      DatabaseExecutor database,
+    ) async {
       var checked = 0;
       var fixed = 0;
       for (final row in await database.query('history_records')) {
@@ -2804,13 +2913,17 @@ class HistoryDb {
           final matches = byDriveId[file.driveFileId];
           if (matches == null || matches.length != 1) continue;
           final backup = matches.single;
-          if (backup.platform != record.platform || backup.postId != record.postId ||
+          if (backup.platform != record.platform ||
+              backup.postId != record.postId ||
               backup.role != DriveBackupCoordinator.roleForFile(file) ||
               backup.itemIndex == file.itemIndex) {
             continue;
           }
-          if (files.any((other) =>
-              other.itemIndex == backup.itemIndex && other.isImage == file.isImage)) {
+          if (files.any(
+            (other) =>
+                other.itemIndex == backup.itemIndex &&
+                other.isImage == file.isImage,
+          )) {
             continue;
           }
           files[index] = file.copyWith(itemIndex: backup.itemIndex);
@@ -2820,7 +2933,11 @@ class HistoryDb {
         if (changed && !dryRun) {
           await database.update(
             'history_records',
-            {'files_json': jsonEncode(files.map((file) => file.toMap()).toList())},
+            {
+              'files_json': jsonEncode(
+                files.map((file) => file.toMap()).toList(),
+              ),
+            },
             where: 'id = ?',
             whereArgs: [record.id],
           );
@@ -2829,7 +2946,9 @@ class HistoryDb {
       return (checked: checked, fixed: fixed);
     }
 
-    final result = dryRun ? await inspect(_db) : await _writeTransaction(inspect);
+    final result = dryRun
+        ? await inspect(_db)
+        : await _writeTransaction(inspect);
     if (!dryRun && result.fixed != 0) {
       _knownRecords.clear();
       notifyChanged('Drive item indexes repaired');

@@ -365,6 +365,8 @@ class GalleryLocatorService extends ChangeNotifier {
   @visibleForTesting
   bool? hasAccessForTesting;
   bool get hasAccess => hasAccessForTesting ?? _permission.hasAccess;
+  bool get canVerifyPresence =>
+      hasAccess || _nativeIds != null || presenceProbeForTesting != null;
   bool get isDenied =>
       _permission == PermissionState.denied ||
       _permission == PermissionState.restricted;

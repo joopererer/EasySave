@@ -360,6 +360,13 @@ abstract final class BackupService {
         } else if (indexed) {
           notOnDevice++;
         }
+        final existingFile = existing?.files
+            .where((ef) => ef.itemIndex == f.itemIndex && ef.isImage == isImage)
+            .firstOrNull;
+        final keepExistingCloudOnly =
+            match == null &&
+            existingFile?.status == FileStatus.cloudOnly &&
+            existingFile?.freedAt != null;
         files.add(
           HistoryFile(
             filename: match?.asset.title ?? f.filename,
@@ -367,7 +374,7 @@ abstract final class BackupService {
             mediaId: match?.asset.id,
             status: match != null
                 ? FileStatus.found
-                : (f.status == BackupFileStatus.cloudOnly
+                : (keepExistingCloudOnly || f.status == BackupFileStatus.cloudOnly
                       ? FileStatus.cloudOnly
                       : (indexed ? FileStatus.notFound : FileStatus.unknown)),
             itemIndex: f.itemIndex,
@@ -377,6 +384,8 @@ abstract final class BackupService {
             itemCount: f.itemCount,
             capturedBy: f.capturedBy,
             size: f.size,
+            driveFileId: keepExistingCloudOnly ? existingFile?.driveFileId : null,
+            freedAt: keepExistingCloudOnly ? existingFile?.freedAt : null,
           ),
         );
       }
