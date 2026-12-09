@@ -147,6 +147,8 @@ void main() {
       expect(inserted, isNotNull);
 
       final locator = GalleryLocatorService.instance;
+      locator.hasAccessForTesting = true;
+      locator.presenceProbeForTesting = (id) async => id == '777';
       locator.setScannedForTesting(
         scanned: true,
         permission: PermissionState.authorized,
@@ -206,6 +208,8 @@ void main() {
       final inserted = await db.getByPostId('post_unmark_none', platform: 'xhs');
 
       final locator = GalleryLocatorService.instance;
+      locator.hasAccessForTesting = true;
+      locator.presenceProbeForTesting = (id) async => id == '777';
       locator.setScannedForTesting(
         scanned: true,
         permission: PermissionState.authorized,

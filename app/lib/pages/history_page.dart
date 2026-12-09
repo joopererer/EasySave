@@ -4832,7 +4832,11 @@ recoverFreedFilesFromLocator(
         record.postId,
         platform: record.platform,
       );
-      if (asset != null) {
+      final isValidAsset = asset != null &&
+          asset.id.isNotEmpty &&
+          !asset.id.startsWith('fixed:') &&
+          await locator.isPresent(asset.id);
+      if (isValidAsset) {
         var relPath = f.relativePath;
         if (relPath == null || relPath.isEmpty) {
           relPath = await locator.getRelativePath(asset);

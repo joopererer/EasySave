@@ -130,6 +130,11 @@
       可能需要登录时提供「去登录」，不要只给「重试」。
 - [ ] **TikTok `REGION_RESTRICTED`** 文案改为说明「该内容在当前地区不可用，登录无法解决」，
       避免用户尝试登录。
+- [ ] **技术债（`v115_preview_hd_cache_test` 并发负载敏感）**：`v115_preview_hd_cache_test` 在
+      `flutter test` 全速并发时会超时（build 150 门禁临时使用了 `-j 2`）；以后门禁仍默认全速并发，
+      需要修复该测试对负载的敏感。
+- [ ] **技术债（`FreedThumbStore` 跨层查库）**：`FreedThumbStore` 目前在原生层直接只读查询
+      `easysave_history.db` 判断哪些缩略图仍处于 `cloudOnly` 释放状态；以后可考虑改为由 Dart 层传入。
 
 ---
 

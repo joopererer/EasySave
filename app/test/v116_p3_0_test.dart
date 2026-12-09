@@ -114,6 +114,7 @@ void main() {
   group('HistoryDb freed lifecycle & recentSavedRecords', () {
     test('markFilesFreed sets cloudOnly + freedAt, keeps recentSavedRecords, and recordDriveRestore clears freedAt', () async {
       final db = await HistoryDb.instance();
+      await db.clear();
       await db.upsert(
         HistoryRecord(
           platform: 'xhs',

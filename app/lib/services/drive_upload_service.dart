@@ -498,27 +498,53 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
-  /// v1.16 P3-1: Generates persistent 420px JPEG thumbnails in
+  /// v1.16 P3-1/P3-2: Generates persistent 420px JPEG thumbnails in
   /// `filesDir/freed_thumbs/` for local media items before freeing space.
-  static Future<Map<String, int>> generateFreedThumbs(
+  /// Returns summary counts (`total`, `ok`, `failed`, `ms`) and per-item
+  /// `results` (`assetId`, `mediaId`, `ok`, `reason`).
+  static Future<FreedThumbGenBatchResult> generateFreedThumbs(
     List<Map<String, String>> items,
   ) async {
     if (items.isEmpty) {
-      return const {'total': 0, 'ok': 0, 'failed': 0, 'ms': 0};
+      return const FreedThumbGenBatchResult(
+        total: 0,
+        ok: 0,
+        failed: 0,
+        ms: 0,
+        results: [],
+      );
     }
     try {
       final res = await _channel.invokeMapMethod<Object?, Object?>(
         'generateFreedThumbs',
         {'items': items},
       );
-      return {
-        'total': (res?['total'] as num?)?.toInt() ?? 0,
-        'ok': (res?['ok'] as num?)?.toInt() ?? 0,
-        'failed': (res?['failed'] as num?)?.toInt() ?? 0,
-        'ms': (res?['ms'] as num?)?.toInt() ?? 0,
-      };
+      final rawResults = (res?['results'] as List<Object?>?) ?? const [];
+      final parsedResults = <FreedThumbGenItemResult>[
+        for (final r in rawResults)
+          if (r is Map<Object?, Object?>)
+            FreedThumbGenItemResult(
+              assetId: (r['assetId'] as String?) ?? '',
+              mediaId: (r['mediaId'] as String?) ?? '',
+              ok: r['ok'] == true,
+              reason: r['reason'] as String?,
+            ),
+      ];
+      return FreedThumbGenBatchResult(
+        total: (res?['total'] as num?)?.toInt() ?? 0,
+        ok: (res?['ok'] as num?)?.toInt() ?? 0,
+        failed: (res?['failed'] as num?)?.toInt() ?? 0,
+        ms: (res?['ms'] as num?)?.toInt() ?? 0,
+        results: parsedResults,
+      );
     } on MissingPluginException {
-      return const {'total': 0, 'ok': 0, 'failed': 0, 'ms': 0};
+      return const FreedThumbGenBatchResult(
+        total: 0,
+        ok: 0,
+        failed: 0,
+        ms: 0,
+        results: [],
+      );
     }
   }
 
@@ -605,5 +631,35 @@ class DriveUploadService {
     );
     return res ?? 0;
   }
+}
+
+class FreedThumbGenItemResult {
+  const FreedThumbGenItemResult({
+    required this.assetId,
+    required this.mediaId,
+    required this.ok,
+    this.reason,
+  });
+
+  final String assetId;
+  final String mediaId;
+  final bool ok;
+  final String? reason;
+}
+
+class FreedThumbGenBatchResult {
+  const FreedThumbGenBatchResult({
+    required this.total,
+    required this.ok,
+    required this.failed,
+    required this.ms,
+    required this.results,
+  });
+
+  final int total;
+  final int ok;
+  final int failed;
+  final int ms;
+  final List<FreedThumbGenItemResult> results;
 }
 

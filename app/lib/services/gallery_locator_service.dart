@@ -603,7 +603,14 @@ class GalleryLocatorService extends ChangeNotifier {
   Future<void> scanAlbum({bool force = false}) async {
     if (!hasAccess) return;
     if (_scanned && !force) return;
-    if (_isScanning) return;
+    if (_isScanning) {
+      if (!force) return;
+      final deadline = DateTime.now().add(const Duration(seconds: 6));
+      while (_isScanning && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (_isScanning) return;
+    }
 
     _isScanning = true;
     _indexComplete = false;
@@ -1022,6 +1029,9 @@ class GalleryLocatorService extends ChangeNotifier {
   }
 
   Future<bool> _isCandidateUsable(AssetEntity asset) async {
+    if (isFixedFileReference(asset.id)) {
+      return false;
+    }
     final rel = await getRelativePath(asset);
     if (rel != null &&
         rel.isNotEmpty &&
@@ -1307,9 +1317,9 @@ class GalleryLocatorService extends ChangeNotifier {
     final updatedFiles = <HistoryFile>[];
 
     for (final file in record.files) {
-      // A row the user deleted in the app is a decision, not an observation:
-      // the album scan neither revisits it nor brings it back.
-      if (isDeletedHistoryFile(file)) {
+      // Rows deleted by the user or freed to cloudOnly are intentional states:
+      // background album scans neither revisit them nor flip them back to found.
+      if (isDeletedHistoryFile(file) || isCloudOnlyHistoryFile(file)) {
         updatedFiles.add(file);
         continue;
       }

@@ -200,4 +200,34 @@ class FreedThumbStoreTest {
             freedDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `two-tier LRU evicts restored files before still-freed cloudOnly files`() = runBlocking {
+        val dir = Files.createTempDirectory("freed-thumbs-2tier").toFile()
+        try {
+            var clock = 1_700_000_000_000L
+            val cloudOnlyIds = setOf("xhs:still_freed#1:main")
+            val store = FreedThumbStore(
+                directory = dir,
+                maxBytes = 6L,
+                clock = { clock.also { clock += 2_000L } },
+                cloudOnlyHashesProvider = {
+                    cloudOnlyIds.map { FreedThumbStore.sha256(it) }.toSet()
+                },
+            )
+            // Write "still_freed" first (oldest lastModified!)
+            assertTrue(store.writeBytes("xhs:still_freed#1:main", byteArrayOf(1, 2, 3)))
+            // Write "restored" later (newer lastModified!)
+            assertTrue(store.writeBytes("xhs:restored#1:main", byteArrayOf(4, 5, 6)))
+            // Adding a 3rd entry (total 9 > 6) must evict "restored" in Tier 1 even though
+            // "still_freed" is older!
+            assertTrue(store.writeBytes("xhs:restored2#1:main", byteArrayOf(7, 8, 9)))
+
+            assertTrue(store.exists("xhs:still_freed#1:main"))
+            assertFalse(store.exists("xhs:restored#1:main"))
+            assertTrue(store.exists("xhs:restored2#1:main"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

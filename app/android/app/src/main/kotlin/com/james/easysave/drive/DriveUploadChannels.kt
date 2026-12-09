@@ -681,7 +681,10 @@ object DriveUploadChannels {
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
-        val freedThumbs = FreedThumbStore(java.io.File(appContext.filesDir, "freed_thumbs"))
+        val freedThumbs = FreedThumbStore(
+            directory = java.io.File(appContext.filesDir, "freed_thumbs"),
+            cloudOnlyHashesProvider = { FreedThumbStore.readCloudOnlyAssetHashes(appContext) },
+        )
         sharedFreedThumbs = freedThumbs
         val thumbnails = DriveCloudThumbnails(
             appContext, store, DriveApiClient(), auth.tokenProvider(appContext), checker,
@@ -832,7 +835,12 @@ object DriveUploadChannels {
                 val driveFileId = call.argument<String>("driveFileId").orEmpty()
                 val thumbnails = sharedThumbnails
                 val freedThumbs = sharedFreedThumbs
-                    ?: FreedThumbStore(java.io.File(context.applicationContext.filesDir, "freed_thumbs"))
+                    ?: FreedThumbStore(
+                        directory = java.io.File(context.applicationContext.filesDir, "freed_thumbs"),
+                        cloudOnlyHashesProvider = {
+                            FreedThumbStore.readCloudOnlyAssetHashes(context.applicationContext)
+                        },
+                    )
                 if (assetId.isBlank()) {
                     result.success(null)
                     return
@@ -851,7 +859,10 @@ object DriveUploadChannels {
             "generateFreedThumbs" -> {
                 val appContext = context.applicationContext
                 val freedThumbs = sharedFreedThumbs
-                    ?: FreedThumbStore(java.io.File(appContext.filesDir, "freed_thumbs")).also {
+                    ?: FreedThumbStore(
+                        directory = java.io.File(appContext.filesDir, "freed_thumbs"),
+                        cloudOnlyHashesProvider = { FreedThumbStore.readCloudOnlyAssetHashes(appContext) },
+                    ).also {
                         sharedFreedThumbs = it
                     }
                 val itemsRaw = (call.arguments as? Map<*, *>)?.get("items") as? List<*> ?: emptyList<Any?>()
@@ -860,21 +871,68 @@ object DriveUploadChannels {
                     var total = 0
                     var okCount = 0
                     var failedCount = 0
+                    val itemResults = mutableListOf<Map<String, Any?>>()
                     for (item in itemsRaw) {
                         val map = item as? Map<*, *> ?: continue
                         val assetId = (map["assetId"] as? String)?.trim().orEmpty()
                         val mediaId = (map["mediaId"] as? String)?.trim().orEmpty()
                         val fallbackMime = (map["mimeType"] as? String)?.trim().orEmpty()
-                        if (assetId.isBlank() || mediaId.isBlank()) continue
+                        if (assetId.isBlank() || mediaId.isBlank()) {
+                            if (assetId.isNotBlank() || mediaId.isNotBlank()) {
+                                total++
+                                failedCount++
+                                val reason = if (assetId.isBlank()) "invalid_asset_id" else "missing_media_id"
+                                itemResults.add(
+                                    mapOf(
+                                        "assetId" to assetId,
+                                        "mediaId" to mediaId,
+                                        "ok" to false,
+                                        "reason" to reason,
+                                    ),
+                                )
+                            }
+                            continue
+                        }
                         total++
                         val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
                         if (info == null) {
                             failedCount++
+                            DriveLog.d("[FREE] thumb_gen_fail asset=${DriveLog.shortHash(assetId)} reason=source_missing")
+                            itemResults.add(
+                                mapOf(
+                                    "assetId" to assetId,
+                                    "mediaId" to mediaId,
+                                    "ok" to false,
+                                    "reason" to "source_missing",
+                                ),
+                            )
                             continue
                         }
                         val mime = info.mimeType.ifBlank { fallbackMime }
-                        val ok = freedThumbs.generateFromMedia(appContext, assetId, info.uri, mime)
-                        if (ok) okCount++ else failedCount++
+                        val outcome = freedThumbs.generateFromMediaWithReason(appContext, assetId, info.uri, mime)
+                        if (outcome.ok) {
+                            okCount++
+                            itemResults.add(
+                                mapOf(
+                                    "assetId" to assetId,
+                                    "mediaId" to mediaId,
+                                    "ok" to true,
+                                    "reason" to null,
+                                ),
+                            )
+                        } else {
+                            failedCount++
+                            val reason = outcome.reason ?: "encode_failed"
+                            DriveLog.d("[FREE] thumb_gen_fail asset=${DriveLog.shortHash(assetId)} reason=$reason")
+                            itemResults.add(
+                                mapOf(
+                                    "assetId" to assetId,
+                                    "mediaId" to mediaId,
+                                    "ok" to false,
+                                    "reason" to reason,
+                                ),
+                            )
+                        }
                     }
                     val ms = System.currentTimeMillis() - started
                     DriveLog.d("[FREE] thumb_gen total=$total ok=$okCount failed=$failedCount ms=$ms")
@@ -885,6 +943,7 @@ object DriveUploadChannels {
                                 "ok" to okCount,
                                 "failed" to failedCount,
                                 "ms" to ms,
+                                "results" to itemResults,
                             ),
                         )
                     }
