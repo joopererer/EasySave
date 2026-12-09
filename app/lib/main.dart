@@ -13,6 +13,7 @@ import 'services/download_manager.dart';
 import 'services/crash_report.dart';
 import 'services/drive_backup_state.dart';
 import 'services/frame_timing_log.dart';
+import 'services/free_space_service.dart';
 import 'services/gallery_locator_service.dart';
 import 'services/heic_self_check.dart';
 import 'services/host_bridge.dart';
@@ -74,6 +75,12 @@ Future<void> main() async {
   // dialog can actually appear.
   WidgetsBinding.instance.addPostFrameCallback((_) {
     GalleryLocatorService.instance.ensurePermission().then((_) async {
+      if (GalleryLocatorService.instance.hasAccess) {
+        try {
+          await GalleryLocatorService.instance.scanAlbum();
+          await FreeSpaceService.instance.recoverJournal(onlyOnce: true);
+        } catch (_) {}
+      }
       // Fill the "albums I have used" list from the albums MediaStore reports
       // for the files we already located; the rebuild scan needs it.
       try {

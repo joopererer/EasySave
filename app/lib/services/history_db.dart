@@ -1315,7 +1315,7 @@ class HistoryDb {
     final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
     final db = await openDatabase(
       path,
-      version: 9,
+      version: 10,
       // Two engines (main UI isolate + background isolate) can hold a
       // connection to the same file. WAL lets readers work while a writer is
       // active, and busy_timeout makes a writer wait for the lock instead of
@@ -1337,6 +1337,7 @@ class HistoryDb {
           'CREATE TABLE IF NOT EXISTS resolved_post_links('
           'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
         );
+        await db.execute(_createFreeSpaceJournalSql);
         await db.execute(
           'CREATE INDEX IF NOT EXISTS history_visible_recent '
           'ON history_records(is_deleted, created_at DESC, id DESC)',
@@ -1346,26 +1347,29 @@ class HistoryDb {
           'ON history_records(LOWER(post_id))',
         );
       },
-      onCreate: (db, version) => db.execute(
-        'CREATE TABLE history_records('
-        'id INTEGER PRIMARY KEY AUTOINCREMENT,'
-        'platform TEXT NOT NULL,'
-        'platform_display_name TEXT,'
-        'post_id TEXT NOT NULL,'
-        'author_name TEXT,'
-        'title TEXT,'
-        'caption TEXT,'
-        'ai_label TEXT,'
-        'ai_label_source TEXT,'
-        'thumbnail_url TEXT,'
-        'post_url TEXT NOT NULL UNIQUE,'
-        'file_count INTEGER NOT NULL,'
-        'created_at INTEGER NOT NULL,'
-        'items_json TEXT,'
-        'files_json TEXT,'
-        'is_deleted INTEGER DEFAULT 0,'
-        'download_error TEXT)',
-      ),
+      onCreate: (db, version) async {
+        await db.execute(
+          'CREATE TABLE history_records('
+          'id INTEGER PRIMARY KEY AUTOINCREMENT,'
+          'platform TEXT NOT NULL,'
+          'platform_display_name TEXT,'
+          'post_id TEXT NOT NULL,'
+          'author_name TEXT,'
+          'title TEXT,'
+          'caption TEXT,'
+          'ai_label TEXT,'
+          'ai_label_source TEXT,'
+          'thumbnail_url TEXT,'
+          'post_url TEXT NOT NULL UNIQUE,'
+          'file_count INTEGER NOT NULL,'
+          'created_at INTEGER NOT NULL,'
+          'items_json TEXT,'
+          'files_json TEXT,'
+          'is_deleted INTEGER DEFAULT 0,'
+          'download_error TEXT)',
+        );
+        await db.execute(_createFreeSpaceJournalSql);
+      },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await db.execute(
@@ -1431,6 +1435,9 @@ class HistoryDb {
         }
         if (oldVersion < 9) {
           await _ensureFilesJsonCloudOnlySchemaV9(db);
+        }
+        if (oldVersion < 10) {
+          await db.execute(_createFreeSpaceJournalSql);
         }
       },
     );
@@ -1516,7 +1523,10 @@ class HistoryDb {
     final isRecovery = source == 'download-recovery';
     final locator = GalleryLocatorService.instance;
     final presenceProbe =
-        isMediaPresent ?? (locator.canVerifyPresence ? locator.isPresent : null);
+        isMediaPresent ??
+        ((locator.hasAccess || locator.presenceProbeForTesting != null)
+            ? locator.isPresent
+            : null);
     final validMediaIds = <String>{};
     if (isRecovery && presenceProbe != null) {
       final preExisting =
@@ -1625,7 +1635,8 @@ class HistoryDb {
           if (isRecovery) {
             final cur = existingByKey[key];
             final incomingId = f.mediaId?.trim() ?? '';
-            final incomingValid = incomingId.isNotEmpty &&
+            final incomingValid =
+                incomingId.isNotEmpty &&
                 (presenceProbe == null || validMediaIds.contains(incomingId));
             if (cur != null) {
               if (cur.status == FileStatus.cloudOnly ||
@@ -1692,8 +1703,7 @@ class HistoryDb {
             isRecovery &&
                 record.files.isEmpty &&
                 mergedFiles.any(
-                  (f) =>
-                      isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f),
+                  (f) => isSavedHistoryFile(f) || isCloudOnlyHistoryFile(f),
                 )
             ? null
             : record.downloadError;
@@ -2488,6 +2498,7 @@ class HistoryDb {
 
   Future<void> clear() async {
     final rows = await _db.delete('history_records');
+    await _db.delete('free_space_journal');
     _knownRecords.clear();
     notifyChanged('clear rows=$rows');
   }
@@ -2978,12 +2989,62 @@ class HistoryDb {
     return HistoryRecord.fromMap(rows.first);
   }
 
+  static const _createFreeSpaceJournalSql =
+      'CREATE TABLE IF NOT EXISTS free_space_journal('
+      'asset_id TEXT PRIMARY KEY,'
+      'media_id TEXT NOT NULL,'
+      'drive_file_id TEXT NOT NULL,'
+      'platform TEXT NOT NULL,'
+      'post_id TEXT NOT NULL,'
+      'record_id INTEGER NOT NULL,'
+      'file_key TEXT NOT NULL,'
+      'freed_at INTEGER NOT NULL)';
+
   /// Total count of non-deleted records.
   Future<int> countActive() async {
     final result = await _db.rawQuery(
       'SELECT COUNT(*) as count FROM history_records WHERE is_deleted = 0',
     );
     return (result.first['count'] as num?)?.toInt() ?? 0;
+  }
+
+  /// Persist pending free-space entries before calling OS delete confirmation.
+  Future<void> insertFreeSpaceJournalEntries(
+    List<FreeSpaceJournalEntry> entries,
+  ) async {
+    if (entries.isEmpty) return;
+    await _writeTransaction((txn) async {
+      final batch = txn.batch();
+      for (final e in entries) {
+        batch.insert(
+          'free_space_journal',
+          e.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<List<FreeSpaceJournalEntry>> listFreeSpaceJournalEntries() async {
+    final rows = await _db.query('free_space_journal', orderBy: 'freed_at ASC');
+    return rows.map(FreeSpaceJournalEntry.fromMap).toList();
+  }
+
+  Future<void> deleteFreeSpaceJournalEntries(Iterable<String> assetIds) async {
+    final ids = assetIds.where((id) => id.isNotEmpty).toList();
+    if (ids.isEmpty) return;
+    await _writeTransaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.delete(
+          'free_space_journal',
+          where: 'asset_id = ?',
+          whereArgs: [id],
+        );
+      }
+      await batch.commit(noResult: true);
+    });
   }
 
   /// Bring a record back after an undo.
@@ -3116,4 +3177,50 @@ bool _looksLikeVideo(String url) {
       path.endsWith('.mov') ||
       path.endsWith('.webm') ||
       path.endsWith('.m3u8');
+}
+
+class FreeSpaceJournalEntry {
+  const FreeSpaceJournalEntry({
+    required this.assetId,
+    required this.mediaId,
+    required this.driveFileId,
+    required this.platform,
+    required this.postId,
+    required this.recordId,
+    required this.fileKey,
+    required this.freedAt,
+  });
+
+  final String assetId;
+  final String mediaId;
+  final String driveFileId;
+  final String platform;
+  final String postId;
+  final int recordId;
+  final String fileKey;
+  final int freedAt;
+
+  Map<String, Object?> toMap() => {
+    'asset_id': assetId,
+    'media_id': mediaId,
+    'drive_file_id': driveFileId,
+    'platform': platform,
+    'post_id': postId,
+    'record_id': recordId,
+    'file_key': fileKey,
+    'freed_at': freedAt,
+  };
+
+  factory FreeSpaceJournalEntry.fromMap(Map<String, Object?> map) {
+    return FreeSpaceJournalEntry(
+      assetId: map['asset_id'] as String? ?? '',
+      mediaId: map['media_id'] as String? ?? '',
+      driveFileId: map['drive_file_id'] as String? ?? '',
+      platform: map['platform'] as String? ?? '',
+      postId: map['post_id'] as String? ?? '',
+      recordId: (map['record_id'] as num?)?.toInt() ?? 0,
+      fileKey: map['file_key'] as String? ?? '',
+      freedAt: (map['freed_at'] as num?)?.toInt() ?? 0,
+    );
+  }
 }

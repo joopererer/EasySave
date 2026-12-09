@@ -224,6 +224,7 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger.makeBackgroundTaskQueue())
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "supportsBatchDelete" -> result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
                     "deleteMedia" -> runOnUiThread { deleteMedia(call, result) }
                     "requestWriteAccess" -> runOnUiThread { requestWriteAccess(call, result) }
                     // Activity-free reads are shared with the overlay engine.

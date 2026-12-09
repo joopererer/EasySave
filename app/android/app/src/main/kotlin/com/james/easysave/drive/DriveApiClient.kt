@@ -116,6 +116,15 @@ data class DriveStorageQuota(
  * - Single-pass synchronous MD5 calculation during upload + post-upload verification & delete on mismatch
  * - 401 handling: clearToken(failedToken) -> authorize() -> retry once -> needs_auth
  */
+data class DriveFileMetadataResult(
+    val status: String, // ok | cloud_not_found | cloud_trashed | cloud_error
+    val id: String? = null,
+    val trashed: Boolean = false,
+    val size: Long? = null,
+    val md5Checksum: String? = null,
+    val httpCode: Int? = null,
+)
+
 class DriveApiClient(
     private val client: OkHttpClient = defaultClient(),
     private val apiBaseUrl: HttpUrl = "https://www.googleapis.com".toHttpUrl(),
@@ -258,6 +267,72 @@ class DriveApiClient(
             val size = obj.optString("size", "0").toLongOrNull() ?: 0L
             val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
             return DriveExistingFile(id = id, size = size, md5Checksum = md5)
+        }
+    }
+
+    /**
+     * Fetches lightweight metadata for a single Drive file by [fileId] (`fields=id,trashed,size,md5Checksum`).
+     * Used by free-space preflight to confirm the cloud copy is intact and not trashed.
+     */
+    suspend fun getFileMetadata(
+        fileId: String,
+        tokenProvider: DriveTokenProvider,
+    ): DriveFileMetadataResult {
+        val trimmed = fileId.trim()
+        if (trimmed.isEmpty()) {
+            return DriveFileMetadataResult(status = "cloud_not_found")
+        }
+        val url = apiBaseUrl.newBuilder()
+            .addPathSegments("drive/v3/files")
+            .addPathSegment(trimmed)
+            .addQueryParameter("fields", "id,trashed,size,md5Checksum")
+            .build()
+        return try {
+            executeWithAuthRetry("free_verify", tokenProvider) { token ->
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+            }.use { resp ->
+                if (resp.code == 404) {
+                    return DriveFileMetadataResult(status = "cloud_not_found", httpCode = 404)
+                }
+                if (!resp.isSuccessful) {
+                    return DriveFileMetadataResult(status = "cloud_error", httpCode = resp.code)
+                }
+                val obj = JSONObject(resp.body.string())
+                val id = obj.optString("id").trim().takeIf { it.isNotEmpty() }
+                val trashed = obj.optBoolean("trashed", false)
+                if (trashed) {
+                    return DriveFileMetadataResult(
+                        status = "cloud_trashed",
+                        id = id,
+                        trashed = true,
+                        httpCode = resp.code,
+                    )
+                }
+                val size = if (obj.has("size") && !obj.isNull("size")) {
+                    obj.optString("size", "").trim().toLongOrNull()
+                } else {
+                    null
+                }
+                val md5 = obj.optString("md5Checksum", "").trim().takeIf { it.isNotEmpty() }
+                DriveFileMetadataResult(
+                    status = "ok",
+                    id = id ?: trimmed,
+                    trashed = false,
+                    size = size,
+                    md5Checksum = md5,
+                    httpCode = resp.code,
+                )
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: DriveApiException) {
+            DriveFileMetadataResult(status = "cloud_error", httpCode = e.statusCode)
+        } catch (_: Throwable) {
+            DriveFileMetadataResult(status = "cloud_error")
         }
     }
 

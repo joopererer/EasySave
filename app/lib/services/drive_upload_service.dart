@@ -631,6 +631,91 @@ class DriveUploadService {
     );
     return res ?? 0;
   }
+
+  /// Queries Drive `files.get` (`fields=id,trashed,size,md5Checksum`) with
+  /// 4-way concurrency on the native side (bypasses Wi-Fi-only policy).
+  static Future<List<DriveFileMetadata>> verifyDriveFiles(
+    List<String> fileIds,
+  ) async {
+    if (fileIds.isEmpty) return const [];
+    final raw = await _channel.invokeMethod<List<Object?>>(
+      'verifyDriveFiles',
+      {'fileIds': fileIds},
+    );
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map<Object?, Object?>>()
+        .map(DriveFileMetadata.fromMap)
+        .toList();
+  }
+
+  /// Streams the local MediaStore file identified by [mediaId] to compute its
+  /// lowercase hex MD5 and byte size.
+  static Future<MediaMd5Result> computeMediaMd5(String mediaId) async {
+    final raw = await _channel.invokeMapMethod<Object?, Object?>(
+      'computeMediaMd5',
+      {'mediaId': mediaId},
+    );
+    if (raw == null) {
+      return const MediaMd5Result(ok: false, reason: 'native_null');
+    }
+    return MediaMd5Result.fromMap(raw);
+  }
+}
+
+class DriveFileMetadata {
+  const DriveFileMetadata({
+    required this.fileId,
+    required this.ok,
+    required this.status,
+    this.trashed = false,
+    this.size,
+    this.md5Checksum,
+    this.httpCode,
+  });
+
+  final String fileId;
+  final bool ok;
+  final String status; // ok | cloud_not_found | cloud_trashed | cloud_error
+  final bool trashed;
+  final int? size;
+  final String? md5Checksum;
+  final int? httpCode;
+
+  factory DriveFileMetadata.fromMap(Map<Object?, Object?> map) {
+    return DriveFileMetadata(
+      fileId: map['fileId'] as String? ?? '',
+      ok: map['ok'] as bool? ?? false,
+      status: map['status'] as String? ?? 'cloud_error',
+      trashed: map['trashed'] as bool? ?? false,
+      size: (map['size'] as num?)?.toInt(),
+      md5Checksum: map['md5Checksum'] as String?,
+      httpCode: (map['httpCode'] as num?)?.toInt(),
+    );
+  }
+}
+
+class MediaMd5Result {
+  const MediaMd5Result({
+    required this.ok,
+    this.md5,
+    this.size,
+    this.reason,
+  });
+
+  final bool ok;
+  final String? md5;
+  final int? size;
+  final String? reason;
+
+  factory MediaMd5Result.fromMap(Map<Object?, Object?> map) {
+    return MediaMd5Result(
+      ok: map['ok'] as bool? ?? false,
+      md5: map['md5'] as String?,
+      size: (map['size'] as num?)?.toInt(),
+      reason: map['reason'] as String?,
+    );
+  }
 }
 
 class FreedThumbGenItemResult {

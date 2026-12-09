@@ -24,6 +24,7 @@ import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
+import '../services/free_space_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_backfill_service.dart';
 import '../services/history_db.dart';
@@ -690,6 +691,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Future<void> _backgroundScanAndSync() async {
     final locator = GalleryLocatorService.instance;
     await locator.scanAlbum();
+    try {
+      await FreeSpaceService.instance.recoverJournal(onlyOnce: true);
+    } catch (_) {}
     if (_records.isNotEmpty) {
       await locator.syncAll(_records);
     }
@@ -1554,99 +1558,89 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
-  /// Marks backed-up local files in [record] as `cloudOnly` without deleting
-  /// local album files (developer-only P3-0/P3-1 verification helper; removed in P3-2).
-  Future<void> _debugMarkFreed(HistoryRecord record) async {
-    final id = record.id;
-    if (id == null) return;
-    final coord = DriveBackupCoordinator.instance;
-    final driveIds = <String, String>{};
-    final thumbByItem = <int, HistoryFile>{};
-    for (final f in record.files) {
-      if (f.status != FileStatus.found) continue;
-      final driveId = coord.cloudFileId(record, f);
-      if (driveId != null && driveId.isNotEmpty) {
-        driveIds['${f.itemIndex}_${f.isImage}'] = driveId;
-        final prev = thumbByItem[f.itemIndex];
-        if (prev == null || (!prev.isImage && f.isImage)) {
-          thumbByItem[f.itemIndex] = f;
-        }
-      }
+  bool _canDebugFreeSpace(HistoryRecord record) {
+    if (_settings?.developerOptionsVisible != true || record.id == null) {
+      return false;
     }
-    if (driveIds.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('该帖没有已确认备份的本地文件')),
-        );
-      }
-      return;
-    }
-    final thumbItems = <Map<String, String>>[
-      for (final f in thumbByItem.values)
-        if (f.mediaId != null && f.mediaId!.isNotEmpty)
-          {
-            'assetId': DriveBackupCoordinator.assetIdForFile(record, f),
-            'mediaId': f.mediaId!,
-            'mimeType': f.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(f),
-          },
-    ];
-    if (thumbItems.isNotEmpty) {
-      await DriveUploadService.generateFreedThumbs(thumbItems);
-    }
-    final db = await HistoryDb.instance();
-    final updated = await db.markFilesFreed(
-      id,
-      driveFileIdsByFileKey: driveIds,
-    );
-    if (!mounted) return;
-    if (updated != null) {
-      _recordStateOf(updated).value = updated;
-      await _reload();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已将 ${driveIds.length} 个文件标记为已释放（仅改状态）')),
-      );
-    }
+    return record.files.any((f) => f.status == FileStatus.found);
   }
 
-  Future<void> _debugUnmarkFreed(HistoryRecord record) async {
+  Future<void> _debugFreeSpace(HistoryRecord record) async {
     final id = record.id;
     if (id == null) return;
-    final locator = GalleryLocatorService.instance;
-    await locator.scanAlbum(force: true);
-    final db = await HistoryDb.instance();
-    final res = await recoverFreedFilesFromLocator(db, locator, record);
-    if (!mounted) return;
-    if (res.record != null) {
-      _recordStateOf(res.record!).value = res.record!;
-      await _reload();
-      if (!mounted) return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已恢复 ${res.recoveredItems} 项，${res.stillCloudItems} 项仍仅在云端'),
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('释放此帖空间（真实删除，测试用）'),
+        content: const Text(
+          '确认后将实时校验 Google Drive 备份并删除手机相册中的本机文件，云端备份会保留。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认释放'),
+          ),
+        ],
       ),
     );
-  }
+    if (confirmed != true || !mounted) return;
 
-  bool _canDebugMarkFreed(HistoryRecord record) {
-    if (_settings?.developerOptionsVisible != true || record.id == null) {
-      return false;
-    }
-    final coord = DriveBackupCoordinator.instance;
-    return record.files.any(
-      (f) =>
-          f.status == FileStatus.found &&
-          (coord.cloudFileId(record, f)?.isNotEmpty == true),
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 2.5),
+            ),
+            SizedBox(width: 16),
+            Expanded(child: Text('正在校验并释放空间...')),
+          ],
+        ),
+      ),
     );
-  }
-
-  bool _canDebugUnmarkFreed(HistoryRecord record) {
-    if (_settings?.developerOptionsVisible != true || record.id == null) {
-      return false;
+    FreeSpaceResult res;
+    try {
+      res = await FreeSpaceService.instance.freeSpaceForRecords([record]);
+    } finally {
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
     }
-    return record.files.any(
-      (f) => f.status == FileStatus.cloudOnly && f.freedAt != null,
+    if (!mounted) return;
+
+    if (res.unsupportedPlatform) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.message ?? '系统版本不支持')),
+      );
+      return;
+    }
+
+    final db = await HistoryDb.instance();
+    final fresh = await db.getById(id);
+    if (fresh != null && mounted) {
+      _recordStateOf(fresh).value = fresh;
+    }
+    await _reload();
+    if (!mounted) return;
+
+    final mb = (res.freedBytes / (1024 * 1024)).toStringAsFixed(2);
+    final reasonSummary = res.skipReasons.isEmpty
+        ? ''
+        : '（${res.skipReasons.entries.map((e) => '${e.key}=${e.value}').join(', ')}）';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '释放 ${res.freedCount} 项（$mb MB），跳过 ${res.skippedCount} 项$reasonSummary',
+        ),
+      ),
     );
   }
 
@@ -1714,22 +1708,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               unawaited(_deleteRecords([record]));
             },
           ),
-          if (_canDebugMarkFreed(record))
+          if (_canDebugFreeSpace(record))
             HistoryMenuTile(
               icon: Icons.cleaning_services_outlined,
-              label: '将此帖标记为已释放（仅改状态，不删除文件）',
+              label: '释放此帖空间（真实删除，测试用）',
               onTap: () {
                 Navigator.pop(sheetContext);
-                unawaited(_debugMarkFreed(record));
-              },
-            ),
-          if (_canDebugUnmarkFreed(record))
-            HistoryMenuTile(
-              icon: Icons.undo,
-              label: '取消已释放标记',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(_debugUnmarkFreed(record));
+                unawaited(_debugFreeSpace(record));
               },
             ),
           HistoryMenuTile(
@@ -1743,26 +1728,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ]);
         return;
       }
-      if (_canDebugMarkFreed(record) || _canDebugUnmarkFreed(record)) {
+      if (_canDebugFreeSpace(record)) {
         _showCardMenu((sheetContext) => [
-          if (_canDebugMarkFreed(record))
-            HistoryMenuTile(
-              icon: Icons.cleaning_services_outlined,
-              label: '将此帖标记为已释放（仅改状态，不删除文件）',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(_debugMarkFreed(record));
-              },
-            ),
-          if (_canDebugUnmarkFreed(record))
-            HistoryMenuTile(
-              icon: Icons.undo,
-              label: '取消已释放标记',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(_debugUnmarkFreed(record));
-              },
-            ),
+          HistoryMenuTile(
+            icon: Icons.cleaning_services_outlined,
+            label: '释放此帖空间（真实删除，测试用）',
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_debugFreeSpace(record));
+            },
+          ),
           HistoryMenuTile(
             icon: Icons.checklist,
             label: '多选',
