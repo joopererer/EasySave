@@ -164,31 +164,38 @@ void main() {
       postMode: postMode,
     );
 
-    test('posts that lost both copies offer only redownload and delete', () {
+    test('posts that lost both copies disable share/backup/free and keep redownload/delete enabled', () {
       final bar = actions(recoverable: [false, false]);
-      expect(bar.map((a) => a.label), ['重下', '删除']);
-      expect(bar[0].targetIndices, [0, 1]);
-      expect(bar[1].targetIndices, [0, 1]);
+      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '重下', '删除']);
+      expect(bar.map((a) => a.enabled), [false, false, false, true, true]);
+      expect(bar[3].targetIndices, [0, 1]);
+      expect(bar[4].targetIndices, [0, 1]);
     });
 
-    test('a selection that can all be recovered keeps the full set', () {
+    test('a selection that can all be recovered keeps the fixed four-button set', () {
       final bar = actions(recoverable: [true, true, true]);
-      expect(bar.map((a) => a.label), ['分享', '备份', '删除']);
+      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '删除']);
       expect(bar.map((a) => a.kind), [
         HistorySelectionActionKind.share,
         HistorySelectionActionKind.backup,
+        HistorySelectionActionKind.freeSpace,
         HistorySelectionActionKind.delete,
       ]);
+      expect(bar[0].enabled, true);
+      expect(bar[1].enabled, true);
+      expect(bar[2].enabled, false);
+      expect(bar[3].enabled, true);
     });
 
     test('a mixed selection labels each action with the items it runs on', () {
       final bar = actions(recoverable: [true, false, true]);
-      expect(bar.map((a) => a.label), ['分享', '备份', '重下', '删除']);
-      expect(bar.map((a) => a.badgeCount), [2, 2, 1, null]);
+      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '重下', '删除']);
+      expect(bar.map((a) => a.badgeCount), [2, 2, null, 1, null]);
+      expect(bar.map((a) => a.enabled), [true, true, false, true, true]);
       expect(bar[0].targetIndices, [0, 2]);
       expect(bar[1].targetIndices, [0, 2]);
-      expect(bar[2].targetIndices, [1]);
-      expect(bar[3].targetIndices, [0, 1, 2]);
+      expect(bar[3].targetIndices, [1]);
+      expect(bar[4].targetIndices, [0, 1, 2]);
     });
 
     test('the media grid offers share and redownload but no post actions', () {
@@ -203,8 +210,8 @@ void main() {
         cloudOnly: [true, false],
         cloudOnlyFilter: true,
       );
-      expect(bar.map((a) => a.label), ['下载', '分享', '备份', '删除']);
-      expect(bar.map((a) => a.badgeCount), [1, null, null, null]);
+      expect(bar.map((a) => a.label), ['下载', '分享', '备份', '释放', '删除']);
+      expect(bar.map((a) => a.badgeCount), [1, null, null, null, null]);
       expect(bar[0].targetIndices, [0]);
     });
 
@@ -290,16 +297,32 @@ void main() {
     expect(find.text('已选 1 项'), findsOneWidget);
     expect(find.text('重下'), findsOneWidget);
     expect(find.text('删除'), findsOneWidget);
-    expect(find.text('分享'), findsNothing);
-    expect(find.text('备份'), findsNothing);
+    expect(
+      tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '分享')).onPressed,
+      isNull,
+    );
+    expect(
+      tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '备份')).onPressed,
+      isNull,
+    );
+    expect(
+      tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '释放')).onPressed,
+      isNull,
+    );
 
-    // Adding a post that is still on the device brings share and backup
-    // back, each labelled with the one post it applies to.
+    // Adding a post that is still on the device enables share and backup
+    // with corner badges for the one post they apply to.
     await tester.tap(find.text('本机还在的帖子'));
     await settle(tester, steps: 6);
     expect(find.text('已选 2 项'), findsOneWidget);
-    expect(find.text('分享'), findsOneWidget);
-    expect(find.text('备份'), findsOneWidget);
+    expect(
+      tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '分享')).onPressed,
+      isNotNull,
+    );
+    expect(
+      tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '备份')).onPressed,
+      isNotNull,
+    );
     expect(find.text('重下'), findsOneWidget);
     expect(find.text('删除'), findsOneWidget);
     expect(find.text('1'), findsNWidgets(3));

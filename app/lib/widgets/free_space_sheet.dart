@@ -86,8 +86,12 @@ Future<bool> showFreeSpaceConfirmDialog(
   BuildContext context, {
   required int fileCount,
   required int estimatedBytes,
+  String? partialNotice,
 }) async {
   final mb = formatFreeSpaceMb(estimatedBytes);
+  final leadText = (partialNotice != null && partialNotice.isNotEmpty)
+      ? partialNotice
+      : '将从手机相册删除 $fileCount 个文件（约 $mb MB），Google Drive 中的备份会保留；';
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -96,7 +100,11 @@ Future<bool> showFreeSpaceConfirmDialog(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('将从手机相册删除 $fileCount 个文件（约 $mb MB），Google Drive 中的备份会保留；'),
+          Text(leadText),
+          if (partialNotice != null && partialNotice.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            const Text('Google Drive 中的备份会保留；'),
+          ],
           const SizedBox(height: 8),
           const Text('帖子仍会显示在已保存页，标为"仅在云端"，随时可以下载回来；'),
           const SizedBox(height: 8),
@@ -137,6 +145,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
   required List<HistoryRecord> records,
   required int fileCount,
   required int estimatedBytes,
+  String? partialNotice,
   Set<int>? onlyItemIndices,
   FreeSpaceRunner? runner,
   Future<void> Function()? onUpdated,
@@ -147,6 +156,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
     context,
     fileCount: fileCount,
     estimatedBytes: estimatedBytes,
+    partialNotice: partialNotice,
   );
   if (!confirmed || !context.mounted) return null;
 

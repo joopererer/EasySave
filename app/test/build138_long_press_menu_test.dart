@@ -167,7 +167,13 @@ void main() {
       of: find.byType(HistorySelectionBar),
       matching: find.byType(Icon),
     )).map((icon) => icon.icon).toList();
-    expect(icons, [Icons.refresh, Icons.delete_outline]);
+    expect(icons, [
+      Icons.share,
+      Icons.cloud_upload_outlined,
+      Icons.cleaning_services_outlined,
+      Icons.refresh,
+      Icons.delete_outline,
+    ]);
   });
 
   testWidgets('the menu of a post that lost both copies shows icon and label '

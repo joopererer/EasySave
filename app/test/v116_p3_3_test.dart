@@ -210,32 +210,69 @@ void main() {
       expect(whileDownloading.fileCount, 0);
     });
 
-    test('historySelectionActions shows 释放 with badgeCount for mixed selection and hides when n=0', () {
-      final mixed = historySelectionActions(
+    test('historySelectionActions covers all-applicable, partial-applicable (post counts), and none-applicable', () {
+      // 1. Partial applicable: badgeCount uses post count, not file count.
+      final partial = historySelectionActions(
         recoverable: [true, true, true],
+        backupable: [true, false, true],
         cloudOnly: [false, false, false],
         cloudOnlyFilter: false,
         postMode: true,
-        freeableFileCounts: [2, 0, 1],
+        freeableFileCounts: [5, 0, 0],
       );
-      final freeAction = mixed.firstWhere(
+      final freePartial = partial.firstWhere(
         (a) => a.kind == HistorySelectionActionKind.freeSpace,
       );
-      expect(freeAction.label, '释放');
-      expect(freeAction.badgeCount, 3);
-      expect(freeAction.targetIndices, [0, 2]);
+      expect(freePartial.label, '释放');
+      expect(freePartial.enabled, true);
+      expect(freePartial.badgeCount, 1);
+      expect(freePartial.targetIndices, [0]);
 
-      final none = historySelectionActions(
+      final backupPartial = partial.firstWhere(
+        (a) => a.kind == HistorySelectionActionKind.backup,
+      );
+      expect(backupPartial.enabled, true);
+      expect(backupPartial.badgeCount, 2);
+
+      // 2. All applicable: no corner badges, all enabled.
+      final allOk = historySelectionActions(
         recoverable: [true, true],
+        backupable: [true, true],
+        cloudOnly: [false, false],
+        cloudOnlyFilter: false,
+        postMode: true,
+        freeableFileCounts: [3, 4],
+      );
+      expect(allOk.map((a) => a.label), ['分享', '备份', '释放', '删除']);
+      expect(allOk.every((a) => a.enabled), true);
+      expect(allOk.every((a) => a.badgeCount == null), true);
+
+      // 3. None applicable: fixed 4 buttons remain visible with enabled=false.
+      final none = historySelectionActions(
+        recoverable: [false, false],
+        backupable: [false, false],
         cloudOnly: [false, false],
         cloudOnlyFilter: false,
         postMode: true,
         freeableFileCounts: [0, 0],
       );
-      expect(
-        none.where((a) => a.kind == HistorySelectionActionKind.freeSpace),
-        isEmpty,
+      final shareNone = none.firstWhere(
+        (a) => a.kind == HistorySelectionActionKind.share,
       );
+      final backupNone = none.firstWhere(
+        (a) => a.kind == HistorySelectionActionKind.backup,
+      );
+      final freeNone = none.firstWhere(
+        (a) => a.kind == HistorySelectionActionKind.freeSpace,
+      );
+      final deleteNone = none.firstWhere(
+        (a) => a.kind == HistorySelectionActionKind.delete,
+      );
+      expect(shareNone.enabled, false);
+      expect(backupNone.enabled, false);
+      expect(freeNone.enabled, false);
+      expect(deleteNone.enabled, true);
+      expect(none.every((a) => a.badgeCount == null), true);
     });
 
     testWidgets('HistorySelectionBar renders 释放 with corner badge, 99+ overflow, and fixed button width', (tester) async {
@@ -920,6 +957,121 @@ void main() {
       await tester.pump();
       expect(find.text('找回'), findsOneWidget);
       expect(find.byKey(const Key('cloud_only_download_pill')), findsNothing);
+    });
+
+    testWidgets('cloud-only pill auto-collapses after 2s, shows 云端 · JPG · 114 KB, expands on tap, and prevents flicker', (tester) async {
+      var recoverCount = 0;
+      final recoverCompleter = Completer<FileStatus?>();
+      final cloudImage = GalleryBrowserItem(
+        index: 0,
+        itemIndex: 1,
+        type: 'image',
+        url: '',
+        status: FileStatus.cloudOnly,
+        cloudAssetId: 'xhs:p_collapse#1:main',
+        cloudDriveFileId: 'drv_collapse_1',
+        sizeBytes: 114 * 1024,
+        mimeType: 'image/jpeg',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GalleryBrowserPage(
+            key: const ValueKey('collapse_page'),
+            items: [cloudImage],
+            initialIndex: 0,
+            authorName: 'Author',
+            title: 'Title',
+            platform: 'xhs',
+            postUrl: 'https://example.com/post',
+            onRecoverItem: (_) {
+              recoverCount++;
+              return recoverCompleter.future;
+            },
+            loadDriveOriginalOverride: ({
+              required String assetId,
+              required String driveFileId,
+              bool allowMobile = false,
+            }) async {
+              return const DriveOriginalResult(
+                status: 'waiting_wifi',
+                expectedBytes: 114 * 1024,
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Media info strip immediately displays "云端 · JPG · 114 KB".
+      expect(find.text('云端 · JPG · 114 KB'), findsOneWidget);
+      expect(find.byKey(const Key('cloud_only_download_pill')), findsOneWidget);
+      expect(find.byKey(const Key('cloud_only_view_original_pill')), findsOneWidget);
+
+      // After 2 seconds, both pills collapse into the circular cloud icon on the same row.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(find.byKey(const Key('cloud_only_download_pill')), findsNothing);
+      expect(find.byKey(const Key('cloud_only_view_original_pill')), findsNothing);
+      expect(find.byKey(const Key('cloud_only_collapsed_icon')), findsOneWidget);
+      expect(recoverCount, 0);
+
+      // Tapping the collapsed icon expands the pills WITHOUT starting download.
+      await tester.tap(find.byKey(const Key('cloud_only_collapsed_icon')));
+      await tester.pump();
+      expect(find.byKey(const Key('cloud_only_download_pill')), findsOneWidget);
+      expect(find.byKey(const Key('cloud_only_view_original_pill')), findsOneWidget);
+      expect(recoverCount, 0);
+
+      // Tapping "仅在云端 · 下载到本机" enters "下载中…" and stays there even
+      // across an intermediate coordinator refresh with empty active set.
+      await tester.tap(find.byKey(const Key('cloud_only_download_pill')));
+      await tester.pump();
+      expect(recoverCount, 1);
+      expect(find.text('☁ 下载中…'), findsOneWidget);
+
+      DriveBackupCoordinator.instance.updateRestoringAssets(const {});
+      await tester.pump();
+      expect(find.text('☁ 下载中…'), findsOneWidget);
+
+      // Mark pending in coordinator -> complete onRecover -> stays "☁ 下载中…".
+      DriveBackupCoordinator.instance
+          .markRestorePending(['xhs:p_collapse#1:main']);
+      recoverCompleter.complete(null);
+      await tester.pump();
+      expect(find.text('☁ 下载中…'), findsOneWidget);
+
+      DriveBackupCoordinator.instance
+          .clearRestorePending(['xhs:p_collapse#1:main']);
+      await tester.pump();
+    });
+
+    testWidgets('showFreeSpaceConfirmDialog renders partial-selection notice when provided', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () => showFreeSpaceConfirmDialog(
+                  ctx,
+                  fileCount: 10,
+                  estimatedBytes: 5 * 1024 * 1024,
+                  partialNotice:
+                      '将释放 3 个帖子中的 10 个文件，约 5.00 MB。另外 2 个帖子没有可以释放的文件。',
+                ),
+                child: const Text('open_partial'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open_partial'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('将释放 3 个帖子中的 10 个文件，约 5.00 MB。另外 2 个帖子没有可以释放的文件。'),
+        findsOneWidget,
+      );
     });
   });
 }
