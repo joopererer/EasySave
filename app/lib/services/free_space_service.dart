@@ -113,6 +113,134 @@ class FreeSpaceResult {
   final List<FreeSpaceFileOutcome> fileOutcomes;
 }
 
+/// Time threshold filter for candidate free-space scanning.
+enum FreeSpaceTimeFilter {
+  all(null, '全部时间'),
+  days30(30, '30 天前'),
+  days90(90, '90 天前'),
+  days180(180, '180 天前');
+
+  const FreeSpaceTimeFilter(this.ageDays, this.label);
+  final int? ageDays;
+  final String label;
+}
+
+/// Media type filter for candidate free-space scanning.
+enum FreeSpaceMediaTypeFilter {
+  all('全部类型'),
+  imageAndLive('图片'),
+  video('视频');
+
+  const FreeSpaceMediaTypeFilter(this.label);
+  final String label;
+}
+
+/// Sort order for candidate post list.
+enum FreeSpaceSortOrder {
+  sizeDesc('大小从大到小'),
+  sizeAsc('大小从小到大'),
+  timeDesc('最新保存'),
+  timeAsc('最早保存');
+
+  const FreeSpaceSortOrder(this.label);
+  final String label;
+}
+
+/// Reusable filter criteria (used by P3-4 UI and reserved for v1.17 auto-free).
+class FreeSpaceFilterCriteria {
+  const FreeSpaceFilterCriteria({
+    this.timeFilter = FreeSpaceTimeFilter.all,
+    this.platform,
+    this.mediaType = FreeSpaceMediaTypeFilter.all,
+  });
+
+  final FreeSpaceTimeFilter timeFilter;
+  final String? platform;
+  final FreeSpaceMediaTypeFilter mediaType;
+
+  String toLogString() {
+    final p = (platform == null || platform!.trim().isEmpty)
+        ? 'all'
+        : platform!.trim();
+    return '${timeFilter.name}/$p/${mediaType.name}';
+  }
+
+  FreeSpaceFilterCriteria copyWith({
+    FreeSpaceTimeFilter? timeFilter,
+    String? platform,
+    bool clearPlatform = false,
+    FreeSpaceMediaTypeFilter? mediaType,
+  }) =>
+      FreeSpaceFilterCriteria(
+        timeFilter: timeFilter ?? this.timeFilter,
+        platform: clearPlatform ? null : (platform ?? this.platform),
+        mediaType: mediaType ?? this.mediaType,
+      );
+}
+
+/// A single logical media item eligible for freeing (Live Photo = 1 item).
+class FreeSpaceCandidateItem {
+  const FreeSpaceCandidateItem({
+    required this.itemIndex,
+    required this.isLive,
+    required this.isVideo,
+    required this.files,
+    required this.totalBytes,
+    required this.coverFile,
+  });
+
+  final int itemIndex;
+  final bool isLive;
+  final bool isVideo;
+  final List<HistoryFile> files;
+  final int totalBytes;
+  final HistoryFile coverFile;
+
+  bool matchesMediaType(FreeSpaceMediaTypeFilter filter) => switch (filter) {
+    FreeSpaceMediaTypeFilter.all => true,
+    FreeSpaceMediaTypeFilter.imageAndLive => !isVideo,
+    FreeSpaceMediaTypeFilter.video => isVideo,
+  };
+}
+
+/// Post-level group of eligible free-space items.
+class FreeSpaceCandidatePost {
+  const FreeSpaceCandidatePost({
+    required this.record,
+    required this.items,
+    required this.totalBytes,
+    required this.fileCount,
+  });
+
+  final HistoryRecord record;
+  final List<FreeSpaceCandidateItem> items;
+  final int totalBytes;
+  final int fileCount;
+
+  int get itemCount => items.length;
+}
+
+/// Result of [FreeSpaceService.scanCandidates].
+class FreeSpaceCandidateScanResult {
+  const FreeSpaceCandidateScanResult({
+    required this.posts,
+    required this.allPlatforms,
+    required this.totalItems,
+    required this.totalFiles,
+    required this.totalBytes,
+    required this.cumulativeFreedBytes,
+    required this.elapsedMs,
+  });
+
+  final List<FreeSpaceCandidatePost> posts;
+  final List<String> allPlatforms;
+  final int totalItems;
+  final int totalFiles;
+  final int totalBytes;
+  final int cumulativeFreedBytes;
+  final int elapsedMs;
+}
+
 class FreeSpaceJournalRecoveryResult {
   const FreeSpaceJournalRecoveryResult({
     required this.checked,
@@ -1212,4 +1340,245 @@ class FreeSpaceService {
       state == DriveBackupState.verifying ||
       state == DriveBackupState.waitingWifi ||
       state == DriveBackupState.waitingNetwork;
+
+  /// Scans local records for backed-up items eligible for freeing space
+  /// (no network calls). Applies [criteria] and sorts by [sortOrder].
+  Future<FreeSpaceCandidateScanResult> scanCandidates({
+    FreeSpaceFilterCriteria criteria = const FreeSpaceFilterCriteria(),
+    FreeSpaceSortOrder sortOrder = FreeSpaceSortOrder.sizeDesc,
+    HistoryDb? db,
+    Future<List<DriveUploadJobStatus>> Function()? loadDriveSnapshot,
+    Future<bool> Function(String mediaId)? isMediaPresent,
+    bool Function(String assetId)? isRestoringAsset,
+    Future<Set<String>> Function()? loadActiveDownloadKeys,
+    int? nowMs,
+  }) async {
+    final sw = Stopwatch()..start();
+    final historyDb = db ?? await HistoryDb.instance();
+    final records = await historyDb.getAllActiveForBackup();
+    final jobs = await (loadDriveSnapshot ?? DriveUploadService.snapshot)();
+    final mediaJobsByAssetId = <String, DriveUploadJobStatus>{
+      for (final j in jobs)
+        if (!j.isPostJson) j.assetId: j,
+    };
+
+    final restoringFn = isRestoringAsset ??
+        (assetId) {
+          final coord = DriveBackupCoordinator.instance;
+          return coord.isRestoringAsset(assetId) ||
+              coord.isRestoreWaitingWifi(assetId) ||
+              coord.isRestoreWaitingNetwork(assetId);
+        };
+
+    final activeDownloadKeys = await (loadActiveDownloadKeys ??
+        () async {
+          final keys = <String>{};
+          try {
+            final batches = await DownloadManager.instance.liveBatches();
+            for (final b in batches) {
+              if (b.isTerminal) continue;
+              for (final j in b.jobs) {
+                if (!j.isTerminal) {
+                  keys.add('${b.platform}:${b.postId}#${j.itemIndex}:${j.isImage}');
+                }
+              }
+            }
+          } catch (_) {}
+          return keys;
+        })();
+
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final ageDays = criteria.timeFilter.ageDays;
+    final cutoffMs =
+        ageDays == null ? null : now - ageDays * Duration.millisecondsPerDay;
+    final platformFilter = criteria.platform?.trim().toLowerCase();
+
+    var cumulativeFreedBytes = 0;
+    final allPlatformSet = <String>{};
+    final filteredPosts = <FreeSpaceCandidatePost>[];
+    var totalItems = 0;
+    var totalFiles = 0;
+    var totalBytes = 0;
+
+    for (var idx = 0; idx < records.length; idx++) {
+      if (idx > 0 && idx % 50 == 0) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      final record = records[idx];
+      if (record.id == null || record.isDeleted) continue;
+
+      for (final f in record.files) {
+        if (f.freedAt != null) {
+          final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
+          final bytes = f.size ?? mediaJobsByAssetId[assetId]?.expectedSize ?? 0;
+          if (bytes > 0) cumulativeFreedBytes += bytes;
+        }
+      }
+
+      if (cutoffMs != null &&
+          record.createdAt.millisecondsSinceEpoch > cutoffMs) {
+        continue;
+      }
+
+      final byItem = <int, List<HistoryFile>>{};
+      for (final f in record.files) {
+        byItem.putIfAbsent(f.itemIndex, () => []).add(f);
+      }
+
+      final postItems = <FreeSpaceCandidateItem>[];
+      for (final entry in byItem.entries) {
+        final itemIndex = entry.key;
+        final groupFiles = entry.value;
+        final nonCloudFiles =
+            groupFiles.where((f) => f.status != FileStatus.cloudOnly).toList();
+        if (nonCloudFiles.isEmpty) continue;
+
+        final isLiveGroup =
+            groupFiles.length > 1 || groupFiles.any((f) => f.pairId != null);
+        final groupKey = '${record.platform}:${record.postId}#$itemIndex';
+
+        final xmpAssetId = '$groupKey:xmp';
+        final xmpJob = mediaJobsByAssetId[xmpAssetId];
+        if (xmpJob != null) {
+          final xmpActive =
+              _isUploadActive(xmpJob.state) || restoringFn(xmpAssetId);
+          final xmpDriveId = xmpJob.driveFileId?.trim() ?? '';
+          if (xmpActive ||
+              xmpJob.state != DriveBackupState.done ||
+              xmpDriveId.isEmpty) {
+            continue;
+          }
+        }
+
+        final eligibleFiles = <HistoryFile>[];
+        var groupBytes = 0;
+        for (final f in nonCloudFiles) {
+          final mediaId = f.mediaId?.trim() ?? '';
+          if (f.status != FileStatus.found || mediaId.isEmpty) break;
+          if (isMediaPresent != null) {
+            var present = false;
+            try {
+              present = await isMediaPresent(mediaId);
+            } catch (_) {
+              present = false;
+            }
+            if (!present) break;
+          }
+          final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
+          final job = mediaJobsByAssetId[assetId];
+          final uploading = job != null && _isUploadActive(job.state);
+          final restoring = restoringFn(assetId);
+          final dlKey =
+              '${record.platform}:${record.postId}#${f.itemIndex}:${f.isImage}';
+          if (uploading || restoring || activeDownloadKeys.contains(dlKey)) {
+            break;
+          }
+          final driveId = job?.driveFileId?.trim() ?? '';
+          if (job == null ||
+              job.state != DriveBackupState.done ||
+              driveId.isEmpty) {
+            break;
+          }
+          eligibleFiles.add(f);
+          final fBytes = f.size ?? job.expectedSize;
+          if (fBytes > 0) groupBytes += fBytes;
+        }
+
+        if (eligibleFiles.length != nonCloudFiles.length) continue;
+
+        final isVideo = !isLiveGroup && eligibleFiles.every((f) => !f.isImage);
+        final coverFile = eligibleFiles.firstWhere(
+          (f) => f.isImage,
+          orElse: () => eligibleFiles.first,
+        );
+        final item = FreeSpaceCandidateItem(
+          itemIndex: itemIndex,
+          isLive: isLiveGroup,
+          isVideo: isVideo,
+          files: List.unmodifiable(eligibleFiles),
+          totalBytes: groupBytes,
+          coverFile: coverFile,
+        );
+        if (item.matchesMediaType(criteria.mediaType)) {
+          postItems.add(item);
+        }
+      }
+
+      if (postItems.isEmpty) continue;
+      allPlatformSet.add(record.platform);
+
+      if (platformFilter != null &&
+          platformFilter.isNotEmpty &&
+          record.platform.toLowerCase() != platformFilter) {
+        continue;
+      }
+
+      final postBytes = postItems.fold<int>(0, (sum, i) => sum + i.totalBytes);
+      final postFiles = postItems.fold<int>(0, (sum, i) => sum + i.files.length);
+      filteredPosts.add(
+        FreeSpaceCandidatePost(
+          record: record,
+          items: List.unmodifiable(postItems),
+          totalBytes: postBytes,
+          fileCount: postFiles,
+        ),
+      );
+      totalItems += postItems.length;
+      totalFiles += postFiles;
+      totalBytes += postBytes;
+    }
+
+    filteredPosts.sort((a, b) => switch (sortOrder) {
+      FreeSpaceSortOrder.sizeDesc => b.totalBytes.compareTo(a.totalBytes),
+      FreeSpaceSortOrder.sizeAsc => a.totalBytes.compareTo(b.totalBytes),
+      FreeSpaceSortOrder.timeDesc =>
+          b.record.createdAt.compareTo(a.record.createdAt),
+      FreeSpaceSortOrder.timeAsc =>
+          a.record.createdAt.compareTo(b.record.createdAt),
+    });
+
+    final sortedPlatforms = allPlatformSet.toList()..sort();
+    sw.stop();
+    DevLog.write(
+      'FREE',
+      'scan_candidates total_items=$totalItems total_bytes=$totalBytes filter=${criteria.toLogString()} ms=${sw.elapsedMilliseconds}',
+    );
+    return FreeSpaceCandidateScanResult(
+      posts: List.unmodifiable(filteredPosts),
+      allPlatforms: List.unmodifiable(sortedPlatforms),
+      totalItems: totalItems,
+      totalFiles: totalFiles,
+      totalBytes: totalBytes,
+      cumulativeFreedBytes: cumulativeFreedBytes,
+      elapsedMs: sw.elapsedMilliseconds,
+    );
+  }
+
+  /// Reserved for v1.17 automatic free-space execution using [criteria].
+  Future<FreeSpaceResult> freeSpaceByCriteria(
+    FreeSpaceFilterCriteria criteria, {
+    FreeSpaceCancelToken? cancelToken,
+    void Function(FreeSpaceProgress progress)? onProgress,
+    HistoryDb? db,
+    int? nowMs,
+  }) async {
+    final scan = await scanCandidates(criteria: criteria, db: db, nowMs: nowMs);
+    if (scan.posts.isEmpty) {
+      return const FreeSpaceResult();
+    }
+    final records = [for (final p in scan.posts) p.record];
+    final itemIndicesByRecord = <int, Set<int>>{
+      for (final p in scan.posts)
+        if (p.record.id != null)
+          p.record.id!: {for (final item in p.items) item.itemIndex},
+    };
+    return freeSpaceForRecords(
+      records,
+      onlyItemIndicesByRecordId: itemIndicesByRecord,
+      cancelToken: cancelToken,
+      onProgress: onProgress,
+      db: db,
+      nowMs: nowMs,
+    );
+  }
 }

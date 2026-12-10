@@ -147,6 +147,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
   required int estimatedBytes,
   String? partialNotice,
   Set<int>? onlyItemIndices,
+  Map<int, Set<int>>? onlyItemIndicesByRecordId,
   FreeSpaceRunner? runner,
   Future<void> Function()? onUpdated,
   Widget Function(HistoryFile? file)? skippedThumbBuilder,
@@ -181,17 +182,26 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
 
   FreeSpaceResult res;
   try {
-    final exec = runner ?? FreeSpaceService.instance.freeSpaceForRecords;
-    res = await exec(
-      records,
-      onlyItemIndices: onlyItemIndices,
-      cancelToken: cancelToken,
-      onProgress: (p) {
-        if (!progressNotifier.value.phase.index.isNaN) {
-          progressNotifier.value = p;
-        }
-      },
-    );
+    void updateProgress(FreeSpaceProgress p) {
+      if (!progressNotifier.value.phase.index.isNaN) {
+        progressNotifier.value = p;
+      }
+    }
+
+    res = runner != null
+        ? await runner(
+            records,
+            onlyItemIndices: onlyItemIndices,
+            cancelToken: cancelToken,
+            onProgress: updateProgress,
+          )
+        : await FreeSpaceService.instance.freeSpaceForRecords(
+            records,
+            onlyItemIndices: onlyItemIndices,
+            onlyItemIndicesByRecordId: onlyItemIndicesByRecordId,
+            cancelToken: cancelToken,
+            onProgress: updateProgress,
+          );
   } finally {
     if (dialogOpen && context.mounted) {
       Navigator.of(context, rootNavigator: true).pop();

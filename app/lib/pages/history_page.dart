@@ -129,27 +129,58 @@ class HistorySelectionAction {
 /// ([HistorySelectionActionKind.backup], [HistorySelectionActionKind.delete])
 /// are only offered while the posts view is active.
 @visibleForTesting
+String buildPartialShareConfirmMessage({
+  required int shareCount,
+  required int totalSelectedCount,
+  int cloudOnlySkippedCount = 0,
+}) {
+  final skipped = totalSelectedCount - shareCount;
+  if (skipped <= 0) return '将分享 $shareCount 个帖子。';
+  if (cloudOnlySkippedCount >= skipped) {
+    return '将分享 $shareCount 个帖子，其中 $skipped 个仅在云端，无法分享。';
+  }
+  if (cloudOnlySkippedCount > 0) {
+    return '将分享 $shareCount 个帖子，另外 $skipped 个没有可分享的本地文件（其中 $cloudOnlySkippedCount 个仅在云端）。';
+  }
+  return '将分享 $shareCount 个帖子，另外 $skipped 个没有可分享的本地文件。';
+}
+
 List<HistorySelectionAction> historySelectionActions({
   required List<bool> recoverable,
   required List<bool> cloudOnly,
   required bool cloudOnlyFilter,
   required bool postMode,
+  List<bool>? shareable,
   List<bool>? backupable,
   List<int> freeableFileCounts = const [],
 }) {
   final total = recoverable.length;
   if (total == 0) return const [];
-  int? partialBadge(int count) =>
-      (count <= 0 || count == total) ? null : count;
-  final kept = [for (var i = 0; i < total; i++) if (recoverable[i]) i];
+  int? partialBadge(int count) => (count <= 0 || count == total) ? null : count;
+  final kept = [
+    for (var i = 0; i < total; i++)
+      if (recoverable[i]) i,
+  ];
+  final canShare = shareable == null
+      ? kept
+      : [
+          for (var i = 0; i < total; i++)
+            if (i < shareable.length && shareable[i]) i,
+        ];
   final canBackup = backupable == null
       ? kept
       : [
           for (var i = 0; i < total; i++)
             if (i < backupable.length && backupable[i]) i,
         ];
-  final lost = [for (var i = 0; i < total; i++) if (!recoverable[i]) i];
-  final cloud = [for (var i = 0; i < total; i++) if (cloudOnly[i]) i];
+  final lost = [
+    for (var i = 0; i < total; i++)
+      if (!recoverable[i]) i,
+  ];
+  final cloud = [
+    for (var i = 0; i < total; i++)
+      if (cloudOnly[i]) i,
+  ];
   final freeableTargets = [
     for (var i = 0; i < total; i++)
       if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
@@ -163,13 +194,13 @@ List<HistorySelectionAction> historySelectionActions({
         cloud,
         badgeCount: partialBadge(cloud.length),
       ),
-    if (postMode || kept.isNotEmpty)
+    if (postMode || canShare.isNotEmpty)
       HistorySelectionAction(
         HistorySelectionActionKind.share,
         '分享',
-        kept,
-        badgeCount: partialBadge(kept.length),
-        enabled: kept.isNotEmpty,
+        canShare,
+        badgeCount: partialBadge(canShare.length),
+        enabled: canShare.isNotEmpty,
       ),
     if (postMode)
       HistorySelectionAction(
@@ -304,10 +335,12 @@ class HistorySelectionBar extends StatelessWidget {
             child: FilledButton.icon(
               style: FilledButton.styleFrom(
                 backgroundColor: AppTokens.primary,
-                disabledBackgroundColor:
-                    scheme.onSurface.withValues(alpha: 0.12),
-                disabledForegroundColor:
-                    scheme.onSurface.withValues(alpha: 0.38),
+                disabledBackgroundColor: scheme.onSurface.withValues(
+                  alpha: 0.12,
+                ),
+                disabledForegroundColor: scheme.onSurface.withValues(
+                  alpha: 0.38,
+                ),
                 shape: shape,
                 padding: padding,
               ),
@@ -324,8 +357,9 @@ class HistorySelectionBar extends StatelessWidget {
                     ? SecondaryBg.beige(context)
                     : SecondaryBg.beige(context).withValues(alpha: 0.45),
                 foregroundColor: scheme.onSurface,
-                disabledForegroundColor:
-                    scheme.onSurface.withValues(alpha: 0.38),
+                disabledForegroundColor: scheme.onSurface.withValues(
+                  alpha: 0.38,
+                ),
                 side: BorderSide(
                   color: scheme.outline.withValues(
                     alpha: action.enabled ? 0.6 : 0.25,
@@ -2607,13 +2641,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Future<void> _shareRecords(
     List<HistoryRecord> records, {
     int? totalSelectedPostCount,
+    int cloudOnlySkippedCount = 0,
   }) async {
     if (totalSelectedPostCount != null &&
         totalSelectedPostCount > records.length) {
-      final skipped = totalSelectedPostCount - records.length;
       final ok = await _confirmPartialSelectionAction(
         title: '分享所选帖子',
-        message: '将分享 ${records.length} 个帖子，另外 $skipped 个没有可分享的本地文件。',
+        message: buildPartialShareConfirmMessage(
+          shareCount: records.length,
+          totalSelectedCount: totalSelectedPostCount,
+          cloudOnlySkippedCount: cloudOnlySkippedCount,
+        ),
         confirmLabel: '分享',
       );
       if (!ok || !mounted) return;
@@ -3402,6 +3440,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     ];
   }
 
+  bool _canShareTarget(_SelectionTarget target) =>
+      target.files.any((f) => isSavedHistoryFile(f));
+
   bool _canBackupTarget(_SelectionTarget target) {
     if (!_canRecoverFiles(target.record, target.files)) return false;
     final hasLocal = target.files.any((f) => f.status == FileStatus.found);
@@ -3421,9 +3462,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           for (final target in targets)
             _canRecoverFiles(target.record, target.files),
         ],
-        backupable: [
-          for (final target in targets) _canBackupTarget(target),
+        shareable: [
+          for (final target in targets) _canShareTarget(target),
         ],
+        backupable: [for (final target in targets) _canBackupTarget(target)],
         cloudOnly: [
           for (final target in targets)
             target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
@@ -3444,6 +3486,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         action.kind,
         [for (final i in action.targetIndices) targets[i]],
         totalSelectedCount: targets.length,
+        cloudOnlySkippedCount: targets
+            .where(
+              (t) =>
+                  !_canShareTarget(t) &&
+                  t.files.any((f) => _inCloudOnlyFilter(t.record, f)),
+            )
+            .length,
       ),
     );
   }
@@ -3452,6 +3501,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     HistorySelectionActionKind kind,
     List<_SelectionTarget> targets, {
     int? totalSelectedCount,
+    int cloudOnlySkippedCount = 0,
   }) async {
     // A media selection can hold several items of one post; post-level
     // actions run once per post.
@@ -3476,7 +3526,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               HistThumbRef(target.record, target.itemIndex!),
           ]);
         } else {
-          await _shareRecords(records, totalSelectedPostCount: totalPosts);
+          await _shareRecords(
+            records,
+            totalSelectedPostCount: totalPosts,
+            cloudOnlySkippedCount: cloudOnlySkippedCount,
+          );
         }
       case HistorySelectionActionKind.backup:
         await _backupRecords(records, totalSelectedPostCount: totalPosts);

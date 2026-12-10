@@ -894,11 +894,13 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             ? null
             : DriveBackupCoordinator.assetIdForFile(record, coverFile),
         cloudDriveFileId: cloudId,
-        sizeBytes: coverFile.size ??
+        sizeBytes:
+            coverFile.size ??
             DriveBackupCoordinator.instance
                 .jobForFile(record, coverFile)
                 ?.expectedSize,
-        mimeType: coverFile.mimeType ??
+        mimeType:
+            coverFile.mimeType ??
             DriveBackupCoordinator.instance
                 .jobForFile(record, coverFile)
                 ?.mimeType,
@@ -1311,43 +1313,41 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
         final missing = drive.isCloudMissingForAsset(it.cloudAssetId);
         final waitingWifi = drive.isRestoreWaitingWifi(it.cloudAssetId);
         final waitingNetwork = drive.isRestoreWaitingNetwork(it.cloudAssetId);
-        final restoring = _isRecoverInProgress(
-          it,
-          drive,
-          downloading: false,
-        );
+        final restoring = _isRecoverInProgress(it, drive, downloading: false);
         final disabled = missing || restoring;
         final pillLabel = missing
             ? '☁ 云端文件已删除'
             : waitingWifi
-                ? '☁ 等待 Wi-Fi'
-                : waitingNetwork
-                    ? '☁ 等待网络'
-                    : restoring
-                        ? '☁ 下载中…'
-                        : '☁ 仅在云端 · 下载到本机';
+            ? '☁ 等待 Wi-Fi'
+            : waitingNetwork
+            ? '☁ 等待网络'
+            : restoring
+            ? '☁ 下载中…'
+            : '☁ 仅在云端 · 下载到本机';
         final driveId = it.cloudDriveFileId ?? '';
-        final waitingWifiOriginalBytes =
-            driveId.isNotEmpty ? _waitingWifiBytesByDriveId[driveId] : null;
+        final waitingWifiOriginalBytes = driveId.isNotEmpty
+            ? _waitingWifiBytesByDriveId[driveId]
+            : null;
         final viewOriginalLabel = (waitingWifiOriginalBytes ?? 0) > 0
             ? '查看原图（${(waitingWifiOriginalBytes! / (1024 * 1024)).toStringAsFixed(2)} MB）'
             : '查看原图';
         return Wrap(
-          alignment: WrapAlignment.center,
+          alignment: WrapAlignment.end,
+          runAlignment: WrapAlignment.end,
           spacing: 8,
           runSpacing: 8,
           children: [
-            _CloudPillButton(
-              key: const Key('cloud_only_download_pill'),
-              label: pillLabel,
-              onTap: disabled ? null : () => _triggerRecover(idx, it),
-            ),
             if (waitingWifiOriginalBytes != null && it.type != 'video')
               _CloudPillButton(
                 key: const Key('cloud_only_view_original_pill'),
                 label: viewOriginalLabel,
                 onTap: () => _manualLoadOriginalByDriveId[driveId]?.call(),
               ),
+            _CloudPillButton(
+              key: const Key('cloud_only_download_pill'),
+              label: pillLabel,
+              onTap: disabled ? null : () => _triggerRecover(idx, it),
+            ),
           ],
         );
       },
@@ -1362,11 +1362,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       ]),
       builder: (context, _) {
         final drive = DriveBackupCoordinator.instance;
-        final restoring = _isRecoverInProgress(
-          it,
-          drive,
-          downloading: false,
-        );
+        final restoring = _isRecoverInProgress(it, drive, downloading: false);
         return Semantics(
           button: true,
           label: '展开仅在云端操作',
@@ -1421,7 +1417,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   MediaInfoData _getOrComputeInfo(GalleryBrowserItem item) {
-    final key = '${item.index}_${item.asset?.id ?? item.cloudDriveFileId ?? item.url}';
+    final key =
+        '${item.index}_${item.asset?.id ?? item.cloudDriveFileId ?? item.url}';
     final cached = _mediaInfoCache[key];
     if (cached != null) return cached;
 
@@ -1484,7 +1481,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     String path,
     int bytes,
   ) async {
-    final key = '${item.index}_${item.asset?.id ?? item.cloudDriveFileId ?? item.url}';
+    final key =
+        '${item.index}_${item.asset?.id ?? item.cloudDriveFileId ?? item.url}';
     int? decodedW;
     int? decodedH;
     try {
@@ -1505,7 +1503,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       _mediaInfoCache[key] = current.copyWith(
         width: (decodedW != null && decodedW > 0) ? decodedW : current.width,
         height: (decodedH != null && decodedH > 0) ? decodedH : current.height,
-        sizeBytes: (bytes > 0 && (current.sizeBytes == null || current.sizeBytes! <= 0))
+        sizeBytes:
+            (bytes > 0 &&
+                (current.sizeBytes == null || current.sizeBytes! <= 0))
             ? bytes
             : current.sizeBytes,
       );
@@ -2766,36 +2766,34 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        // Cloud-only expanded capsule (collapses into the info row below)
+                        // Cloud-only capsule / collapsed icon right-aligned above info strip
                         if (currentItem != null &&
                             !currentItem.isDeleted &&
                             currentItem.status == FileStatus.cloudOnly &&
-                            widget.onRecoverItem != null &&
-                            !_cloudPillCollapsed)
+                            widget.onRecoverItem != null)
                           Padding(
                             padding: const EdgeInsets.only(
-                              left: 16,
-                              right: 16,
+                              left: 15,
+                              right: 15,
                               bottom: 8,
                             ),
-                            child: _buildExpandedCloudPill(
-                              _currentIndex,
-                              currentItem,
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: _cloudPillCollapsed
+                                  ? _buildCollapsedCloudIcon(currentItem)
+                                  : _buildExpandedCloudPill(
+                                      _currentIndex,
+                                      currentItem,
+                                    ),
                             ),
                           ),
-                        // Media Info Strip (v1.12 build 75) + collapsed cloud icon on the same row
-                        if (currentItem != null) ...[
+                        // Media Info Strip (v1.12 build 75)
+                        if (currentItem != null && !_isZoomed) ...[
                           Builder(
                             builder: (context) {
-                              final hasCollapsedCloud =
-                                  !currentItem.isDeleted &&
-                                  currentItem.status == FileStatus.cloudOnly &&
-                                  widget.onRecoverItem != null &&
-                                  _cloudPillCollapsed;
                               final info = _getOrComputeInfo(currentItem);
                               final summary = info.summaryText();
-                              final showInfo = !_isZoomed && summary.isNotEmpty;
-                              if (!showInfo && !hasCollapsedCloud) {
+                              if (summary.isEmpty) {
                                 return const SizedBox.shrink();
                               }
                               return Padding(
@@ -2804,24 +2802,11 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                   right: 15,
                                   bottom: 6,
                                 ),
-                                child: Row(
-                                  children: [
-                                    if (hasCollapsedCloud)
-                                      _buildCollapsedCloudIcon(currentItem),
-                                    const Spacer(),
-                                    if (showInfo)
-                                      Flexible(
-                                        child: FittedBox(
-                                          fit: BoxFit.scaleDown,
-                                          child: _infoCollapsed
-                                              ? _buildCollapsedInfoIcon()
-                                              : _buildExpandedInfoStrip(
-                                                  summary,
-                                                  info,
-                                                ),
-                                        ),
-                                      ),
-                                  ],
+                                child: Align(
+                                  alignment: Alignment.centerRight,
+                                  child: _infoCollapsed
+                                      ? _buildCollapsedInfoIcon()
+                                      : _buildExpandedInfoStrip(summary, info),
                                 ),
                               );
                             },
@@ -3636,9 +3621,9 @@ class _BrowserItemView extends StatefulWidget {
   final Future<void> Function(String driveFileId)? cancelDriveOriginalOverride;
   final VoidCallback? onCloudInteractionStarted;
   final void Function(String driveFileId, int? expectedBytes)?
-      onCloudWaitingWifiChanged;
+  onCloudWaitingWifiChanged;
   final void Function(String driveFileId, VoidCallback? loader)?
-      onRegisterManualOriginalLoader;
+  onRegisterManualOriginalLoader;
   final void Function(String path, int bytes)? onCloudOriginalLoaded;
 
   @override
@@ -4129,15 +4114,22 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                       .isRestoreWaitingNetwork(it.cloudAssetId);
                   final missing = DriveBackupCoordinator.instance
                       .isCloudMissingForAsset(it.cloudAssetId);
-                  final canRecover = it.asset != null ||
-                      (it.canRecover && !missing);
-                  final downloading = DriveBackupCoordinator.instance
-                      .isRestoringAsset(it.cloudAssetId) ||
+                  final canRecover =
+                      it.asset != null || (it.canRecover && !missing);
+                  final downloading =
+                      DriveBackupCoordinator.instance.isRestoringAsset(
+                        it.cloudAssetId,
+                      ) ||
                       DownloadManager.instance.unfinishedBatches.any(
-                    (batch) => batch.platform == widget.platform &&
-                        batch.postId == it.cachePostId &&
-                        batch.jobs.any((job) => job.itemIndex == it.index + 1 && !job.isTerminal),
-                  );
+                        (batch) =>
+                            batch.platform == widget.platform &&
+                            batch.postId == it.cachePostId &&
+                            batch.jobs.any(
+                              (job) =>
+                                  job.itemIndex == it.index + 1 &&
+                                  !job.isTerminal,
+                            ),
+                      );
                   if (_deletedBusy) {
                     if (downloading) {
                       _deletedSawQueueActive = true;
@@ -4159,10 +4151,19 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                     }
                   }
                   final effectiveBusy = _deletedBusy || downloading;
-                  final action = canRecover ? widget.onRecover : widget.onRedownloadDeleted;
-                  final status = waitingWifi ? '等待 Wi-Fi' : waitingNetwork ? '等待网络' : reason ?? (it.asset != null
-                      ? '本机有文件'
-                      : canRecover ? '云端有备份' : '无法找回');
+                  final action = canRecover
+                      ? widget.onRecover
+                      : widget.onRedownloadDeleted;
+                  final status = waitingWifi
+                      ? '等待 Wi-Fi'
+                      : waitingNetwork
+                      ? '等待网络'
+                      : reason ??
+                            (it.asset != null
+                                ? '本机有文件'
+                                : canRecover
+                                ? '云端有备份'
+                                : '无法找回');
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -4204,29 +4205,45 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                             disabledBackgroundColor: Colors.white70,
                             disabledForegroundColor: Colors.black54,
                           ),
-                          onPressed: effectiveBusy || _checkingDeletedSource ? null : () async {
-                            if (effectiveBusy || _checkingDeletedSource) return;
-                            setState(() {
-                              _deletedBusy = true;
-                              _deletedSawQueueActive = false;
-                            });
-                            try {
-                              if (!canRecover && await _checkDeletedSource() != null) return;
-                              if (!mounted) return;
-                              await action();
-                            } finally {
-                              if (mounted) {
-                                setState(() {
-                                  _deletedBusy = false;
-                                  _deletedSawQueueActive = false;
-                                });
-                              }
-                            }
-                          },
-                          child: Text(canRecover
-                              ? (waitingWifi ? '等待 Wi-Fi' : waitingNetwork ? '等待网络' : effectiveBusy ? '下载中…' : '找回')
-                              : (_checkingDeletedSource ? '检查中…'
-                                  : effectiveBusy ? '下载中…' : '重新下载')),
+                          onPressed: effectiveBusy || _checkingDeletedSource
+                              ? null
+                              : () async {
+                                  if (effectiveBusy || _checkingDeletedSource)
+                                    return;
+                                  setState(() {
+                                    _deletedBusy = true;
+                                    _deletedSawQueueActive = false;
+                                  });
+                                  try {
+                                    if (!canRecover &&
+                                        await _checkDeletedSource() != null)
+                                      return;
+                                    if (!mounted) return;
+                                    await action();
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() {
+                                        _deletedBusy = false;
+                                        _deletedSawQueueActive = false;
+                                      });
+                                    }
+                                  }
+                                },
+                          child: Text(
+                            canRecover
+                                ? (waitingWifi
+                                      ? '等待 Wi-Fi'
+                                      : waitingNetwork
+                                      ? '等待网络'
+                                      : effectiveBusy
+                                      ? '下载中…'
+                                      : '找回')
+                                : (_checkingDeletedSource
+                                      ? '检查中…'
+                                      : effectiveBusy
+                                      ? '下载中…'
+                                      : '重新下载'),
+                          ),
                         ),
                       if (reason == '需要登录')
                         TextButton(
@@ -5162,9 +5179,9 @@ class _CloudOnlyDriveView extends StatefulWidget {
   final VoidCallback? onToggleSelect;
   final VoidCallback? onInteractionStarted;
   final void Function(String driveFileId, int? expectedBytes)?
-      onWaitingWifiChanged;
+  onWaitingWifiChanged;
   final void Function(String driveFileId, VoidCallback? loader)?
-      onRegisterManualOriginalLoader;
+  onRegisterManualOriginalLoader;
   final void Function(String path, int bytes)? onOriginalLoaded;
   final Future<DriveOriginalResult> Function({
     required String assetId,
@@ -5385,9 +5402,7 @@ class _CloudPillButton extends StatelessWidget {
               color: onTap == null ? Colors.white70 : Colors.white,
               fontSize: 12,
               fontWeight: FontWeight.w500,
-              shadows: const [
-                Shadow(color: Colors.black54, blurRadius: 4),
-              ],
+              shadows: const [Shadow(color: Colors.black54, blurRadius: 4)],
             ),
           ),
         ),

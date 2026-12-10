@@ -10,10 +10,12 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_post_json.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
+import '../services/free_space_service.dart';
 import '../services/history_db.dart';
 import '../services/settings.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
 import 'cloud_restore_page.dart';
+import 'free_space_page.dart';
 import 'upload_queue_page.dart';
 
 /// Gateway abstraction for CloudBackupPage (enables widget testing without platform channels).
@@ -116,9 +118,12 @@ class CloudBackupPage extends StatefulWidget {
   const CloudBackupPage({
     super.key,
     this.gateway = const DefaultCloudBackupGateway(),
+    this.freeSpaceEstimateOverride,
   });
 
   final CloudBackupGateway gateway;
+  final Future<FreeSpaceCandidateScanResult> Function()?
+      freeSpaceEstimateOverride;
 
   @override
   State<CloudBackupPage> createState() => _CloudBackupPageState();
@@ -135,6 +140,8 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   bool _refreshingRemote = false;
   bool _busy = false;
   bool _quotaFailed = false;
+  bool _freeSpaceEstimating = false;
+  int? _freeSpaceEstimateBytes;
   String? _notice;
   StreamSubscription<DriveUploadEvent>? _eventSub;
 
@@ -142,6 +149,8 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   void initState() {
     super.initState();
     _load();
+    _freeSpaceEstimating = true;
+    unawaited(_loadFreeSpaceEstimate(fromInit: true));
     if (widget.gateway is DefaultCloudBackupGateway) {
       try {
         _eventSub = DriveUploadService.events.listen((_) {
@@ -269,6 +278,27 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       return (cachedAuth, cachedQuota);
     } catch (_) {
       return (null, null);
+    }
+  }
+
+  Future<void> _loadFreeSpaceEstimate({bool fromInit = false}) async {
+    if (!mounted) return;
+    if (!fromInit) {
+      if (_freeSpaceEstimating) return;
+      setState(() => _freeSpaceEstimating = true);
+    }
+    try {
+      final res =
+          await (widget.freeSpaceEstimateOverride?.call() ??
+              FreeSpaceService.instance.scanCandidates());
+      if (!mounted) return;
+      setState(() {
+        _freeSpaceEstimateBytes = res.totalBytes;
+        _freeSpaceEstimating = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _freeSpaceEstimating = false);
     }
   }
 
@@ -1049,6 +1079,39 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                                 builder: (_) => const CloudRestorePage(),
                               ),
                             );
+                          },
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Card(
+                  child: ListTile(
+                    key: const Key('cloud_free_space_entry'),
+                    enabled: canUpload && !_busy,
+                    contentPadding: entryPadding,
+                    horizontalTitleGap: entryTitleGap,
+                    minLeadingWidth: entryIconWidth,
+                    leading: const Icon(Icons.cleaning_services_outlined),
+                    title: const Text('释放空间'),
+                    subtitle: Text(
+                      !canUpload
+                          ? '请先连接 Google Drive'
+                          : (_freeSpaceEstimating &&
+                                  _freeSpaceEstimateBytes == null
+                              ? '计算中…'
+                              : '可释放约 ${formatFreeSpaceGb(_freeSpaceEstimateBytes ?? 0)}'),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: (!canUpload || _busy)
+                        ? null
+                        : () async {
+                            await Navigator.of(context).push<void>(
+                              MaterialPageRoute<void>(
+                                builder: (_) => const FreeSpacePage(),
+                              ),
+                            );
+                            if (mounted) {
+                              unawaited(_loadFreeSpaceEstimate());
+                            }
                           },
                   ),
                 ),
