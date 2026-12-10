@@ -161,7 +161,9 @@ class HttpWorker(
             DriveLog.d("[DRIVE] restore_download asset=${DriveLog.shortHash(restore.assetId)} bytes=$bytes ms=${System.currentTimeMillis() - started} result=$result")
         }
         try {
-            if (restore != null && driveAuth != null) {
+            val hasLocalReuse = localSourcePath != null &&
+                File(localSourcePath).let { it.exists() && it.isFile && it.length() > 0L }
+            if (restore != null && driveAuth != null && !hasLocalReuse) {
                 val rejection = checkRestoreMetadata(restore, driveAuth)
                 if (rejection != null) {
                     if (rejection == "cloud_missing") {

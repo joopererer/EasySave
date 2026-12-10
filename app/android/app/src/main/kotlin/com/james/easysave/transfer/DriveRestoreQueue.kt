@@ -4,7 +4,9 @@ import android.content.Context
 import com.james.easysave.drive.DriveApiClient
 import com.james.easysave.drive.DriveAuthManager
 import com.james.easysave.drive.DriveJobState
+import com.james.easysave.drive.DriveLog
 import com.james.easysave.drive.DriveUploadStore
+import com.james.easysave.drive.DriveViewCache
 import java.io.File
 import java.util.UUID
 import org.json.JSONObject
@@ -13,6 +15,7 @@ internal class DriveRestoreQueue(
     private val context: Context,
     private val scheduler: TransferScheduler,
     private val availableSpace: () -> Long = { context.filesDir.usableSpace },
+    private val viewCache: DriveViewCache = DriveViewCache(File(context.cacheDir, "drive_view")),
 ) {
     class Rejected(val code: String) : Exception(code)
 
@@ -89,11 +92,28 @@ internal class DriveRestoreQueue(
         if (planned.isEmpty()) return emptyList()
         requireSpace(planned.values.map { it.second.size }, availableSpace())
         val dir = File(context.filesDir, "transfers")
+        var viewReuseHit = 0
         for ((job, source) in planned.values) {
+            val cached = viewCache.getVerifiedFileIfPresent(
+                driveFileId = source.fileId,
+                expectedSize = source.size,
+                expectedMd5 = source.md5,
+            )
+            val localSourcePath = cached?.absolutePath
+            if (localSourcePath != null) viewReuseHit++
             TransferMeta.write(
                 File(dir, "${job.jobId}.meta"),
-                TransferMeta(url = source.url.toString(), total = source.size, mime = job.mime, driveRestore = source.toJson()),
+                TransferMeta(
+                    url = source.url.toString(),
+                    total = source.size,
+                    mime = job.mime,
+                    driveRestore = source.toJson(),
+                    localSourcePath = localSourcePath,
+                ),
             )
+        }
+        if (viewReuseHit > 0) {
+            DriveLog.d("[FREE] view_reuse hit=$viewReuseHit")
         }
         TransferService.startService(context)
         val jobs = planned.values.map { it.first.copy(batchTotalCount = planned.size) }

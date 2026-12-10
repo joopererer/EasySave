@@ -183,7 +183,8 @@ void main() {
 
     test('a mixed selection labels each action with the items it runs on', () {
       final bar = actions(recoverable: [true, false, true]);
-      expect(bar.map((a) => a.label), ['分享 (2)', '备份 (2)', '重下 (1)', '删除']);
+      expect(bar.map((a) => a.label), ['分享', '备份', '重下', '删除']);
+      expect(bar.map((a) => a.badgeCount), [2, 2, 1, null]);
       expect(bar[0].targetIndices, [0, 2]);
       expect(bar[1].targetIndices, [0, 2]);
       expect(bar[2].targetIndices, [1]);
@@ -192,7 +193,8 @@ void main() {
 
     test('the media grid offers share and redownload but no post actions', () {
       final bar = actions(recoverable: [false, true], postMode: false);
-      expect(bar.map((a) => a.label), ['分享 (1)', '重下 (1)']);
+      expect(bar.map((a) => a.label), ['分享', '重下']);
+      expect(bar.map((a) => a.badgeCount), [1, 1]);
     });
 
     test('the cloud-only filter adds download for items that have cloud files', () {
@@ -201,7 +203,8 @@ void main() {
         cloudOnly: [true, false],
         cloudOnlyFilter: true,
       );
-      expect(bar.map((a) => a.label), ['下载 (1)', '分享', '备份', '删除']);
+      expect(bar.map((a) => a.label), ['下载', '分享', '备份', '删除']);
+      expect(bar.map((a) => a.badgeCount), [1, null, null, null]);
       expect(bar[0].targetIndices, [0]);
     });
 
@@ -221,11 +224,13 @@ void main() {
           onAction: (action) => tapped = action,
         ),
       )));
-      expect(find.text('分享 (2)'), findsOneWidget);
-      expect(find.text('备份 (2)'), findsOneWidget);
-      expect(find.text('重下 (1)'), findsOneWidget);
+      expect(find.text('分享'), findsOneWidget);
+      expect(find.text('备份'), findsOneWidget);
+      expect(find.text('重下'), findsOneWidget);
       expect(find.text('删除'), findsOneWidget);
-      await tester.tap(find.text('重下 (1)'));
+      expect(find.text('2'), findsNWidgets(2));
+      expect(find.text('1'), findsOneWidget);
+      await tester.tap(find.text('重下'));
       expect(tapped?.kind, HistorySelectionActionKind.redownload);
       expect(tapped?.targetIndices, [1]);
       expect(tester.takeException(), isNull);
@@ -245,7 +250,8 @@ void main() {
           onAction: (_) {},
         ),
       )));
-      expect(find.text('下载 (1)'), findsOneWidget);
+      expect(find.text('下载'), findsOneWidget);
+      expect(find.text('1'), findsWidgets);
       expect(find.text('删除'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -292,10 +298,11 @@ void main() {
     await tester.tap(find.text('本机还在的帖子'));
     await settle(tester, steps: 6);
     expect(find.text('已选 2 项'), findsOneWidget);
-    expect(find.text('分享 (1)'), findsOneWidget);
-    expect(find.text('备份 (1)'), findsOneWidget);
-    expect(find.text('重下 (1)'), findsOneWidget);
+    expect(find.text('分享'), findsOneWidget);
+    expect(find.text('备份'), findsOneWidget);
+    expect(find.text('重下'), findsOneWidget);
     expect(find.text('删除'), findsOneWidget);
+    expect(find.text('1'), findsNWidgets(3));
     expect(tester.takeException(), isNull);
   });
 }

@@ -96,11 +96,17 @@ enum HistorySelectionActionKind {
 /// positions in the selection it runs on.
 @visibleForTesting
 class HistorySelectionAction {
-  const HistorySelectionAction(this.kind, this.label, this.targetIndices);
+  const HistorySelectionAction(
+    this.kind,
+    this.label,
+    this.targetIndices, {
+    this.badgeCount,
+  });
 
   final HistorySelectionActionKind kind;
   final String label;
   final List<int> targetIndices;
+  final int? badgeCount;
 }
 
 /// Decides which buttons the multi-select bar offers.
@@ -125,8 +131,7 @@ List<HistorySelectionAction> historySelectionActions({
 }) {
   final total = recoverable.length;
   if (total == 0) return const [];
-  String label(String name, int count) =>
-      count == total ? name : '$name ($count)';
+  int? partialBadge(int count) => count == total ? null : count;
   final kept = [for (var i = 0; i < total; i++) if (recoverable[i]) i];
   final lost = [for (var i = 0; i < total; i++) if (!recoverable[i]) i];
   final cloud = [for (var i = 0; i < total; i++) if (cloudOnly[i]) i];
@@ -142,32 +147,37 @@ List<HistorySelectionAction> historySelectionActions({
     if (cloudOnlyFilter && cloud.isNotEmpty)
       HistorySelectionAction(
         HistorySelectionActionKind.download,
-        label('下载', cloud.length),
+        '下载',
         cloud,
+        badgeCount: partialBadge(cloud.length),
       ),
     if (kept.isNotEmpty)
       HistorySelectionAction(
         HistorySelectionActionKind.share,
-        label('分享', kept.length),
+        '分享',
         kept,
+        badgeCount: partialBadge(kept.length),
       ),
     if (postMode && kept.isNotEmpty)
       HistorySelectionAction(
         HistorySelectionActionKind.backup,
-        label('备份', kept.length),
+        '备份',
         kept,
+        badgeCount: partialBadge(kept.length),
       ),
     if (totalFreeableFiles > 0)
       HistorySelectionAction(
         HistorySelectionActionKind.freeSpace,
-        '释放空间 ($totalFreeableFiles)',
+        '释放',
         freeableTargets,
+        badgeCount: totalFreeableFiles,
       ),
     if (lost.isNotEmpty)
       HistorySelectionAction(
         HistorySelectionActionKind.redownload,
-        label('重下', lost.length),
+        '重下',
         lost,
+        badgeCount: partialBadge(lost.length),
       ),
     if (postMode)
       HistorySelectionAction(
@@ -262,35 +272,100 @@ class HistorySelectionBar extends StatelessWidget {
     final shape = const StadiumBorder();
     final padding = const EdgeInsets.symmetric(vertical: 12);
     final icon = Icon(historySelectionActionIcon(action.kind), size: 18);
-    // The bar may hold four or five buttons on a narrow phone; the label
-    // shrinks instead of overflowing.
+    // Keep uniform font size across all bar buttons; counts sit in a corner
+    // badge overlay so they never change button width or label sizing.
     final label = FittedBox(
       fit: BoxFit.scaleDown,
-      child: Text(action.label, maxLines: 1, softWrap: false),
-    );
-    if (destructive) {
-      return FilledButton.icon(
-        style: FilledButton.styleFrom(
-          backgroundColor: AppTokens.primary,
-          shape: shape,
-          padding: padding,
-        ),
-        icon: icon,
-        label: label,
-        onPressed: () => onAction(action),
-      );
-    }
-    return OutlinedButton.icon(
-      style: OutlinedButton.styleFrom(
-        backgroundColor: SecondaryBg.beige(context),
-        foregroundColor: scheme.onSurface,
-        side: BorderSide(color: scheme.outline.withValues(alpha: 0.6)),
-        shape: shape,
-        padding: padding,
+      child: Text(
+        action.label,
+        maxLines: 1,
+        softWrap: false,
+        style: const TextStyle(fontSize: 13),
       ),
-      icon: icon,
-      label: label,
-      onPressed: () => onAction(action),
+    );
+    final button = destructive
+        ? SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: AppTokens.primary,
+                shape: shape,
+                padding: padding,
+              ),
+              icon: icon,
+              label: label,
+              onPressed: () => onAction(action),
+            ),
+          )
+        : SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                backgroundColor: SecondaryBg.beige(context),
+                foregroundColor: scheme.onSurface,
+                side: BorderSide(color: scheme.outline.withValues(alpha: 0.6)),
+                shape: shape,
+                padding: padding,
+              ),
+              icon: icon,
+              label: label,
+              onPressed: () => onAction(action),
+            ),
+          );
+    final count = action.badgeCount;
+    if (count == null || count <= 0) return button;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        button,
+        Positioned(
+          top: -4,
+          right: -2,
+          child: IgnorePointer(
+            child: _SelectionCountBadge(
+              count: count,
+              backgroundColor: destructive ? scheme.inverseSurface : AppTokens.primary,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SelectionCountBadge extends StatelessWidget {
+  const _SelectionCountBadge({
+    required this.count,
+    required this.backgroundColor,
+  });
+
+  final int count;
+  final Color backgroundColor;
+
+  static const double kHeight = 18;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = count > 99 ? '99+' : '$count';
+    return Container(
+      height: kHeight,
+      constraints: const BoxConstraints(minWidth: kHeight),
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: backgroundColor,
+        borderRadius: BorderRadius.circular(kHeight / 2),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 10,
+          fontWeight: FontWeight.w600,
+          height: 1.0,
+          fontFeatures: [FontFeature.tabularFigures()],
+        ),
+      ),
     );
   }
 }

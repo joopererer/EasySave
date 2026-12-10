@@ -57,6 +57,7 @@ object DriveUploadChannels {
     private var sharedScheduler: DriveUploadScheduler? = null
     @Volatile private var sharedThumbnails: DriveCloudThumbnails? = null
     @Volatile private var sharedFreedThumbs: FreedThumbStore? = null
+    @Volatile private var sharedViewCache: DriveViewCache? = null
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
@@ -862,6 +863,79 @@ object DriveUploadChannels {
                     mainHandler.post { result.success(bytes) }
                 }
             }
+            "loadDriveOriginal" -> {
+                val appContext = context.applicationContext
+                val assetId = call.argument<String>("assetId")?.trim().orEmpty()
+                val driveFileId = call.argument<String>("driveFileId")?.trim().orEmpty()
+                val allowMobile = call.argument<Boolean>("allowMobile") ?: false
+                if (driveFileId.isBlank()) {
+                    result.success(mapOf("status" to "failed"))
+                    return
+                }
+                val viewCache = sharedViewCache
+                    ?: DriveViewCache(java.io.File(appContext.cacheDir, "drive_view")).also {
+                        sharedViewCache = it
+                    }
+                scope.launch(Dispatchers.IO) {
+                    var sizeHint: Long? = null
+                    var md5Hint: String? = null
+                    DriveUploadStore(appContext).use { store ->
+                        val job = if (assetId.isNotBlank()) store.getJob(assetId) else null
+                        val remote = store.getAllRemoteMediaCaches().firstOrNull {
+                            (assetId.isNotBlank() && it.assetId == assetId) ||
+                                it.driveFileId == driveFileId
+                        }
+                        sizeHint = remote?.size?.takeIf { it > 0L }
+                            ?: job?.expectedSize?.takeIf { it > 0L }
+                        md5Hint = remote?.md5?.takeIf { it.isNotBlank() }
+                            ?: job?.takeIf { it.driveFileId == driveFileId }?.md5?.takeIf { it.isNotBlank() }
+                    }
+                    val prefs = appContext.getSharedPreferences(
+                        "FlutterSharedPreferences",
+                        Context.MODE_PRIVATE,
+                    )
+                    val checker = TransferService.sharedNetworkChecker
+                        ?: AndroidNetworkCapabilityChecker(appContext).also {
+                            TransferService.sharedNetworkChecker = it
+                        }
+                    val tokens = DriveAuthManager.getInstance(appContext).tokenProvider(appContext)
+                    val res = try {
+                        viewCache.loadOriginal(
+                            assetId = assetId,
+                            driveFileId = driveFileId,
+                            tokenProvider = tokens,
+                            allowMobile = allowMobile,
+                            isWifiOnly = {
+                                sharedScheduler?.wifiOnly
+                                    ?: prefs.getBoolean("flutter.driveWifiOnly", true)
+                            },
+                            isUnmeteredNetwork = { checker.isDefaultNetworkUnmetered() },
+                            expectedSizeHint = sizeHint,
+                            expectedMd5Hint = md5Hint,
+                        )
+                    } catch (_: kotlinx.coroutines.CancellationException) {
+                        DriveViewLoadResult(status = "cancelled")
+                    }
+                    mainHandler.post {
+                        result.success(
+                            mapOf(
+                                "status" to res.status,
+                                "source" to res.source,
+                                "path" to res.path,
+                                "bytes" to res.bytes,
+                                "expectedBytes" to res.expectedBytes,
+                            ),
+                        )
+                    }
+                }
+            }
+            "cancelDriveOriginal" -> {
+                val driveFileId = call.argument<String>("driveFileId")?.trim().orEmpty()
+                if (driveFileId.isNotBlank()) {
+                    sharedViewCache?.cancel(driveFileId)
+                }
+                result.success(null)
+            }
             "generateFreedThumbs" -> {
                 val appContext = context.applicationContext
                 val freedThumbs = sharedFreedThumbs
@@ -1336,7 +1410,6 @@ object DriveUploadChannels {
                 }
                 scope.launch(Dispatchers.IO) {
                     val appContext2 = context.applicationContext
-                    val store = DriveUploadStore(appContext2)
                     val sched = getOrCreateScheduler(appContext2)
                     val prefs = appContext2.getSharedPreferences(
                         "FlutterSharedPreferences",
@@ -1345,20 +1418,19 @@ object DriveUploadChannels {
                     val historyCatalog = DriveHistoryCatalog(
                         sourceFactory = { SqliteHistoryCatalogSource(appContext2) },
                     )
-                    val missingJobs = assetIds.mapNotNull { aid ->
-                        store.getJob(aid)?.takeIf { it.kind == DriveUploadJob.KIND_MEDIA }
+                    // Ensure scheduler's in-memory jobs map is loaded before mutating.
+                    val jobsById = sched.snapshot().associateBy { it.assetId }
+                    val missingJobs = DriveUploadStore(appContext2).use { store ->
+                        assetIds.mapNotNull { aid ->
+                            (jobsById[aid] ?: store.getJob(aid))
+                                ?.takeIf { it.kind == DriveUploadJob.KIND_MEDIA }
+                        }
                     }
                     if (missingJobs.isEmpty()) {
                         mainHandler.post { result.success(emptyMap<String, String>()) }
                         return@launch
                     }
                     val auto = prefs.getBoolean("flutter.driveAutoBackup", false)
-                    val hasLocal = missingJobs.any {
-                        MediaStoreBridge.resolvePresentMedia(appContext2, it.mediaId) != null
-                    }
-                    if (auto && hasLocal) {
-                        TransferService.startService(appContext2)
-                    }
                     val actions = DriveChangesReconciler.handleMissingJobs(
                         missing = missingJobs,
                         scheduler = sched,
@@ -1387,6 +1459,9 @@ object DriveUploadChannels {
                                 )
                         },
                     )
+                    if (actions.values.any { it == "requeued" }) {
+                        TransferService.startService(appContext2)
+                    }
                     if (actions.isNotEmpty()) {
                         broadcastEvent(
                             DriveUploadProgressEvent(

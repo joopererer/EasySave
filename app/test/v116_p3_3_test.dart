@@ -210,7 +210,7 @@ void main() {
       expect(whileDownloading.fileCount, 0);
     });
 
-    test('historySelectionActions shows 释放空间 (n) for mixed selection and hides when n=0', () {
+    test('historySelectionActions shows 释放 with badgeCount for mixed selection and hides when n=0', () {
       final mixed = historySelectionActions(
         recoverable: [true, true, true],
         cloudOnly: [false, false, false],
@@ -221,7 +221,8 @@ void main() {
       final freeAction = mixed.firstWhere(
         (a) => a.kind == HistorySelectionActionKind.freeSpace,
       );
-      expect(freeAction.label, '释放空间 (3)');
+      expect(freeAction.label, '释放');
+      expect(freeAction.badgeCount, 3);
       expect(freeAction.targetIndices, [0, 2]);
 
       final none = historySelectionActions(
@@ -235,6 +236,53 @@ void main() {
         none.where((a) => a.kind == HistorySelectionActionKind.freeSpace),
         isEmpty,
       );
+    });
+
+    testWidgets('HistorySelectionBar renders 释放 with corner badge, 99+ overflow, and fixed button width', (tester) async {
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      // 1. Without badges vs with badges (11, 120 -> 99+): button widths match.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: HistorySelectionBar(
+              actions: const [
+                HistorySelectionAction(HistorySelectionActionKind.share, '分享', [0]),
+                HistorySelectionAction(HistorySelectionActionKind.backup, '备份', [0]),
+                HistorySelectionAction(HistorySelectionActionKind.freeSpace, '释放', [0]),
+                HistorySelectionAction(HistorySelectionActionKind.delete, '删除', [0]),
+              ],
+              onAction: (_) {},
+            ),
+          ),
+        ),
+      );
+      final noBadgeFreeWidth = tester.getSize(find.widgetWithText(OutlinedButton, '释放')).width;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: HistorySelectionBar(
+              actions: const [
+                HistorySelectionAction(HistorySelectionActionKind.share, '分享', [0], badgeCount: 120),
+                HistorySelectionAction(HistorySelectionActionKind.backup, '备份', [0], badgeCount: 2),
+                HistorySelectionAction(HistorySelectionActionKind.freeSpace, '释放', [0], badgeCount: 11),
+                HistorySelectionAction(HistorySelectionActionKind.delete, '删除', [0]),
+              ],
+              onAction: (_) {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('释放'), findsOneWidget);
+      expect(find.text('11'), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
+      expect(find.text('99+'), findsOneWidget);
+      final badgedFreeWidth = tester.getSize(find.widgetWithText(OutlinedButton, '释放')).width;
+      expect(badgedFreeWidth, noBadgeFreeWidth);
     });
 
     testWidgets('GalleryBrowserPage more menu shows 释放此文件 only when canFreeItem is true', (tester) async {
@@ -683,6 +731,195 @@ void main() {
         ),
         true,
       );
+
+      // Immediately attempting free-space again after handoff sees QUEUED
+      // and skips as transferInProgress (busy) without calling verifyDriveFiles.
+      var verifyCalledAgain = false;
+      final coordAfter = DriveBackupCoordinator.forTest(
+        queueStatusLoader: () async =>
+            DriveQueueStatus(pausedReason: null, wifiOnly: false),
+        snapshotLoader: () async => [
+          DriveUploadJobStatus(
+            assetId: 'xhs:p33_trashed#1:main',
+            platform: 'xhs',
+            postId: 'p33_trashed',
+            itemIndex: 1,
+            role: 'main',
+            mediaId: '401',
+            fileName: 'a.jpg',
+            mimeType: 'image/jpeg',
+            downloadedAt: 1700000000000,
+            expectedSize: 4096,
+            uploadedBytes: 0,
+            state: DriveBackupState.queued,
+            driveFileId: null,
+          ),
+        ],
+      );
+      await coordAfter.refresh();
+      expect(
+        FreeSpaceService.localFreeableForRecord(saved, coordinator: coordAfter)
+            .fileCount,
+        0,
+      );
+
+      final secondAttempt = await FreeSpaceService.instance.freeSpaceForRecords(
+        [saved],
+        db: db,
+        supportsBatchDelete: () async => true,
+        loadDriveSnapshot: () async => [
+          DriveUploadJobStatus(
+            assetId: 'xhs:p33_trashed#1:main',
+            platform: 'xhs',
+            postId: 'p33_trashed',
+            itemIndex: 1,
+            role: 'main',
+            mediaId: '401',
+            fileName: 'a.jpg',
+            mimeType: 'image/jpeg',
+            downloadedAt: 1700000000000,
+            expectedSize: 4096,
+            uploadedBytes: 0,
+            state: DriveBackupState.queued,
+            driveFileId: null,
+          ),
+        ],
+        isMediaPresent: (_) async => true,
+        hasActiveDownload: (_, _, _, _) async => false,
+        verifyDriveFiles: (_) async {
+          verifyCalledAgain = true;
+          return const [];
+        },
+      );
+      expect(verifyCalledAgain, false);
+      expect(
+        secondAttempt.skipReasons[FreeSpaceSkipReason.transferInProgress],
+        1,
+      );
+    });
+  });
+
+  group('P3-3+ viewer cloud-only pill and original view', () {
+    testWidgets('cloudOnly shows bottom pill and InteractiveViewer; deleted shows centered 找回; wifiOnly shows 查看原图', (tester) async {
+      final allowMobileCalls = <bool>[];
+      final cloudImage = GalleryBrowserItem(
+        index: 0,
+        itemIndex: 1,
+        type: 'image',
+        url: '',
+        status: FileStatus.cloudOnly,
+        cloudAssetId: 'xhs:p_view#1:main',
+        cloudDriveFileId: 'drv_view_img',
+      );
+      final cloudVideo = GalleryBrowserItem(
+        index: 1,
+        itemIndex: 2,
+        type: 'video',
+        url: '',
+        status: FileStatus.cloudOnly,
+        cloudAssetId: 'xhs:p_view#2:main',
+        cloudDriveFileId: 'drv_view_vid',
+      );
+      final deletedItem = GalleryBrowserItem(
+        index: 2,
+        itemIndex: 3,
+        type: 'image',
+        url: '',
+        status: FileStatus.deleted,
+        isDeleted: true,
+        canRecover: true,
+        cloudAssetId: 'xhs:p_view#3:main',
+        cloudDriveFileId: 'drv_view_del',
+      );
+
+      // 1. cloudOnly image with waiting_wifi: bottom pill + 查看原图（2.00 MB）, no 找回, zoomable.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GalleryBrowserPage(
+            items: [cloudImage, cloudVideo, deletedItem],
+            initialIndex: 0,
+            authorName: 'Author',
+            title: 'Title',
+            platform: 'xhs',
+            postUrl: 'https://example.com/post',
+            onRecoverItem: (_) async => FileStatus.cloudOnly,
+            loadDriveOriginalOverride: ({
+              required String assetId,
+              required String driveFileId,
+              bool allowMobile = false,
+            }) async {
+              allowMobileCalls.add(allowMobile);
+              if (!allowMobile) {
+                return const DriveOriginalResult(
+                  status: 'waiting_wifi',
+                  expectedBytes: 2 * 1024 * 1024,
+                );
+              }
+              return const DriveOriginalResult(status: 'failed');
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.byKey(const Key('cloud_only_download_pill')), findsOneWidget);
+      expect(find.text('☁ 仅在云端 · 下载到本机'), findsOneWidget);
+      expect(find.text('找回'), findsNothing);
+      expect(find.byType(InteractiveViewer), findsWidgets);
+      expect(find.text('查看原图（2.00 MB）'), findsOneWidget);
+      expect(allowMobileCalls, [false]);
+
+      await tester.tap(find.byKey(const Key('cloud_only_view_original_pill')));
+      await tester.pump();
+      expect(allowMobileCalls, [false, true]);
+
+      // 2. cloudOnly video: does not call loadDriveOriginalOverride, shows bottom pill.
+      allowMobileCalls.clear();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GalleryBrowserPage(
+            key: const ValueKey('vid_page'),
+            items: [cloudVideo],
+            initialIndex: 0,
+            authorName: 'Author',
+            title: 'Title',
+            platform: 'xhs',
+            postUrl: 'https://example.com/post',
+            onRecoverItem: (_) async => FileStatus.cloudOnly,
+            loadDriveOriginalOverride: ({
+              required String assetId,
+              required String driveFileId,
+              bool allowMobile = false,
+            }) async {
+              allowMobileCalls.add(allowMobile);
+              return const DriveOriginalResult(status: 'failed');
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(allowMobileCalls, isEmpty);
+      expect(find.text('☁ 仅在云端 · 下载到本机'), findsOneWidget);
+
+      // 3. deleted item: keeps centered 找回 button, no cloud_only_download_pill.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GalleryBrowserPage(
+            key: const ValueKey('del_page'),
+            items: [deletedItem],
+            initialIndex: 0,
+            authorName: 'Author',
+            title: 'Title',
+            platform: 'xhs',
+            postUrl: 'https://example.com/post',
+            onRecoverItem: (_) async => FileStatus.deleted,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('找回'), findsOneWidget);
+      expect(find.byKey(const Key('cloud_only_download_pill')), findsNothing);
     });
   });
 }

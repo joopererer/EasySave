@@ -70,6 +70,26 @@ enum DriveBackupState {
       this == DriveBackupState.verifying;
 }
 
+class DriveOriginalResult {
+  const DriveOriginalResult({
+    required this.status,
+    this.source,
+    this.path,
+    this.bytes = 0,
+    this.expectedBytes = 0,
+  });
+
+  /// `ok` | `waiting_wifi` | `md5_mismatch` | `failed` | `cancelled`
+  final String status;
+  final String? source;
+  final String? path;
+  final int bytes;
+  final int expectedBytes;
+
+  bool get isOk => status == 'ok' && path != null && path!.isNotEmpty;
+  bool get isWaitingWifi => status == 'waiting_wifi';
+}
+
 class DriveUploadRequestItem {
   const DriveUploadRequestItem({
     required this.mediaId,
@@ -653,6 +673,46 @@ class DriveUploadService {
       {'files': files},
     );
     return res ?? 0;
+  }
+
+  /// Loads a `cloudOnly` image at original resolution into `cache/drive_view`.
+  static Future<DriveOriginalResult> loadDriveOriginal({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile = false,
+  }) async {
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'loadDriveOriginal',
+        {
+          'assetId': assetId,
+          'driveFileId': driveFileId,
+          'allowMobile': allowMobile,
+        },
+      );
+      if (res == null) {
+        return const DriveOriginalResult(status: 'failed');
+      }
+      return DriveOriginalResult(
+        status: (res['status'] as String?) ?? 'failed',
+        source: res['source'] as String?,
+        path: res['path'] as String?,
+        bytes: (res['bytes'] as num?)?.toInt() ?? 0,
+        expectedBytes: (res['expectedBytes'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return const DriveOriginalResult(status: 'failed');
+    }
+  }
+
+  static Future<void> cancelDriveOriginal(String driveFileId) async {
+    if (driveFileId.trim().isEmpty) return;
+    try {
+      await _channel.invokeMethod<void>(
+        'cancelDriveOriginal',
+        {'driveFileId': driveFileId},
+      );
+    } catch (_) {}
   }
 
   /// Queries Drive `files.get` (`fields=id,trashed,size,md5Checksum`) with

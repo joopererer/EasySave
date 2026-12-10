@@ -1036,6 +1036,8 @@ class GalleryBrowserPage extends StatefulWidget {
     this.onRebackupMissing,
     this.canFreeItem,
     this.onFreeItem,
+    this.loadDriveOriginalOverride,
+    this.cancelDriveOriginalOverride,
     this.hasDriveBackup = false,
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
@@ -1058,6 +1060,12 @@ class GalleryBrowserPage extends StatefulWidget {
   final Future<void> Function()? onRebackupMissing;
   final bool Function(GalleryBrowserItem item)? canFreeItem;
   final Future<void> Function(GalleryBrowserItem item)? onFreeItem;
+  final Future<DriveOriginalResult> Function({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile,
+  })? loadDriveOriginalOverride;
+  final Future<void> Function(String driveFileId)? cancelDriveOriginalOverride;
   final bool hasDriveBackup;
 
   /// build 111 fix 4: called after a single-item delete when the post has a
@@ -2234,8 +2242,12 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       // clip, so the viewer never fetches two clips at once
                       // (v1.11 build 57).
                       isCurrentPage: idx == _currentIndex,
+                      pageDistance: (idx - _currentIndex).abs(),
+                      hasThumbStrip: _items.length > 1,
                       hdEntry: _hdEntries[idx],
                       hdLoading: _hdLoadingIndices.contains(idx),
+                      loadDriveOriginalOverride: widget.loadDriveOriginalOverride,
+                      cancelDriveOriginalOverride: widget.cancelDriveOriginalOverride,
                     );
                   },
                 ),
@@ -3252,8 +3264,12 @@ class _BrowserItemView extends StatefulWidget {
     /// motion clip, so the viewer never loads two clips at once (v1.11 build
     /// 57).
     this.isCurrentPage = true,
+    this.pageDistance = 0,
+    this.hasThumbStrip = false,
     this.hdEntry,
     this.hdLoading = false,
+    this.loadDriveOriginalOverride,
+    this.cancelDriveOriginalOverride,
   });
 
   final GalleryBrowserItem item;
@@ -3266,8 +3282,16 @@ class _BrowserItemView extends StatefulWidget {
   final Future<void> Function()? onRedownloadDeleted;
   final bool selectionMode;
   final bool isCurrentPage;
+  final int pageDistance;
+  final bool hasThumbStrip;
   final PreviewHdEntry? hdEntry;
   final bool hdLoading;
+  final Future<DriveOriginalResult> Function({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile,
+  })? loadDriveOriginalOverride;
+  final Future<void> Function(String driveFileId)? cancelDriveOriginalOverride;
 
   @override
   State<_BrowserItemView> createState() => _BrowserItemViewState();
@@ -3861,46 +3885,17 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
     if (it.asset == null && it.cloudDriveFileId != null) {
-      final preview = CloudThumbnail(
-        assetId: it.cloudAssetId!,
-        driveFileId: it.cloudDriveFileId!,
-        fit: BoxFit.contain,
-        placeholder: const Center(
-          child: Icon(Icons.cloud_outlined, color: Colors.white54, size: 48),
-        ),
-      );
-      if (it.status != FileStatus.cloudOnly || widget.onRecover == null) {
-        return preview;
-      }
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          preview,
-          Align(
-            alignment: Alignment.center,
-            child: ListenableBuilder(
-              listenable: DriveBackupCoordinator.instance,
-              builder: (context, _) {
-                final drive = DriveBackupCoordinator.instance;
-                final missing = drive.isCloudMissingForAsset(it.cloudAssetId);
-                final restoring = drive.isRestoringAsset(it.cloudAssetId);
-                return FilledButton(
-                  onPressed: missing || restoring || _deletedBusy ? null : () async {
-                    setState(() => _deletedBusy = true);
-                    try {
-                      await widget.onRecover!();
-                    } finally {
-                      if (mounted) setState(() => _deletedBusy = false);
-                    }
-                  },
-                  child: Text(missing ? '云端文件已删除' : drive.isRestoreWaitingWifi(it.cloudAssetId)
-                      ? '等待 Wi-Fi' : drive.isRestoreWaitingNetwork(it.cloudAssetId)
-                      ? '等待网络' : restoring ? '下载中…' : '找回'),
-                );
-              },
-            ),
-          ),
-        ],
+      return _CloudOnlyDriveView(
+        item: it,
+        pageDistance: widget.pageDistance,
+        hasThumbStrip: widget.hasThumbStrip,
+        onZoomChanged: widget.onZoomChanged,
+        onToggleSelect: widget.selectionMode ? widget.onToggleSelect : null,
+        onRecover: it.status == FileStatus.cloudOnly ? widget.onRecover : null,
+        loadOriginal:
+            widget.loadDriveOriginalOverride ?? DriveUploadService.loadDriveOriginal,
+        cancelOriginal:
+            widget.cancelDriveOriginalOverride ?? DriveUploadService.cancelDriveOriginal,
       );
     }
 
@@ -4740,4 +4735,293 @@ Widget previewMoreButton() {
     platform: '',
     postUrl: '',
   );
+}
+
+class _CloudOnlyDriveView extends StatefulWidget {
+  const _CloudOnlyDriveView({
+    required this.item,
+    required this.pageDistance,
+    required this.hasThumbStrip,
+    required this.onZoomChanged,
+    required this.onToggleSelect,
+    required this.onRecover,
+    required this.loadOriginal,
+    required this.cancelOriginal,
+  });
+
+  final GalleryBrowserItem item;
+  final int pageDistance;
+  final bool hasThumbStrip;
+  final ValueChanged<bool>? onZoomChanged;
+  final VoidCallback? onToggleSelect;
+  final Future<void> Function()? onRecover;
+  final Future<DriveOriginalResult> Function({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile,
+  }) loadOriginal;
+  final Future<void> Function(String driveFileId) cancelOriginal;
+
+  @override
+  State<_CloudOnlyDriveView> createState() => _CloudOnlyDriveViewState();
+}
+
+class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
+  final TransformationController _transform = TransformationController();
+  bool _zoomed = false;
+  bool _recoverBusy = false;
+  int _loadEpoch = 0;
+  bool _loadingOriginal = false;
+  bool _waitingWifi = false;
+  int _expectedBytes = 0;
+  String? _originalPath;
+  double _originalOpacity = 0.0;
+
+  bool get _isVideo => widget.item.type == 'video';
+
+  @override
+  void initState() {
+    super.initState();
+    _syncOriginalLoad();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CloudOnlyDriveView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.cloudDriveFileId != widget.item.cloudDriveFileId ||
+        oldWidget.item.cloudAssetId != widget.item.cloudAssetId) {
+      _cancelInFlight(oldWidget.item.cloudDriveFileId);
+      _originalPath = null;
+      _originalOpacity = 0.0;
+      _waitingWifi = false;
+      _expectedBytes = 0;
+      _syncOriginalLoad();
+      return;
+    }
+    if (oldWidget.pageDistance != widget.pageDistance) {
+      _syncOriginalLoad();
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancelInFlight(widget.item.cloudDriveFileId);
+    _transform.dispose();
+    super.dispose();
+  }
+
+  void _cancelInFlight(String? driveFileId) {
+    _loadEpoch++;
+    if (_loadingOriginal && driveFileId != null && driveFileId.isNotEmpty) {
+      _loadingOriginal = false;
+      unawaited(widget.cancelOriginal(driveFileId));
+    }
+  }
+
+  void _syncOriginalLoad() {
+    if (_isVideo) return;
+    final driveFileId = widget.item.cloudDriveFileId ?? '';
+    if (driveFileId.isEmpty) return;
+    if (widget.pageDistance > 1) {
+      _cancelInFlight(driveFileId);
+      return;
+    }
+    if (_originalPath != null || _loadingOriginal || _waitingWifi) return;
+    unawaited(_startLoadOriginal(allowMobile: false));
+  }
+
+  Future<void> _startLoadOriginal({required bool allowMobile}) async {
+    final driveFileId = widget.item.cloudDriveFileId ?? '';
+    final assetId = widget.item.cloudAssetId ?? driveFileId;
+    if (driveFileId.isEmpty || _isVideo) return;
+    final epoch = ++_loadEpoch;
+    setState(() {
+      _loadingOriginal = true;
+      if (allowMobile) _waitingWifi = false;
+    });
+    final res = await widget.loadOriginal(
+      assetId: assetId,
+      driveFileId: driveFileId,
+      allowMobile: allowMobile,
+    );
+    if (!mounted || epoch != _loadEpoch) return;
+    if (res.isOk) {
+      setState(() {
+        _loadingOriginal = false;
+        _waitingWifi = false;
+        _originalPath = res.path;
+        _originalOpacity = 0.0;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && epoch == _loadEpoch && _originalPath == res.path) {
+          setState(() => _originalOpacity = 1.0);
+        }
+      });
+    } else if (res.isWaitingWifi) {
+      setState(() {
+        _loadingOriginal = false;
+        _waitingWifi = true;
+        _expectedBytes = res.expectedBytes;
+      });
+    } else {
+      setState(() {
+        _loadingOriginal = false;
+      });
+    }
+  }
+
+  void _handleInteractionEnd(ScaleEndDetails details) {
+    final scale = _transform.value.getMaxScaleOnAxis();
+    final nowZoomed = scale > 1.01;
+    if (nowZoomed != _zoomed) {
+      _zoomed = nowZoomed;
+      widget.onZoomChanged?.call(nowZoomed);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final it = widget.item;
+    final baseThumb = CloudThumbnail(
+      assetId: it.cloudAssetId ?? it.cloudDriveFileId!,
+      driveFileId: it.cloudDriveFileId!,
+      fit: BoxFit.contain,
+      placeholder: const Center(
+        child: Icon(Icons.cloud_outlined, color: Colors.white54, size: 48),
+      ),
+    );
+    final mediaContent = Stack(
+      fit: StackFit.expand,
+      children: [
+        baseThumb,
+        if (_originalPath != null)
+          AnimatedOpacity(
+            opacity: _originalOpacity,
+            duration: const Duration(milliseconds: 220),
+            child: Image.file(
+              File(_originalPath!),
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          ),
+      ],
+    );
+
+    final zoomable = GestureDetector(
+      onTap: widget.onToggleSelect,
+      child: InteractiveViewer(
+        transformationController: _transform,
+        minScale: 1.0,
+        maxScale: 4.0,
+        panEnabled: true,
+        scaleEnabled: true,
+        onInteractionEnd: _handleInteractionEnd,
+        child: mediaContent,
+      ),
+    );
+
+    if (widget.onRecover == null) return zoomable;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        zoomable,
+        Positioned(
+          left: 16,
+          right: 16,
+          bottom: widget.hasThumbStrip ? 152 : 88,
+          child: Center(
+            child: ListenableBuilder(
+              listenable: DriveBackupCoordinator.instance,
+              builder: (context, _) {
+                final drive = DriveBackupCoordinator.instance;
+                final missing = drive.isCloudMissingForAsset(it.cloudAssetId);
+                final waitingWifi = drive.isRestoreWaitingWifi(it.cloudAssetId);
+                final waitingNetwork = drive.isRestoreWaitingNetwork(it.cloudAssetId);
+                final restoring = drive.isRestoringAsset(it.cloudAssetId);
+                final disabled = missing || restoring || _recoverBusy;
+                final pillLabel = missing
+                    ? '☁ 云端文件已删除'
+                    : waitingWifi
+                        ? '☁ 等待 Wi-Fi'
+                        : waitingNetwork
+                            ? '☁ 等待网络'
+                            : (restoring || _recoverBusy)
+                                ? '☁ 下载中…'
+                                : '☁ 仅在云端 · 下载到本机';
+                final viewOriginalLabel = _expectedBytes > 0
+                    ? '查看原图（${(_expectedBytes / (1024 * 1024)).toStringAsFixed(2)} MB）'
+                    : '查看原图';
+                return Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _CloudPillButton(
+                      key: const Key('cloud_only_download_pill'),
+                      label: pillLabel,
+                      onTap: disabled
+                          ? null
+                          : () async {
+                              setState(() => _recoverBusy = true);
+                              try {
+                                await widget.onRecover!();
+                              } finally {
+                                if (mounted) setState(() => _recoverBusy = false);
+                              }
+                            },
+                    ),
+                    if (_waitingWifi && !_isVideo)
+                      _CloudPillButton(
+                        key: const Key('cloud_only_view_original_pill'),
+                        label: viewOriginalLabel,
+                        onTap: _loadingOriginal
+                            ? null
+                            : () => _startLoadOriginal(allowMobile: true),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CloudPillButton extends StatelessWidget {
+  const _CloudPillButton({
+    super.key,
+    required this.label,
+    required this.onTap,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.72),
+      shape: StadiumBorder(
+        side: BorderSide(color: Colors.white.withValues(alpha: 0.22)),
+      ),
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: onTap == null ? Colors.white60 : Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
