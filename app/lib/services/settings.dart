@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'badge_style.dart';
 import 'creator_sort.dart';
 import 'image_format_preference.dart';
+import 'selection_bar_style.dart';
 
 /// Compile-time default for manual resume fallback (v1.12 build 74).
 /// When true, defaults to manual resume on network disconnect.
@@ -134,6 +135,10 @@ class AppSettings {
   /// effect immediately through [badgeStyleNotifier].
   BadgeStyle backupBadgeStyle = BadgeStyle.b;
 
+  /// Developer option (v1.16.1): multi-select action bar layout scheme
+  /// (legacy / A / B / C / D). Default B.
+  SelectionBarStyle selectionBarStyle = SelectionBarStyle.b;
+
   bool get useNewTransferPipeline => !useLegacyPipeline;
   set useNewTransferPipeline(bool value) => useLegacyPipeline = !value;
 
@@ -208,8 +213,16 @@ class AppSettings {
         prefs.getString('backupBadgeStyle'),
         BadgeStyle.b,
       )
+      ..selectionBarStyle = _enumFromName(
+        SelectionBarStyle.values,
+        prefs.getString('selectionBarStyle'),
+        SelectionBarStyle.b,
+      )
       ..driveAccountHash = prefs.getString('driveAccountHash');
     BadgeStyleController.set(result.backupBadgeStyle);
+    if (prefs.containsKey('selectionBarStyle')) {
+      SelectionBarStyleController.set(result.selectionBarStyle);
+    }
     return result;
   }
 
@@ -267,6 +280,7 @@ class AppSettings {
     await prefs.setBool('driveWifiOnly', driveWifiOnly);
     await prefs.setBool('driveAutoBackupPrompted', driveAutoBackupPrompted);
     await prefs.setString('backupBadgeStyle', backupBadgeStyle.name);
+    await prefs.setString('selectionBarStyle', selectionBarStyle.name);
     if (driveAccountHash != null && driveAccountHash!.isNotEmpty) {
       await prefs.setString('driveAccountHash', driveAccountHash!);
     } else {

@@ -17,6 +17,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../core/dev_log.dart';
 import '../core/models.dart';
+import '../models/history_selection_model.dart';
 import '../services/auth.dart';
 import '../services/creator_sort.dart';
 import '../services/download_manager.dart';
@@ -33,6 +34,7 @@ import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
 import '../services/history_io.dart';
 import '../services/history_scroll_memory.dart';
+import '../services/selection_bar_style.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
@@ -55,12 +57,15 @@ import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/history_selection_bars.dart';
 import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
 import 'download_queue_page.dart';
 import 'upload_queue_page.dart';
 import 'login_page.dart';
 import 'preview_page.dart';
+
+export '../models/history_selection_model.dart';
 
 @visibleForTesting
 Widget historyGroupSliver({
@@ -88,16 +93,6 @@ String historyItemCountRange(int count) => count >= 10
     ? '2–4 项'
     : '1 项';
 
-enum HistorySelectionActionKind {
-  download,
-  share,
-  backup,
-  freeSpace,
-  redownload,
-  recoverDeleted,
-  delete,
-}
-
 /// One button of the multi-select bar: what it does, its label, and the
 /// positions in the selection it runs on.
 @visibleForTesting
@@ -115,6 +110,15 @@ class HistorySelectionAction {
   final List<int> targetIndices;
   final int? badgeCount;
   final bool enabled;
+
+  factory HistorySelectionAction.fromModelItem(HistorySelectionActionItem item) =>
+      HistorySelectionAction(
+        item.kind,
+        item.label,
+        item.targetIndices,
+        badgeCount: item.badgeCount,
+        enabled: item.enabled,
+      );
 }
 
 /// Decides which buttons the multi-select bar offers.
@@ -164,6 +168,118 @@ String buildPartialMoreActionConfirmMessage({
   };
 }
 
+HistorySelectionModel _buildSelectionModelFromFlags({
+  required List<bool> recoverable,
+  required List<bool> cloudOnly,
+  required bool postMode,
+  bool showDeleted = false,
+  List<bool>? shareable,
+  List<bool>? backupable,
+  List<int> freeableFileCounts = const [],
+  List<bool>? deletedRecoverable,
+}) {
+  final total = recoverable.length;
+  if (total == 0) {
+    return HistorySelectionModel.fromIndices(
+      totalSelectedCount: 0,
+      postMode: postMode,
+      showDeleted: showDeleted,
+      shareIndices: const [],
+      backupIndices: const [],
+      freeSpaceIndices: const [],
+      downloadIndices: const [],
+      redownloadIndices: const [],
+      recoverDeletedIndices: const [],
+    );
+  }
+  final shareIndices = shareable == null
+      ? [
+          for (var i = 0; i < total; i++)
+            if (recoverable[i]) i,
+        ]
+      : [
+          for (var i = 0; i < total; i++)
+            if (i < shareable.length && shareable[i]) i,
+        ];
+  final backupIndices = backupable == null
+      ? [
+          for (var i = 0; i < total; i++)
+            if (recoverable[i]) i,
+        ]
+      : [
+          for (var i = 0; i < total; i++)
+            if (i < backupable.length && backupable[i]) i,
+        ];
+  final freeSpaceIndices = [
+    for (var i = 0; i < total; i++)
+      if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
+  ];
+  final downloadIndices = [
+    for (var i = 0; i < total; i++)
+      if (i < cloudOnly.length && cloudOnly[i]) i,
+  ];
+  final redownloadIndices = [
+    for (var i = 0; i < total; i++)
+      if (!recoverable[i]) i,
+  ];
+  final recoverDeletedIndices = [
+    for (var i = 0; i < total; i++)
+      if (deletedRecoverable != null &&
+          i < deletedRecoverable.length &&
+          deletedRecoverable[i])
+        i,
+  ];
+  return HistorySelectionModel.fromIndices(
+    totalSelectedCount: total,
+    postMode: postMode,
+    showDeleted: showDeleted,
+    shareIndices: shareIndices,
+    backupIndices: backupIndices,
+    freeSpaceIndices: freeSpaceIndices,
+    downloadIndices: downloadIndices,
+    redownloadIndices: redownloadIndices,
+    recoverDeletedIndices: recoverDeletedIndices,
+  );
+}
+
+List<HistorySelectionAction> historySelectionActionsFromModel(
+  HistorySelectionModel model,
+) {
+  if (model.totalSelectedCount == 0) return const [];
+  final byKind = {for (final a in model.allActions) a.kind: a};
+  final share = byKind[HistorySelectionActionKind.share]!;
+  final backup = byKind[HistorySelectionActionKind.backup]!;
+  final freeSpace = byKind[HistorySelectionActionKind.freeSpace]!;
+  final delete = byKind[HistorySelectionActionKind.delete]!;
+  return [
+    if (model.postMode || share.enabled)
+      HistorySelectionAction.fromModelItem(share),
+    if (model.postMode) HistorySelectionAction.fromModelItem(backup),
+    if (model.postMode || freeSpace.enabled)
+      HistorySelectionAction.fromModelItem(freeSpace),
+    if (model.postMode) HistorySelectionAction.fromModelItem(delete),
+  ];
+}
+
+List<HistorySelectionAction> historySelectionMoreActionsFromModel(
+  HistorySelectionModel model,
+) {
+  if (model.totalSelectedCount == 0) return const [];
+  final byKind = {for (final a in model.allActions) a.kind: a};
+  return [
+    HistorySelectionAction.fromModelItem(
+      byKind[HistorySelectionActionKind.download]!,
+    ),
+    HistorySelectionAction.fromModelItem(
+      byKind[HistorySelectionActionKind.redownload]!,
+    ),
+    if (model.showDeleted)
+      HistorySelectionAction.fromModelItem(
+        byKind[HistorySelectionActionKind.recoverDeleted]!,
+      ),
+  ];
+}
+
 List<HistorySelectionAction> historySelectionActions({
   required List<bool> recoverable,
   required List<bool> cloudOnly,
@@ -173,62 +289,15 @@ List<HistorySelectionAction> historySelectionActions({
   List<bool>? backupable,
   List<int> freeableFileCounts = const [],
 }) {
-  final total = recoverable.length;
-  if (total == 0) return const [];
-  int? partialBadge(int count) => (count <= 0 || count == total) ? null : count;
-  final kept = [
-    for (var i = 0; i < total; i++)
-      if (recoverable[i]) i,
-  ];
-  final canShare = shareable == null
-      ? kept
-      : [
-          for (var i = 0; i < total; i++)
-            if (i < shareable.length && shareable[i]) i,
-        ];
-  final canBackup = backupable == null
-      ? kept
-      : [
-          for (var i = 0; i < total; i++)
-            if (i < backupable.length && backupable[i]) i,
-        ];
-  final freeableTargets = [
-    for (var i = 0; i < total; i++)
-      if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
-  ];
-  final allIndices = List<int>.unmodifiable(List.generate(total, (i) => i));
-  return [
-    if (postMode || canShare.isNotEmpty)
-      HistorySelectionAction(
-        HistorySelectionActionKind.share,
-        '分享',
-        canShare,
-        badgeCount: partialBadge(canShare.length),
-        enabled: canShare.isNotEmpty,
-      ),
-    if (postMode)
-      HistorySelectionAction(
-        HistorySelectionActionKind.backup,
-        '备份',
-        canBackup,
-        badgeCount: partialBadge(canBackup.length),
-        enabled: canBackup.isNotEmpty,
-      ),
-    if (postMode || freeableTargets.isNotEmpty)
-      HistorySelectionAction(
-        HistorySelectionActionKind.freeSpace,
-        '释放',
-        freeableTargets,
-        badgeCount: partialBadge(freeableTargets.length),
-        enabled: freeableTargets.isNotEmpty,
-      ),
-    if (postMode)
-      HistorySelectionAction(
-        HistorySelectionActionKind.delete,
-        '删除',
-        allIndices,
-      ),
-  ];
+  final model = _buildSelectionModelFromFlags(
+    recoverable: recoverable,
+    cloudOnly: cloudOnly,
+    postMode: postMode,
+    shareable: shareable,
+    backupable: backupable,
+    freeableFileCounts: freeableFileCounts,
+  );
+  return historySelectionActionsFromModel(model);
 }
 
 /// Secondary actions shown inside the far-right "更多" (⋮) menu of
@@ -239,62 +308,15 @@ List<HistorySelectionAction> historySelectionMoreActions({
   required bool showDeleted,
   List<bool>? deletedRecoverable,
 }) {
-  final total = recoverable.length;
-  if (total == 0) return const [];
-  int? partialBadge(int count) => (count <= 0 || count == total) ? null : count;
-  final cloud = [
-    for (var i = 0; i < total; i++)
-      if (i < cloudOnly.length && cloudOnly[i]) i,
-  ];
-  final lost = [
-    for (var i = 0; i < total; i++)
-      if (!recoverable[i]) i,
-  ];
-  final recoverDeleted = [
-    for (var i = 0; i < total; i++)
-      if (deletedRecoverable != null &&
-          i < deletedRecoverable.length &&
-          deletedRecoverable[i])
-        i,
-  ];
-  return [
-    HistorySelectionAction(
-      HistorySelectionActionKind.download,
-      '下载到本机',
-      cloud,
-      badgeCount: partialBadge(cloud.length),
-      enabled: cloud.isNotEmpty,
-    ),
-    HistorySelectionAction(
-      HistorySelectionActionKind.redownload,
-      '重下',
-      lost,
-      badgeCount: partialBadge(lost.length),
-      enabled: lost.isNotEmpty,
-    ),
-    if (showDeleted)
-      HistorySelectionAction(
-        HistorySelectionActionKind.recoverDeleted,
-        '找回',
-        recoverDeleted,
-        badgeCount: partialBadge(recoverDeleted.length),
-        enabled: recoverDeleted.isNotEmpty,
-      ),
-  ];
+  final model = _buildSelectionModelFromFlags(
+    recoverable: recoverable,
+    cloudOnly: cloudOnly,
+    postMode: true,
+    showDeleted: showDeleted,
+    deletedRecoverable: deletedRecoverable,
+  );
+  return historySelectionMoreActionsFromModel(model);
 }
-
-/// The icon of a multi-select action.
-IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
-    switch (kind) {
-      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
-      HistorySelectionActionKind.share => Icons.share,
-      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
-      HistorySelectionActionKind.freeSpace => Icons.cleaning_services_outlined,
-      HistorySelectionActionKind.redownload => Icons.refresh,
-      HistorySelectionActionKind.recoverDeleted =>
-        Icons.restore_from_trash_outlined,
-      HistorySelectionActionKind.delete => Icons.delete_outline,
-    };
 
 /// Bottom bar of the history multi-select mode, one button per action plus
 /// an optional "更多" overflow menu on the far right.
@@ -3335,54 +3357,78 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _selectionBottomBar() {
     final targets = _selectionTargets();
-    final recoverableFlags = [
-      for (final target in targets)
-        _canRecoverFiles(target.record, target.files),
-    ];
-    final cloudOnlyFlags = [
-      for (final target in targets)
-        target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
-    ];
-    final deletedRecoverableFlags = [
-      for (var i = 0; i < targets.length; i++)
-        targets[i].record.isDeleted && recoverableFlags[i],
-    ];
-    return HistorySelectionBar(
-      actions: historySelectionActions(
-        recoverable: recoverableFlags,
-        shareable: [for (final target in targets) _canShareTarget(target)],
-        backupable: [for (final target in targets) _canBackupTarget(target)],
-        cloudOnly: cloudOnlyFlags,
-        cloudOnlyFilter: _backupFilter == BackupStatusFilter.cloudOnly,
-        postMode: _view != HistoryView.all,
-        freeableFileCounts: [
-          for (final target in targets)
-            _freeableEstimateForRecord(
-              target.record,
-              onlyItemIndices: target.itemIndex == null
-                  ? null
-                  : {target.itemIndex!},
-            ).fileCount,
-        ],
-      ),
-      moreActions: historySelectionMoreActions(
-        recoverable: recoverableFlags,
-        cloudOnly: cloudOnlyFlags,
-        showDeleted: _showDeleted,
-        deletedRecoverable: deletedRecoverableFlags,
-      ),
-      onAction: (action) => _runSelectionAction(
-        action.kind,
-        [for (final i in action.targetIndices) targets[i]],
+    final shareIndices = <int>[];
+    final backupIndices = <int>[];
+    final freeSpaceIndices = <int>[];
+    final downloadIndices = <int>[];
+    final redownloadIndices = <int>[];
+    final recoverDeletedIndices = <int>[];
+    var cloudOnlySkippedCount = 0;
+
+    for (var i = 0; i < targets.length; i++) {
+      final target = targets[i];
+      final recoverable = _canRecoverFiles(target.record, target.files);
+      final canShare = _canShareTarget(target);
+      final hasCloudOnly = target.files.any(
+        (f) => _inCloudOnlyFilter(target.record, f),
+      );
+      if (canShare) shareIndices.add(i);
+      if (!canShare && hasCloudOnly) cloudOnlySkippedCount++;
+      if (_canBackupTarget(target)) backupIndices.add(i);
+      final freeableCount = _freeableEstimateForRecord(
+        target.record,
+        onlyItemIndices: target.itemIndex == null ? null : {target.itemIndex!},
+      ).fileCount;
+      if (freeableCount > 0) freeSpaceIndices.add(i);
+      if (hasCloudOnly) downloadIndices.add(i);
+      if (!recoverable) redownloadIndices.add(i);
+      if (target.record.isDeleted && recoverable) {
+        recoverDeletedIndices.add(i);
+      }
+    }
+
+    final model = HistorySelectionModel.fromIndices(
+      totalSelectedCount: targets.length,
+      postMode: _view != HistoryView.all,
+      showDeleted: _showDeleted,
+      shareIndices: shareIndices,
+      backupIndices: backupIndices,
+      freeSpaceIndices: freeSpaceIndices,
+      downloadIndices: downloadIndices,
+      redownloadIndices: redownloadIndices,
+      recoverDeletedIndices: recoverDeletedIndices,
+    );
+
+    void dispatch(HistorySelectionActionKind kind, List<int> indices) {
+      _runSelectionAction(
+        kind,
+        [for (final i in indices) targets[i]],
         totalSelectedCount: targets.length,
-        cloudOnlySkippedCount: targets
-            .where(
-              (t) =>
-                  !_canShareTarget(t) &&
-                  t.files.any((f) => _inCloudOnlyFilter(t.record, f)),
-            )
-            .length,
-      ),
+        cloudOnlySkippedCount: cloudOnlySkippedCount,
+      );
+    }
+
+    return ValueListenableBuilder<SelectionBarStyle>(
+      valueListenable: SelectionBarStyleController.notifier,
+      builder: (context, style, _) {
+        switch (style) {
+          case SelectionBarStyle.b:
+            return AdaptiveIconSelectionBar(
+              model: model,
+              onAction: (item) => dispatch(item.kind, item.targetIndices),
+            );
+          case SelectionBarStyle.legacy:
+          case SelectionBarStyle.a:
+          case SelectionBarStyle.c:
+          case SelectionBarStyle.d:
+            // Phase 1: a/c/d fall back to legacy until implemented in Phases 2–4.
+            return HistorySelectionBar(
+              actions: historySelectionActionsFromModel(model),
+              moreActions: historySelectionMoreActionsFromModel(model),
+              onAction: (action) => dispatch(action.kind, action.targetIndices),
+            );
+        }
+      },
     );
   }
 
