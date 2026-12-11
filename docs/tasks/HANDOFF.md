@@ -3,20 +3,27 @@
 > 给接手的 agent 会话：先读这一页，再读 `docs/roadmap.md` 与对应版本的
 > `docs/tasks/*-evidence.md`。这里的约定与约束优先级高于任何“看起来更快”的做法。
 
-## 1. 当前状态（截至 v1.15.0 发布）
+## 1. 当前状态（截至 v1.16.0 发布准备）
 
-- **App**：仓库内 `pubspec.yaml` 为 `1.15.0+147`（v1.15.0，versionCode 147），`app/lib/core/app_version.dart` 默认版本为 `1.15.0`。
-- **包名（applicationId）**：`com.joopererer.easysave`（`app/android/app/build.gradle.kts` 中 `namespace` 与 Kotlin 源码包路径仍保持 `com.james.easysave`，原因：Android 构建中 `applicationId` 与代码 `namespace` 相互独立，保持 Kotlin 包名不变可避免大量类引用、ProGuard 规则与既有测试路径改动）。可直接覆盖安装 v1.13.0 / v1.14.0。
+- **App**：仓库内 `pubspec.yaml` 为 `1.16.0+158`（v1.16.0，versionCode 158），`app/lib/core/app_version.dart` 默认版本为 `1.16.0`。
+- **数据库版本**：`history_db` 已从 v9 升级至 **v10**（新增 `free_space_journal` 待释放日志表，防止系统删除确认中途被杀掉导致状态不一致）。
+- **包名（applicationId）**：`com.joopererer.easysave`（`app/android/app/build.gradle.kts` 中 `namespace` 与 Kotlin 源码包路径仍保持 `com.james.easysave`，原因：Android 构建中 `applicationId` 与代码 `namespace` 相互独立，保持 Kotlin 包名不变可避免大量类引用、ProGuard 规则与既有测试路径改动）。可直接覆盖安装 v1.13.0 / v1.14.0 / v1.15.0。
 - **下载与云端传输链路**：`TransferService` 为默认统一传输服务（下载与 Google Drive 上传共用同一后台服务与合并通知）；「开发者选项」仍保留「使用旧下载链路（回退用）」开关（默认关闭）。
-- **Google Drive 云备份与恢复（v2.0 阶段 1–2）**：已完成登录授权（`drive.file` 范围）、自动备份、仅 Wi-Fi 策略、可续传上传队列、A/B/C 三套角标、Drive 网页删除（移入回收站）识别、平台子目录归档（媒体 `EasySave/media/<platform>/`，去掉月份一层；缩略图 `EasySave/thumbs/<platform>/`；帖子信息 `EasySave/posts/`）；**v1.15.0 新增**增量目录同步、「从 Google Drive 恢复」页面与按需恢复队列（遵守仅 Wi-Fi）、删除帖子时云端移入回收站、「仅在云端」筛选、「显示已删除」恢复与 Drive 云端缩略图。
+- **Google Drive 云备份、恢复与释放空间（v2.0 阶段 1–3）**：已完成登录授权（`drive.file` 范围）、自动备份、仅 Wi-Fi 策略、可续传上传队列、A/B/C 三套角标、Drive 网页删除识别、平台子目录归档、增量目录同步与「从 Google Drive 恢复」；**v1.16.0 新增**「释放空间」核心引擎与 `FreeSpacePage` 批量页面（实时 Drive 校验 + 流式 MD5 比对 + Live 图整组原子性 + 200 URI 分批删除 + `FreedThumbStore` 300MB 两级 LRU 离线缩略图 + 查看器「仅在云端」胶囊自动收起与原图在线加载复用）、长按直接进多选与「更多」菜单、统一多选操作栏。
+- **下一步交互探索（多选操作栏四种方案，在开发者选项中切换体验后决定，默认方案 B）**：
+  - **A 固定图标栏**：纯图标一排（分享、备份、释放、下载到本机、删除 + 更多（重下、找回）），不适用的变灰；
+  - **B 自适应图标栏（默认）**：纯图标，只显示对当前选择适用的操作，顺序固定，删除在最右，最多 5 个，其余进更多；
+  - **C 宫格面板**：进入多选后直接在底部显示 2×4 宫格（图标加文字，全部操作顺序固定，不适用的变灰），可下滑收起成一行图标；
+  - **D 竖向列表弹框**：进入多选后直接在底部显示竖向列表（一行一个操作：图标、文字和适用帖子数，只显示可用操作，顺序固定，删除在最后，选择变化时高度平滑过渡），可下滑收起成一行图标；
+  - 四种方案均保留适用帖子数角标与部分适用说明，纯图标时长按显示文字提示。
 - **高清预览与保存复用（v1.15.0）**：`PreviewHdCache`（无全局索引的每条目独立 `.json` + `.bin` 原子写盘，约 300MB LRU / 24h TTL）在主界面与悬浮球「选择下载」间共享；保存命中时由原生 `TransferService` 直接复用本地文件落盘（写入一致 XMP、触发 `ackHistoryWritten` 与 Drive 自动备份、同步悬浮球/通知/队列进度）。
 - **内置 parser**：仓库 `app/assets/parser/` 为 **1.4.17 / manifestVersion 14**，
   bundle sha256 `f49a8928542842b2f6c1d1730c61815500d8c4ce790e50f4dc8be1bbd207eca1`。
 - **parser 发布状态**：已发布。`master` 上的 merge commit
   `fdc9386` 打了 annotated tag `parser-v1.4.17`，Release 资产与
   `spec/v2/manifest.json` 已由 CI 更新，`tools/verify_v2_channel.mjs` 校验通过。
-- **versionCode 规则**：v1.15.0 正式包使用 **versionCode 147**（v1.14.0 为 116，v1.15 开发/验证包用到 117–146）。**下一个正式 versionCode 必须 ≥ 148**。
-- **App 发布状态**：v1.15.0 准备就绪（versionCode 147，待验证通过后按需合入 `master`、打 tag 与推送）。
+- **versionCode 规则**：v1.16.0 正式包使用 **versionCode 158**（v1.15.0 为 147，v1.16 开发/验证包用到 148–157）。**下一个正式 versionCode 必须 ≥ 159**。
+- **App 发布状态**：v1.16.0 准备就绪（versionCode 158，待通用正式包真机回归通过后合入 `master`、打 tag 与推送）。
 
 ## 2. 分支与发布流程
 

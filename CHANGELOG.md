@@ -5,6 +5,59 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-11
+
+### 新增 / Added
+
+- **释放手机空间（已备份媒体本地清理）**：
+  - 提供三个入口：已保存页多选操作栏「释放」、大图查看器菜单「释放此文件」、以及「我的 → 云备份 → 释放空间」批量管理页面；
+  - 批量释放页面支持后台本地扫描估算（展示「可释放 N 项，共 X GB」与「累计已释放 Y GB」），支持按时间（全部 / 30 天前 / 90 天前 / 180 天前）、平台、类型（全部 / 图片含 Live 图 / 视频）组合筛选，支持按大小或时间排序与全选/取消全选；未连接 Google Drive 时入口置灰提示；
+  - 删除前执行严格安全校验：实时向 Google Drive 校验云端备份存在且未移入回收站（`trashed=false`），流式计算本地文件 MD5 与云端 `md5Checksum` 逐一比对；实况照片（Live 图）整组必须全部满足条件才整组释放，任一校验不通过自动跳过并展示原因（发现云端已被删除时立即重新入队备份）；
+  - 系统删除按每批最多 200 个文件分批确认，校验阶段支持随时取消；
+  - 释放前为每个文件生成本地小缩略图并保存在应用私有目录（不受「清除缓存」影响），离线状态下也可在已保存页和查看器正常浏览，「仅在云端」帖子保留显示并支持随时「下载到本机」；
+  - 在大图查看器中打开「仅在云端」图片时，自动（遵守「仅 Wi-Fi」设置，移动网络下可点击「查看原图（X MB）」）从 Drive 加载原图并淡入替换，保持缩放与位置不变，点击「下载到本机」时直接复用已校验的缓存原图，无需重复下载。
+- **Free Up Phone Space**:
+  - Added three entry points: **Free up** in the Saved page multi-select bar, **Free this file** in the viewer menu, and a dedicated batch management page under **Me → Cloud Backup → Free Up Space**;
+  - The batch page scans locally in the background (showing total releasable items/GB and cumulative freed GB), supports combined filters by age (All / >30d / >90d / >180d), platform, and type (All / Images & Live Photos / Videos), sorting by size or time, and Select All / Deselect All; the entry is disabled with a prompt when Google Drive is not connected;
+  - Runs strict safety checks before deletion: real-time Drive verification (exists, not trashed) and streaming local MD5 comparison against Drive's `md5Checksum`; Live Photo groups are verified and freed atomically as a whole, and any failed item is skipped with a clear reason (if Drive backup was trashed, local copy is kept and re-queued for backup immediately);
+  - System delete confirmation runs in batches of up to 200 URIs, with cancellation supported during verification;
+  - Generates a small local thumbnail in app-private storage before freeing (unaffected by **Clear Cache**) so cloud-only posts stay visible offline and can be downloaded back to the gallery anytime;
+  - Viewing a cloud-only image in the full-screen viewer loads the original from Drive in the background (respecting **Wi-Fi only**, with a **View original (X MB)** button on mobile data) and cross-fades it in without resetting zoom or pan; tapping **Download to device** reuses the verified cached original directly.
+
+### 改进 / Changed
+
+- **长按直接进入多选与「更多」菜单**：在已保存页（帖子、全部、创作者内帖子列表）长按卡片不再弹出旧菜单，而是直接进入多选模式并选中该帖；原「下载到本机」「重下」「找回」（开启「显示已删除」时）收纳至操作栏最右侧的「更多」（⋮）菜单中。
+- **多选操作栏统一**：固定显示「分享、备份、释放、删除」四个主按钮（不适用时置灰禁用），角标统一显示适用的帖子数（仅部分适用时显示），并在仅对部分帖子执行时弹出明确说明（如「将分享 N 个帖子，另外 M 个仅在云端，无法分享。」）。
+- **查看器「仅在云端」胶囊与信息行**：仅在云端的文件改用半透明底部胶囊（「仅在云端 · 下载到本机」），在信息行上方靠右对齐，约 2 秒后或交互时自动收起为小云图标（下载中显示进度圈）；信息行提前显示「云端 · 格式 · 大小」，原图加载后补全分辨率；点击「找回」或「下载到本机」立即锁定「下载中…」状态，消除闪烁。
+- **Direct Long-Press Multi-Select & "More" Menu**: Long-pressing a card in Saved (Posts, All, or Creator posts) now enters multi-select mode directly and selects that item; **Download to device**, **Re-download**, and **Recover** (when **Show deleted** is enabled) are grouped under a new **More** (⋮) menu on the right.
+- **Unified Multi-Select Bar**: Always keeps **Share, Backup, Free up, Delete** visible in fixed positions (greyed out when inapplicable), uses applicable post counts on corner badges (when partial), and displays a clear partial-action confirmation dialog before running.
+- **Cloud-Only Viewer Capsule & Info Strip**: Replaced the centered button on cloud-only items with a right-aligned translucent capsule above the info strip that auto-collapses into a small cloud icon after ~2s or on interaction (showing a progress ring while downloading); info strip immediately displays `Cloud · Format · Size` and fills in dimensions once the original loads; eliminated button label flicker after tapping **Download to device** / **Recover**.
+
+### 修复 / Fixed
+
+- 修复飞行模式/离线冷启动后，已释放空间或「仅在云端」帖子的角标被旧下载批次记录覆盖回「已备份」的问题。
+- 修复调试取消已释放标记或恢复关联后，部分场景写回错误或失效媒体 ID 导致状态异常的问题。
+- 修复「我的」页面版本号在重启后需要等待较长时间才显示的问题（改为立即读取本地版本信息）。
+- 修复悬浮球及已保存页在部分恢复/重新入队场景下的进度与状态同步问题。
+- Fixed cloud-only / freed posts reverting to a backed-up checkmark after an offline cold restart due to stale download-batch settlement.
+- Fixed stale or invalid media IDs being written back in certain recovery/unmark flows.
+- Fixed the version number on the **Me** page taking a long time to appear after app restart.
+- Fixed floating bubble and Saved page progress/state sync edge cases during restore and re-enqueue flows.
+
+### 已知限制与隐私 / Known Limitations & Privacy
+
+- **系统相册回收站**：小米（MIUI/HyperOS）等部分系统相册会把释放删除的文件暂存在系统「最近删除」中，需在系统相册清空后才能真正腾出存储空间。
+- **云端备份删除**：若后续在 Google Drive 中删除了已释放文件的备份，App 内将无法再从 Drive 下载，只能通过原帖链接重新下载。
+- **在线查看限制**：视频和实况照片（Live 图）的动态部分目前不支持在线播放，需要点击「下载到本机」后才能播放。
+- **缩略图加载性能**：当设备相册文件数量较多时，已保存页缩略图仍可能加载较慢，将在后续版本持续优化。
+- **隐私政策 / Privacy Policy**：[https://joopererer.com/easysave/privacy/](https://joopererer.com/easysave/privacy/)
+
+- **System Gallery Trash**: Some Android skins (such as Xiaomi MIUI/HyperOS) move deleted files to the system gallery's **Recently Deleted** album; emptying it there is required to reclaim actual storage.
+- **Deleted Drive Backups**: If you later delete freed backups from Google Drive, they can only be re-downloaded from the original post link.
+- **Online Playback**: Videos and the motion clip of Live Photos cannot be streamed online in this release and must be downloaded to the device to play.
+- **Thumbnail Performance**: On devices with very large galleries, Saved-page thumbnails may still load slowly; further optimization is planned.
+- **Privacy Policy**: [https://joopererer.com/easysave/privacy/](https://joopererer.com/easysave/privacy/)
+
 ## [1.15.0] - 2026-12-09
 
 ### 新增 / Added
