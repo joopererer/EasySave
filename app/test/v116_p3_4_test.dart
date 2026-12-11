@@ -221,7 +221,58 @@ void main() {
             totalSelectedCount: 3,
             cloudOnlySkippedCount: 1,
           ),
-          '将分享 2 个帖子，其中 1 个仅在云端，无法分享。',
+          '将分享 2 个帖子，另外 1 个仅在云端，无法分享。',
+        );
+      },
+    );
+
+    test(
+      'historySelectionMoreActions covers download/redownload/recoverDeleted eligibility, counts, and partial notices',
+      () {
+        final more = historySelectionMoreActions(
+          recoverable: [true, false, true],
+          cloudOnly: [true, false, false],
+          showDeleted: true,
+          deletedRecoverable: [false, false, true],
+        );
+        expect(more.map((a) => a.label), ['下载到本机', '重下', '找回']);
+        expect(more.map((a) => a.enabled), [true, true, true]);
+        expect(more.map((a) => a.badgeCount), [1, 1, 1]);
+        expect(more[0].targetIndices, [0]);
+        expect(more[1].targetIndices, [1]);
+        expect(more[2].targetIndices, [2]);
+
+        final noDeletedToggle = historySelectionMoreActions(
+          recoverable: [true, true],
+          cloudOnly: [false, false],
+          showDeleted: false,
+        );
+        expect(noDeletedToggle.map((a) => a.label), ['下载到本机', '重下']);
+        expect(noDeletedToggle.map((a) => a.enabled), [false, false]);
+
+        expect(
+          buildPartialMoreActionConfirmMessage(
+            kind: HistorySelectionActionKind.download,
+            applicableCount: 1,
+            totalSelectedCount: 3,
+          ),
+          '将下载 1 个帖子中的仅在云端文件，另外 2 个帖子没有仅在云端的文件。',
+        );
+        expect(
+          buildPartialMoreActionConfirmMessage(
+            kind: HistorySelectionActionKind.redownload,
+            applicableCount: 1,
+            totalSelectedCount: 3,
+          ),
+          '将重下 1 个帖子，另外 2 个帖子无需重下。',
+        );
+        expect(
+          buildPartialMoreActionConfirmMessage(
+            kind: HistorySelectionActionKind.recoverDeleted,
+            applicableCount: 1,
+            totalSelectedCount: 3,
+          ),
+          '将找回 1 个已删除帖子，另外 2 个帖子不适用找回。',
         );
       },
     );

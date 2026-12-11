@@ -73,11 +73,15 @@ class SelectPanelSavedPreviewTest {
                 .getDeclaredMethod("showPreview", Int::class.javaPrimitiveType)
                 .apply { isAccessible = true }.invoke(panel, 0)
 
-            // The decode runs off the main thread; give it a moment, then idle.
-            Thread.sleep(300)
-            ShadowLooper.shadowMainLooper().idle()
-
+            // The decode runs off the main thread; poll until bitmap is posted or timeout.
             val image = field(panel, "previewImage") as ImageView
+            val deadline = System.currentTimeMillis() + 3000L
+            while ((image.drawable as? BitmapDrawable)?.bitmap == null &&
+                System.currentTimeMillis() < deadline) {
+                Thread.sleep(15)
+                ShadowLooper.shadowMainLooper().idle()
+            }
+
             val shown = (image.drawable as BitmapDrawable?)?.bitmap
             assertNotNull("the album copy must be shown", shown)
             assertTrue(shown!!.width > 0 && shown.height > 0)

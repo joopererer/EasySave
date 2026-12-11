@@ -21,6 +21,30 @@ import 'package:easysave/widgets/history_cards.dart';
 import 'package:easysave/widgets/history_fast_scrollbar.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+  }
+}
+
+Future<void> _pumpUntilRunAsync(
+  WidgetTester tester,
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 15)),
+    );
+    await tester.pump();
+  }
+}
+
 final Uint8List _validPng1x1 = Uint8List.fromList([
   0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
   0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -392,7 +416,14 @@ void main() {
     ThumbnailDiagnostics.instance.succeeded(req);
     ThumbnailDiagnostics.instance.dragSettleWindowReleased();
 
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await _waitUntil(
+      () => DevLog.recentLines(50).any(
+        (l) =>
+            l.contains('drag_settle') &&
+            l.contains('visible=2') &&
+            l.contains('mem_hit=1'),
+      ),
+    );
     final lines = DevLog.recentLines(50);
     expect(
       lines.any(
@@ -431,12 +462,10 @@ void main() {
         ),
       ),
     );
-    for (int i = 0; i < 5; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump();
-    }
+    await _pumpUntilRunAsync(
+      tester,
+      () => find.byKey(const ValueKey('preview_hd_loading')).evaluate().isNotEmpty,
+    );
 
     expect(
       find.byKey(const ValueKey('preview_hd_loading')),
@@ -446,15 +475,10 @@ void main() {
     completer.complete(
       http.StreamedResponse(Stream.value(_validPng1x1), 200),
     );
-    for (int i = 0; i < 60; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 25)),
-      );
-      await tester.pump();
-      if (find.byKey(const ValueKey('preview_hd_loading')).evaluate().isEmpty) {
-        break;
-      }
-    }
+    await _pumpUntilRunAsync(
+      tester,
+      () => find.byKey(const ValueKey('preview_hd_loading')).evaluate().isEmpty,
+    );
     await tester.pump(const Duration(milliseconds: 250));
 
     expect(
@@ -562,7 +586,7 @@ void main() {
         relativePath: 'Pictures/EasySave/',
       ),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await _waitUntil(() => fakeClient.ackedHistory.isNotEmpty);
     expect(fakeClient.ackedHistory.isNotEmpty, isTrue);
   });
 
@@ -638,7 +662,12 @@ void main() {
     final req = ThumbnailDiagnostics.instance.begin('creator_thumb_1');
     ThumbnailDiagnostics.instance.succeeded(req);
     ThumbnailDiagnostics.instance.dragSettleWindowReleased();
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await _pumpUntilRunAsync(
+      tester,
+      () => DevLog.recentLines(50).any(
+        (l) => l.contains('drag_settle') && l.contains('visible=1'),
+      ),
+    );
 
     expect(
       DevLog.recentLines(50).any(
@@ -996,7 +1025,9 @@ void main() {
     ThumbnailDiagnostics.instance.succeeded(req);
     ThumbnailDiagnostics.instance.endHeavyOp();
     expect(ThumbnailDiagnostics.instance.heavyOpsInflight, 0);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await _waitUntil(
+      () => DevLog.recentLines(50).any((l) => l.contains('heavy_ops_inflight=1')),
+    );
     expect(
       DevLog.recentLines(50).any((l) => l.contains('heavy_ops_inflight=1')),
       isTrue,

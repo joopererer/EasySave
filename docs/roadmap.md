@@ -130,10 +130,6 @@
       可能需要登录时提供「去登录」，不要只给「重试」。
 - [ ] **TikTok `REGION_RESTRICTED`** 文案改为说明「该内容在当前地区不可用，登录无法解决」，
       避免用户尝试登录。
-- [ ] **技术债（对负载敏感的测试）**：以下测试在 `flutter test` 全速并发下存在偶发超时/失败（build 150 门禁曾临时使用 `-j 2`）；以后门禁仍默认全速并发，需要修复这些测试对负载的敏感：
-      - `v115_preview_hd_cache_test`：全速并发时可能超时；
-      - `build30_storage_full_download_test`：测试内使用 `30ms` 超时，默认并发下偶发竞争失败；
-      - `v1121_new_content_indicator_test`（P0-5c）：默认并发下偶发时序竞争失败。
 - [ ] **技术债（`FreedThumbStore` 跨层查库）**：`FreedThumbStore` 目前在原生层直接只读查询
       `easysave_history.db` 判断哪些缩略图仍处于 `cloudOnly` 释放状态；以后可考虑改为由 Dart 层传入。
 
@@ -479,5 +475,4 @@ efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即�
     - 涉及改动文件：原生侧 NativeChannels.kt、NativeThumbBitmaps.kt / NativeLocalBitmap.kt、ThumbnailQueues.kt；Dart 侧 VerifiedAssetImage（自定义 ImageProvider 替代 AssetEntityImageProvider）、LocalThumbnailQueue。
     - 三项主要风险：1）快速滑出视口取消 CancellationSignal 与写盘缓存的竞态（必须先写临时文件再原子重命名，防止半截损坏）；2）mediaId 到图片/视频 ContentUri 的映射、视频首帧与 EXIF 旋转一致性，以及部分厂商 ROM 系统媒体服务 IPC 限流（并发度仍需控制在 4–6）；3）与 PreviewHdCache、SharedPreviewCache 叠加后的磁盘总预算与 LRU 淘汰协调。
   - **待办（超时拆分）**：build 146 为防止 inflight 永久卡住，已暂时将 5 秒看门狗改回在 _startWatchdogAdmitted()（进入队列时）启动；后续应将「排队等待超时」与「原生解码超时」拆开计时与上报，避免启动或突发请求排队时误报 queue_timeout。
-- [ ] **SelectPanelSavedPreviewTest 异步等待竞态**：pp/android/app/src/test/kotlin/com/james/easysave/SelectPanelSavedPreviewTest.kt 使用固定 Thread.sleep(300) 等待后台解码线程投递到主线程，在并发测试或高 CPU 负载下可能超时导致断言失败；后续应改为轮询等待条件（或可控的同步/latch 机制）。
 - [ ] **ProvenanceEmbedderTest 1.4GB 临时文件开销**：pp/test/provenance_embedder_test.dart 在测试大文件/边界场景时会构造约 1.4GB 的临时文件，占用较高磁盘 I/O 与空间；后续可改为稀疏文件、流式校验或更轻量的边界测试设计。

@@ -390,12 +390,11 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
       await settle(tester, steps: 12);
 
-      // Long-press the post row. A post with nothing left to recover offers
-      // redownload and delete in a sheet (build 137) instead of multi-select;
-      // tap its delete entry.
+      // Long-press the post row enters multi-select directly; tap delete.
       await tester.longPress(find.text('待删测试帖'));
       await settle(tester, steps: 6);
-      expect(find.text('重下'), findsOneWidget);
+      expect(find.text('已选 1 项'), findsOneWidget);
+      expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
       await tester.tap(find.text('删除'));
       await settle(tester, steps: 8);
 

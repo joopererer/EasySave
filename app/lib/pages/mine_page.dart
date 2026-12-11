@@ -619,7 +619,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
         title: const Text('正在重建历史'),
         content: ValueListenableBuilder<String>(
           valueListenable: progressText,
-          builder: (_, value, __) => Text(value),
+          builder: (_, value, _) => Text(value),
         ),
         actions: [
           TextButton(
@@ -712,7 +712,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
         title: const Text('正在补写来源信息'),
         content: ValueListenableBuilder<String>(
           valueListenable: progressText,
-          builder: (_, value, __) => Text(value),
+          builder: (_, value, _) => Text(value),
         ),
         actions: [
           TextButton(

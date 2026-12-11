@@ -32,7 +32,8 @@ void main() {
     HistoryDb.resetInstanceForTesting();
     GalleryLocatorService.instance.resetForTesting();
     FreeSpaceService.instance.resetJournalRecoveryForTesting();
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.clear();
   });
 
@@ -76,7 +77,8 @@ void main() {
   }
 
   test('Android 10 and below returns unsupportedPlatform and makes no changes', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',
@@ -121,7 +123,8 @@ void main() {
   });
 
   test('skips every ineligible and verification-failure reason without deleting', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',
@@ -341,7 +344,8 @@ void main() {
   });
 
   test('Live photo group is atomic across candidate, MD5, and thumb checks', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',
@@ -451,7 +455,8 @@ void main() {
   });
 
   test('batches >200 URIs: cancelling batch 2 keeps batch 1 freed, batch 2 remains found', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     const totalFiles = 205;
     final files = <HistoryFile>[
       for (var i = 1; i <= totalFiles; i++)
@@ -566,7 +571,8 @@ void main() {
   });
 
   test('still_present after OS approval keeps found status', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',
@@ -643,7 +649,8 @@ void main() {
   });
 
   test('journal_recover handles gone, still-present, and unverifiable presence', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',
@@ -731,7 +738,8 @@ void main() {
   });
 
   test('cancelToken stops verification before calling deleteMedia and never mutates drive_upload', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',
@@ -899,7 +907,8 @@ void main() {
           .setMockMethodCallHandler(driveChannel, null);
     });
 
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     const totalFiles = 202;
     await db.upsert(
       HistoryRecord(
@@ -1003,7 +1012,8 @@ void main() {
   });
 
   test('recoverJournal(onlyOnce: true) runs once after presence is verifiable and deduplicates repeat calls', () async {
-    final db = await HistoryDb.instance();
+    final db = await HistoryDb.instance(dbPath: ':memory:');
+    HistoryDb.setInstanceForTesting(db);
     await db.upsert(
       HistoryRecord(
         platform: 'xhs',

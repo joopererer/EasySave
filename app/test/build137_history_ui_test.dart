@@ -164,12 +164,18 @@ void main() {
       postMode: postMode,
     );
 
-    test('posts that lost both copies disable share/backup/free and keep redownload/delete enabled', () {
+    test('posts that lost both copies disable share/backup/free and enable delete, with redownload in more menu', () {
       final bar = actions(recoverable: [false, false]);
-      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '重下', '删除']);
-      expect(bar.map((a) => a.enabled), [false, false, false, true, true]);
+      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '删除']);
+      expect(bar.map((a) => a.enabled), [false, false, false, true]);
       expect(bar[3].targetIndices, [0, 1]);
-      expect(bar[4].targetIndices, [0, 1]);
+      final more = historySelectionMoreActions(
+        recoverable: [false, false],
+        cloudOnly: [false, false],
+        showDeleted: false,
+      );
+      expect(more.firstWhere((a) => a.kind == HistorySelectionActionKind.redownload).enabled, isTrue);
+      expect(more.firstWhere((a) => a.kind == HistorySelectionActionKind.redownload).targetIndices, [0, 1]);
     });
 
     test('a selection that can all be recovered keeps the fixed four-button set', () {
@@ -189,30 +195,44 @@ void main() {
 
     test('a mixed selection labels each action with the items it runs on', () {
       final bar = actions(recoverable: [true, false, true]);
-      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '重下', '删除']);
-      expect(bar.map((a) => a.badgeCount), [2, 2, null, 1, null]);
-      expect(bar.map((a) => a.enabled), [true, true, false, true, true]);
+      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '删除']);
+      expect(bar.map((a) => a.badgeCount), [2, 2, null, null]);
+      expect(bar.map((a) => a.enabled), [true, true, false, true]);
       expect(bar[0].targetIndices, [0, 2]);
       expect(bar[1].targetIndices, [0, 2]);
-      expect(bar[3].targetIndices, [1]);
-      expect(bar[4].targetIndices, [0, 1, 2]);
+      expect(bar[3].targetIndices, [0, 1, 2]);
+      final more = historySelectionMoreActions(
+        recoverable: [true, false, true],
+        cloudOnly: [false, false, false],
+        showDeleted: false,
+      );
+      final redownload = more.firstWhere((a) => a.kind == HistorySelectionActionKind.redownload);
+      expect(redownload.badgeCount, 1);
+      expect(redownload.targetIndices, [1]);
     });
 
-    test('the media grid offers share and redownload but no post actions', () {
+    test('the media grid offers share for recoverable items but no post actions', () {
       final bar = actions(recoverable: [false, true], postMode: false);
-      expect(bar.map((a) => a.label), ['分享', '重下']);
-      expect(bar.map((a) => a.badgeCount), [1, 1]);
+      expect(bar.map((a) => a.label), ['分享']);
+      expect(bar.map((a) => a.badgeCount), [1]);
     });
 
-    test('the cloud-only filter adds download for items that have cloud files', () {
+    test('the cloud-only filter keeps the four main buttons and puts download in more menu', () {
       final bar = actions(
         recoverable: [true, true],
         cloudOnly: [true, false],
         cloudOnlyFilter: true,
       );
-      expect(bar.map((a) => a.label), ['下载', '分享', '备份', '释放', '删除']);
-      expect(bar.map((a) => a.badgeCount), [1, null, null, null, null]);
-      expect(bar[0].targetIndices, [0]);
+      expect(bar.map((a) => a.label), ['分享', '备份', '释放', '删除']);
+      expect(bar.map((a) => a.badgeCount), [null, null, null, null]);
+      final more = historySelectionMoreActions(
+        recoverable: [true, true],
+        cloudOnly: [true, false],
+        showDeleted: false,
+      );
+      final download = more.firstWhere((a) => a.kind == HistorySelectionActionKind.download);
+      expect(download.badgeCount, 1);
+      expect(download.targetIndices, [0]);
     });
 
     test('an empty selection offers nothing', () {
@@ -228,22 +248,30 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: Scaffold(
         bottomNavigationBar: HistorySelectionBar(
           actions: bar,
+          moreActions: historySelectionMoreActions(
+            recoverable: [true, false, true],
+            cloudOnly: [false, false, false],
+            showDeleted: false,
+          ),
           onAction: (action) => tapped = action,
         ),
       )));
       expect(find.text('分享'), findsOneWidget);
       expect(find.text('备份'), findsOneWidget);
-      expect(find.text('重下'), findsOneWidget);
+      expect(find.text('释放'), findsOneWidget);
       expect(find.text('删除'), findsOneWidget);
+      expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
       expect(find.text('2'), findsNWidgets(2));
-      expect(find.text('1'), findsOneWidget);
-      await tester.tap(find.text('重下'));
+      await tester.tap(find.byKey(const Key('selection_more_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重下 (1)'));
+      await tester.pumpAndSettle();
       expect(tapped?.kind, HistorySelectionActionKind.redownload);
       expect(tapped?.targetIndices, [1]);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('five buttons in the cloud-only filter still fit', (tester) async {
+    testWidgets('more menu fits with four main buttons on a narrow phone', (tester) async {
       tester.view.physicalSize = const Size(320, 640);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -254,11 +282,15 @@ void main() {
             cloudOnly: [true, false, false],
             cloudOnlyFilter: true,
           ),
+          moreActions: historySelectionMoreActions(
+            recoverable: [true, false, true],
+            cloudOnly: [true, false, false],
+            showDeleted: false,
+          ),
           onAction: (_) {},
         ),
       )));
-      expect(find.text('下载'), findsOneWidget);
-      expect(find.text('1'), findsWidgets);
+      expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
       expect(find.text('删除'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -283,20 +315,13 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
     await settle(tester, steps: 12);
 
-    // Long-press on the lost post: redownload and delete, no share or backup.
+    // Long-press on the lost post enters multi-select directly.
     await tester.longPress(find.text('丢失的帖子'));
-    await settle(tester, steps: 6);
-    expect(find.text('重下'), findsOneWidget);
-    expect(find.text('删除'), findsOneWidget);
-    expect(find.text('分享'), findsNothing);
-    expect(find.text('备份'), findsNothing);
-
-    await tester.tap(find.text('多选'));
     await settle(tester, steps: 6);
     expect(find.byType(HistorySelectionBar), findsOneWidget);
     expect(find.text('已选 1 项'), findsOneWidget);
-    expect(find.text('重下'), findsOneWidget);
     expect(find.text('删除'), findsOneWidget);
+    expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
     expect(
       tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '分享')).onPressed,
       isNull,
@@ -323,9 +348,11 @@ void main() {
       tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '备份')).onPressed,
       isNotNull,
     );
-    expect(find.text('重下'), findsOneWidget);
     expect(find.text('删除'), findsOneWidget);
-    expect(find.text('1'), findsNWidgets(3));
+    expect(find.text('1'), findsNWidgets(2));
+    await tester.tap(find.byKey(const Key('selection_more_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('重下 (1)'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

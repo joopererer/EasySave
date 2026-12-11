@@ -1,4 +1,3 @@
-import 'dart:typed_data';
 import 'package:easysave/metadata/metadata_service.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';

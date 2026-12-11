@@ -94,6 +94,7 @@ enum HistorySelectionActionKind {
   backup,
   freeSpace,
   redownload,
+  recoverDeleted,
   delete,
 }
 
@@ -137,12 +138,30 @@ String buildPartialShareConfirmMessage({
   final skipped = totalSelectedCount - shareCount;
   if (skipped <= 0) return '将分享 $shareCount 个帖子。';
   if (cloudOnlySkippedCount >= skipped) {
-    return '将分享 $shareCount 个帖子，其中 $skipped 个仅在云端，无法分享。';
+    return '将分享 $shareCount 个帖子，另外 $skipped 个仅在云端，无法分享。';
   }
   if (cloudOnlySkippedCount > 0) {
-    return '将分享 $shareCount 个帖子，另外 $skipped 个没有可分享的本地文件（其中 $cloudOnlySkippedCount 个仅在云端）。';
+    return '将分享 $shareCount 个帖子，另外 $skipped 个没有可分享的本地文件（含 $cloudOnlySkippedCount 个仅在云端）。';
   }
   return '将分享 $shareCount 个帖子，另外 $skipped 个没有可分享的本地文件。';
+}
+
+@visibleForTesting
+String buildPartialMoreActionConfirmMessage({
+  required HistorySelectionActionKind kind,
+  required int applicableCount,
+  required int totalSelectedCount,
+}) {
+  final skipped = totalSelectedCount - applicableCount;
+  return switch (kind) {
+    HistorySelectionActionKind.download =>
+      '将下载 $applicableCount 个帖子中的仅在云端文件，另外 $skipped 个帖子没有仅在云端的文件。',
+    HistorySelectionActionKind.redownload =>
+      '将重下 $applicableCount 个帖子，另外 $skipped 个帖子无需重下。',
+    HistorySelectionActionKind.recoverDeleted =>
+      '将找回 $applicableCount 个已删除帖子，另外 $skipped 个帖子不适用找回。',
+    _ => '将对 $applicableCount 个帖子执行操作，另外 $skipped 个帖子不适用。',
+  };
 }
 
 List<HistorySelectionAction> historySelectionActions({
@@ -173,27 +192,12 @@ List<HistorySelectionAction> historySelectionActions({
           for (var i = 0; i < total; i++)
             if (i < backupable.length && backupable[i]) i,
         ];
-  final lost = [
-    for (var i = 0; i < total; i++)
-      if (!recoverable[i]) i,
-  ];
-  final cloud = [
-    for (var i = 0; i < total; i++)
-      if (cloudOnly[i]) i,
-  ];
   final freeableTargets = [
     for (var i = 0; i < total; i++)
       if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
   ];
   final allIndices = List<int>.unmodifiable(List.generate(total, (i) => i));
   return [
-    if (cloudOnlyFilter && cloud.isNotEmpty)
-      HistorySelectionAction(
-        HistorySelectionActionKind.download,
-        '下载',
-        cloud,
-        badgeCount: partialBadge(cloud.length),
-      ),
     if (postMode || canShare.isNotEmpty)
       HistorySelectionAction(
         HistorySelectionActionKind.share,
@@ -218,13 +222,6 @@ List<HistorySelectionAction> historySelectionActions({
         badgeCount: partialBadge(freeableTargets.length),
         enabled: freeableTargets.isNotEmpty,
       ),
-    if (lost.isNotEmpty)
-      HistorySelectionAction(
-        HistorySelectionActionKind.redownload,
-        '重下',
-        lost,
-        badgeCount: partialBadge(lost.length),
-      ),
     if (postMode)
       HistorySelectionAction(
         HistorySelectionActionKind.delete,
@@ -234,8 +231,59 @@ List<HistorySelectionAction> historySelectionActions({
   ];
 }
 
-/// The icon of a multi-select action. The selection bar and every long-press
-/// menu of a card read it here, so one action never shows two icons.
+/// Secondary actions shown inside the far-right "更多" (⋮) menu of
+/// [HistorySelectionBar].
+List<HistorySelectionAction> historySelectionMoreActions({
+  required List<bool> recoverable,
+  required List<bool> cloudOnly,
+  required bool showDeleted,
+  List<bool>? deletedRecoverable,
+}) {
+  final total = recoverable.length;
+  if (total == 0) return const [];
+  int? partialBadge(int count) => (count <= 0 || count == total) ? null : count;
+  final cloud = [
+    for (var i = 0; i < total; i++)
+      if (i < cloudOnly.length && cloudOnly[i]) i,
+  ];
+  final lost = [
+    for (var i = 0; i < total; i++)
+      if (!recoverable[i]) i,
+  ];
+  final recoverDeleted = [
+    for (var i = 0; i < total; i++)
+      if (deletedRecoverable != null &&
+          i < deletedRecoverable.length &&
+          deletedRecoverable[i])
+        i,
+  ];
+  return [
+    HistorySelectionAction(
+      HistorySelectionActionKind.download,
+      '下载到本机',
+      cloud,
+      badgeCount: partialBadge(cloud.length),
+      enabled: cloud.isNotEmpty,
+    ),
+    HistorySelectionAction(
+      HistorySelectionActionKind.redownload,
+      '重下',
+      lost,
+      badgeCount: partialBadge(lost.length),
+      enabled: lost.isNotEmpty,
+    ),
+    if (showDeleted)
+      HistorySelectionAction(
+        HistorySelectionActionKind.recoverDeleted,
+        '找回',
+        recoverDeleted,
+        badgeCount: partialBadge(recoverDeleted.length),
+        enabled: recoverDeleted.isNotEmpty,
+      ),
+  ];
+}
+
+/// The icon of a multi-select action.
 IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
     switch (kind) {
       HistorySelectionActionKind.download => Icons.cloud_download_outlined,
@@ -243,56 +291,31 @@ IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
       HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
       HistorySelectionActionKind.freeSpace => Icons.cleaning_services_outlined,
       HistorySelectionActionKind.redownload => Icons.refresh,
+      HistorySelectionActionKind.recoverDeleted =>
+        Icons.restore_from_trash_outlined,
       HistorySelectionActionKind.delete => Icons.delete_outline,
     };
 
-/// One row of a card's long-press menu: an icon and a label, like the
-/// buttons of the selection bar. [destructive] rows (delete) are painted in
-/// the error color.
-class HistoryMenuTile extends StatelessWidget {
-  const HistoryMenuTile({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.destructive = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final bool destructive;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = destructive ? Theme.of(context).colorScheme.error : null;
-    return ListTile(
-      leading: Icon(icon, color: color),
-      title: Text(label),
-      textColor: color,
-      iconColor: color,
-      onTap: onTap,
-    );
-  }
-}
-
-/// Bottom bar of the history multi-select mode, one button per action.
+/// Bottom bar of the history multi-select mode, one button per action plus
+/// an optional "更多" overflow menu on the far right.
 class HistorySelectionBar extends StatelessWidget {
   const HistorySelectionBar({
     super.key,
     required this.actions,
     required this.onAction,
+    this.moreActions = const [],
   });
 
   final List<HistorySelectionAction> actions;
   final ValueChanged<HistorySelectionAction> onAction;
+  final List<HistorySelectionAction> moreActions;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
         decoration: BoxDecoration(
           color: Theme.of(context).cardColor,
           boxShadow: AppTokens.cardShadow,
@@ -302,6 +325,44 @@ class HistorySelectionBar extends StatelessWidget {
             for (var i = 0; i < actions.length; i++) ...[
               if (i > 0) const SizedBox(width: 8),
               Expanded(child: _button(context, scheme, actions[i])),
+            ],
+            if (moreActions.isNotEmpty) ...[
+              const SizedBox(width: 4),
+              PopupMenuButton<HistorySelectionAction>(
+                key: const Key('selection_more_btn'),
+                icon: const Icon(Icons.more_vert),
+                tooltip: '更多',
+                onSelected: onAction,
+                itemBuilder: (ctx) => [
+                  for (final act in moreActions)
+                    PopupMenuItem<HistorySelectionAction>(
+                      value: act,
+                      enabled: act.enabled,
+                      child: Row(
+                        children: [
+                          Icon(
+                            historySelectionActionIcon(act.kind),
+                            size: 20,
+                            color: act.enabled
+                                ? null
+                                : scheme.onSurface.withValues(alpha: 0.38),
+                          ),
+                          const SizedBox(width: 12),
+                          Text(
+                            act.badgeCount != null
+                                ? '${act.label} (${act.badgeCount})'
+                                : act.label,
+                            style: TextStyle(
+                              color: act.enabled
+                                  ? null
+                                  : scheme.onSurface.withValues(alpha: 0.38),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
             ],
           ],
         ),
@@ -626,11 +687,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   List<HistoryRecord>? _pendingStructuralRecords;
   Timer? _structuralTimer;
   DateTime? _lastStructuralFlush;
-
-  bool _isPaused(String postId) => _downloadBatches[postId]?.isPaused ?? false;
-  bool _isFailed(String postId) =>
-      _downloadBatches[postId]?.isTerminal == true &&
-      (_downloadBatches[postId]?.failedCount ?? 0) > 0;
 
   /// A failed post with no download batch in memory (after a restart or a
   /// backup restore) keeps its failure on the record; its retry re-parses the
@@ -1739,19 +1795,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     widget.onSelectionModeChanged?.call(true);
   }
 
-  /// Opens a card's long-press menu: one [HistoryMenuTile] per row.
-  void _showCardMenu(List<Widget> Function(BuildContext sheetContext) rows) {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: rows(sheetContext),
-        ),
-      ),
-    );
-  }
-
   FreeSpaceLocalEstimate _freeableEstimateForRecord(
     HistoryRecord record, {
     Set<int>? onlyItemIndices,
@@ -1824,170 +1867,6 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         }
         if (mounted) await _reload();
       },
-    );
-  }
-
-  void _handleCardLongPress(HistoryRecord record, String key) {
-    if (_selectionMode) {
-      _enterSelection(key);
-      return;
-    }
-    if (!_canRecoverRecord(record)) {
-      // Same actions, icons and order as the selection bar offers for a post
-      // that lost both copies (redownload, then delete); multi-select last.
-      _showCardMenu(
-        (sheetContext) => [
-          HistoryMenuTile(
-            icon: historySelectionActionIcon(
-              HistorySelectionActionKind.redownload,
-            ),
-            label: '重下',
-            onTap: () {
-              Navigator.pop(sheetContext);
-              unawaited(_reparse(record));
-            },
-          ),
-          HistoryMenuTile(
-            icon: historySelectionActionIcon(HistorySelectionActionKind.delete),
-            label: '删除',
-            destructive: true,
-            onTap: () {
-              Navigator.pop(sheetContext);
-              unawaited(_deleteRecords([record]));
-            },
-          ),
-          HistoryMenuTile(
-            icon: Icons.checklist,
-            label: '多选',
-            onTap: () {
-              Navigator.pop(sheetContext);
-              _enterSelection(key);
-            },
-          ),
-        ],
-      );
-      return;
-    }
-    final batch = _downloadBatches[record.postId];
-    final isDownloading = batch != null && !batch.isTerminal;
-    if (!isDownloading) {
-      final canFree = _freeableEstimateForRecord(record).fileCount > 0;
-      if (_backupFilter != BackupStatusFilter.cloudOnly &&
-          record.files.any((file) => _inCloudOnlyFilter(record, file))) {
-        // Selection-bar order (download, then freeSpace, then delete); multi-select last.
-        _showCardMenu(
-          (sheetContext) => [
-            HistoryMenuTile(
-              icon: historySelectionActionIcon(
-                HistorySelectionActionKind.download,
-              ),
-              label: '全部下载到本机',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(
-                  _restoreCloudFiles([
-                    for (final file in record.files)
-                      if (_inCloudOnlyFilter(record, file)) (record, file),
-                  ]),
-                );
-              },
-            ),
-            if (canFree)
-              HistoryMenuTile(
-                icon: historySelectionActionIcon(
-                  HistorySelectionActionKind.freeSpace,
-                ),
-                label: '释放空间',
-                onTap: () {
-                  Navigator.pop(sheetContext);
-                  unawaited(_freeSpaceForRecords([record]));
-                },
-              ),
-            HistoryMenuTile(
-              icon: historySelectionActionIcon(
-                HistorySelectionActionKind.delete,
-              ),
-              label: '删除',
-              destructive: true,
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(_deleteRecords([record]));
-              },
-            ),
-            HistoryMenuTile(
-              icon: Icons.checklist,
-              label: '多选',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _enterSelection(key);
-              },
-            ),
-          ],
-        );
-        return;
-      }
-      if (canFree) {
-        _showCardMenu(
-          (sheetContext) => [
-            HistoryMenuTile(
-              icon: historySelectionActionIcon(
-                HistorySelectionActionKind.freeSpace,
-              ),
-              label: '释放空间',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                unawaited(_freeSpaceForRecords([record]));
-              },
-            ),
-            HistoryMenuTile(
-              icon: Icons.checklist,
-              label: '多选',
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _enterSelection(key);
-              },
-            ),
-          ],
-        );
-        return;
-      }
-      _enterSelection(key);
-      return;
-    }
-    final paused = _isPaused(record.postId);
-    final failed = _isFailed(record.postId) || _recordFailed(record);
-    final toggleLabel = failed ? '重试' : (paused ? '继续下载' : '暂停下载');
-    _showCardMenu(
-      (sheetContext) => [
-        HistoryMenuTile(
-          icon: failed
-              ? historySelectionActionIcon(
-                  HistorySelectionActionKind.redownload,
-                )
-              : (paused ? Icons.play_arrow : Icons.pause),
-          label: toggleLabel,
-          onTap: () {
-            Navigator.pop(sheetContext);
-            _toggleDownload(record.postId);
-          },
-        ),
-        HistoryMenuTile(
-          icon: Icons.close,
-          label: '取消下载',
-          onTap: () {
-            Navigator.pop(sheetContext);
-            _cancelDownload(record.postId);
-          },
-        ),
-        HistoryMenuTile(
-          icon: Icons.checklist,
-          label: '多选',
-          onTap: () {
-            Navigator.pop(sheetContext);
-            _enterSelection(key);
-          },
-        ),
-      ],
     );
   }
 
@@ -3456,20 +3335,24 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _selectionBottomBar() {
     final targets = _selectionTargets();
+    final recoverableFlags = [
+      for (final target in targets)
+        _canRecoverFiles(target.record, target.files),
+    ];
+    final cloudOnlyFlags = [
+      for (final target in targets)
+        target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
+    ];
+    final deletedRecoverableFlags = [
+      for (var i = 0; i < targets.length; i++)
+        targets[i].record.isDeleted && recoverableFlags[i],
+    ];
     return HistorySelectionBar(
       actions: historySelectionActions(
-        recoverable: [
-          for (final target in targets)
-            _canRecoverFiles(target.record, target.files),
-        ],
-        shareable: [
-          for (final target in targets) _canShareTarget(target),
-        ],
+        recoverable: recoverableFlags,
+        shareable: [for (final target in targets) _canShareTarget(target)],
         backupable: [for (final target in targets) _canBackupTarget(target)],
-        cloudOnly: [
-          for (final target in targets)
-            target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
-        ],
+        cloudOnly: cloudOnlyFlags,
         cloudOnlyFilter: _backupFilter == BackupStatusFilter.cloudOnly,
         postMode: _view != HistoryView.all,
         freeableFileCounts: [
@@ -3481,6 +3364,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   : {target.itemIndex!},
             ).fileCount,
         ],
+      ),
+      moreActions: historySelectionMoreActions(
+        recoverable: recoverableFlags,
+        cloudOnly: cloudOnlyFlags,
+        showDeleted: _showDeleted,
+        deletedRecoverable: deletedRecoverableFlags,
       ),
       onAction: (action) => _runSelectionAction(
         action.kind,
@@ -3513,6 +3402,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _exitSelection();
     switch (kind) {
       case HistorySelectionActionKind.download:
+        if (totalPosts != null && totalPosts > records.length) {
+          final ok = await _confirmPartialSelectionAction(
+            title: '下载到本机',
+            message: buildPartialMoreActionConfirmMessage(
+              kind: HistorySelectionActionKind.download,
+              applicableCount: records.length,
+              totalSelectedCount: totalPosts,
+            ),
+            confirmLabel: '下载',
+          );
+          if (!ok || !mounted) return;
+        }
         await _restoreCloudFiles([
           for (final target in targets)
             for (final file in target.files)
@@ -3555,10 +3456,38 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           );
         }
       case HistorySelectionActionKind.redownload:
+        if (totalPosts != null && totalPosts > records.length) {
+          final ok = await _confirmPartialSelectionAction(
+            title: '重下所选帖子',
+            message: buildPartialMoreActionConfirmMessage(
+              kind: HistorySelectionActionKind.redownload,
+              applicableCount: records.length,
+              totalSelectedCount: totalPosts,
+            ),
+            confirmLabel: '重下',
+          );
+          if (!ok || !mounted) return;
+        }
         // One post at a time: each parse opens its preview page, and the
         // next one starts only after that page closes.
         for (final record in records) {
           await _reparse(record);
+        }
+      case HistorySelectionActionKind.recoverDeleted:
+        if (totalPosts != null && totalPosts > records.length) {
+          final ok = await _confirmPartialSelectionAction(
+            title: '找回已删除帖子',
+            message: buildPartialMoreActionConfirmMessage(
+              kind: HistorySelectionActionKind.recoverDeleted,
+              applicableCount: records.length,
+              totalSelectedCount: totalPosts,
+            ),
+            confirmLabel: '找回',
+          );
+          if (!ok || !mounted) return;
+        }
+        for (final record in records) {
+          await _recoverRecord(record);
         }
       case HistorySelectionActionKind.delete:
         await _deleteRecords(records);
@@ -4608,10 +4537,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                                   ),
                                               onTap: () => _openRecord(record),
                                               onLongPress: () =>
-                                                  _handleCardLongPress(
-                                                    record,
-                                                    key,
-                                                  ),
+                                                  _enterSelection(key),
                                               onToggleSelect: () =>
                                                   _toggleSelection(key),
                                             ),
@@ -4780,10 +4706,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                                     onTap: () =>
                                                         _openRecord(record),
                                                     onLongPress: () =>
-                                                        _handleCardLongPress(
-                                                          record,
-                                                          key,
-                                                        ),
+                                                        _enterSelection(key),
                                                     onToggleSelect: () =>
                                                         _toggleSelection(key),
                                                     onReparse: () =>

@@ -433,6 +433,7 @@ class _SkippedOutcomeTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final reasonText = freeSpaceSkipReasonLabel(outcome.skipReason ?? '');
+    final filename = file?.filename;
     return ListTile(
       contentPadding: EdgeInsets.zero,
       leading: SizedBox(
@@ -446,9 +447,9 @@ class _SkippedOutcomeTile extends StatelessWidget {
         ),
       ),
       title: Text(reasonText, style: const TextStyle(fontSize: 13)),
-      subtitle: (file?.filename?.isNotEmpty ?? false)
+      subtitle: (filename != null && filename.isNotEmpty)
           ? Text(
-              file!.filename!,
+              filename,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 11),

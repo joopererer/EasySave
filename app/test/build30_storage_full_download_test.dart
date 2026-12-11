@@ -1,5 +1,5 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:easysave/core/models.dart';
 import 'package:easysave/services/backup/local_auto_backup.dart';
@@ -238,7 +238,10 @@ void main() {
     expect(logs.any((l) => l.contains('event=write_failed') && l.contains(storageFullCode)), isTrue);
 
     diskFull = false;
-    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final retryDeadline = DateTime.now().add(const Duration(seconds: 3));
+    while (!batch.historyWritten && DateTime.now().isBefore(retryDeadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
     final record = await db.getByPostId(_postId, platform: 'x');
     expect(record!.savedFiles.single.mediaId, '7001');
     expect(batch.historyWritten, isTrue);
@@ -312,16 +315,20 @@ void main() {
     final batch = _batch('late');
     manager.setBatchForTesting(batch);
     final file = await tempDownload(batch, 1024);
+    final saveCompleter = Completer<
+        ({String mediaId, String title, String relativePath})>();
     manager.finishTimeoutForTesting = const Duration(milliseconds: 30);
-    manager.gallerySaveForTesting = (_, _) async {
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-      return (mediaId: '9001', title: 'x_${_postId}_1.mp4', relativePath: 'Movies/EasySave/');
-    };
+    manager.gallerySaveForTesting = (_, _) => saveCompleter.future;
 
     await manager.importFileForTesting(batch, batch.jobs.single, file.path);
     expect(batch.jobs.single.state, JobState.failed);
     expect(batch.jobs.single.error, contains('超时'));
 
+    saveCompleter.complete((
+      mediaId: '9001',
+      title: 'x_${_postId}_1.mp4',
+      relativePath: 'Movies/EasySave/',
+    ));
     await manager.lateImportForTesting(batch.jobs.single.key);
     expect(batch.jobs.single.state, JobState.done);
     expect(batch.failedCount, 0);

@@ -89,7 +89,7 @@ void main() {
 
   test('interrupted response is retried twice and never committed', () async {
     var requests = 0;
-    final client = MockClient.streaming((_, __) async {
+    final client = MockClient.streaming((_, _) async {
       requests++;
       return http.StreamedResponse(
         Stream.value(png.sublist(0, 20)),

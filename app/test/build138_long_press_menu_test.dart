@@ -109,23 +109,6 @@ void installHarness(WidgetTester tester) {
   });
 }
 
-/// The menu rows of the open bottom sheet, top to bottom.
-List<HistoryMenuTile> _menuRows(WidgetTester tester) {
-  final tiles = tester.widgetList<HistoryMenuTile>(find.byType(HistoryMenuTile)).toList();
-  tiles.sort((a, b) => tester.getTopLeft(find.byWidget(a)).dy
-      .compareTo(tester.getTopLeft(find.byWidget(b)).dy));
-  return tiles;
-}
-
-Icon _leadingIcon(WidgetTester tester, String label) =>
-    tester.widget<Icon>(find.descendant(
-      of: find.widgetWithText(ListTile, label),
-      matching: find.byType(Icon),
-    ).first);
-
-Color? _textColor(WidgetTester tester, String label) =>
-    tester.widget<ListTile>(find.widgetWithText(ListTile, label)).textColor;
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() {
@@ -133,25 +116,17 @@ void main() {
     databaseFactory = databaseFactoryFfi;
   });
 
-  test('redownload and delete use the icons the selection bar shows', () {
+  test('redownload, delete, download and recoverDeleted use expected icons', () {
     expect(historySelectionActionIcon(HistorySelectionActionKind.redownload), Icons.refresh);
     expect(historySelectionActionIcon(HistorySelectionActionKind.delete), Icons.delete_outline);
     expect(historySelectionActionIcon(HistorySelectionActionKind.download), Icons.cloud_download_outlined);
+    expect(
+      historySelectionActionIcon(HistorySelectionActionKind.recoverDeleted),
+      Icons.restore_from_trash_outlined,
+    );
   });
 
-  testWidgets('a destructive menu row is painted in the error color', (tester) async {
-    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ListView(children: [
-      HistoryMenuTile(icon: Icons.refresh, label: '重下', onTap: () {}),
-      HistoryMenuTile(icon: Icons.delete_outline, label: '删除', destructive: true, onTap: () {}),
-    ]))));
-    final scheme = Theme.of(tester.element(find.text('重下'))).colorScheme;
-    expect(_textColor(tester, '重下'), isNull);
-    expect(_leadingIcon(tester, '重下').color, isNull);
-    expect(_textColor(tester, '删除'), scheme.error);
-    expect(_leadingIcon(tester, '删除').color, scheme.error);
-  });
-
-  testWidgets('the selection bar draws the redownload and delete icons', (tester) async {
+  testWidgets('the selection bar draws the fixed four icons and more overflow icon', (tester) async {
     await tester.pumpWidget(MaterialApp(home: Scaffold(
       bottomNavigationBar: HistorySelectionBar(
         actions: historySelectionActions(
@@ -159,6 +134,11 @@ void main() {
           cloudOnly: [false],
           cloudOnlyFilter: false,
           postMode: true,
+        ),
+        moreActions: historySelectionMoreActions(
+          recoverable: [false],
+          cloudOnly: [false],
+          showDeleted: false,
         ),
         onAction: (_) {},
       ),
@@ -171,13 +151,12 @@ void main() {
       Icons.share,
       Icons.cloud_upload_outlined,
       Icons.cleaning_services_outlined,
-      Icons.refresh,
       Icons.delete_outline,
+      Icons.more_vert,
     ]);
   });
 
-  testWidgets('the menu of a post that lost both copies shows icon and label '
-      'for redownload, delete and multi-select in that order', (tester) async {
+  testWidgets('long-pressing a post that lost both copies enters multi-select directly', (tester) async {
     installHarness(tester);
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
@@ -195,23 +174,13 @@ void main() {
     await tester.longPress(find.text('丢失的帖子'));
     await settle(tester, steps: 6);
 
-    final rows = _menuRows(tester);
-    expect(rows.map((row) => row.label), ['重下', '删除', '多选']);
-    expect(rows.map((row) => row.icon), [Icons.refresh, Icons.delete_outline, Icons.checklist]);
-    expect(rows.map((row) => row.destructive), [false, true, false]);
-
-    final scheme = Theme.of(tester.element(find.text('丢失的帖子'))).colorScheme;
-    expect(_leadingIcon(tester, '重下').icon, Icons.refresh);
-    expect(_leadingIcon(tester, '删除').icon, Icons.delete_outline);
-    expect(_leadingIcon(tester, '多选').icon, Icons.checklist);
-    expect(_textColor(tester, '重下'), isNull);
-    expect(_textColor(tester, '删除'), scheme.error);
-    expect(_textColor(tester, '多选'), isNull);
+    expect(find.byType(HistorySelectionBar), findsOneWidget);
+    expect(find.text('已选 1 项'), findsOneWidget);
+    expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('the menu of a downloading post shows pause, cancel and '
-      'multi-select, each with an icon and none destructive', (tester) async {
+  testWidgets('long-pressing a downloading post enters multi-select directly', (tester) async {
     installHarness(tester);
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
@@ -246,14 +215,8 @@ void main() {
     await tester.longPress(find.text('下载中的帖子'));
     await settle(tester, steps: 6);
 
-    final rows = _menuRows(tester);
-    expect(rows.map((row) => row.label), ['暂停下载', '取消下载', '多选']);
-    expect(rows.map((row) => row.icon), [Icons.pause, Icons.close, Icons.checklist]);
-    expect(rows.every((row) => !row.destructive), isTrue);
-    for (final label in ['暂停下载', '取消下载', '多选']) {
-      expect(_leadingIcon(tester, label).icon, rows.firstWhere((row) => row.label == label).icon);
-      expect(_textColor(tester, label), isNull);
-    }
+    expect(find.byType(HistorySelectionBar), findsOneWidget);
+    expect(find.text('已选 1 项'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

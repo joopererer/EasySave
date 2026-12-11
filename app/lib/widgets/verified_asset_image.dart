@@ -693,7 +693,6 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     ThumbnailDiagnostics.instance.abandon(_request);
     _timedOut = false;
     _frameSeen = false;
-    final id = widget.asset.id;
     final cached = PaintingBinding.instance.imageCache
         .statusForKey(_provider)
         .keepAlive;
