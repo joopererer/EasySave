@@ -141,8 +141,8 @@
 - [ ] **TikTok `REGION_RESTRICTED`** 文案改为说明「该内容在当前地区不可用，登录无法解决」，
       避免用户尝试登录。
 - [ ] **技术债（对负载敏感的测试）**：以下测试在高负载下（如 v1.16.0 发布门禁全量 `flutter test` 用时 7m39s）偶发超时，单独运行全部通过，后续需继续排查固定等待或共享状态：
-      - `v115_preview_hd_cache_test`（build 157 修复后在 v1.16.0 发布门禁中再次出现超时）；
-      - `history_platform_alias_test`（v1.16.0 发布门禁中新出现）。
+      - [x] `v115_preview_hd_cache_test`（v1.16.1 改为事件/完成信号驱动，移除 3s 墙钟轮询）；
+      - [ ] `history_platform_alias_test`（v1.16.0 发布门禁中新出现）。
 - [ ] **技术债（`FreedThumbStore` 跨层查库）**：`FreedThumbStore` 目前在原生层直接只读查询
       `easysave_history.db` 判断哪些缩略图仍处于 `cloudOnly` 释放状态；以后可考虑改为由 Dart 层传入。
 

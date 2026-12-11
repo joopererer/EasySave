@@ -634,10 +634,34 @@ class PreviewHdCache {
     }
   }
 
+  /// Test hook invoked whenever [loadHdImage] completes.
+  @visibleForTesting
+  void Function(PreviewHdLoadResult)? onLoadCompleteForTesting;
+
   /// Loads the HD image for [item] (from cache or network) using the exact
   /// same candidate selection, headers, and cookie-domain rules as
   /// [DownloadManager].
   Future<PreviewHdLoadResult> loadHdImage({
+    required String platform,
+    required String postId,
+    required int itemIndex,
+    required MediaItem item,
+    PreviewHdCancelToken? cancelToken,
+    String entry = 'app',
+  }) async {
+    final result = await _loadHdImageImpl(
+      platform: platform,
+      postId: postId,
+      itemIndex: itemIndex,
+      item: item,
+      cancelToken: cancelToken,
+      entry: entry,
+    );
+    onLoadCompleteForTesting?.call(result);
+    return result;
+  }
+
+  Future<PreviewHdLoadResult> _loadHdImageImpl({
     required String platform,
     required String postId,
     required int itemIndex,

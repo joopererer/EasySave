@@ -1193,22 +1193,41 @@ class HistoryDb {
   }
 
   final Map<String, Timer> _coalescedNotifyTimers = {};
+  final Map<String, VoidCallback> _coalescedNotifyTimerCancels = {};
   final Map<String, String> _coalescedNotifyReasons = {};
 
   /// Debounce window used by [notifyChangedCoalesced].
   @visibleForTesting
   Duration coalesceNotifyDelay = const Duration(milliseconds: 300);
 
+  /// Optional test hook replacing [Timer] creation in [notifyChangedCoalesced]
+  /// so tests can drive timer firing deterministically without wall-clock waits.
+  @visibleForTesting
+  VoidCallback? Function(Duration delay, VoidCallback callback)?
+      coalescedTimerFactoryForTesting;
+
   /// Coalesces rapid bursts of mutations for the same [postKey] (e.g.
   /// multi-file `recordDriveRestore`) into a single listener notification.
   void notifyChangedCoalesced(String postKey, {String reason = 'mutation'}) {
     _coalescedNotifyTimers.remove(postKey)?.cancel();
+    _coalescedNotifyTimerCancels.remove(postKey)?.call();
     _coalescedNotifyReasons[postKey] = reason;
-    _coalescedNotifyTimers[postKey] = Timer(coalesceNotifyDelay, () {
+    void fire() {
       _coalescedNotifyTimers.remove(postKey);
+      _coalescedNotifyTimerCancels.remove(postKey);
       final resolvedReason = _coalescedNotifyReasons.remove(postKey) ?? reason;
       notifyChanged(resolvedReason);
-    });
+    }
+
+    final factory = coalescedTimerFactoryForTesting;
+    if (factory != null) {
+      final cancel = factory(coalesceNotifyDelay, fire);
+      if (cancel != null) {
+        _coalescedNotifyTimerCancels[postKey] = cancel;
+      }
+      return;
+    }
+    _coalescedNotifyTimers[postKey] = Timer(coalesceNotifyDelay, fire);
   }
 
   /// Notify every listener that history data changed.

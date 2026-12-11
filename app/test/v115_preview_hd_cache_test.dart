@@ -206,8 +206,13 @@ void main() {
   tearDown(() async {
     PreviewHdCache.instance.resetForTesting();
     ThumbnailDiagnostics.instance.resetForTesting();
+    PaintingBinding.instance.imageCache.clear();
     if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
+      try {
+        await tempDir.delete(recursive: true);
+      } on FileSystemException {
+        // Windows may briefly hold an image file handle after widget unmount.
+      }
     }
   });
 
@@ -439,8 +444,19 @@ void main() {
   testWidgets('GalleryBrowserPage shows corner loading badge while HD loads', (
     tester,
   ) async {
+    final requestStarted = Completer<void>();
+    final loadFinished = Completer<void>();
     final completer = Completer<http.StreamedResponse>();
-    PreviewHdCache.instance.httpClientForTesting = () => _FakeHttpClient((_) => completer.future);
+    PreviewHdCache.instance.httpClientForTesting = () => _FakeHttpClient((_) {
+      if (!requestStarted.isCompleted) requestStarted.complete();
+      return completer.future;
+    });
+    PreviewHdCache.instance.onLoadCompleteForTesting = (_) {
+      if (!loadFinished.isCompleted) loadFinished.complete();
+    };
+    addTearDown(() {
+      PreviewHdCache.instance.onLoadCompleteForTesting = null;
+    });
 
     await tester.pumpWidget(
       MaterialApp(
@@ -462,10 +478,12 @@ void main() {
         ),
       ),
     );
-    await _pumpUntilRunAsync(
-      tester,
-      () => find.byKey(const ValueKey('preview_hd_loading')).evaluate().isNotEmpty,
-    );
+    while (!requestStarted.isCompleted) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
 
     expect(
       find.byKey(const ValueKey('preview_hd_loading')),
@@ -475,16 +493,22 @@ void main() {
     completer.complete(
       http.StreamedResponse(Stream.value(_validPng1x1), 200),
     );
-    await _pumpUntilRunAsync(
-      tester,
-      () => find.byKey(const ValueKey('preview_hd_loading')).evaluate().isEmpty,
-    );
+    while (!loadFinished.isCompleted) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
 
     expect(
       find.byKey(const ValueKey('preview_hd_loading')),
       findsNothing,
     );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
   });
 
   test('real parse -> GalleryBrowserItem -> hd_load -> startBatch hits cache & acks history', () async {
