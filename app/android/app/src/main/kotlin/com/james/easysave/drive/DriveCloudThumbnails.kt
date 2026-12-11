@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 internal class DriveCloudThumbnails(
@@ -27,10 +28,12 @@ internal class DriveCloudThumbnails(
     private val wifiOnly: () -> Boolean,
     private val resolveLocal: (String) -> PresentMediaInfo? =
         { MediaStoreBridge.resolvePresentMedia(context, it) },
+    private val freedThumbs: FreedThumbStore? = null,
 ) {
     private val state = context.getSharedPreferences("drive_cloud_thumbnails", Context.MODE_PRIVATE)
     private val cache = CloudThumbCache(File(context.cacheDir, "cloud_thumbs"))
     private val backfillLock = Mutex()
+    private val loadSampleCounter = AtomicLong(0L)
 
     fun uploadedThumbId(job: DriveUploadJob): String? {
         val accountId = account() ?: return null
@@ -90,9 +93,21 @@ internal class DriveCloudThumbnails(
         false
     }
 
-    suspend fun load(assetId: String, mediaId: String): ByteArray? {
+    suspend fun load(assetId: String, mediaId: String): ByteArray? =
+        loadWithSource(assetId, mediaId).first
+
+    suspend fun loadWithSource(assetId: String, mediaId: String): Pair<ByteArray?, String> {
         val started = System.currentTimeMillis()
-        val accountId = account() ?: return null
+        freedThumbs?.read(assetId)?.let { localFreed ->
+            logFreeThumbLoad("freed")
+            DriveLog.d("[DRIVE] cloud_thumb asset=${DriveLog.shortHash(assetId)} source=freed ms=${System.currentTimeMillis() - started}")
+            return localFreed to "freed"
+        }
+        val accountId = account()
+        if (accountId == null || mediaId.isBlank()) {
+            logFreeThumbLoad("placeholder")
+            return null to "placeholder"
+        }
         val binding = key(accountId, assetId, mediaId)
         val (bytes, source) = cache.load(
             key = binding,
@@ -121,8 +136,21 @@ internal class DriveCloudThumbnails(
                 }
             },
         )
+        val freeSource = when (source) {
+            "cache" -> "cloud_cache"
+            "thumb_file", "thumbnail_link" -> "network"
+            else -> "placeholder"
+        }
+        logFreeThumbLoad(freeSource)
         DriveLog.d("[DRIVE] cloud_thumb asset=${DriveLog.shortHash(assetId)} source=$source ms=${System.currentTimeMillis() - started}")
-        return bytes.takeIf { account() == accountId }
+        return bytes.takeIf { account() == accountId } to freeSource
+    }
+
+    private fun logFreeThumbLoad(source: String) {
+        val n = loadSampleCounter.incrementAndGet()
+        if (n == 1L || n % 20L == 0L) {
+            DriveLog.d("[FREE] thumb_load source=$source")
+        }
     }
 
     private fun catalogThumbId(assetId: String, mediaId: String): String? {
@@ -144,28 +172,32 @@ internal class DriveCloudThumbnails(
     private fun networkAllowed() = network.isDefaultNetworkValidated() &&
         (!wifiOnly() || network.isDefaultNetworkUnmetered())
 
-    private fun encode(uri: Uri, mime: String, out: File): Boolean {
-        val source = when {
-            mime.startsWith("video/") -> videoFrame(uri)
-            Build.VERSION.SDK_INT >= 28 -> ImageDecoder.decodeBitmap(
-                ImageDecoder.createSource(context.contentResolver, uri),
-            ) { decoder, info, _ ->
-                val (w, h) = dimensions(info.size.width, info.size.height)
-                decoder.setTargetSize(w, h)
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            }
-            else -> context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-        } ?: return false
-        return try {
-            writeJpeg(source, out)
-        } finally {
-            source.recycle()
-        }
-    }
+    private fun encode(uri: Uri, mime: String, out: File): Boolean =
+        encodeMediaThumb(context, uri, mime, out)
 
-    private fun videoFrame(uri: Uri): Bitmap? {
-        val retriever = MediaMetadataRetriever()
-        return try {
+    companion object {
+        internal fun encodeMediaThumb(context: Context, uri: Uri, mime: String, out: File): Boolean {
+            val source = when {
+                mime.startsWith("video/") -> videoFrame(context, uri)
+                Build.VERSION.SDK_INT >= 28 -> ImageDecoder.decodeBitmap(
+                    ImageDecoder.createSource(context.contentResolver, uri),
+                ) { decoder, info, _ ->
+                    val (w, h) = dimensions(info.size.width, info.size.height)
+                    decoder.setTargetSize(w, h)
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+                else -> context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            } ?: return false
+            return try {
+                writeJpeg(source, out)
+            } finally {
+                source.recycle()
+            }
+        }
+
+        private fun videoFrame(context: Context, uri: Uri): Bitmap? {
+            val retriever = MediaMetadataRetriever()
+            return try {
                 retriever.setDataSource(context, uri)
                 val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                 val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
@@ -175,12 +207,11 @@ internal class DriveCloudThumbnails(
                 } else {
                     retriever.getFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 }
-        } finally {
-            retriever.release()
+            } finally {
+                retriever.release()
+            }
         }
-    }
 
-    companion object {
         internal fun writeJpeg(source: Bitmap, output: File): Boolean {
             val (width, height) = dimensions(source.width, source.height)
             val scaled = Bitmap.createScaledBitmap(source, width, height, true)

@@ -18,11 +18,17 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -50,6 +56,8 @@ object DriveUploadChannels {
     @Volatile
     private var sharedScheduler: DriveUploadScheduler? = null
     @Volatile private var sharedThumbnails: DriveCloudThumbnails? = null
+    @Volatile private var sharedFreedThumbs: FreedThumbStore? = null
+    @Volatile private var sharedViewCache: DriveViewCache? = null
 
     fun getSchedulerOrNull(): DriveUploadScheduler? = sharedScheduler
 
@@ -680,10 +688,16 @@ object DriveUploadChannels {
         val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val initialWifiOnly = prefs.getBoolean("flutter.driveWifiOnly", true)
         val transferStore = com.james.easysave.transfer.TransferStore(appContext)
+        val freedThumbs = FreedThumbStore(
+            directory = java.io.File(appContext.filesDir, "freed_thumbs"),
+            cloudOnlyHashesProvider = { FreedThumbStore.readCloudOnlyAssetHashes(appContext) },
+        )
+        sharedFreedThumbs = freedThumbs
         val thumbnails = DriveCloudThumbnails(
             appContext, store, DriveApiClient(), auth.tokenProvider(appContext), checker,
             auth::thumbnailAccountKey,
             { sharedScheduler?.wifiOnly ?: initialWifiOnly },
+            freedThumbs = freedThumbs,
         )
         val postJsonBuilder = NativePostJsonBuilder(
             jobStore = store,
@@ -827,13 +841,263 @@ object DriveUploadChannels {
                 val assetId = call.argument<String>("assetId").orEmpty()
                 val driveFileId = call.argument<String>("driveFileId").orEmpty()
                 val thumbnails = sharedThumbnails
-                if (assetId.isBlank() || driveFileId.isBlank() || thumbnails == null) {
+                val freedThumbs = sharedFreedThumbs
+                    ?: FreedThumbStore(
+                        directory = java.io.File(context.applicationContext.filesDir, "freed_thumbs"),
+                        cloudOnlyHashesProvider = {
+                            FreedThumbStore.readCloudOnlyAssetHashes(context.applicationContext)
+                        },
+                    )
+                if (assetId.isBlank()) {
                     result.success(null)
                     return
                 }
                 scope.launch(Dispatchers.IO) {
-                    val bytes = runCatching { thumbnails.load(assetId, driveFileId) }.getOrNull()
+                    val bytes = runCatching {
+                        if (thumbnails != null && driveFileId.isNotBlank()) {
+                            thumbnails.load(assetId, driveFileId)
+                        } else {
+                            freedThumbs.read(assetId)
+                        }
+                    }.getOrNull()
                     mainHandler.post { result.success(bytes) }
+                }
+            }
+            "loadDriveOriginal" -> {
+                val appContext = context.applicationContext
+                val assetId = call.argument<String>("assetId")?.trim().orEmpty()
+                val driveFileId = call.argument<String>("driveFileId")?.trim().orEmpty()
+                val allowMobile = call.argument<Boolean>("allowMobile") ?: false
+                if (driveFileId.isBlank()) {
+                    result.success(mapOf("status" to "failed"))
+                    return
+                }
+                val viewCache = sharedViewCache
+                    ?: DriveViewCache(java.io.File(appContext.cacheDir, "drive_view")).also {
+                        sharedViewCache = it
+                    }
+                scope.launch(Dispatchers.IO) {
+                    var sizeHint: Long? = null
+                    var md5Hint: String? = null
+                    DriveUploadStore(appContext).use { store ->
+                        val job = if (assetId.isNotBlank()) store.getJob(assetId) else null
+                        val remote = store.getAllRemoteMediaCaches().firstOrNull {
+                            (assetId.isNotBlank() && it.assetId == assetId) ||
+                                it.driveFileId == driveFileId
+                        }
+                        sizeHint = remote?.size?.takeIf { it > 0L }
+                            ?: job?.expectedSize?.takeIf { it > 0L }
+                        md5Hint = remote?.md5?.takeIf { it.isNotBlank() }
+                            ?: job?.takeIf { it.driveFileId == driveFileId }?.md5?.takeIf { it.isNotBlank() }
+                    }
+                    val prefs = appContext.getSharedPreferences(
+                        "FlutterSharedPreferences",
+                        Context.MODE_PRIVATE,
+                    )
+                    val checker = TransferService.sharedNetworkChecker
+                        ?: AndroidNetworkCapabilityChecker(appContext).also {
+                            TransferService.sharedNetworkChecker = it
+                        }
+                    val tokens = DriveAuthManager.getInstance(appContext).tokenProvider(appContext)
+                    val res = try {
+                        viewCache.loadOriginal(
+                            assetId = assetId,
+                            driveFileId = driveFileId,
+                            tokenProvider = tokens,
+                            allowMobile = allowMobile,
+                            isWifiOnly = {
+                                sharedScheduler?.wifiOnly
+                                    ?: prefs.getBoolean("flutter.driveWifiOnly", true)
+                            },
+                            isUnmeteredNetwork = { checker.isDefaultNetworkUnmetered() },
+                            expectedSizeHint = sizeHint,
+                            expectedMd5Hint = md5Hint,
+                        )
+                    } catch (_: kotlinx.coroutines.CancellationException) {
+                        DriveViewLoadResult(status = "cancelled")
+                    }
+                    mainHandler.post {
+                        result.success(
+                            mapOf(
+                                "status" to res.status,
+                                "source" to res.source,
+                                "path" to res.path,
+                                "bytes" to res.bytes,
+                                "expectedBytes" to res.expectedBytes,
+                            ),
+                        )
+                    }
+                }
+            }
+            "cancelDriveOriginal" -> {
+                val driveFileId = call.argument<String>("driveFileId")?.trim().orEmpty()
+                if (driveFileId.isNotBlank()) {
+                    sharedViewCache?.cancel(driveFileId)
+                }
+                result.success(null)
+            }
+            "generateFreedThumbs" -> {
+                val appContext = context.applicationContext
+                val freedThumbs = sharedFreedThumbs
+                    ?: FreedThumbStore(
+                        directory = java.io.File(appContext.filesDir, "freed_thumbs"),
+                        cloudOnlyHashesProvider = { FreedThumbStore.readCloudOnlyAssetHashes(appContext) },
+                    ).also {
+                        sharedFreedThumbs = it
+                    }
+                val itemsRaw = (call.arguments as? Map<*, *>)?.get("items") as? List<*> ?: emptyList<Any?>()
+                scope.launch(Dispatchers.IO) {
+                    val started = System.currentTimeMillis()
+                    var total = 0
+                    var okCount = 0
+                    var failedCount = 0
+                    val itemResults = mutableListOf<Map<String, Any?>>()
+                    for (item in itemsRaw) {
+                        val map = item as? Map<*, *> ?: continue
+                        val assetId = (map["assetId"] as? String)?.trim().orEmpty()
+                        val mediaId = (map["mediaId"] as? String)?.trim().orEmpty()
+                        val fallbackMime = (map["mimeType"] as? String)?.trim().orEmpty()
+                        if (assetId.isBlank() || mediaId.isBlank()) {
+                            if (assetId.isNotBlank() || mediaId.isNotBlank()) {
+                                total++
+                                failedCount++
+                                val reason = if (assetId.isBlank()) "invalid_asset_id" else "missing_media_id"
+                                itemResults.add(
+                                    mapOf(
+                                        "assetId" to assetId,
+                                        "mediaId" to mediaId,
+                                        "ok" to false,
+                                        "reason" to reason,
+                                    ),
+                                )
+                            }
+                            continue
+                        }
+                        total++
+                        val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
+                        if (info == null) {
+                            failedCount++
+                            DriveLog.d("[FREE] thumb_gen_fail asset=${DriveLog.shortHash(assetId)} reason=source_missing")
+                            itemResults.add(
+                                mapOf(
+                                    "assetId" to assetId,
+                                    "mediaId" to mediaId,
+                                    "ok" to false,
+                                    "reason" to "source_missing",
+                                ),
+                            )
+                            continue
+                        }
+                        val mime = info.mimeType.ifBlank { fallbackMime }
+                        val outcome = freedThumbs.generateFromMediaWithReason(appContext, assetId, info.uri, mime)
+                        if (outcome.ok) {
+                            okCount++
+                            itemResults.add(
+                                mapOf(
+                                    "assetId" to assetId,
+                                    "mediaId" to mediaId,
+                                    "ok" to true,
+                                    "reason" to null,
+                                ),
+                            )
+                        } else {
+                            failedCount++
+                            val reason = outcome.reason ?: "encode_failed"
+                            DriveLog.d("[FREE] thumb_gen_fail asset=${DriveLog.shortHash(assetId)} reason=$reason")
+                            itemResults.add(
+                                mapOf(
+                                    "assetId" to assetId,
+                                    "mediaId" to mediaId,
+                                    "ok" to false,
+                                    "reason" to reason,
+                                ),
+                            )
+                        }
+                    }
+                    val ms = System.currentTimeMillis() - started
+                    DriveLog.d("[FREE] thumb_gen total=$total ok=$okCount failed=$failedCount ms=$ms")
+                    mainHandler.post {
+                        result.success(
+                            mapOf(
+                                "total" to total,
+                                "ok" to okCount,
+                                "failed" to failedCount,
+                                "ms" to ms,
+                                "results" to itemResults,
+                            ),
+                        )
+                    }
+                }
+            }
+            "verifyDriveFiles" -> {
+                val appContext = context.applicationContext
+                val fileIds = ((call.arguments as? Map<*, *>)?.get("fileIds") as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    ?: emptyList()
+                scope.launch(Dispatchers.IO) {
+                    if (fileIds.isEmpty()) {
+                        mainHandler.post { result.success(emptyList<Map<String, Any?>>()) }
+                        return@launch
+                    }
+                    val api = DriveApiClient()
+                    val tokens = DriveAuthManager.getInstance(appContext).tokenProvider(appContext)
+                    val semaphore = Semaphore(4)
+                    val results = coroutineScope {
+                        fileIds.map { fid ->
+                            async {
+                                semaphore.withPermit {
+                                    val meta = api.getFileMetadata(fid, tokens)
+                                    mapOf(
+                                        "fileId" to fid,
+                                        "ok" to (meta.status == "ok"),
+                                        "status" to meta.status,
+                                        "trashed" to meta.trashed,
+                                        "size" to meta.size,
+                                        "md5Checksum" to meta.md5Checksum,
+                                        "httpCode" to meta.httpCode,
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    mainHandler.post { result.success(results) }
+                }
+            }
+            "computeMediaMd5" -> {
+                val appContext = context.applicationContext
+                val mediaId = ((call.arguments as? Map<*, *>)?.get("mediaId") as? String)?.trim().orEmpty()
+                scope.launch(Dispatchers.IO) {
+                    if (mediaId.isBlank()) {
+                        mainHandler.post {
+                            result.success(mapOf("ok" to false, "reason" to "missing_media_id"))
+                        }
+                        return@launch
+                    }
+                    val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
+                    if (info == null) {
+                        mainHandler.post {
+                            result.success(mapOf("ok" to false, "reason" to "source_missing"))
+                        }
+                        return@launch
+                    }
+                    val outcome = try {
+                        appContext.contentResolver.openInputStream(info.uri)?.use { stream ->
+                            val digest = MessageDigest.getInstance("MD5")
+                            val buf = ByteArray(64 * 1024)
+                            var totalBytes = 0L
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                digest.update(buf, 0, n)
+                                totalBytes += n
+                            }
+                            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes)
+                        } ?: mapOf("ok" to false, "reason" to "open_failed")
+                    } catch (_: Throwable) {
+                        mapOf("ok" to false, "reason" to "read_failed")
+                    }
+                    mainHandler.post { result.success(outcome) }
                 }
             }
             "enqueueUpload" -> {
@@ -1133,6 +1397,83 @@ object DriveUploadChannels {
                     mainHandler.post {
                         result.success(mapOf("enqueued" to enqueued, "targets" to targets))
                     }
+                }
+            }
+            "handleCloudMissing" -> {
+                val assetIds = ((call.arguments as? Map<*, *>)?.get("assetIds") as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    ?.distinct()
+                    ?: emptyList()
+                if (assetIds.isEmpty()) {
+                    result.success(emptyMap<String, String>())
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val appContext2 = context.applicationContext
+                    val sched = getOrCreateScheduler(appContext2)
+                    val prefs = appContext2.getSharedPreferences(
+                        "FlutterSharedPreferences",
+                        Context.MODE_PRIVATE,
+                    )
+                    val historyCatalog = DriveHistoryCatalog(
+                        sourceFactory = { SqliteHistoryCatalogSource(appContext2) },
+                    )
+                    // Ensure scheduler's in-memory jobs map is loaded before mutating.
+                    val jobsById = sched.snapshot().associateBy { it.assetId }
+                    val missingJobs = DriveUploadStore(appContext2).use { store ->
+                        assetIds.mapNotNull { aid ->
+                            (jobsById[aid] ?: store.getJob(aid))
+                                ?.takeIf { it.kind == DriveUploadJob.KIND_MEDIA }
+                        }
+                    }
+                    if (missingJobs.isEmpty()) {
+                        mainHandler.post { result.success(emptyMap<String, String>()) }
+                        return@launch
+                    }
+                    val auto = prefs.getBoolean("flutter.driveAutoBackup", false)
+                    val actions = DriveChangesReconciler.handleMissingJobs(
+                        missing = missingJobs,
+                        scheduler = sched,
+                        mediaResolver = { mediaId ->
+                            val info = MediaStoreBridge.resolvePresentMedia(appContext2, mediaId)
+                                ?: return@handleMissingJobs null
+                            ResolvedDriveSource(
+                                source = ContentUriUploadSource(
+                                    appContext2.contentResolver,
+                                    info.uri,
+                                    info.size,
+                                ),
+                                size = info.size,
+                                mimeType = info.mimeType,
+                                fileName = info.displayName,
+                            )
+                        },
+                        autoBackup = { auto },
+                        isLocalDeleted = { job ->
+                            job.localDeletedAt != null ||
+                                historyCatalog.isLocallyDeleted(
+                                    job.platform,
+                                    job.postId,
+                                    job.itemIndex,
+                                    job.role,
+                                )
+                        },
+                    )
+                    if (actions.values.any { it == "requeued" }) {
+                        TransferService.startService(appContext2)
+                    }
+                    if (actions.isNotEmpty()) {
+                        broadcastEvent(
+                            DriveUploadProgressEvent(
+                                type = "snapshot_changed",
+                                assetId = "",
+                                state = DriveJobState.DONE,
+                                uploadedBytes = 0L,
+                                totalBytes = 0L,
+                            ),
+                        )
+                    }
+                    mainHandler.post { result.success(actions) }
                 }
             }
             "upsertPost" -> {

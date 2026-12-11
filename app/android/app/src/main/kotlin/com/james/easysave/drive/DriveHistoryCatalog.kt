@@ -225,7 +225,9 @@ class SqliteHistoryCatalogSource(
 /**
  * Pure matcher over a `files_json` value (the `files` list of a history
  * record). Mirrors the Dart rules:
- * - only rows the album confirmed (`status = "found"`) with a `media_id`;
+ * - prefers rows the album confirmed (`status = "found"`) with a `media_id`;
+ * - also accepts `status = "cloudOnly"` rows (freed/restored items where
+ *   `media_id` may be empty, matched via `asset_id` / `drive_file_id` / `size` / `md5`);
  * - `main` prefers the still (`is_image = 1`) and falls back to the video row
  *   (a video-only post uploads its single file with role `main`);
  * - `live_video` takes the motion row (`is_image = 0`);
@@ -241,6 +243,9 @@ object HistoryCatalogMatcher {
         val fileName: String?,
         val isImage: Boolean,
         val savedAt: Long,
+        val assetId: String? = null,
+        val driveFileId: String? = null,
+        val mimeType: String? = null,
     )
 
     fun matchRow(filesJson: String?, itemIndex: Int, role: String): Row? {
@@ -250,24 +255,54 @@ object HistoryCatalogMatcher {
         } catch (_: Throwable) {
             return null
         }
-        var still: JSONObject? = null
-        var motion: JSONObject? = null
+        var foundStill: JSONObject? = null
+        var foundMotion: JSONObject? = null
+        var cloudStill: JSONObject? = null
+        var cloudMotion: JSONObject? = null
         for (i in 0 until files.length()) {
             val row = files.optJSONObject(i) ?: continue
             if (row.optInt("item_index", 0) != itemIndex) continue
-            if (row.optString("status", "unknown") != "found") continue
+            val status = row.optString("status", "unknown")
             val mediaId = row.optString("media_id", "").trim()
-            if (mediaId.isEmpty()) continue
-            if (row.optInt("is_image", 1) == 0) {
-                if (motion == null) motion = row
-            } else if (still == null) {
-                still = row
+            val isImage = row.optInt("is_image", 1) != 0
+            if (status == "found") {
+                if (mediaId.isEmpty()) continue
+                if (!isImage) {
+                    if (foundMotion == null) foundMotion = row
+                } else if (foundStill == null) {
+                    foundStill = row
+                }
+            } else if (status == "cloudOnly") {
+                val assetId = row.optString("asset_id", "").trim()
+                val driveFileId = (row.optString("drive_file_id", "").ifBlank {
+                    row.optString("driveFileId", "")
+                }).trim()
+                val size = row.optLong("size", 0L)
+                val md5 = row.optString("md5", "").trim()
+                val hasIdentity = assetId.isNotEmpty() ||
+                    driveFileId.isNotEmpty() ||
+                    size > 0L ||
+                    (md5.isNotEmpty() && md5 != "null")
+                if (!hasIdentity) continue
+                if (!isImage) {
+                    if (cloudMotion == null) cloudMotion = row
+                } else if (cloudStill == null) {
+                    cloudStill = row
+                }
             }
         }
+        val still = foundStill ?: cloudStill
+        val motion = foundMotion ?: cloudMotion
         val chosen = when (role) {
             "live_video" -> motion
             else -> still ?: motion
         } ?: return null
+        val driveFileId = (chosen.optString("drive_file_id", "").ifBlank {
+            chosen.optString("driveFileId", "")
+        }).trim().takeIf { it.isNotEmpty() }
+        val mimeType = (chosen.optString("mime_type", "").ifBlank {
+            chosen.optString("mimeType", "")
+        }).trim().takeIf { it.isNotEmpty() }
         return Row(
             mediaId = chosen.optString("media_id").trim(),
             size = chosen.optLong("size", 0L),
@@ -275,6 +310,9 @@ object HistoryCatalogMatcher {
             fileName = chosen.optString("filename").takeIf { it.isNotBlank() },
             isImage = chosen.optInt("is_image", 1) != 0,
             savedAt = chosen.optLong("saved_at", 0L),
+            assetId = chosen.optString("asset_id").trim().takeIf { it.isNotEmpty() },
+            driveFileId = driveFileId,
+            mimeType = mimeType,
         )
     }
 
@@ -322,6 +360,7 @@ internal fun HistoryCatalogMatcher.Row.toFacts(
         fileName = fileName ?: "${postId}_$itemIndex",
         mimeType = when {
             role == "xmp" -> "application/rdf+xml"
+            !mimeType.isNullOrBlank() -> mimeType
             isImage -> "image/jpeg"
             else -> "video/mp4"
         },

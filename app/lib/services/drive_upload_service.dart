@@ -70,6 +70,26 @@ enum DriveBackupState {
       this == DriveBackupState.verifying;
 }
 
+class DriveOriginalResult {
+  const DriveOriginalResult({
+    required this.status,
+    this.source,
+    this.path,
+    this.bytes = 0,
+    this.expectedBytes = 0,
+  });
+
+  /// `ok` | `waiting_wifi` | `md5_mismatch` | `failed` | `cancelled`
+  final String status;
+  final String? source;
+  final String? path;
+  final int bytes;
+  final int expectedBytes;
+
+  bool get isOk => status == 'ok' && path != null && path!.isNotEmpty;
+  bool get isWaitingWifi => status == 'waiting_wifi';
+}
+
 class DriveUploadRequestItem {
   const DriveUploadRequestItem({
     required this.mediaId,
@@ -498,6 +518,56 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
+  /// v1.16 P3-1/P3-2: Generates persistent 420px JPEG thumbnails in
+  /// `filesDir/freed_thumbs/` for local media items before freeing space.
+  /// Returns summary counts (`total`, `ok`, `failed`, `ms`) and per-item
+  /// `results` (`assetId`, `mediaId`, `ok`, `reason`).
+  static Future<FreedThumbGenBatchResult> generateFreedThumbs(
+    List<Map<String, String>> items,
+  ) async {
+    if (items.isEmpty) {
+      return const FreedThumbGenBatchResult(
+        total: 0,
+        ok: 0,
+        failed: 0,
+        ms: 0,
+        results: [],
+      );
+    }
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'generateFreedThumbs',
+        {'items': items},
+      );
+      final rawResults = (res?['results'] as List<Object?>?) ?? const [];
+      final parsedResults = <FreedThumbGenItemResult>[
+        for (final r in rawResults)
+          if (r is Map<Object?, Object?>)
+            FreedThumbGenItemResult(
+              assetId: (r['assetId'] as String?) ?? '',
+              mediaId: (r['mediaId'] as String?) ?? '',
+              ok: r['ok'] == true,
+              reason: r['reason'] as String?,
+            ),
+      ];
+      return FreedThumbGenBatchResult(
+        total: (res?['total'] as num?)?.toInt() ?? 0,
+        ok: (res?['ok'] as num?)?.toInt() ?? 0,
+        failed: (res?['failed'] as num?)?.toInt() ?? 0,
+        ms: (res?['ms'] as num?)?.toInt() ?? 0,
+        results: parsedResults,
+      );
+    } on MissingPluginException {
+      return const FreedThumbGenBatchResult(
+        total: 0,
+        ok: 0,
+        failed: 0,
+        ms: 0,
+        results: [],
+      );
+    }
+  }
+
   /// Creates or updates `posts/<platform>_<postId>.json` on Drive (dedup by postKey).
   static Future<String?> upsertPost({
     required String platform,
@@ -548,6 +618,29 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
+  /// P3-3: immediately hand off locally-present assets whose Drive files were
+  /// discovered missing/trashed during free-space verification, matching the
+  /// reconciler's `processMissing` semantics (`requeued` vs `marked`).
+  static Future<Map<String, String>> handleCloudMissing(
+    List<String> assetIds,
+  ) async {
+    if (assetIds.isEmpty) return const <String, String>{};
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'handleCloudMissing',
+        {'assetIds': assetIds},
+      );
+      if (res == null) return const <String, String>{};
+      return {
+        for (final entry in res.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } catch (_) {
+      return const <String, String>{};
+    }
+  }
+
   /// v1.15 P2-1: syncs Drive `posts/*.json` & `kind=media` into the local SQLite
   /// cache (`drive_post_cache` + `drive_remote_media_cache`) using incremental
   /// Changes API when available, and returns the cached snapshot.
@@ -581,5 +674,160 @@ class DriveUploadService {
     );
     return res ?? 0;
   }
+
+  /// Loads a `cloudOnly` image at original resolution into `cache/drive_view`.
+  static Future<DriveOriginalResult> loadDriveOriginal({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile = false,
+  }) async {
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'loadDriveOriginal',
+        {
+          'assetId': assetId,
+          'driveFileId': driveFileId,
+          'allowMobile': allowMobile,
+        },
+      );
+      if (res == null) {
+        return const DriveOriginalResult(status: 'failed');
+      }
+      return DriveOriginalResult(
+        status: (res['status'] as String?) ?? 'failed',
+        source: res['source'] as String?,
+        path: res['path'] as String?,
+        bytes: (res['bytes'] as num?)?.toInt() ?? 0,
+        expectedBytes: (res['expectedBytes'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return const DriveOriginalResult(status: 'failed');
+    }
+  }
+
+  static Future<void> cancelDriveOriginal(String driveFileId) async {
+    if (driveFileId.trim().isEmpty) return;
+    try {
+      await _channel.invokeMethod<void>(
+        'cancelDriveOriginal',
+        {'driveFileId': driveFileId},
+      );
+    } catch (_) {}
+  }
+
+  /// Queries Drive `files.get` (`fields=id,trashed,size,md5Checksum`) with
+  /// 4-way concurrency on the native side (bypasses Wi-Fi-only policy).
+  static Future<List<DriveFileMetadata>> verifyDriveFiles(
+    List<String> fileIds,
+  ) async {
+    if (fileIds.isEmpty) return const [];
+    final raw = await _channel.invokeMethod<List<Object?>>(
+      'verifyDriveFiles',
+      {'fileIds': fileIds},
+    );
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map<Object?, Object?>>()
+        .map(DriveFileMetadata.fromMap)
+        .toList();
+  }
+
+  /// Streams the local MediaStore file identified by [mediaId] to compute its
+  /// lowercase hex MD5 and byte size.
+  static Future<MediaMd5Result> computeMediaMd5(String mediaId) async {
+    final raw = await _channel.invokeMapMethod<Object?, Object?>(
+      'computeMediaMd5',
+      {'mediaId': mediaId},
+    );
+    if (raw == null) {
+      return const MediaMd5Result(ok: false, reason: 'native_null');
+    }
+    return MediaMd5Result.fromMap(raw);
+  }
+}
+
+class DriveFileMetadata {
+  const DriveFileMetadata({
+    required this.fileId,
+    required this.ok,
+    required this.status,
+    this.trashed = false,
+    this.size,
+    this.md5Checksum,
+    this.httpCode,
+  });
+
+  final String fileId;
+  final bool ok;
+  final String status; // ok | cloud_not_found | cloud_trashed | cloud_error
+  final bool trashed;
+  final int? size;
+  final String? md5Checksum;
+  final int? httpCode;
+
+  factory DriveFileMetadata.fromMap(Map<Object?, Object?> map) {
+    return DriveFileMetadata(
+      fileId: map['fileId'] as String? ?? '',
+      ok: map['ok'] as bool? ?? false,
+      status: map['status'] as String? ?? 'cloud_error',
+      trashed: map['trashed'] as bool? ?? false,
+      size: (map['size'] as num?)?.toInt(),
+      md5Checksum: map['md5Checksum'] as String?,
+      httpCode: (map['httpCode'] as num?)?.toInt(),
+    );
+  }
+}
+
+class MediaMd5Result {
+  const MediaMd5Result({
+    required this.ok,
+    this.md5,
+    this.size,
+    this.reason,
+  });
+
+  final bool ok;
+  final String? md5;
+  final int? size;
+  final String? reason;
+
+  factory MediaMd5Result.fromMap(Map<Object?, Object?> map) {
+    return MediaMd5Result(
+      ok: map['ok'] as bool? ?? false,
+      md5: map['md5'] as String?,
+      size: (map['size'] as num?)?.toInt(),
+      reason: map['reason'] as String?,
+    );
+  }
+}
+
+class FreedThumbGenItemResult {
+  const FreedThumbGenItemResult({
+    required this.assetId,
+    required this.mediaId,
+    required this.ok,
+    this.reason,
+  });
+
+  final String assetId;
+  final String mediaId;
+  final bool ok;
+  final String? reason;
+}
+
+class FreedThumbGenBatchResult {
+  const FreedThumbGenBatchResult({
+    required this.total,
+    required this.ok,
+    required this.failed,
+    required this.ms,
+    required this.results,
+  });
+
+  final int total;
+  final int ok;
+  final int failed;
+  final int ms;
+  final List<FreedThumbGenItemResult> results;
 }
 

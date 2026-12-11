@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter/foundation.dart';
 import 'package:easysave/core/models.dart';
 import 'package:easysave/services/gallery_locator_service.dart';

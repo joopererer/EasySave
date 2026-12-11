@@ -541,7 +541,11 @@ class DriveRestoreCatalogService {
           continue;
         }
 
-        final matchedGallery = await findGalleryMatch(cp, pf, cm, lf);
+        final keepFreed =
+            lf?.status == FileStatus.cloudOnly && lf?.freedAt != null;
+        final matchedGallery = keepFreed
+            ? null
+            : await findGalleryMatch(cp, pf, cm, lf);
         if (matchedGallery != null) {
           fileMap[fKey] = HistoryFile(
             filename: lf?.filename.isNotEmpty == true
@@ -602,6 +606,7 @@ class DriveRestoreCatalogService {
             status: FileStatus.cloudOnly,
             driveFileId: resolvedDriveId.isNotEmpty ? resolvedDriveId : null,
             mimeType: resolvedMime,
+            freedAt: lf?.status == FileStatus.cloudOnly ? lf?.freedAt : null,
           );
         } else {
           fileMap[fKey] = HistoryFile(

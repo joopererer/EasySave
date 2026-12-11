@@ -258,7 +258,7 @@ void main() {
       expect(migrated.files.single.driveFileId, isNull);
       HistoryDb.resetInstanceForTesting();
       final verifyRaw = await openDatabase(dbPath, readOnly: true);
-      expect(await verifyRaw.getVersion(), 9);
+      expect(await verifyRaw.getVersion(), greaterThanOrEqualTo(9));
       await verifyRaw.close();
     });
 

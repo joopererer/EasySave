@@ -810,13 +810,17 @@ void main() {
 
     // Simulate a post already unhidden by build134.
     await tester.runAsync(() => db!.unhideRestoredRecord(row.id!, isLocalPresent: (_) => false));
-    await tester.pumpAndSettle();
+    for (var i = 0; i < 12; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.byKey(const Key('unhide_post_p_hidden')).evaluate().isEmpty) break;
+    }
     await tester.ensureVisible(find.text('Hidden Post'));
     await tester.pump();
     await tester.tap(find.text('Hidden Post'));
     await tester.pumpAndSettle();
     expect(find.byType(GalleryBrowserPage), findsOneWidget);
-    expect(find.text('找回'), findsWidgets);
+    expect(find.byKey(const Key('cloud_only_download_pill')), findsOneWidget);
   });
 
   test('unhide a deleted post using the DONE upload asset ID', () async {

@@ -4,6 +4,7 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/widget_previews.dart';
@@ -148,6 +149,8 @@ class GalleryBrowserItem {
     this.isImage = true,
     this.cloudAssetId,
     this.cloudDriveFileId,
+    this.sizeBytes,
+    this.mimeType,
   });
 
   factory GalleryBrowserItem.fromMediaItem(
@@ -218,6 +221,8 @@ class GalleryBrowserItem {
   final bool canRecover;
   final String? cloudAssetId;
   final String? cloudDriveFileId;
+  final int? sizeBytes;
+  final String? mimeType;
   bool get hasPreview =>
       asset != null ||
       url.startsWith('http') ||
@@ -264,6 +269,7 @@ class MediaInfoData {
     this.durationSeconds,
     this.isLive = false,
     this.isVideo = false,
+    this.isCloudOnly = false,
     this.filename,
     this.path,
     this.url,
@@ -279,6 +285,7 @@ class MediaInfoData {
   final int? durationSeconds;
   final bool isLive;
   final bool isVideo;
+  final bool isCloudOnly;
   final String? filename;
   final String? path;
   final String? url;
@@ -294,6 +301,7 @@ class MediaInfoData {
     int? durationSeconds,
     bool? isLive,
     bool? isVideo,
+    bool? isCloudOnly,
     String? filename,
     String? path,
     String? url,
@@ -308,6 +316,7 @@ class MediaInfoData {
     durationSeconds: durationSeconds ?? this.durationSeconds,
     isLive: isLive ?? this.isLive,
     isVideo: isVideo ?? this.isVideo,
+    isCloudOnly: isCloudOnly ?? this.isCloudOnly,
     filename: filename ?? this.filename,
     path: path ?? this.path,
     url: url ?? this.url,
@@ -335,6 +344,9 @@ class MediaInfoData {
 
   String summaryText() {
     final parts = <String>[];
+    if (isCloudOnly) {
+      parts.add('云端');
+    }
     if (width != null && height != null && width! > 0 && height! > 0) {
       parts.add('$width×$height');
     }
@@ -831,8 +843,9 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     }
 
     final deleted = isDeletedHistoryFile(coverFile);
-    final cloudId = coverAsset == null &&
-        (deleted || missing || isCloudOnlyHistoryFile(coverFile))
+    final cloudId =
+        coverAsset == null &&
+            (deleted || missing || isCloudOnlyHistoryFile(coverFile))
         ? DriveBackupCoordinator.instance.cloudFileId(record, coverFile)
         : null;
     items.add(
@@ -853,13 +866,17 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         status: deleted
             ? FileStatus.deleted
             : (cloudId != null || isCloudOnlyHistoryFile(coverFile)
-                ? FileStatus.cloudOnly
-                : missing
+                  ? FileStatus.cloudOnly
+                  : missing
                   ? FileStatus.notFound
                   : (coverAsset != null
                         ? FileStatus.found
                         : (scanned ? coverFile.status : FileStatus.unknown))),
-        missing: !deleted && cloudId == null && !isCloudOnlyHistoryFile(coverFile) && missing,
+        missing:
+            !deleted &&
+            cloudId == null &&
+            !isCloudOnlyHistoryFile(coverFile) &&
+            missing,
         filename: coverFile.filename,
         undecodable: coverFile.undecodable == true,
         locateBy: coverBy,
@@ -877,6 +894,16 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             ? null
             : DriveBackupCoordinator.assetIdForFile(record, coverFile),
         cloudDriveFileId: cloudId,
+        sizeBytes:
+            coverFile.size ??
+            DriveBackupCoordinator.instance
+                .jobForFile(record, coverFile)
+                ?.expectedSize,
+        mimeType:
+            coverFile.mimeType ??
+            DriveBackupCoordinator.instance
+                .jobForFile(record, coverFile)
+                ?.mimeType,
       ),
     );
   }
@@ -1034,6 +1061,10 @@ class GalleryBrowserPage extends StatefulWidget {
     this.driveBackupState,
     this.onBackupPost,
     this.onRebackupMissing,
+    this.canFreeItem,
+    this.onFreeItem,
+    this.loadDriveOriginalOverride,
+    this.cancelDriveOriginalOverride,
     this.hasDriveBackup = false,
     this.onDeleteDriveItems,
     this.onDeleteDrivePost,
@@ -1054,6 +1085,15 @@ class GalleryBrowserPage extends StatefulWidget {
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
   final Future<void> Function()? onRebackupMissing;
+  final bool Function(GalleryBrowserItem item)? canFreeItem;
+  final Future<void> Function(GalleryBrowserItem item)? onFreeItem;
+  final Future<DriveOriginalResult> Function({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile,
+  })?
+  loadDriveOriginalOverride;
+  final Future<void> Function(String driveFileId)? cancelDriveOriginalOverride;
   final bool hasDriveBackup;
 
   /// build 111 fix 4: called after a single-item delete when the post has a
@@ -1126,6 +1166,12 @@ class GalleryBrowserPage extends StatefulWidget {
 class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   Timer? _collapseTimer;
   bool _infoCollapsed = false;
+  Timer? _cloudPillTimer;
+  bool _cloudPillCollapsed = false;
+  final Map<String, int> _waitingWifiBytesByDriveId = {};
+  final Map<String, VoidCallback> _manualLoadOriginalByDriveId = {};
+  final Set<int> _pendingRecoverItems = {};
+  final Set<int> _sawQueueActiveItems = {};
   final Map<String, MediaInfoData> _mediaInfoCache = {};
   final Set<int> _remoteSizeRequested = {};
 
@@ -1138,13 +1184,247 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     });
   }
 
+  void _resetCloudPillTimer({Duration duration = const Duration(seconds: 2)}) {
+    _cloudPillTimer?.cancel();
+    _cloudPillTimer = Timer(duration, () {
+      if (mounted && !_cloudPillCollapsed) {
+        setState(() => _cloudPillCollapsed = true);
+      }
+    });
+  }
+
+  void _collapseCloudPillNow() {
+    _cloudPillTimer?.cancel();
+    if (!_cloudPillCollapsed && mounted) {
+      setState(() => _cloudPillCollapsed = true);
+    }
+  }
+
+  Future<void> _triggerRecover(int idx, GalleryBrowserItem item) async {
+    final onRecover = widget.onRecoverItem;
+    if (onRecover == null) return;
+    if (_pendingRecoverItems.contains(item.itemIndex)) return;
+    setState(() {
+      _pendingRecoverItems.add(item.itemIndex);
+      _sawQueueActiveItems.remove(item.itemIndex);
+    });
+    FileStatus? nextStatus;
+    try {
+      nextStatus = await onRecover(item);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _pendingRecoverItems.remove(item.itemIndex);
+          _sawQueueActiveItems.remove(item.itemIndex);
+        });
+      }
+      return;
+    }
+    if (!mounted) return;
+    if (nextStatus != null) {
+      setState(() {
+        if (nextStatus == FileStatus.found) {
+          _pendingRecoverItems.remove(item.itemIndex);
+          _sawQueueActiveItems.remove(item.itemIndex);
+        }
+        if (idx >= 0 && idx < _items.length) {
+          _items[idx] = GalleryBrowserItem(
+            index: item.index,
+            type: item.type,
+            url: item.url,
+            videoUrl: item.videoUrl,
+            posterUrl: item.posterUrl,
+            thumbnailUrl: item.thumbnailUrl,
+            fallbacks: item.fallbacks,
+            requestResources: item.requestResources,
+            isGif: item.isGif,
+            asset: item.asset,
+            liveVideoAsset: item.liveVideoAsset,
+            status: nextStatus!,
+            missing: false,
+            filename: item.filename,
+            cachePostId: item.cachePostId,
+            cacheItemIndex: item.cacheItemIndex,
+            mediaId: item.mediaId,
+            undecodable: item.undecodable,
+            width: item.width,
+            height: item.height,
+            locateBy: item.locateBy,
+            typeSource: item.typeSource,
+            rowVer: item.rowVer,
+            isDeleted: false,
+            canRecover: item.canRecover,
+            itemIndex: item.itemIndex,
+            isImage: item.isImage,
+            cloudAssetId: item.cloudAssetId,
+            cloudDriveFileId: item.cloudDriveFileId,
+            sizeBytes: item.sizeBytes,
+            mimeType: item.mimeType,
+          );
+        }
+      });
+    }
+  }
+
+  bool _isRecoverInProgress(
+    GalleryBrowserItem it,
+    DriveBackupCoordinator drive, {
+    required bool downloading,
+  }) {
+    final assetId = it.cloudAssetId;
+    final missing = drive.isCloudMissingForAsset(assetId);
+    final waitingWifi = drive.isRestoreWaitingWifi(assetId);
+    final waitingNetwork = drive.isRestoreWaitingNetwork(assetId);
+    final queueRestoring = drive.isRestoringAsset(assetId) || downloading;
+    final pending = _pendingRecoverItems.contains(it.itemIndex);
+    if (pending) {
+      if (queueRestoring) {
+        _sawQueueActiveItems.add(it.itemIndex);
+      }
+      if (missing ||
+          waitingWifi ||
+          waitingNetwork ||
+          it.asset != null ||
+          it.status == FileStatus.found ||
+          (_sawQueueActiveItems.contains(it.itemIndex) && !queueRestoring)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            setState(() {
+              _pendingRecoverItems.remove(it.itemIndex);
+              _sawQueueActiveItems.remove(it.itemIndex);
+            });
+          }
+        });
+        return queueRestoring;
+      }
+      return true;
+    }
+    return queueRestoring;
+  }
+
+  Widget _buildExpandedCloudPill(int idx, GalleryBrowserItem it) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        DriveBackupCoordinator.instance,
+        DownloadManager.instance,
+      ]),
+      builder: (context, _) {
+        final drive = DriveBackupCoordinator.instance;
+        final missing = drive.isCloudMissingForAsset(it.cloudAssetId);
+        final waitingWifi = drive.isRestoreWaitingWifi(it.cloudAssetId);
+        final waitingNetwork = drive.isRestoreWaitingNetwork(it.cloudAssetId);
+        final restoring = _isRecoverInProgress(it, drive, downloading: false);
+        final disabled = missing || restoring;
+        final pillLabel = missing
+            ? '☁ 云端文件已删除'
+            : waitingWifi
+            ? '☁ 等待 Wi-Fi'
+            : waitingNetwork
+            ? '☁ 等待网络'
+            : restoring
+            ? '☁ 下载中…'
+            : '☁ 仅在云端 · 下载到本机';
+        final driveId = it.cloudDriveFileId ?? '';
+        final waitingWifiOriginalBytes = driveId.isNotEmpty
+            ? _waitingWifiBytesByDriveId[driveId]
+            : null;
+        final viewOriginalLabel = (waitingWifiOriginalBytes ?? 0) > 0
+            ? '查看原图（${(waitingWifiOriginalBytes! / (1024 * 1024)).toStringAsFixed(2)} MB）'
+            : '查看原图';
+        return Wrap(
+          alignment: WrapAlignment.end,
+          runAlignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            if (waitingWifiOriginalBytes != null && it.type != 'video')
+              _CloudPillButton(
+                key: const Key('cloud_only_view_original_pill'),
+                label: viewOriginalLabel,
+                onTap: () => _manualLoadOriginalByDriveId[driveId]?.call(),
+              ),
+            _CloudPillButton(
+              key: const Key('cloud_only_download_pill'),
+              label: pillLabel,
+              onTap: disabled ? null : () => _triggerRecover(idx, it),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildCollapsedCloudIcon(GalleryBrowserItem it) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        DriveBackupCoordinator.instance,
+        DownloadManager.instance,
+      ]),
+      builder: (context, _) {
+        final drive = DriveBackupCoordinator.instance;
+        final restoring = _isRecoverInProgress(it, drive, downloading: false);
+        return Semantics(
+          button: true,
+          label: '展开仅在云端操作',
+          child: GestureDetector(
+            key: const Key('cloud_only_collapsed_icon'),
+            onTap: () {
+              setState(() => _cloudPillCollapsed = false);
+              _resetCloudPillTimer(duration: const Duration(seconds: 4));
+            },
+            child: Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.45),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white24, width: 0.5),
+              ),
+              child: restoring
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(
+                      Icons.cloud_outlined,
+                      color: Colors.white,
+                      size: 16,
+                    ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  static String? _formatFromMime(String? mime) {
+    final m = mime?.trim().toLowerCase() ?? '';
+    if (m.isEmpty) return null;
+    return switch (m) {
+      'image/jpeg' || 'image/jpg' => 'JPG',
+      'image/png' => 'PNG',
+      'image/webp' => 'WEBP',
+      'image/gif' => 'GIF',
+      'image/heic' => 'HEIC',
+      'image/heif' => 'HEIF',
+      'video/mp4' => 'MP4',
+      'video/quicktime' => 'MOV',
+      _ => m.contains('/') ? m.split('/').last.toUpperCase() : null,
+    };
+  }
+
   MediaInfoData _getOrComputeInfo(GalleryBrowserItem item) {
-    final key = '${item.index}_${item.asset?.id ?? item.url}';
+    final key =
+        '${item.index}_${item.asset?.id ?? item.cloudDriveFileId ?? item.url}';
     final cached = _mediaInfoCache[key];
     if (cached != null) return cached;
 
     String? format;
-    final urlOrTitle = item.asset?.title ?? item.videoUrl ?? item.url;
+    final urlOrTitle =
+        item.filename ?? item.asset?.title ?? item.videoUrl ?? item.url;
     if (urlOrTitle.isNotEmpty) {
       final dot = urlOrTitle.lastIndexOf('.');
       if (dot != -1 && dot < urlOrTitle.length - 1) {
@@ -1157,14 +1437,18 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
         if (ext.length <= 5) format = ext;
       }
     }
+    format ??= _formatFromMime(item.mimeType);
 
     final isLive = item.type == 'live';
     final isVideo = item.type == 'video' || item.isGif;
+    final isCloudOnly = !item.isDeleted && item.status == FileStatus.cloudOnly;
 
     int? width = item.width?.toInt();
     int? height = item.height?.toInt();
     int? duration;
-    int? size;
+    int? size = (item.sizeBytes != null && item.sizeBytes! > 0)
+        ? item.sizeBytes
+        : null;
 
     if (item.asset != null) {
       final a = item.asset!;
@@ -1172,7 +1456,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       if (height == null || height <= 0) height = a.height;
       duration = a.videoDuration.inSeconds;
       _loadLocalFileSize(key, a);
-    } else {
+    } else if (size == null && (item.videoUrl ?? item.url).isNotEmpty) {
       _loadRemoteFileSize(key, item);
     }
 
@@ -1184,11 +1468,48 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       durationSeconds: duration,
       isLive: isLive,
       isVideo: isVideo,
-      filename: item.asset?.title,
+      isCloudOnly: isCloudOnly,
+      filename: item.filename ?? item.asset?.title,
       url: widget.postUrl,
     );
     _mediaInfoCache[key] = created;
     return created;
+  }
+
+  Future<void> _onCloudOriginalLoaded(
+    GalleryBrowserItem item,
+    String path,
+    int bytes,
+  ) async {
+    final key =
+        '${item.index}_${item.asset?.id ?? item.cloudDriveFileId ?? item.url}';
+    int? decodedW;
+    int? decodedH;
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        final data = await file.readAsBytes();
+        final codec = await ui.instantiateImageCodec(data);
+        final frame = await codec.getNextFrame();
+        decodedW = frame.image.width;
+        decodedH = frame.image.height;
+        frame.image.dispose();
+        codec.dispose();
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    final current = _mediaInfoCache[key] ?? _getOrComputeInfo(item);
+    setState(() {
+      _mediaInfoCache[key] = current.copyWith(
+        width: (decodedW != null && decodedW > 0) ? decodedW : current.width,
+        height: (decodedH != null && decodedH > 0) ? decodedH : current.height,
+        sizeBytes:
+            (bytes > 0 &&
+                (current.sizeBytes == null || current.sizeBytes! <= 0))
+            ? bytes
+            : current.sizeBytes,
+      );
+    });
   }
 
   Future<void> _loadLocalFileSize(String key, AssetEntity asset) async {
@@ -1551,9 +1872,12 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
               .map((e) => e.item)
               .where((it) => result.succeededIndices.contains(it.index))
               .toList();
-          final wholePost = choice.deleteDriveBackup &&
+          final wholePost =
+              choice.deleteDriveBackup &&
               _deleted.isEmpty &&
-              _items.every((item) => result.succeededIndices.contains(item.index));
+              _items.every(
+                (item) => result.succeededIndices.contains(item.index),
+              );
           if (wholePost && widget.onDeleteDrivePost != null) {
             await widget.onDeleteDrivePost!();
           } else if (succeededItems.isNotEmpty) {
@@ -1876,7 +2200,18 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       HostBridge.historyRevision.addListener(_refreshRestoredItems);
     }
     _resetCollapseTimer();
+    _resetCloudPillTimer();
     _scheduleHdWindow(_currentIndex);
+  }
+
+  Future<void> _freeCurrentItem(GalleryBrowserItem item) async {
+    if (_busy) return;
+    final onFree = widget.onFreeItem;
+    if (onFree == null) return;
+    await onFree(item);
+    if (mounted && widget.onRestoreRefresh != null) {
+      await _refreshRestoredItems();
+    }
   }
 
   Future<void> _refreshRestoredItems() async {
@@ -1894,6 +2229,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   void dispose() {
     HostBridge.historyRevision.removeListener(_refreshRestoredItems);
     _collapseTimer?.cancel();
+    _cloudPillTimer?.cancel();
     for (final token in _hdCancelTokens.values) {
       token.cancel();
     }
@@ -2127,10 +2463,12 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                     setState(() {
                       _currentIndex = idx;
                       _isZoomed = false;
+                      _cloudPillCollapsed = false;
                     });
                     _keepDecodedAround(idx);
                     _scheduleHdWindow(idx);
                     _resetCollapseTimer();
+                    _resetCloudPillTimer();
                     final item = _currentItem;
                     if (item != null && item.asset == null) {
                       final key = '${item.index}_${item.url}';
@@ -2169,59 +2507,51 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       onCheckDeletedSource: widget.onCheckDeletedSource == null
                           ? null
                           : () => widget.onCheckDeletedSource!(item),
-                      onRedownloadDeleted: widget.onRedownloadDeletedItem == null
+                      onRedownloadDeleted:
+                          widget.onRedownloadDeletedItem == null
                           ? null
                           : () async {
-                              final result = await widget.onRedownloadDeletedItem!(item.index);
-                              if (mounted && result != null) _replaceItems(result);
+                              final result = await widget
+                                  .onRedownloadDeletedItem!(item.index);
+                              if (mounted && result != null)
+                                _replaceItems(result);
                             },
                       onRecover: widget.onRecoverItem == null
                           ? null
-                          : () async {
-                              final nextStatus =
-                                  await widget.onRecoverItem!(item);
-                              if (!mounted || nextStatus == null) return;
-                              setState(() {
-                                _items[idx] = GalleryBrowserItem(
-                                  index: item.index,
-                                  type: item.type,
-                                  url: item.url,
-                                  videoUrl: item.videoUrl,
-                                  posterUrl: item.posterUrl,
-                                  thumbnailUrl: item.thumbnailUrl,
-                                  fallbacks: item.fallbacks,
-                                  requestResources: item.requestResources,
-                                  isGif: item.isGif,
-                                  asset: item.asset,
-                                  liveVideoAsset: item.liveVideoAsset,
-                                  status: nextStatus,
-                                  missing: false,
-                                  filename: item.filename,
-                                  cachePostId: item.cachePostId,
-                                  cacheItemIndex: item.cacheItemIndex,
-                                  mediaId: item.mediaId,
-                                  undecodable: item.undecodable,
-                                  width: item.width,
-                                  height: item.height,
-                                  locateBy: item.locateBy,
-                                  typeSource: item.typeSource,
-                                  rowVer: item.rowVer,
-                                  isDeleted: false,
-                                  canRecover: item.canRecover,
-                                  itemIndex: item.itemIndex,
-                                  isImage: item.isImage,
-                                  cloudAssetId: item.cloudAssetId,
-                                  cloudDriveFileId: item.cloudDriveFileId,
-                                );
-                              });
-                            },
+                          : () => _triggerRecover(idx, item),
                       selectionMode: _selectionMode,
                       // Only the page in view prepares a live photo's motion
                       // clip, so the viewer never fetches two clips at once
                       // (v1.11 build 57).
                       isCurrentPage: idx == _currentIndex,
+                      pageDistance: (idx - _currentIndex).abs(),
+                      hasThumbStrip: _items.length > 1,
                       hdEntry: _hdEntries[idx],
                       hdLoading: _hdLoadingIndices.contains(idx),
+                      loadDriveOriginalOverride:
+                          widget.loadDriveOriginalOverride,
+                      cancelDriveOriginalOverride:
+                          widget.cancelDriveOriginalOverride,
+                      onCloudInteractionStarted: _collapseCloudPillNow,
+                      onCloudWaitingWifiChanged: (driveId, expectedBytes) {
+                        if (!mounted) return;
+                        setState(() {
+                          if (expectedBytes == null) {
+                            _waitingWifiBytesByDriveId.remove(driveId);
+                          } else {
+                            _waitingWifiBytesByDriveId[driveId] = expectedBytes;
+                          }
+                        });
+                      },
+                      onRegisterManualOriginalLoader: (driveId, loader) {
+                        if (loader == null) {
+                          _manualLoadOriginalByDriveId.remove(driveId);
+                        } else {
+                          _manualLoadOriginalByDriveId[driveId] = loader;
+                        }
+                      },
+                      onCloudOriginalLoaded: (path, bytes) =>
+                          _onCloudOriginalLoaded(item, path, bytes),
                     );
                   },
                 ),
@@ -2436,14 +2766,36 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        // Cloud-only capsule / collapsed icon right-aligned above info strip
+                        if (currentItem != null &&
+                            !currentItem.isDeleted &&
+                            currentItem.status == FileStatus.cloudOnly &&
+                            widget.onRecoverItem != null)
+                          Padding(
+                            padding: const EdgeInsets.only(
+                              left: 15,
+                              right: 15,
+                              bottom: 8,
+                            ),
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: _cloudPillCollapsed
+                                  ? _buildCollapsedCloudIcon(currentItem)
+                                  : _buildExpandedCloudPill(
+                                      _currentIndex,
+                                      currentItem,
+                                    ),
+                            ),
+                          ),
                         // Media Info Strip (v1.12 build 75)
-                        if (!_isZoomed && currentItem != null) ...[
+                        if (currentItem != null && !_isZoomed) ...[
                           Builder(
                             builder: (context) {
                               final info = _getOrComputeInfo(currentItem);
                               final summary = info.summaryText();
-                              if (summary.isEmpty)
+                              if (summary.isEmpty) {
                                 return const SizedBox.shrink();
+                              }
                               return Padding(
                                 padding: const EdgeInsets.only(
                                   left: 15,
@@ -2452,15 +2804,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                 ),
                                 child: Align(
                                   alignment: Alignment.centerRight,
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: _infoCollapsed
-                                        ? _buildCollapsedInfoIcon()
-                                        : _buildExpandedInfoStrip(
-                                            summary,
-                                            info,
-                                          ),
-                                  ),
+                                  child: _infoCollapsed
+                                      ? _buildCollapsedInfoIcon()
+                                      : _buildExpandedInfoStrip(summary, info),
                                 ),
                               );
                             },
@@ -2582,6 +2928,13 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           driveBackupState: widget.driveBackupState,
                           onBackupPost: widget.onBackupPost,
                           onRebackupMissing: widget.onRebackupMissing,
+                          onFreeCurrentItem:
+                              currentItem != null &&
+                                  widget.onFreeItem != null &&
+                                  (widget.canFreeItem?.call(currentItem) ??
+                                      false)
+                              ? () => _freeCurrentItem(currentItem)
+                              : null,
                         ),
                       ],
                     ),
@@ -2602,6 +2955,7 @@ enum _BrowserMoreAction {
   redownloadMissing,
   backupPost,
   rebackupMissing,
+  freeSpace,
 }
 
 /// Bottom action bar of the fullscreen viewer.
@@ -2629,6 +2983,7 @@ class _BrowserActionBar extends StatelessWidget {
     this.driveBackupState,
     this.onBackupPost,
     this.onRebackupMissing,
+    this.onFreeCurrentItem,
   });
 
   final int selectionCount;
@@ -2644,6 +2999,7 @@ class _BrowserActionBar extends StatelessWidget {
   final DriveBackupState? driveBackupState;
   final Future<void> Function()? onBackupPost;
   final Future<void> Function()? onRebackupMissing;
+  final Future<void> Function()? onFreeCurrentItem;
 
   /// One button slot: 48 dp high, and 48 dp wide keeps four of them side by
   /// side with the hint or the missing-items button on a 320 dp screen.
@@ -2960,6 +3316,8 @@ class _BrowserActionBar extends StatelessWidget {
           onBackupPost?.call();
         case _BrowserMoreAction.rebackupMissing:
           onRebackupMissing?.call();
+        case _BrowserMoreAction.freeSpace:
+          onFreeCurrentItem?.call();
       }
     },
     itemBuilder: (context) => [
@@ -3011,6 +3369,12 @@ class _BrowserActionBar extends StatelessWidget {
           _BrowserMoreAction.rebackupMissing,
           Icons.cloud_sync_outlined,
           '重新备份',
+        ),
+      if (onFreeCurrentItem != null)
+        _menuItem(
+          _BrowserMoreAction.freeSpace,
+          Icons.cleaning_services_outlined,
+          '释放此文件',
         ),
       if (missingInMenu && missingCount > 0 && onRedownloadMissing != null)
         _menuItem(
@@ -3222,8 +3586,16 @@ class _BrowserItemView extends StatefulWidget {
     /// motion clip, so the viewer never loads two clips at once (v1.11 build
     /// 57).
     this.isCurrentPage = true,
+    this.pageDistance = 0,
+    this.hasThumbStrip = false,
     this.hdEntry,
     this.hdLoading = false,
+    this.loadDriveOriginalOverride,
+    this.cancelDriveOriginalOverride,
+    this.onCloudInteractionStarted,
+    this.onCloudWaitingWifiChanged,
+    this.onRegisterManualOriginalLoader,
+    this.onCloudOriginalLoaded,
   });
 
   final GalleryBrowserItem item;
@@ -3236,8 +3608,23 @@ class _BrowserItemView extends StatefulWidget {
   final Future<void> Function()? onRedownloadDeleted;
   final bool selectionMode;
   final bool isCurrentPage;
+  final int pageDistance;
+  final bool hasThumbStrip;
   final PreviewHdEntry? hdEntry;
   final bool hdLoading;
+  final Future<DriveOriginalResult> Function({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile,
+  })?
+  loadDriveOriginalOverride;
+  final Future<void> Function(String driveFileId)? cancelDriveOriginalOverride;
+  final VoidCallback? onCloudInteractionStarted;
+  final void Function(String driveFileId, int? expectedBytes)?
+  onCloudWaitingWifiChanged;
+  final void Function(String driveFileId, VoidCallback? loader)?
+  onRegisterManualOriginalLoader;
+  final void Function(String path, int bytes)? onCloudOriginalLoaded;
 
   @override
   State<_BrowserItemView> createState() => _BrowserItemViewState();
@@ -3251,6 +3638,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   Timer? _hideTimer;
   bool _isLiveHolding = false;
   bool _deletedBusy = false;
+  bool _deletedSawQueueActive = false;
   String? _deletedSourceReason;
   bool _checkingDeletedSource = false;
   bool _redownloading = false;
@@ -3289,7 +3677,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     if (widget.item.cloudDriveFileId == null &&
         widget.item.status != FileStatus.deleted &&
         (widget.item.status == FileStatus.notFound ||
-            (widget.item.asset == null && !widget.item.url.startsWith('http')))) {
+            (widget.item.asset == null &&
+                !widget.item.url.startsWith('http')))) {
       _isNotFound = true;
       if (!widget.item.missing) {
         _logViewerNotLocal(
@@ -3723,20 +4112,58 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                       .isRestoreWaitingWifi(it.cloudAssetId);
                   final waitingNetwork = DriveBackupCoordinator.instance
                       .isRestoreWaitingNetwork(it.cloudAssetId);
-                  final canRecover = it.asset != null ||
-                      (it.canRecover && !DriveBackupCoordinator.instance
-                          .isCloudMissingForAsset(it.cloudAssetId));
-                  final downloading = DriveBackupCoordinator.instance
-                      .isRestoringAsset(it.cloudAssetId) ||
+                  final missing = DriveBackupCoordinator.instance
+                      .isCloudMissingForAsset(it.cloudAssetId);
+                  final canRecover =
+                      it.asset != null || (it.canRecover && !missing);
+                  final downloading =
+                      DriveBackupCoordinator.instance.isRestoringAsset(
+                        it.cloudAssetId,
+                      ) ||
                       DownloadManager.instance.unfinishedBatches.any(
-                    (batch) => batch.platform == widget.platform &&
-                        batch.postId == it.cachePostId &&
-                        batch.jobs.any((job) => job.itemIndex == it.index + 1 && !job.isTerminal),
-                  );
-                  final action = canRecover ? widget.onRecover : widget.onRedownloadDeleted;
-                  final status = waitingWifi ? '等待 Wi-Fi' : waitingNetwork ? '等待网络' : reason ?? (it.asset != null
-                      ? '本机有文件'
-                      : canRecover ? '云端有备份' : '无法找回');
+                        (batch) =>
+                            batch.platform == widget.platform &&
+                            batch.postId == it.cachePostId &&
+                            batch.jobs.any(
+                              (job) =>
+                                  job.itemIndex == it.index + 1 &&
+                                  !job.isTerminal,
+                            ),
+                      );
+                  if (_deletedBusy) {
+                    if (downloading) {
+                      _deletedSawQueueActive = true;
+                    }
+                    if (waitingWifi ||
+                        waitingNetwork ||
+                        missing ||
+                        it.asset != null ||
+                        it.status == FileStatus.found ||
+                        (_deletedSawQueueActive && !downloading)) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted) {
+                          setState(() {
+                            _deletedBusy = false;
+                            _deletedSawQueueActive = false;
+                          });
+                        }
+                      });
+                    }
+                  }
+                  final effectiveBusy = _deletedBusy || downloading;
+                  final action = canRecover
+                      ? widget.onRecover
+                      : widget.onRedownloadDeleted;
+                  final status = waitingWifi
+                      ? '等待 Wi-Fi'
+                      : waitingNetwork
+                      ? '等待网络'
+                      : reason ??
+                            (it.asset != null
+                                ? '本机有文件'
+                                : canRecover
+                                ? '云端有备份'
+                                : '无法找回');
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -3746,13 +4173,25 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                           borderRadius: BorderRadius.circular(24),
                         ),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const Icon(Icons.block, color: Colors.white, size: 18),
+                              const Icon(
+                                Icons.block,
+                                color: Colors.white,
+                                size: 18,
+                              ),
                               const SizedBox(width: 8),
-                              Flexible(child: Text('已删除 · $status', style: const TextStyle(color: Colors.white))),
+                              Flexible(
+                                child: Text(
+                                  '已删除 · $status',
+                                  style: const TextStyle(color: Colors.white),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -3766,34 +4205,65 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                             disabledBackgroundColor: Colors.white70,
                             disabledForegroundColor: Colors.black54,
                           ),
-                          onPressed: _deletedBusy || downloading || _checkingDeletedSource ? null : () async {
-                            if (_deletedBusy || _checkingDeletedSource) return;
-                            setState(() => _deletedBusy = true);
-                            try {
-                              if (!canRecover && await _checkDeletedSource() != null) return;
-                              if (!mounted) return;
-                              await action();
-                            } finally {
-                              if (mounted) setState(() => _deletedBusy = false);
-                            }
-                          },
-                          child: Text(canRecover
-                              ? (waitingWifi ? '等待 Wi-Fi' : waitingNetwork ? '等待网络' : _deletedBusy || downloading ? '下载中…' : '找回')
-                              : (_checkingDeletedSource ? '检查中…'
-                                  : _deletedBusy || downloading ? '下载中…' : '重新下载')),
+                          onPressed: effectiveBusy || _checkingDeletedSource
+                              ? null
+                              : () async {
+                                  if (effectiveBusy || _checkingDeletedSource)
+                                    return;
+                                  setState(() {
+                                    _deletedBusy = true;
+                                    _deletedSawQueueActive = false;
+                                  });
+                                  try {
+                                    if (!canRecover &&
+                                        await _checkDeletedSource() != null)
+                                      return;
+                                    if (!mounted) return;
+                                    await action();
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() {
+                                        _deletedBusy = false;
+                                        _deletedSawQueueActive = false;
+                                      });
+                                    }
+                                  }
+                                },
+                          child: Text(
+                            canRecover
+                                ? (waitingWifi
+                                      ? '等待 Wi-Fi'
+                                      : waitingNetwork
+                                      ? '等待网络'
+                                      : effectiveBusy
+                                      ? '下载中…'
+                                      : '找回')
+                                : (_checkingDeletedSource
+                                      ? '检查中…'
+                                      : effectiveBusy
+                                      ? '下载中…'
+                                      : '重新下载'),
+                          ),
                         ),
                       if (reason == '需要登录')
                         TextButton(
-                          onPressed: _checkingDeletedSource ? null : () async {
-                            final loggedIn = await Navigator.of(context).push<bool>(
-                              MaterialPageRoute(
-                                builder: (_) => LoginPage(platform: widget.platform),
-                              ),
-                            );
-                            if (mounted && loggedIn == true && !_checkingDeletedSource) {
-                              await _checkDeletedSource();
-                            }
-                          },
+                          onPressed: _checkingDeletedSource
+                              ? null
+                              : () async {
+                                  final loggedIn = await Navigator.of(context)
+                                      .push<bool>(
+                                        MaterialPageRoute(
+                                          builder: (_) => LoginPage(
+                                            platform: widget.platform,
+                                          ),
+                                        ),
+                                      );
+                                  if (mounted &&
+                                      loggedIn == true &&
+                                      !_checkingDeletedSource) {
+                                    await _checkDeletedSource();
+                                  }
+                                },
                           child: const Text('登录'),
                         ),
                     ],
@@ -3823,54 +4293,31 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && widget.isCurrentPage &&
-        _deletedSourceReason == '需要登录' && !_checkingDeletedSource) {
+    if (state == AppLifecycleState.resumed &&
+        widget.isCurrentPage &&
+        _deletedSourceReason == '需要登录' &&
+        !_checkingDeletedSource) {
       unawaited(_checkDeletedSource());
     }
   }
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
     if (it.asset == null && it.cloudDriveFileId != null) {
-      final preview = CloudThumbnail(
-        assetId: it.cloudAssetId!,
-        driveFileId: it.cloudDriveFileId!,
-        fit: BoxFit.contain,
-        placeholder: const Center(
-          child: Icon(Icons.cloud_outlined, color: Colors.white54, size: 48),
-        ),
-      );
-      if (it.status != FileStatus.cloudOnly || widget.onRecover == null) {
-        return preview;
-      }
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          preview,
-          Align(
-            alignment: Alignment.center,
-            child: ListenableBuilder(
-              listenable: DriveBackupCoordinator.instance,
-              builder: (context, _) {
-                final drive = DriveBackupCoordinator.instance;
-                final missing = drive.isCloudMissingForAsset(it.cloudAssetId);
-                final restoring = drive.isRestoringAsset(it.cloudAssetId);
-                return FilledButton(
-                  onPressed: missing || restoring || _deletedBusy ? null : () async {
-                    setState(() => _deletedBusy = true);
-                    try {
-                      await widget.onRecover!();
-                    } finally {
-                      if (mounted) setState(() => _deletedBusy = false);
-                    }
-                  },
-                  child: Text(missing ? '云端文件已删除' : drive.isRestoreWaitingWifi(it.cloudAssetId)
-                      ? '等待 Wi-Fi' : drive.isRestoreWaitingNetwork(it.cloudAssetId)
-                      ? '等待网络' : restoring ? '下载中…' : '找回'),
-                );
-              },
-            ),
-          ),
-        ],
+      return _CloudOnlyDriveView(
+        item: it,
+        pageDistance: widget.pageDistance,
+        onZoomChanged: widget.onZoomChanged,
+        onToggleSelect: widget.selectionMode ? widget.onToggleSelect : null,
+        onInteractionStarted: widget.onCloudInteractionStarted,
+        onWaitingWifiChanged: widget.onCloudWaitingWifiChanged,
+        onRegisterManualOriginalLoader: widget.onRegisterManualOriginalLoader,
+        onOriginalLoaded: widget.onCloudOriginalLoaded,
+        loadOriginal:
+            widget.loadDriveOriginalOverride ??
+            DriveUploadService.loadDriveOriginal,
+        cancelOriginal:
+            widget.cancelDriveOriginalOverride ??
+            DriveUploadService.cancelDriveOriginal,
       );
     }
 
@@ -4710,4 +5157,256 @@ Widget previewMoreButton() {
     platform: '',
     postUrl: '',
   );
+}
+
+class _CloudOnlyDriveView extends StatefulWidget {
+  const _CloudOnlyDriveView({
+    required this.item,
+    required this.pageDistance,
+    required this.onZoomChanged,
+    required this.onToggleSelect,
+    required this.onInteractionStarted,
+    required this.onWaitingWifiChanged,
+    required this.onRegisterManualOriginalLoader,
+    required this.onOriginalLoaded,
+    required this.loadOriginal,
+    required this.cancelOriginal,
+  });
+
+  final GalleryBrowserItem item;
+  final int pageDistance;
+  final ValueChanged<bool>? onZoomChanged;
+  final VoidCallback? onToggleSelect;
+  final VoidCallback? onInteractionStarted;
+  final void Function(String driveFileId, int? expectedBytes)?
+  onWaitingWifiChanged;
+  final void Function(String driveFileId, VoidCallback? loader)?
+  onRegisterManualOriginalLoader;
+  final void Function(String path, int bytes)? onOriginalLoaded;
+  final Future<DriveOriginalResult> Function({
+    required String assetId,
+    required String driveFileId,
+    bool allowMobile,
+  })
+  loadOriginal;
+  final Future<void> Function(String driveFileId) cancelOriginal;
+
+  @override
+  State<_CloudOnlyDriveView> createState() => _CloudOnlyDriveViewState();
+}
+
+class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
+  final TransformationController _transform = TransformationController();
+  bool _zoomed = false;
+  int _loadEpoch = 0;
+  bool _loadingOriginal = false;
+  bool _waitingWifi = false;
+  String? _originalPath;
+  double _originalOpacity = 0.0;
+
+  bool get _isVideo => widget.item.type == 'video';
+
+  @override
+  void initState() {
+    super.initState();
+    _registerManualLoader();
+    _syncOriginalLoad();
+  }
+
+  void _registerManualLoader() {
+    final driveId = widget.item.cloudDriveFileId ?? '';
+    if (driveId.isNotEmpty) {
+      widget.onRegisterManualOriginalLoader?.call(
+        driveId,
+        () => _startLoadOriginal(allowMobile: true),
+      );
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _CloudOnlyDriveView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.cloudDriveFileId != widget.item.cloudDriveFileId ||
+        oldWidget.item.cloudAssetId != widget.item.cloudAssetId) {
+      final oldId = oldWidget.item.cloudDriveFileId ?? '';
+      if (oldId.isNotEmpty) {
+        widget.onRegisterManualOriginalLoader?.call(oldId, null);
+      }
+      _cancelInFlight(oldWidget.item.cloudDriveFileId);
+      _originalPath = null;
+      _originalOpacity = 0.0;
+      _waitingWifi = false;
+      _registerManualLoader();
+      _syncOriginalLoad();
+      return;
+    }
+    if (oldWidget.pageDistance != widget.pageDistance) {
+      _syncOriginalLoad();
+    }
+  }
+
+  @override
+  void dispose() {
+    final driveId = widget.item.cloudDriveFileId ?? '';
+    if (driveId.isNotEmpty) {
+      widget.onRegisterManualOriginalLoader?.call(driveId, null);
+    }
+    _cancelInFlight(widget.item.cloudDriveFileId);
+    _transform.dispose();
+    super.dispose();
+  }
+
+  void _cancelInFlight(String? driveFileId) {
+    _loadEpoch++;
+    if (_loadingOriginal && driveFileId != null && driveFileId.isNotEmpty) {
+      _loadingOriginal = false;
+      unawaited(widget.cancelOriginal(driveFileId));
+    }
+  }
+
+  void _syncOriginalLoad() {
+    if (_isVideo) return;
+    final driveFileId = widget.item.cloudDriveFileId ?? '';
+    if (driveFileId.isEmpty) return;
+    if (widget.pageDistance > 1) {
+      _cancelInFlight(driveFileId);
+      return;
+    }
+    if (_originalPath != null || _loadingOriginal || _waitingWifi) return;
+    unawaited(_startLoadOriginal(allowMobile: false));
+  }
+
+  Future<void> _startLoadOriginal({required bool allowMobile}) async {
+    final driveFileId = widget.item.cloudDriveFileId ?? '';
+    final assetId = widget.item.cloudAssetId ?? driveFileId;
+    if (driveFileId.isEmpty || _isVideo) return;
+    final epoch = ++_loadEpoch;
+    setState(() {
+      _loadingOriginal = true;
+      if (allowMobile) _waitingWifi = false;
+    });
+    if (allowMobile) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onWaitingWifiChanged?.call(driveFileId, null);
+      });
+    }
+    final res = await widget.loadOriginal(
+      assetId: assetId,
+      driveFileId: driveFileId,
+      allowMobile: allowMobile,
+    );
+    if (!mounted || epoch != _loadEpoch) return;
+    if (res.isOk) {
+      setState(() {
+        _loadingOriginal = false;
+        _waitingWifi = false;
+        _originalPath = res.path;
+        _originalOpacity = 0.0;
+      });
+      widget.onWaitingWifiChanged?.call(driveFileId, null);
+      if (res.path != null) {
+        widget.onOriginalLoaded?.call(res.path!, res.bytes);
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && epoch == _loadEpoch && _originalPath == res.path) {
+          setState(() => _originalOpacity = 1.0);
+        }
+      });
+    } else if (res.isWaitingWifi) {
+      setState(() {
+        _loadingOriginal = false;
+        _waitingWifi = true;
+      });
+      widget.onWaitingWifiChanged?.call(driveFileId, res.expectedBytes);
+    } else {
+      setState(() {
+        _loadingOriginal = false;
+      });
+    }
+  }
+
+  void _handleInteractionEnd(ScaleEndDetails details) {
+    final scale = _transform.value.getMaxScaleOnAxis();
+    final nowZoomed = scale > 1.01;
+    if (nowZoomed != _zoomed) {
+      _zoomed = nowZoomed;
+      widget.onZoomChanged?.call(nowZoomed);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final it = widget.item;
+    final baseThumb = CloudThumbnail(
+      assetId: it.cloudAssetId ?? it.cloudDriveFileId!,
+      driveFileId: it.cloudDriveFileId!,
+      fit: BoxFit.contain,
+      placeholder: const Center(
+        child: Icon(Icons.cloud_outlined, color: Colors.white54, size: 48),
+      ),
+    );
+    final mediaContent = Stack(
+      fit: StackFit.expand,
+      children: [
+        baseThumb,
+        if (_originalPath != null)
+          AnimatedOpacity(
+            opacity: _originalOpacity,
+            duration: const Duration(milliseconds: 220),
+            child: Image.file(
+              File(_originalPath!),
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          ),
+      ],
+    );
+
+    return GestureDetector(
+      onTap: widget.onToggleSelect,
+      child: InteractiveViewer(
+        transformationController: _transform,
+        minScale: 1.0,
+        maxScale: 4.0,
+        panEnabled: true,
+        scaleEnabled: true,
+        onInteractionStart: (_) => widget.onInteractionStarted?.call(),
+        onInteractionEnd: _handleInteractionEnd,
+        child: mediaContent,
+      ),
+    );
+  }
+}
+
+class _CloudPillButton extends StatelessWidget {
+  const _CloudPillButton({super.key, required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.45),
+      shape: StadiumBorder(
+        side: BorderSide(color: Colors.white.withValues(alpha: 0.28)),
+      ),
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: onTap == null ? Colors.white70 : Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              shadows: const [Shadow(color: Colors.black54, blurRadius: 4)],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

@@ -58,7 +58,7 @@ MediaItem? coverItemFor(HistoryRecord record) =>
     (_coverItems[record] ??= (item: _buildCoverItem(record))).item;
 
 MediaItem? _buildCoverItem(HistoryRecord record) {
-  final entries = pairSavedMedia(record.savedFiles);
+  final entries = pairSavedMedia(record.catalogFiles);
   final isCoverLive = entries.isNotEmpty && entries.first.isLive;
   final post = _parsedPost(record);
   if (post.items.isEmpty) {
@@ -80,7 +80,11 @@ MediaItem? _buildCoverItem(HistoryRecord record) {
     if (zeroBased >= 0 && zeroBased < post.items.length) {
       base = post.items[zeroBased];
     } else {
-      base = post.items.where((item) => item.cacheItemIndex == zeroBased).firstOrNull ?? post.items.first;
+      base =
+          post.items
+              .where((item) => item.cacheItemIndex == zeroBased)
+              .firstOrNull ??
+          post.items.first;
     }
   } else {
     base = post.items.first;
@@ -148,16 +152,18 @@ double allMediaCardHeight(MediaItem? item, double width) =>
 /// The media item an [AllMediaCard] shows for [itemIndex].
 MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) =>
     (_allMediaItems[record] ??= {}).putIfAbsent(
-      itemIndex, () => _buildAllMediaItem(record, itemIndex),
+      itemIndex,
+      () => _buildAllMediaItem(record, itemIndex),
     );
 
 MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
   final entries = pairSavedMedia(record.catalogFiles);
-  final matchingEntry = entries.where((e) => e.itemIndex == itemIndex).firstOrNull;
+  final matchingEntry = entries
+      .where((e) => e.itemIndex == itemIndex)
+      .firstOrNull;
   final post = _parsedPost(record);
   final visible = record.visibleFiles;
-  final is1Based = visible.isNotEmpty &&
-      visible.every((f) => f.itemIndex > 0);
+  final is1Based = visible.isNotEmpty && visible.every((f) => f.itemIndex > 0);
   final zeroBased = is1Based ? itemIndex - 1 : itemIndex;
   MediaItem? base;
   if (zeroBased >= 0 && zeroBased < post.items.length) {
@@ -166,7 +172,9 @@ MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
     base = post.items[itemIndex];
   } else if (matchingEntry != null) {
     base = MediaItem(
-      type: matchingEntry.isLive ? 'live' : (matchingEntry.cover.isImage ? 'image' : 'video'),
+      type: matchingEntry.isLive
+          ? 'live'
+          : (matchingEntry.cover.isImage ? 'image' : 'video'),
       url: matchingEntry.cover.filename,
     );
   }
@@ -227,12 +235,11 @@ class HistoryThumb extends StatelessWidget {
     final candidates = showDeleted ? record.visibleFilesWithDeleted : visible;
     final index = itemIndex == null
         ? 0
-        : (visible.every((f) => f.itemIndex > 0)
-              ? itemIndex! - 1
-              : itemIndex!);
-    final remote = itemIndex == null ? coverItemFor(record)
+        : (visible.every((f) => f.itemIndex > 0) ? itemIndex! - 1 : itemIndex!);
+    final remote = itemIndex == null
+        ? coverItemFor(record)
         : items.where((item) => item.cacheItemIndex == index).firstOrNull ??
-            (index >= 0 && index < items.length ? items[index] : null);
+              (index >= 0 && index < items.length ? items[index] : null);
 
     AssetEntity? asset;
     HistoryFile? matched;
@@ -257,7 +264,8 @@ class HistoryThumb extends StatelessWidget {
         asset == null && matched != null && isMissingHistoryFile(matched);
 
     final allNotFound =
-        visible.isNotEmpty && visible.every((f) => f.status == FileStatus.notFound);
+        visible.isNotEmpty &&
+        visible.every((f) => f.status == FileStatus.notFound);
     final missing =
         coverMissing ||
         (locator.isFullyAuthorized && locator.scanned && allNotFound);
@@ -280,7 +288,8 @@ class HistoryThumb extends StatelessWidget {
 
     final hasRemoteCover =
         remote != null &&
-        (urlsFor(remote).isNotEmpty || (remote.thumbnailUrl?.isNotEmpty ?? false));
+        (urlsFor(remote).isNotEmpty ||
+            (remote.thumbnailUrl?.isNotEmpty ?? false));
     final fallbackCover = (!coverMissing && hasRemoteCover)
         ? CoverImage(
             item: remote,
@@ -293,7 +302,8 @@ class HistoryThumb extends StatelessWidget {
           )
         : neutralPlaceholder;
 
-    if (asset == null && matched != null &&
+    if (asset == null &&
+        matched != null &&
         (isCloudOnlyHistoryFile(matched) || isDeletedHistoryFile(matched))) {
       final coordinator = DriveBackupCoordinator.instance;
       final id = coordinator.cloudFileId(record, matched);
@@ -344,7 +354,9 @@ class HistoryThumb extends StatelessWidget {
           f.status == FileStatus.unknown &&
           (f.mediaId == null || f.mediaId!.isEmpty),
     );
-    if (!coverMissing && isUnlocated && (locator.isScanning || !locator.scanned)) {
+    if (!coverMissing &&
+        isUnlocated &&
+        (locator.isScanning || !locator.scanned)) {
       return ShimmerBox(width: width, height: height);
     }
 
@@ -494,8 +506,9 @@ class DownloadingOverlay extends StatelessWidget {
     );
 
     final String label = status.label;
-    final String narrowLabel =
-        status.kind == DownloadStatusKind.downloading ? '' : status.shortLabel;
+    final String narrowLabel = status.kind == DownloadStatusKind.downloading
+        ? ''
+        : status.shortLabel;
     final isStorageFull = status.isStorageFull;
 
     return LayoutBuilder(
@@ -503,18 +516,35 @@ class DownloadingOverlay extends StatelessWidget {
         final isNarrow = constraints.maxWidth < 130 || compact;
         final barHeight = compact ? 28.0 : 44.0;
         final circleSize = compact ? 18.0 : 26.0;
-        final showPercent = !isStorageFull && !failed && !waitingForNetwork && !paused;
+        final showPercent =
+            !isStorageFull && !failed && !waitingForNetwork && !paused;
         final percentText = '$pct%';
 
         Widget progressWidget;
         if (isStorageFull) {
-          progressWidget = Icon(Icons.disc_full_outlined, size: circleSize, color: Colors.orangeAccent);
+          progressWidget = Icon(
+            Icons.disc_full_outlined,
+            size: circleSize,
+            color: Colors.orangeAccent,
+          );
         } else if (failed) {
-          progressWidget = Icon(Icons.error_outline, size: circleSize, color: Colors.amberAccent);
+          progressWidget = Icon(
+            Icons.error_outline,
+            size: circleSize,
+            color: Colors.amberAccent,
+          );
         } else if (waitingForNetwork) {
-          progressWidget = Icon(Icons.wifi_off_rounded, size: circleSize, color: Colors.white70);
+          progressWidget = Icon(
+            Icons.wifi_off_rounded,
+            size: circleSize,
+            color: Colors.white70,
+          );
         } else if (paused) {
-          progressWidget = Icon(Icons.pause_circle_outline, size: circleSize, color: Colors.white70);
+          progressWidget = Icon(
+            Icons.pause_circle_outline,
+            size: circleSize,
+            color: Colors.white70,
+          );
         } else {
           progressWidget = Stack(
             alignment: Alignment.center,
@@ -594,7 +624,11 @@ class DownloadingOverlay extends StatelessWidget {
                         ),
                         if (!isNarrow) ...[
                           const SizedBox(width: 2),
-                          const Icon(Icons.chevron_right, size: 14, color: Colors.white54),
+                          const Icon(
+                            Icons.chevron_right,
+                            size: 14,
+                            color: Colors.white54,
+                          ),
                         ],
                       ],
                     ),
@@ -735,11 +769,7 @@ class _OverlayToggleButtonState extends State<_OverlayToggleButton> {
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Icon(
-                  icon,
-                  color: Colors.white,
-                  size: iconSize,
-                ),
+                Icon(icon, color: Colors.white, size: iconSize),
                 if (_busy)
                   Positioned(
                     right: 0,
@@ -936,7 +966,10 @@ List<Widget> coverBadges(
                       const SizedBox(width: 2),
                       Text(
                         videoLabel,
-                        style: const TextStyle(color: Colors.white, fontSize: 10),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                        ),
                       ),
                     ],
                   ],
@@ -1081,7 +1114,11 @@ class WaterfallPostCard extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    HistoryThumb(record: record, fit: BoxFit.cover, showDeleted: showDeleted),
+                    HistoryThumb(
+                      record: record,
+                      fit: BoxFit.cover,
+                      showDeleted: showDeleted,
+                    ),
                     // Bottom dark gradient with platform tag + title.
                     Positioned(
                       left: 0,
@@ -1133,7 +1170,7 @@ class WaterfallPostCard extends StatelessWidget {
                       context,
                       cover: cover,
                       itemCount: itemCount,
-                      notOriginal: record.savedFiles.any((f) => f.notOriginal),
+                      notOriginal: record.catalogFiles.any((f) => f.notOriginal),
                     ),
                     if (downloadProgress != null)
                       Positioned(
@@ -1166,7 +1203,9 @@ class WaterfallPostCard extends StatelessWidget {
                         driveBackupState != null &&
                         DriveBackupBadge.isVisibleState(driveBackupState!))
                       Positioned(
-                        top: ((cover != null && mediaKindLabel(cover) == '视频') || itemCount > 1)
+                        top:
+                            ((cover != null && mediaKindLabel(cover) == '视频') ||
+                                itemCount > 1)
                             ? 34
                             : 8,
                         right: 8,
@@ -1356,7 +1395,11 @@ class ListPostRow extends StatelessWidget {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      HistoryThumb(record: record, fit: BoxFit.cover, showDeleted: showDeleted),
+                      HistoryThumb(
+                        record: record,
+                        fit: BoxFit.cover,
+                        showDeleted: showDeleted,
+                      ),
                       if (downloadProgress != null)
                         Positioned(
                           left: 0,
@@ -1595,42 +1638,42 @@ class AllMediaCard extends StatelessWidget {
                   right: 6,
                   bottom: 6,
                   child: ValueListenableBuilder<DriveBackupState>(
-                    valueListenable: DriveBackupCoordinator.instance.postStateListenable(
-                      record.platform, record.postId,
-                    ),
+                    valueListenable: DriveBackupCoordinator.instance
+                        .postStateListenable(record.platform, record.postId),
                     builder: (context, _, _) {
-                      final label = DriveBackupCoordinator.instance.restoreActionLabel(
-                        record, itemIndex: itemIndex,
-                      );
-                    return Material(
-                    color: canRecover
-                        ? Theme.of(context).colorScheme.primaryContainer
-                        : Theme.of(context).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(12),
-                    child: InkWell(
-                      key: Key('unhide_media_${record.postId}_$itemIndex'),
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: canRecover && label == null ? onRecover : null,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        child: Text(
-                          label ?? (canRecover ? '找回' : '无法找回'),
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: canRecover
-                                ? Theme.of(context)
-                                    .colorScheme
-                                    .onPrimaryContainer
-                                : Theme.of(context).disabledColor,
+                      final label = DriveBackupCoordinator.instance
+                          .restoreActionLabel(record, itemIndex: itemIndex);
+                      return Material(
+                        color: canRecover
+                            ? Theme.of(context).colorScheme.primaryContainer
+                            : Theme.of(
+                                context,
+                              ).colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(12),
+                        child: InkWell(
+                          key: Key('unhide_media_${record.postId}_$itemIndex'),
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: canRecover && label == null ? onRecover : null,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            child: Text(
+                              label ?? (canRecover ? '找回' : '无法找回'),
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: canRecover
+                                    ? Theme.of(
+                                        context,
+                                      ).colorScheme.onPrimaryContainer
+                                    : Theme.of(context).disabledColor,
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  );
+                      );
                     },
                   ),
                 ),

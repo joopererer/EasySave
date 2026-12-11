@@ -1256,4 +1256,48 @@ class DriveApiClientTest {
             assertEquals("file_too_large", e.code)
         }
     }
+
+    @Test
+    fun `getFileMetadata handles ok, trashed, 404, 401 refresh, 429 backoff, and 500`() = runBlocking {
+        val tokenProvider = object : DriveTokenProvider {
+            override suspend fun getAccessToken() = "tok_1"
+            override suspend fun refreshAccessToken(failedToken: String) = "tok_2"
+        }
+        val client = createClient()
+
+        // 1. 401 then 200 ok
+        server.enqueue(MockResponse.Builder().code(401).build())
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_1","trashed":false,"size":"2048","md5Checksum":"AbCdEf0123456789"}""")
+                .build(),
+        )
+        val okRes = client.getFileMetadata("drv_1", tokenProvider)
+        assertEquals("ok", okRes.status)
+        assertEquals("drv_1", okRes.id)
+        assertEquals(2048L, okRes.size)
+        assertEquals("AbCdEf0123456789", okRes.md5Checksum)
+
+        // 2. trashed = true
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"id":"drv_trash","trashed":true}""")
+                .build(),
+        )
+        val trashedRes = client.getFileMetadata("drv_trash", tokenProvider)
+        assertEquals("cloud_trashed", trashedRes.status)
+
+        // 3. 404 not found
+        server.enqueue(MockResponse.Builder().code(404).build())
+        val notFoundRes = client.getFileMetadata("drv_missing", tokenProvider)
+        assertEquals("cloud_not_found", notFoundRes.status)
+
+        // 4. 429 rate-limit backoff then 500 error
+        server.enqueue(MockResponse.Builder().code(429).build())
+        server.enqueue(MockResponse.Builder().code(500).build())
+        val errRes = client.getFileMetadata("drv_err", tokenProvider)
+        assertEquals("cloud_error", errRes.status)
+    }
 }

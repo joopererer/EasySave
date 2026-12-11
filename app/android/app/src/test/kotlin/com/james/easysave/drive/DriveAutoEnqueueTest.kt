@@ -462,4 +462,347 @@ class DriveAutoEnqueueTest {
             transferStore.close()
         }
     }
+
+    @Test
+    fun freedCloudOnlyFilesKeepDriveUploadDbUnchangedAcrossAckAndReconcile() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        setAutoBackup(context, true)
+        val drivePrefs = context.getSharedPreferences("easysave_drive", Context.MODE_PRIVATE)
+        drivePrefs.edit().putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_freed_1").apply()
+
+        val driveStore = DriveUploadStore(context, "auto_freed_d_${System.nanoTime()}.db")
+        val transferStore = TransferStore(context, "auto_freed_t_${System.nanoTime()}.db")
+        try {
+            val doneJob = DriveUploadJob(
+                assetId = "xhs:p_freed_ack#1:main",
+                mediaId = "501",
+                platform = "xhs",
+                postId = "p_freed_ack",
+                itemIndex = 1,
+                role = "main",
+                fileName = "freed_1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_freed_501",
+            )
+            driveStore.upsertJob(doneJob)
+            val beforeSnapshot = driveStore.getAllJobs()
+
+            // 1. Simulate maybeAutoEnqueueFromAck when file is still freed (cloudOnly, empty mediaId).
+            val ackFiles = listOf(
+                com.james.easysave.transfer.TransferChannels.AckHistoryFile(
+                    jobId = "assoc:b_freed:b_freed-0",
+                    mediaId = "",
+                    platform = "xhs",
+                    postId = "p_freed_ack",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "freed_1.jpg",
+                    mimeType = "image/jpeg",
+                    expectedSize = 4096L,
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+            val enqueued = mutableListOf<DriveUploadJob>()
+            DriveUploadChannels.maybeAutoEnqueueFromAck(
+                context = context,
+                jobIds = listOf("assoc:b_freed:b_freed-0"),
+                store = transferStore,
+                ackFiles = ackFiles,
+                driveStoreOverride = driveStore,
+                sidecarFinder = { _, _ -> null },
+                startServiceFn = {},
+                enqueueFn = { jobs ->
+                    enqueued.addAll(jobs)
+                    jobs.size
+                },
+            )
+            assertTrue(enqueued.isEmpty())
+
+            // 2. Simulate DriveChangesReconciler.reconcile with the cloud file still intact.
+            val server = mockwebserver3.MockWebServer()
+            server.start()
+            try {
+                server.enqueue(
+                    mockwebserver3.MockResponse.Builder()
+                        .code(200)
+                        .body("""{"newStartPageToken":"tok_freed_2","changes":[{"fileId":"drv_freed_501","removed":false,"file":{"id":"drv_freed_501","name":"freed_1.jpg","size":"4096","md5Checksum":"abc","trashed":false,"appProperties":{"kind":"media","assetId":"xhs:p_freed_ack#1:main","platform":"xhs","postId":"p_freed_ack","itemIndex":"1","role":"main"}}}]}""")
+                        .build(),
+                )
+                val api = DriveApiClient(
+                    apiBaseUrl = server.url("/"),
+                    uploadBaseUrl = server.url("/"),
+                )
+                val tokens = object : DriveTokenProvider {
+                    override suspend fun getAccessToken() = "tok"
+                    override suspend fun refreshAccessToken(failedToken: String) = "tok"
+                }
+                val sink = object : ReconcileJobSink {
+                    override fun markJobState(
+                        assetId: String,
+                        state: DriveJobState,
+                        reason: String?,
+                        driveFileId: String?,
+                        sessionUri: String?,
+                    ): DriveUploadJob? {
+                        val existing = driveStore.getJob(assetId) ?: return null
+                        val updated = existing.copy(
+                            state = state,
+                            reason = reason,
+                            driveFileId = driveFileId,
+                            sessionUri = sessionUri,
+                        )
+                        driveStore.upsertJob(updated)
+                        return updated
+                    }
+
+                    override fun kick() {}
+                }
+                val reconciler = DriveChangesReconciler(
+                    api = api,
+                    tokenProvider = tokens,
+                    jobStore = driveStore,
+                    scheduler = sink,
+                    mediaResolver = { null },
+                    prefs = SharedPreferencesReconcilePrefs(drivePrefs),
+                    autoBackup = { true },
+                )
+                val recRes = reconciler.reconcile(force = true)
+                assertEquals(0, recRes.missing)
+                assertEquals(0, recRes.requeued)
+                assertTrue(enqueued.isEmpty())
+            } finally {
+                server.close()
+            }
+
+            // 3. drive_upload.db content is 100% identical (including mediaId).
+            val afterSnapshot = driveStore.getAllJobs()
+            assertEquals(beforeSnapshot, afterSnapshot)
+        } finally {
+            driveStore.close()
+            transferStore.close()
+        }
+    }
+
+    @Test
+    fun restoredFileAckRefreshesMediaIdWithoutRequeue() {
+        val context = RuntimeEnvironment.getApplication()
+        setupConnectedAuth(context)
+        setAutoBackup(context, true)
+
+        val driveStore = DriveUploadStore(context, "auto_restored_d_${System.nanoTime()}.db")
+        val transferStore = TransferStore(context, "auto_restored_t_${System.nanoTime()}.db")
+        try {
+            val doneJob = DriveUploadJob(
+                assetId = "xhs:p_restored_ack#1:main",
+                mediaId = "501",
+                platform = "xhs",
+                postId = "p_restored_ack",
+                itemIndex = 1,
+                role = "main",
+                fileName = "restored_1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_freed_501",
+            )
+            driveStore.upsertJob(doneJob)
+            val beforeSnapshot = driveStore.getAllJobs()
+
+            val ackFiles = listOf(
+                com.james.easysave.transfer.TransferChannels.AckHistoryFile(
+                    jobId = "assoc:b_restored:b_restored-0",
+                    mediaId = "502",
+                    platform = "xhs",
+                    postId = "p_restored_ack",
+                    itemIndex = 1,
+                    role = "main",
+                    fileName = "restored_1.jpg",
+                    mimeType = "image/jpeg",
+                    expectedSize = 4096L,
+                    downloadedAt = 1_700_000_000_000L,
+                ),
+            )
+            val enqueued = mutableListOf<DriveUploadJob>()
+            DriveUploadChannels.maybeAutoEnqueueFromAck(
+                context = context,
+                jobIds = listOf("assoc:b_restored:b_restored-0"),
+                store = transferStore,
+                ackFiles = ackFiles,
+                driveStoreOverride = driveStore,
+                sidecarFinder = { _, _ -> null },
+                startServiceFn = {},
+                enqueueFn = { jobs ->
+                    enqueued.addAll(jobs)
+                    jobs.size
+                },
+            )
+            assertTrue(enqueued.isEmpty())
+
+            val afterSnapshot = driveStore.getAllJobs()
+            assertEquals(1, afterSnapshot.size)
+            assertEquals(DriveJobState.DONE, afterSnapshot.single().state)
+            assertEquals("drv_freed_501", afterSnapshot.single().driveFileId)
+            assertEquals("502", afterSnapshot.single().mediaId)
+            assertEquals(
+                beforeSnapshot.single().copy(
+                    mediaId = "502",
+                    updatedAt = afterSnapshot.single().updatedAt,
+                ),
+                afterSnapshot.single(),
+            )
+        } finally {
+            driveStore.close()
+            transferStore.close()
+        }
+    }
+
+    @Test
+    fun handleMissingJobsRequeuesWhenAutoBackupAndLocalPresent() {
+        val context = RuntimeEnvironment.getApplication()
+        val driveStore = DriveUploadStore(context, "missing_requeue_${System.nanoTime()}.db")
+        try {
+            val doneJob = DriveUploadJob(
+                assetId = "xhs:p_trashed#1:main",
+                mediaId = "701",
+                platform = "xhs",
+                postId = "p_trashed",
+                itemIndex = 1,
+                role = "main",
+                fileName = "t_1.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_trashed_701",
+            )
+            driveStore.upsertJob(doneJob)
+            var kicked = 0
+            val scheduler = object : ReconcileJobSink {
+                override fun markJobState(
+                    assetId: String,
+                    state: DriveJobState,
+                    reason: String?,
+                    driveFileId: String?,
+                    sessionUri: String?,
+                ): DriveUploadJob? {
+                    val cur = driveStore.getJob(assetId) ?: return null
+                    val updated = cur.copy(
+                        state = state,
+                        reason = reason,
+                        driveFileId = driveFileId,
+                        sessionUri = sessionUri,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    driveStore.upsertJob(updated)
+                    return updated
+                }
+
+                override fun registerAdopted(job: DriveUploadJob): Boolean = false
+                override fun kick() {
+                    kicked++
+                }
+            }
+
+            val actions = DriveChangesReconciler.handleMissingJobs(
+                missing = listOf(doneJob),
+                scheduler = scheduler,
+                mediaResolver = { mediaId ->
+                    if (mediaId == "701") {
+                        ResolvedDriveSource(
+                            source = object : DriveUploadSource {
+                                override val totalSize: Long = 4096L
+                                override fun openInputStream(offset: Long) =
+                                    java.io.ByteArrayInputStream(ByteArray(0))
+                            },
+                            size = 4096L,
+                            mimeType = "image/jpeg",
+                            fileName = "t_1.jpg",
+                        )
+                    } else {
+                        null
+                    }
+                },
+                autoBackup = { true },
+            )
+
+            assertEquals("requeued", actions[doneJob.assetId])
+            assertEquals(1, kicked)
+            val updated = driveStore.getJob(doneJob.assetId)!!
+            assertEquals(DriveJobState.QUEUED, updated.state)
+            assertNull(updated.driveFileId)
+            assertNull(updated.reason)
+        } finally {
+            driveStore.close()
+        }
+    }
+
+    @Test
+    fun handleMissingJobsMarksCloudMissingWhenAutoBackupOff() {
+        val context = RuntimeEnvironment.getApplication()
+        val driveStore = DriveUploadStore(context, "missing_mark_${System.nanoTime()}.db")
+        try {
+            val doneJob = DriveUploadJob(
+                assetId = "xhs:p_trashed_off#1:main",
+                mediaId = "702",
+                platform = "xhs",
+                postId = "p_trashed_off",
+                itemIndex = 1,
+                role = "main",
+                fileName = "t_2.jpg",
+                mimeType = "image/jpeg",
+                downloadedAt = 1_700_000_000_000L,
+                expectedSize = 4096L,
+                state = DriveJobState.DONE,
+                driveFileId = "drv_trashed_702",
+            )
+            driveStore.upsertJob(doneJob)
+            var kicked = 0
+            val scheduler = object : ReconcileJobSink {
+                override fun markJobState(
+                    assetId: String,
+                    state: DriveJobState,
+                    reason: String?,
+                    driveFileId: String?,
+                    sessionUri: String?,
+                ): DriveUploadJob? {
+                    val cur = driveStore.getJob(assetId) ?: return null
+                    val updated = cur.copy(
+                        state = state,
+                        reason = reason,
+                        driveFileId = driveFileId,
+                        sessionUri = sessionUri,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    driveStore.upsertJob(updated)
+                    return updated
+                }
+
+                override fun registerAdopted(job: DriveUploadJob): Boolean = false
+                override fun kick() {
+                    kicked++
+                }
+            }
+
+            val actions = DriveChangesReconciler.handleMissingJobs(
+                missing = listOf(doneJob),
+                scheduler = scheduler,
+                mediaResolver = { null },
+                autoBackup = { false },
+            )
+
+            assertEquals("marked", actions[doneJob.assetId])
+            assertEquals(0, kicked)
+            val updated = driveStore.getJob(doneJob.assetId)!!
+            assertEquals(DriveJobState.CLOUD_MISSING, updated.state)
+            assertEquals("cloud_missing", updated.reason)
+            assertNull(updated.driveFileId)
+        } finally {
+            driveStore.close()
+        }
+    }
 }

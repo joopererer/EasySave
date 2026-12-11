@@ -30,6 +30,27 @@ class MediaDeleteService {
   /// Whether album-file deletion is available on this platform (Android only).
   bool get isSupported => defaultTargetPlatform == TargetPlatform.android;
 
+  @visibleForTesting
+  bool? supportsBatchDeleteForTesting;
+
+  @visibleForTesting
+  Future<MediaDeleteOutcome> Function(List<MediaRef> media)? deleteMediaOverride;
+
+  /// Whether the OS supports `MediaStore.createDeleteRequest` (Android 11 / API 30+).
+  Future<bool> supportsBatchDelete() async {
+    final override = supportsBatchDeleteForTesting;
+    if (override != null) return override;
+    if (!isSupported) return false;
+    try {
+      final result = await _channel.invokeMethod<bool>('supportsBatchDelete');
+      return result ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   /// Delete the given media from the album.
   ///
   /// [MediaDeleteOutcome.approved] is false when the user declined the system
@@ -38,6 +59,8 @@ class MediaDeleteService {
   /// there" — build 46 checked a box and lost nothing, and said so only in a
   /// generic message.
   Future<MediaDeleteOutcome> deleteMedia(List<MediaRef> media) async {
+    final override = deleteMediaOverride;
+    if (override != null) return override(media);
     final ids = <String>[];
     final isImage = <bool>[];
     for (final m in media) {

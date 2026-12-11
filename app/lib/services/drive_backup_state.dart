@@ -73,6 +73,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   Set<String> _restoringAssets = const {};
   Set<String> _restoreWifiAssets = const {};
   Set<String> _restoreNetworkAssets = const {};
+  final Set<String> _pendingRestoreAssets = <String>{};
   final activeRestoreCount = ValueNotifier<int>(0);
   final Map<String, List<DriveUploadJobStatus>> _jobsByPostKey = {};
   final Map<String, ValueNotifier<DriveBackupState>> _postStateNotifiers = {};
@@ -135,10 +136,39 @@ class DriveBackupCoordinator extends ChangeNotifier {
   bool isCloudMissingForAsset(String? assetId) =>
       _jobsByAssetId[assetId]?.state == DriveBackupState.cloudMissing;
 
-  bool isRestoringAsset(String? assetId) => _restoringAssets.contains(assetId);
-  bool isRestoreWaitingWifi(String? assetId) => _restoreWifiAssets.contains(assetId);
+  bool isRestoringAsset(String? assetId) =>
+      assetId != null &&
+      (_restoringAssets.contains(assetId) ||
+          _pendingRestoreAssets.contains(assetId));
+  bool isRestoreWaitingWifi(String? assetId) =>
+      _restoreWifiAssets.contains(assetId);
 
-  bool isRestoreWaitingNetwork(String? assetId) => _restoreNetworkAssets.contains(assetId);
+  bool isRestoreWaitingNetwork(String? assetId) =>
+      _restoreNetworkAssets.contains(assetId);
+
+  void markRestorePending(Iterable<String> assetIds) {
+    var added = false;
+    for (final id in assetIds) {
+      if (id.isNotEmpty && _pendingRestoreAssets.add(id)) {
+        added = true;
+      }
+    }
+    if (added) {
+      notifyListeners();
+    }
+  }
+
+  void clearRestorePending(Iterable<String> assetIds) {
+    var removed = false;
+    for (final id in assetIds) {
+      if (_pendingRestoreAssets.remove(id)) {
+        removed = true;
+      }
+    }
+    if (removed) {
+      notifyListeners();
+    }
+  }
 
   String? restoreActionLabel(HistoryRecord record, {int? itemIndex}) {
     final prefix = '${postKey(record.platform, record.postId)}#';
@@ -158,6 +188,11 @@ class DriveBackupCoordinator extends ChangeNotifier {
     int? activeCount,
   }) {
     activeRestoreCount.value = activeCount ?? assets.length;
+    if (_pendingRestoreAssets.isNotEmpty) {
+      for (final id in [...assets, ...waitingWifi, ...waitingNetwork]) {
+        _pendingRestoreAssets.remove(id);
+      }
+    }
     if (setEquals(_restoringAssets, assets) &&
         setEquals(_restoreWifiAssets, waitingWifi) &&
         setEquals(_restoreNetworkAssets, waitingNetwork)) {
@@ -170,7 +205,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
     for (final assetId in affected) {
       final parsed = parseAssetId(assetId);
       if (parsed == null) continue;
-      final notifier = _postStateNotifiers[postKey(parsed.platform, parsed.postId)];
+      final notifier =
+          _postStateNotifiers[postKey(parsed.platform, parsed.postId)];
       if (notifier != null) {
         notifier.value = statusForPost(parsed.platform, parsed.postId);
       }
@@ -238,7 +274,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final assetId = assetIdForFile(record, file);
     final job = _jobsByAssetId[assetId];
     final catalogId = remoteMedia?[assetId];
-    if (catalogId != null && catalogId.isNotEmpty &&
+    if (catalogId != null &&
+        catalogId.isNotEmpty &&
         (job?.state != DriveBackupState.cloudMissing ||
             (job?.driveFileId != null && job?.driveFileId != catalogId))) {
       return catalogId;
@@ -363,6 +400,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
     return DriveBackupState.none;
   }
 
+  DriveUploadJobStatus? jobForAssetId(String assetId) =>
+      _jobsByAssetId[assetId];
+
+  DriveUploadJobStatus? jobForFile(HistoryRecord record, HistoryFile file) =>
+      _jobForFile(record, file);
+
   /// Looks up the job for a history file by the canonical badge key only.
   /// A miss is treated as "not backed up": the old component-match fallback
   /// (itemIndex +/- 0/1) could mistake a neighbouring file for a backed-up one
@@ -486,7 +529,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
     if (_restoreWifiAssets.any((id) => id.startsWith(prefix))) {
       return DriveBackupState.waitingWifi;
     }
-    if (statusForPost(record.platform, record.postId) == DriveBackupState.restoring) {
+    if (statusForPost(record.platform, record.postId) ==
+        DriveBackupState.restoring) {
       return DriveBackupState.restoring;
     }
     if (record.isDeleted) {

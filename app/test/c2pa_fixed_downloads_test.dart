@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:easysave/metadata/metadata_service.dart';
 import 'package:easysave/services/backup/backup_service.dart';
 import 'package:easysave/services/backup/saf_service.dart';
@@ -81,7 +80,7 @@ void main() {
   test('rebuild restores source and AI from fixed-directory sidecar and backup retains relativePath', () async {
     final db = await HistoryDb.instance(dbPath: ':memory:');
     final result = await HistoryRebuildService.instance.rebuild(albums: {'Renamed'}, dbOverride: db,
-      readHeader: (_, __) async => Uint8List.fromList([0xff, 0xd8, 0xff, 0xd9]));
+      readHeader: (_, _) async => Uint8List.fromList([0xff, 0xd8, 0xff, 0xd9]));
     expect(result.created, 1);
     final record = (await db.getByPostId('7674898126922140959'))!;
     expect(record.platform, 'tiktok'); expect(record.aiLabel, provenance().aiLabel);

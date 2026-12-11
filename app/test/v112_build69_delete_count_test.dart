@@ -51,7 +51,7 @@ void main() {
       for (var i = 0; i < imageCount; i++) {
         files.add(
           HistoryFile(
-            filename: 'post_${idx}.jpg',
+            filename: 'post_$idx.jpg',
             savedAt: 100000,
             mediaId: 'media_img_$idx',
             itemIndex: idx,
@@ -65,7 +65,7 @@ void main() {
         final pairId = '$postId#$idx';
         files.add(
           HistoryFile(
-            filename: 'post_${idx}.jpg',
+            filename: 'post_$idx.jpg',
             savedAt: 100000,
             mediaId: 'media_still_$idx',
             itemIndex: idx,
@@ -76,7 +76,7 @@ void main() {
         );
         files.add(
           HistoryFile(
-            filename: 'post_${idx}.mp4',
+            filename: 'post_$idx.mp4',
             savedAt: 100000,
             mediaId: 'media_clip_$idx',
             itemIndex: idx,

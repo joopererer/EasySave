@@ -79,6 +79,21 @@ void main() {
     }
   }
 
+  Future<void> pumpUntilAsync(
+    WidgetTester tester,
+    bool Function() condition, {
+    Duration maxDuration = const Duration(seconds: 3),
+  }) async {
+    final count = (maxDuration.inMilliseconds / 20).ceil();
+    for (var i = 0; i < count; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+      if (condition()) return;
+    }
+  }
+
   group('Item D: History page new content indicator and highlight', () {
     testWidgets('D4: user at top -> new content does not show indicator', (tester) async {
       SharedPreferences.setMockInitialValues({
@@ -113,7 +128,10 @@ void main() {
       addTearDown(() => tester.view.resetPhysicalSize());
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      );
 
       final bannerFinder = find.byKey(const ValueKey('history_new_content_banner'));
       expect(bannerFinder, findsOneWidget);
@@ -168,7 +186,10 @@ void main() {
       addTearDown(() => tester.view.resetPhysicalSize());
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      );
 
       final scrollableFinder = mainScrollable();
       final scrollState = tester.state<ScrollableState>(scrollableFinder);
@@ -183,7 +204,10 @@ void main() {
         await testDb.upsert(createMockRecord('post_new_1', 0), restoreDeleted: true, userSave: true, source: 'test');
       });
       HostBridge.historyRevision.value++;
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.text('有 1 条新内容 ↑').evaluate().isNotEmpty,
+      );
 
       final bannerFinder = find.byKey(const ValueKey('history_new_content_banner'));
       expect(bannerFinder, findsOneWidget);
@@ -198,7 +222,10 @@ void main() {
         await testDb.upsert(createMockRecord('post_new_2', 0), restoreDeleted: true, userSave: true, source: 'test');
       });
       HostBridge.historyRevision.value++;
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.text('有 2 条新内容 ↑').evaluate().isNotEmpty,
+      );
 
       opacityWidget = tester.widget(
         find.ancestor(of: bannerFinder, matching: find.byType(AnimatedOpacity)).first,
@@ -240,7 +267,10 @@ void main() {
       addTearDown(() => tester.view.resetPhysicalSize());
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      );
 
       final scrollableFinder = mainScrollable();
       final scrollState = tester.state<ScrollableState>(scrollableFinder);
@@ -255,7 +285,10 @@ void main() {
         await testDb.upsert(createMockRecord('post_highlight_test', 0), restoreDeleted: true, userSave: true, source: 'test');
       });
       HostBridge.historyRevision.value++;
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.text('有 1 条新内容 ↑').evaluate().isNotEmpty,
+      );
 
       final bannerFinder = find.byKey(const ValueKey('history_new_content_banner'));
       expect(find.text('有 1 条新内容 ↑'), findsOneWidget);
@@ -312,7 +345,10 @@ void main() {
       addTearDown(() => tester.view.resetPhysicalSize());
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      );
 
       final scrollableFinder = mainScrollable();
       final scrollState = tester.state<ScrollableState>(scrollableFinder);
@@ -325,7 +361,10 @@ void main() {
         await testDb.upsert(createMockRecord('post_manual_scroll', 0), restoreDeleted: true, userSave: true, source: 'test');
       });
       HostBridge.historyRevision.value++;
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.text('有 1 条新内容 ↑').evaluate().isNotEmpty,
+      );
 
       final bannerFinder = find.byKey(const ValueKey('history_new_content_banner'));
       expect(find.text('有 1 条新内容 ↑'), findsOneWidget);
@@ -378,7 +417,10 @@ void main() {
       addTearDown(() => tester.view.resetPhysicalSize());
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      );
 
       final scrollableFinder = mainScrollable();
       final scrollState = tester.state<ScrollableState>(scrollableFinder);
@@ -394,7 +436,10 @@ void main() {
       await tester.runAsync(() async {
         await testDb.upsert(createMockRecord('post_same_engine', 0), restoreDeleted: true, userSave: true, source: 'main');
       });
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.text('有 1 条新内容 ↑').evaluate().isNotEmpty,
+      );
       expect(find.text('有 1 条新内容 ↑'), findsOneWidget);
 
       // 2. Bubble engine write via HostBridge.historyRevision accumulates
@@ -402,7 +447,10 @@ void main() {
         await testDb.upsert(createMockRecord('post_bubble_engine', 0), restoreDeleted: true, userSave: true, source: 'bubble');
       });
       HostBridge.historyRevision.value++;
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.text('有 2 条新内容 ↑').evaluate().isNotEmpty,
+      );
       expect(find.text('有 2 条新内容 ↑'), findsOneWidget);
     });
 
@@ -439,7 +487,10 @@ void main() {
       addTearDown(() => tester.view.resetPhysicalSize());
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await settle(tester);
+      await pumpUntilAsync(
+        tester,
+        () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      );
 
       final scrollState = tester.state<ScrollableState>(mainScrollable());
       // Slightly scrolled, still within first row
@@ -450,8 +501,7 @@ void main() {
       await tester.runAsync(() async {
         await testDb.upsert(createMockRecord('post_auto_top', 0), restoreDeleted: true, userSave: true, source: 'main');
       });
-      await settle(tester);
-      await pumpUntil(tester, () => scrollState.position.pixels == 0.0);
+      await pumpUntilAsync(tester, () => scrollState.position.pixels == 0.0);
       expect(scrollState.position.pixels, 0.0);
       final bannerFinder = find.byKey(const ValueKey('history_new_content_banner'));
       final opacity1 = tester.widget<AnimatedOpacity>(

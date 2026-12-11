@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:isolate';
 import 'package:easysave/services/shared_preview_cache.dart';
 import 'package:easysave/services/thumbnail_header.dart';

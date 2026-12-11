@@ -41,6 +41,30 @@ class MinePage extends StatefulWidget {
 
   final Future<SessionStatus> Function({String entry}) xhsSessionProbe;
 
+  /// Clears temporary `easysave_` entries in [Directory.systemTemp] without
+  /// touching persistent app directories such as `filesDir/freed_thumbs`.
+  @visibleForTesting
+  static Future<int> clearAppTempCache({Directory? tempDir}) async {
+    PaintingBinding.instance.imageCache.clear();
+    final temp = tempDir ?? Directory.systemTemp;
+    var removed = 0;
+    try {
+      await for (final entity in temp.list()) {
+        if (entity.path.contains('easysave_')) {
+          try {
+            await entity.delete(recursive: true);
+            removed++;
+          } catch (_) {
+            // Best effort per file.
+          }
+        }
+      }
+    } catch (_) {
+      // Listing temp is best effort.
+    }
+    return removed;
+  }
+
   @override
   State<MinePage> createState() => _MinePageState();
 }
@@ -253,10 +277,22 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   }
 
   Future<void> _load() async {
-    final settings = await AppSettings.load();
-    // The switch may have been armed or consumed by the other engine, so show
-    // the stored value, not this isolate's copy (v1.11 batch 4).
-    await DevDownloadFailure.refresh();
+    // Load local-only metadata (settings, developer switch, version) first so
+    // the version label renders immediately without waiting for network probes.
+    final results = await Future.wait<Object?>([
+      AppSettings.load(),
+      DevDownloadFailure.refresh(),
+      PackageInfo.fromPlatform(),
+    ]);
+    final settings = results[0] as AppSettings;
+    final info = results[2] as PackageInfo;
+    if (!mounted) return;
+    setState(() {
+      _settings = settings;
+      _settingsLoaded = true;
+      _version = '${info.version}+${info.buildNumber}';
+    });
+
     final states = <String, bool>{};
     SessionStatus? xhsStatus;
     for (final platform in loginSiteIds) {
@@ -268,15 +304,11 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
       }
       _nicknames[platform] = AccountCache.value(platform)?.nickname ?? '';
     }
-    final info = await PackageInfo.fromPlatform();
     if (!mounted) return;
     setState(() {
-      _settings = settings;
-      _settingsLoaded = true;
       _loggedIn.addAll(states);
       _xhsStatus = xhsStatus;
       _checkingLogin = false;
-      _version = '${info.version}+${info.buildNumber}';
     });
   }
 
@@ -454,23 +486,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   }
 
   Future<void> _clearCache() async {
-    PaintingBinding.instance.imageCache.clear();
-    final temp = Directory.systemTemp;
-    var removed = 0;
-    try {
-      await for (final entity in temp.list()) {
-        if (entity.path.contains('easysave_')) {
-          try {
-            await entity.delete(recursive: true);
-            removed++;
-          } catch (_) {
-            // Best effort per file.
-          }
-        }
-      }
-    } catch (_) {
-      // Listing temp is best effort.
-    }
+    final removed = await MinePage.clearAppTempCache();
     if (!mounted) return;
     ScaffoldMessenger.of(
       context,
@@ -603,7 +619,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
         title: const Text('正在重建历史'),
         content: ValueListenableBuilder<String>(
           valueListenable: progressText,
-          builder: (_, value, __) => Text(value),
+          builder: (_, value, _) => Text(value),
         ),
         actions: [
           TextButton(
@@ -696,7 +712,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
         title: const Text('正在补写来源信息'),
         content: ValueListenableBuilder<String>(
           valueListenable: progressText,
-          builder: (_, value, __) => Text(value),
+          builder: (_, value, _) => Text(value),
         ),
         actions: [
           TextButton(

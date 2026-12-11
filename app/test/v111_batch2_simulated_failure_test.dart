@@ -8,7 +8,6 @@
 // the log so a snapshot taken from it cannot be mistaken for a defect.
 
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/services/dev_download_failure.dart';
