@@ -301,7 +301,7 @@ void main() {
       'share and backup', (tester) async {
     installHarness(tester);
     SelectionBarStyleController.set(SelectionBarStyle.legacy);
-    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyle.b));
+    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
     // A phone-sized screen, so both cards sit inside the viewport.
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;

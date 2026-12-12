@@ -5,6 +5,20 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-12
+
+### 新增 / Added
+
+- **多选操作栏新方案（默认网格面板）**：所有操作按固定位置排列在 2×4 网格中，不适用的操作置灰而非隐藏，每个操作使用固定颜色便于识别，并显示适用的帖子数；进入或退出多选时列表不再跳动。
+- **开发者选项新增「多选操作栏方案」**：可在 A（固定图标栏）/ B（自适应图标栏）/ C（网格面板，默认）/ D（竖向列表面板）和现行（对照）之间实时切换对比（实验功能）。
+- **队列图标配色**：已保存页和云备份页的上传、下载队列图标使用与对应操作一致的颜色。
+
+### 改进 / Changed
+
+- **New multi-select action bar scheme (default: grid panel)**: All actions are laid out in a fixed 2×4 grid; inapplicable actions are greyed out instead of hidden; each action uses a fixed colour for quick recognition and shows the applicable post count; the list no longer jumps when entering or leaving multi-select.
+- **Developer option "Multi-select bar scheme"**: Switch live between A (fixed icon bar) / B (adaptive icon bar) / C (grid panel, default) / D (vertical list panel) and legacy (control) (experimental).
+- **Queue icon colours**: Upload and download queue icons on the Saved page and Cloud Backup page now use the same colours as the corresponding actions.
+
 ## [1.16.0] - 2026-12-11
 
 ### 新增 / Added

@@ -8,10 +8,10 @@ enum SelectionBarStyle {
   /// Scheme A: fixed 5-icon bar + "更多" menu.
   a,
 
-  /// Scheme B (default): adaptive icon-only bar, six equal slots.
+  /// Scheme B: adaptive icon-only bar, six equal slots.
   b,
 
-  /// Scheme C: 2x4 grid overlay.
+  /// Scheme C (default): 2x4 grid overlay.
   c,
 
   /// Scheme D: vertical list overlay.
@@ -21,8 +21,8 @@ enum SelectionBarStyle {
 String selectionBarStyleTitle(SelectionBarStyle style) => switch (style) {
   SelectionBarStyle.legacy => '现行（对照）',
   SelectionBarStyle.a => 'A · 固定图标栏',
-  SelectionBarStyle.b => 'B · 自适应图标栏（默认）',
-  SelectionBarStyle.c => 'C · 网格面板',
+  SelectionBarStyle.b => 'B · 自适应图标栏',
+  SelectionBarStyle.c => 'C · 网格面板（默认）',
   SelectionBarStyle.d => 'D · 竖向列表面板',
 };
 
@@ -39,8 +39,10 @@ String selectionBarStyleDescription(SelectionBarStyle style) => switch (style) {
 class SelectionBarStyleController {
   SelectionBarStyleController._();
 
+  static const SelectionBarStyle defaultStyle = SelectionBarStyle.c;
+
   static final ValueNotifier<SelectionBarStyle> notifier =
-      ValueNotifier<SelectionBarStyle>(SelectionBarStyle.b);
+      ValueNotifier<SelectionBarStyle>(defaultStyle);
 
   static SelectionBarStyle get current => notifier.value;
 

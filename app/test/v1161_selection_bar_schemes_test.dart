@@ -723,10 +723,10 @@ void main() {
 
   group('v1.16.1 HistoryPage Scheme B integration', () {
     testWidgets(
-      'HistoryPage defaults to Scheme B: lost post shows redownload and delete, and select all opens batch delete',
+      'HistoryPage with explicit Scheme B shows adaptive bar: lost post shows redownload and delete, and select all opens batch delete',
       (tester) async {
         SelectionBarStyleController.set(SelectionBarStyle.b);
-        addTearDown(() => SelectionBarStyleController.set(SelectionBarStyle.b));
+        addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
         _installHarness(tester);
         tester.view.physicalSize = const Size(1170, 2532);
         tester.view.devicePixelRatio = 3;

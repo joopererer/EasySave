@@ -136,8 +136,8 @@ class AppSettings {
   BadgeStyle backupBadgeStyle = BadgeStyle.b;
 
   /// Developer option (v1.16.1): multi-select action bar layout scheme
-  /// (legacy / A / B / C / D). Default B.
-  SelectionBarStyle selectionBarStyle = SelectionBarStyle.b;
+  /// (legacy / A / B / C / D). Default C.
+  SelectionBarStyle selectionBarStyle = SelectionBarStyleController.defaultStyle;
 
   bool get useNewTransferPipeline => !useLegacyPipeline;
   set useNewTransferPipeline(bool value) => useLegacyPipeline = !value;
@@ -216,7 +216,7 @@ class AppSettings {
       ..selectionBarStyle = _enumFromName(
         SelectionBarStyle.values,
         prefs.getString('selectionBarStyle'),
-        SelectionBarStyle.b,
+        SelectionBarStyleController.defaultStyle,
       )
       ..driveAccountHash = prefs.getString('driveAccountHash');
     BadgeStyleController.set(result.backupBadgeStyle);

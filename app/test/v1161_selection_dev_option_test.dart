@@ -55,12 +55,12 @@ void main() {
   });
 
   setUp(() {
-    SelectionBarStyleController.set(SelectionBarStyle.b);
+    SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle);
     SharedPreferences.setMockInitialValues({});
   });
 
   tearDown(() {
-    SelectionBarStyleController.set(SelectionBarStyle.b);
+    SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle);
   });
 
   testWidgets('cloud backup queue entry uses the backup color in both themes', (
@@ -105,11 +105,11 @@ void main() {
 
   group('v1.16.1 SelectionBarStyle persistence & developer option', () {
     test(
-      'AppSettings defaults to SelectionBarStyle.b and persists selectionBarStyle',
+      'AppSettings defaults to SelectionBarStyle.c and persists selectionBarStyle',
       () async {
         final initial = await AppSettings.load();
-        expect(initial.selectionBarStyle, SelectionBarStyle.b);
-        expect(SelectionBarStyleController.current, SelectionBarStyle.b);
+        expect(initial.selectionBarStyle, SelectionBarStyle.c);
+        expect(SelectionBarStyleController.current, SelectionBarStyle.c);
 
         initial.selectionBarStyle = SelectionBarStyle.legacy;
         await initial.save();
@@ -127,7 +127,7 @@ void main() {
         SelectionBarStyleController.set(SelectionBarStyle.legacy);
         SharedPreferences.setMockInitialValues({});
         final settings = await AppSettings.load();
-        expect(settings.selectionBarStyle, SelectionBarStyle.b);
+        expect(settings.selectionBarStyle, SelectionBarStyleController.defaultStyle);
         expect(SelectionBarStyleController.current, SelectionBarStyle.legacy);
       },
     );
@@ -147,15 +147,15 @@ void main() {
     );
 
     test(
-      'AppSettings.load falls back to b without throwing on invalid stored value',
+      'AppSettings.load falls back to c without throwing on invalid stored value',
       () async {
         SelectionBarStyleController.set(SelectionBarStyle.legacy);
         SharedPreferences.setMockInitialValues({
           'selectionBarStyle': 'invalid_style_xyz',
         });
         final settings = await AppSettings.load();
-        expect(settings.selectionBarStyle, SelectionBarStyle.b);
-        expect(SelectionBarStyleController.current, SelectionBarStyle.b);
+        expect(settings.selectionBarStyle, SelectionBarStyleController.defaultStyle);
+        expect(SelectionBarStyleController.current, SelectionBarStyleController.defaultStyle);
       },
     );
 

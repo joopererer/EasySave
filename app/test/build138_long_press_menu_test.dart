@@ -160,7 +160,7 @@ void main() {
   testWidgets('long-pressing a post that lost both copies enters multi-select directly', (tester) async {
     installHarness(tester);
     SelectionBarStyleController.set(SelectionBarStyle.legacy);
-    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyle.b));
+    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -186,7 +186,7 @@ void main() {
   testWidgets('long-pressing a downloading post enters multi-select directly', (tester) async {
     installHarness(tester);
     SelectionBarStyleController.set(SelectionBarStyle.legacy);
-    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyle.b));
+    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
