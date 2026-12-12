@@ -2,18 +2,49 @@
 
 import 'package:flutter/material.dart';
 
+import '../models/history_selection_model.dart';
+
 abstract final class AppTokens {
   static const background = Color(0xFFFAF6F1);
   static const card = Colors.white;
   static const gradientStart = Color(0xFFFC494C);
   static const gradientEnd = Color(0xFFFA662E);
+  static const _actionColors = {
+    HistorySelectionActionKind.share: (Color(0xFF176BA9), Color(0xFF5AA9F0)),
+    HistorySelectionActionKind.backup: (Color(0xFF087F75), Color(0xFF2EC4B6)),
+    HistorySelectionActionKind.freeSpace: (
+      Color(0xFF976505),
+      Color(0xFFF5B841),
+    ),
+    HistorySelectionActionKind.download: (Color(0xFF7044C4), Color(0xFFA98BF5)),
+    HistorySelectionActionKind.redownload: (
+      Color(0xFFAB3A67),
+      Color(0xFFF28CB1),
+    ),
+    HistorySelectionActionKind.recoverDeleted: (
+      Color(0xFF457D2E),
+      Color(0xFF8BD46E),
+    ),
+    HistorySelectionActionKind.delete: (primary, primary),
+  };
+
+  static Color selectionActionColor(
+    BuildContext context,
+    HistorySelectionActionKind kind, {
+    bool enabled = true,
+  }) {
+    final theme = Theme.of(context);
+    if (!enabled) return theme.colorScheme.onSurface.withValues(alpha: 0.38);
+    final (light, dark) = _actionColors[kind]!;
+    return theme.brightness == Brightness.dark ? dark : light;
+  }
+
   static const primary = Color(0xFFEA3B48);
   static const pinkBg = Color(0xFFFFDCD7);
   static const beigeBg = Color(0xFFF3E9E1);
   static const thumbPlaceholder = Color(0xFFE6DDD4);
   static const textPrimary = Color(0xFF1E130F);
   static const textSecondary = Color(0xFFA89B92);
-
 
   static const darkBackground = Color(0xFF1A1412);
   static const darkCard = Color(0xFF26201C);

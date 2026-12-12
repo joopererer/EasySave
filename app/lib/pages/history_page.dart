@@ -111,14 +111,15 @@ class HistorySelectionAction {
   final int? badgeCount;
   final bool enabled;
 
-  factory HistorySelectionAction.fromModelItem(HistorySelectionActionItem item) =>
-      HistorySelectionAction(
-        item.kind,
-        item.label,
-        item.targetIndices,
-        badgeCount: item.badgeCount,
-        enabled: item.enabled,
-      );
+  factory HistorySelectionAction.fromModelItem(
+    HistorySelectionActionItem item,
+  ) => HistorySelectionAction(
+    item.kind,
+    item.label,
+    item.targetIndices,
+    badgeCount: item.badgeCount,
+    enabled: item.enabled,
+  );
 }
 
 /// Decides which buttons the multi-select bar offers.
@@ -586,6 +587,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String? _author;
 
   bool _selectionMode = false;
+  bool _selectionPanelExpanded = true;
+  String? _selectionFocusKey;
 
   /// The [ModeSwitch] measurement of the switch in progress (v1.11 batch 3).
   ModeSwitchProbe? _modeSwitch;
@@ -1810,11 +1813,67 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     HapticFeedback.mediumImpact();
     setState(() {
       _selectionMode = true;
+      _selectionPanelExpanded = true;
       _selected
         ..clear()
         ..add(key);
     });
     widget.onSelectionModeChanged?.call(true);
+    _rememberSelectionFocus(key);
+  }
+
+  bool get _hasSelectionPanel => switch (SelectionBarStyleController.current) {
+    SelectionBarStyle.c || SelectionBarStyle.d => true,
+    _ => false,
+  };
+
+  void _setSelectionPanelExpanded(bool expanded) {
+    if (_selectionPanelExpanded == expanded) return;
+    setState(() => _selectionPanelExpanded = expanded);
+  }
+
+  void _backFromSelection() {
+    if (_hasSelectionPanel && _selectionPanelExpanded) {
+      _setSelectionPanelExpanded(false);
+    } else {
+      _exitSelection();
+    }
+  }
+
+  void _rememberSelectionFocus(String key, {bool checkAfterLayout = true}) {
+    if (!_hasSelectionPanel) return;
+    _selectionFocusKey = key;
+    if (checkAfterLayout) _scheduleSelectionFocusCheck();
+  }
+
+  void _scheduleSelectionFocusCheck() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_selectionMode ||
+          !_hasSelectionPanel ||
+          !_selectionPanelExpanded ||
+          !_activeAttached) {
+        return;
+      }
+      final card = _anchors[_selectionFocusKey]?.currentContext;
+      final box = card?.findRenderObject();
+      if (card == null || box is! RenderBox || !box.hasSize) return;
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      if (viewport == null) return;
+      final position = _activeController.position;
+      final bottom = viewport.getOffsetToReveal(box, 1).offset;
+      if (bottom > position.pixels + 0.5) {
+        unawaited(
+          Scrollable.ensureVisible(
+            card,
+            alignment: 1,
+            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
+    });
   }
 
   FreeSpaceLocalEstimate _freeableEstimateForRecord(
@@ -1971,6 +2030,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _exitSelection() {
     setState(() {
       _selectionMode = false;
+      _selectionFocusKey = null;
       _selected.clear();
     });
     widget.onSelectionModeChanged?.call(false);
@@ -1984,6 +2044,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _selected.add(key);
       }
     });
+    _rememberSelectionFocus(key, checkAfterLayout: false);
   }
 
   /// The set of all selectable keys in the current view.
@@ -2006,6 +2067,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _selectAll() {
     final keys = _allKeys;
     setState(() {
+      _selectionFocusKey = null;
       if (_selected.length == keys.length) {
         _selected.clear();
       } else {
@@ -3054,7 +3116,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return PopScope(
       canPop: !_selectionMode,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _selectionMode) _exitSelection();
+        if (!didPop && _selectionMode) _backFromSelection();
       },
       child: Scaffold(
         appBar: _selectionMode ? _selectionAppBar() : _appBar(),
@@ -3068,7 +3130,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             Expanded(
               child: Stack(
                 children: [
-                  Positioned.fill(child: _body()),
+                  Positioned.fill(
+                    child: NotificationListener<UserScrollNotification>(
+                      onNotification: (notification) {
+                        if (notification.depth == 0 &&
+                            notification.direction != ScrollDirection.idle) {
+                          _selectionFocusKey = null;
+                        }
+                        return false;
+                      },
+                      child: _body(),
+                    ),
+                  ),
                   if (!_selectionMode)
                     Positioned(
                       top: 12,
@@ -3100,11 +3173,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Widget _queueCircleButton({
     required Key key,
     required IconData icon,
+    required Color iconColor,
     required String tooltip,
     required VoidCallback onTap,
     int count = 0,
     bool failed = false,
-    Color? iconColor,
   }) {
     return Padding(
       key: key,
@@ -3178,12 +3251,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       builder: (context, summary, _) {
         final activeCount = summary.activeCount;
         final hasFailed = summary.failedCount > 0;
-        final isDark = Theme.of(context).brightness == Brightness.dark;
         return _queueCircleButton(
           key: const Key('upload_queue_button'),
           icon: Icons.cloud_upload_outlined,
-          // Blue upload glyph: #1E88E5 light / #64B5F6 dark (build 105).
-          iconColor: isDark ? const Color(0xFF64B5F6) : const Color(0xFF1E88E5),
+          iconColor: AppTokens.selectionActionColor(
+            context,
+            HistorySelectionActionKind.backup,
+          ),
           tooltip: activeCount > 0
               ? '云备份队列（$activeCount 项进行中/排队）'
               : (hasFailed ? '云备份队列（有失败任务）' : '云备份队列'),
@@ -3211,6 +3285,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           return _queueCircleButton(
             key: const Key('download_queue_button'),
             icon: Icons.download_for_offline_outlined,
+            iconColor: AppTokens.selectionActionColor(
+              context,
+              HistorySelectionActionKind.download,
+            ),
             tooltip: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
             onTap: () async {
               await Navigator.of(context).push(
@@ -3417,11 +3495,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               model: model,
               onAction: (item) => dispatch(item.kind, item.targetIndices),
             );
-          case SelectionBarStyle.legacy:
           case SelectionBarStyle.a:
+            return FixedIconSelectionBar(
+              model: model,
+              onAction: (item) => dispatch(item.kind, item.targetIndices),
+            );
           case SelectionBarStyle.c:
           case SelectionBarStyle.d:
-            // Phase 1: a/c/d fall back to legacy until implemented in Phases 2–4.
+            return PanelSelectionBar(
+              model: model,
+              onAction: (item) => dispatch(item.kind, item.targetIndices),
+              grid: style == SelectionBarStyle.c,
+              expanded: _selectionPanelExpanded,
+              onExpandedChanged: _setSelectionPanelExpanded,
+              onSizeSettled: _scheduleSelectionFocusCheck,
+            );
+          case SelectionBarStyle.legacy:
             return HistorySelectionBar(
               actions: historySelectionActionsFromModel(model),
               moreActions: historySelectionMoreActionsFromModel(model),

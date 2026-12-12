@@ -42,16 +42,35 @@ class SelectionCountBadge extends StatelessWidget {
   }
 }
 
-/// Scheme B: adaptive icon-only bar.
-///
-/// - Only enabled actions are shown, ordered left-to-right in fixed-width slots.
-/// - In post mode (delete enabled), up to 5 action slots total (delete counts
-///   towards the 5 slots). Delete is always anchored in the rightmost slot;
-///   when >5 actions are enabled, the overflow "更多" button sits immediately
-///   to the left of delete and holds the remaining non-delete actions.
-/// - In media grid mode (delete disabled), up to 5 enabled actions are shown
-///   directly; when >5 are enabled, the first 4 are shown on the left and
-///   "更多" sits in the rightmost slot.
+/// Scheme A keeps its actions in fixed positions, including disabled actions.
+class FixedIconSelectionBar extends StatelessWidget {
+  const FixedIconSelectionBar({
+    super.key,
+    required this.model,
+    required this.onAction,
+  });
+
+  final HistorySelectionModel model;
+  final ValueChanged<HistorySelectionActionItem> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final actions = model.allActions;
+    if (actions.isEmpty) return const SizedBox.shrink();
+    return _BarSurface(
+      child: _SlotRow(
+        children: [
+          for (final action in actions.take(4))
+            _ActionIcon(action, model, onAction),
+          _ActionIcon(actions.last, model, onAction),
+          _MoreActions(actions.skip(4).take(2), onAction),
+        ],
+      ),
+    );
+  }
+}
+
+/// Scheme B anchors delete and overflow at the right edge of six equal slots.
 class AdaptiveIconSelectionBar extends StatelessWidget {
   const AdaptiveIconSelectionBar({
     super.key,
@@ -62,172 +81,335 @@ class AdaptiveIconSelectionBar extends StatelessWidget {
   final HistorySelectionModel model;
   final ValueChanged<HistorySelectionActionItem> onAction;
 
-  static const double _slotWidth = 44;
-  static const double _slotHeight = 48;
-  static const double _slotGap = 4;
+  @override
+  Widget build(BuildContext context) {
+    final enabled = model.enabledActions;
+    final delete = enabled.lastOrNull?.kind == HistorySelectionActionKind.delete
+        ? enabled.last
+        : null;
+    final regular = enabled.where((action) => action != delete).toList();
+    final overflow = enabled.length > 5;
+    final primary = overflow ? regular.take(4) : regular;
+    return _BarSurface(
+      child: AnimatedSize(
+        duration: const Duration(milliseconds: 150),
+        child: _SlotRow(
+          children: [
+            for (final action in primary) _ActionIcon(action, model, onAction),
+            for (
+              var i = primary.length;
+              i < 6 - (overflow ? 1 : 0) - (delete == null ? 0 : 1);
+              i++
+            )
+              const SizedBox.shrink(),
+            if (overflow) _MoreActions(regular.skip(4), onAction),
+            if (delete != null) _ActionIcon(delete, model, onAction),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class PanelSelectionBar extends StatefulWidget {
+  const PanelSelectionBar({
+    super.key,
+    required this.model,
+    required this.onAction,
+    required this.grid,
+    required this.expanded,
+    required this.onExpandedChanged,
+    this.onSizeSettled,
+  });
+
+  final HistorySelectionModel model;
+  final ValueChanged<HistorySelectionActionItem> onAction;
+  final bool grid;
+  final bool expanded;
+  final ValueChanged<bool> onExpandedChanged;
+  final VoidCallback? onSizeSettled;
+
+  @override
+  State<PanelSelectionBar> createState() => _PanelSelectionBarState();
+}
+
+class _PanelSelectionBarState extends State<PanelSelectionBar> {
+  double _drag = 0;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final enabled = model.enabledActions;
-
-    HistorySelectionActionItem? deleteItem;
-    final nonDelete = <HistorySelectionActionItem>[];
-    for (final item in enabled) {
-      if (item.kind == HistorySelectionActionKind.delete) {
-        deleteItem = item;
-      } else {
-        nonDelete.add(item);
-      }
-    }
-
-    final List<HistorySelectionActionItem> primaryItems;
-    final List<HistorySelectionActionItem> moreItems;
-
-    if (deleteItem != null) {
-      if (enabled.length <= 5) {
-        primaryItems = nonDelete;
-        moreItems = const [];
-      } else {
-        primaryItems = nonDelete.take(4).toList(growable: false);
-        moreItems = nonDelete.skip(4).toList(growable: false);
-      }
-    } else {
-      if (nonDelete.length <= 5) {
-        primaryItems = nonDelete;
-        moreItems = const [];
-      } else {
-        primaryItems = nonDelete.take(4).toList(growable: false);
-        moreItems = nonDelete.skip(4).toList(growable: false);
-      }
-    }
-
-    return SafeArea(
-      top: false,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
-          boxShadow: AppTokens.cardShadow,
-        ),
+    final actions = widget.grid
+        ? widget.model.allActions
+        : widget.model.enabledActions;
+    return _BarSurface(
+      verticalPadding: 0,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onVerticalDragStart: (_) => _drag = 0,
+        onVerticalDragUpdate: (details) => _drag += details.delta.dy,
+        onVerticalDragEnd: (_) {
+          if (_drag.abs() >= 16) widget.onExpandedChanged(_drag < 0);
+        },
         child: AnimatedSize(
-          duration: const Duration(milliseconds: 150),
-          curve: Curves.easeOut,
-          child: SizedBox(
-            height: _slotHeight,
-            child: Row(
-              children: [
-                for (var i = 0; i < primaryItems.length; i++) ...[
-                  if (i > 0) const SizedBox(width: _slotGap),
-                  _iconSlot(context, scheme, primaryItems[i]),
-                ],
-                const Spacer(),
-                if (moreItems.isNotEmpty) ...[
-                  _moreSlot(context, scheme, moreItems),
-                  if (deleteItem != null) const SizedBox(width: _slotGap),
-                ],
-                if (deleteItem != null) _iconSlot(context, scheme, deleteItem),
-              ],
-            ),
+          alignment: Alignment.topCenter,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          onEnd: widget.onSizeSettled,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GestureDetector(
+                key: const Key('selection_panel_handle'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => widget.onExpandedChanged(!widget.expanded),
+                child: Semantics(
+                  button: true,
+                  label: widget.expanded ? '收起操作面板' : '展开操作面板',
+                  child: SizedBox(
+                    width: 96,
+                    height: 36,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          width: 32,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).colorScheme.outline,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        Icon(
+                          widget.expanded
+                              ? Icons.expand_more
+                              : Icons.expand_less,
+                          size: 20,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              if (!widget.expanded)
+                _SlotRow(
+                  children: [
+                    for (final action in actions)
+                      _ActionIcon(action, widget.model, widget.onAction),
+                  ],
+                )
+              else if (widget.grid && actions.isNotEmpty)
+                for (var row = 0; row < 2; row++)
+                  _SlotRow(
+                    height: 64,
+                    children: [
+                      for (final action in actions.skip(row * 4).take(4))
+                        _ActionIcon(
+                          action,
+                          widget.model,
+                          widget.onAction,
+                          label: true,
+                        ),
+                      if (row == 1) const SizedBox.shrink(),
+                    ],
+                  )
+              else if (!widget.grid)
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * 0.42,
+                  ),
+                  child: ListView(
+                    primary: false,
+                    padding: EdgeInsets.zero,
+                    shrinkWrap: true,
+                    children: [
+                      for (final action in actions)
+                        _ActionBadge(
+                          action,
+                          child: ListTile(
+                            key: Key('selection_action_${action.kind.name}'),
+                            leading: Icon(
+                              action.icon,
+                              color: AppTokens.selectionActionColor(
+                                context,
+                                action.kind,
+                              ),
+                            ),
+                            title: Text(action.label),
+                            trailing: Padding(
+                              padding: EdgeInsets.only(
+                                right: action.badgeCount == null ? 0 : 18,
+                              ),
+                              child: Text(action.availabilitySummary),
+                            ),
+                            onTap: () => widget.onAction(action),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+            ],
           ),
         ),
       ),
     );
   }
+}
 
-  Widget _iconSlot(
-    BuildContext context,
-    ColorScheme scheme,
-    HistorySelectionActionItem item,
-  ) {
-    final destructive = item.kind == HistorySelectionActionKind.delete;
-    final tooltipMessage = item.badgeCount != null
-        ? '${item.label} (${item.badgeCount}/${model.totalSelectedCount})'
-        : item.label;
+class _BarSurface extends StatelessWidget {
+  const _BarSurface({required this.child, this.verticalPadding = 4});
 
-    final button = SizedBox(
-      width: _slotWidth,
-      height: _slotHeight,
-      child: IconButton(
-        key: Key('selection_action_${item.kind.name}'),
-        tooltip: tooltipMessage,
-        padding: EdgeInsets.zero,
-        icon: Icon(
-          item.icon,
-          size: 22,
-          color: destructive ? AppTokens.primary : scheme.onSurface,
+  final Widget child;
+  final double verticalPadding;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    child: Container(
+      padding: EdgeInsets.symmetric(horizontal: 8, vertical: verticalPadding),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface,
+        boxShadow: AppTokens.cardShadow,
+      ),
+      child: child,
+    ),
+  );
+}
+
+class _SlotRow extends StatelessWidget {
+  const _SlotRow({required this.children, this.height = 48});
+
+  final List<Widget> children;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: height,
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [for (final child in children) Expanded(child: child)],
+    ),
+  );
+}
+
+class _ActionIcon extends StatelessWidget {
+  const _ActionIcon(
+    this.action,
+    this.model,
+    this.onAction, {
+    this.label = false,
+  });
+
+  final HistorySelectionActionItem action;
+  final HistorySelectionModel model;
+  final ValueChanged<HistorySelectionActionItem> onAction;
+  final bool label;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = AppTokens.selectionActionColor(
+      context,
+      action.kind,
+      enabled: action.enabled,
+    );
+    final count = action.badgeCount;
+    final tooltip = count == null
+        ? action.label
+        : '${action.label} ($count/${model.totalSelectedCount})';
+    final icon = Icon(action.icon, color: color, size: 22);
+    return _ActionBadge(
+      action,
+      child: SizedBox.expand(
+        child: IconButton(
+          key: Key('selection_action_${action.kind.name}'),
+          padding: EdgeInsets.zero,
+          tooltip: label ? null : tooltip,
+          onPressed: action.enabled ? () => onAction(action) : null,
+          icon: label
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    icon,
+                    Text(
+                      action.label,
+                      style: TextStyle(color: color, fontSize: 12),
+                    ),
+                  ],
+                )
+              : icon,
         ),
-        onPressed: item.enabled ? () => onAction(item) : null,
       ),
     );
+  }
+}
 
-    final count = item.badgeCount;
-    if (count == null || count <= 0) return button;
+class _ActionBadge extends StatelessWidget {
+  const _ActionBadge(this.action, {required this.child});
 
+  final HistorySelectionActionItem action;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = action.badgeCount;
+    if (count == null) return child;
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        button,
+        child,
         Positioned(
           top: 2,
           right: 0,
           child: IgnorePointer(
             child: SelectionCountBadge(
               count: count,
-              backgroundColor: destructive
-                  ? scheme.inverseSurface
-                  : AppTokens.primary,
+              backgroundColor: AppTokens.primary,
             ),
           ),
         ),
       ],
     );
   }
+}
 
-  Widget _moreSlot(
-    BuildContext context,
-    ColorScheme scheme,
-    List<HistorySelectionActionItem> moreItems,
-  ) {
-    return SizedBox(
-      width: _slotWidth,
-      height: _slotHeight,
-      child: PopupMenuButton<HistorySelectionActionItem>(
+class _MoreActions extends StatelessWidget {
+  const _MoreActions(this.actions, this.onAction);
+
+  final Iterable<HistorySelectionActionItem> actions;
+  final ValueChanged<HistorySelectionActionItem> onAction;
+
+  @override
+  Widget build(BuildContext context) =>
+      PopupMenuButton<HistorySelectionActionItem>(
         key: const Key('selection_more_btn'),
         padding: EdgeInsets.zero,
         icon: const Icon(Icons.more_vert, size: 22),
         tooltip: '更多',
         onSelected: onAction,
-        itemBuilder: (ctx) => [
-          for (final act in moreItems)
-            PopupMenuItem<HistorySelectionActionItem>(
-              value: act,
-              enabled: act.enabled,
+        itemBuilder: (context) => [
+          for (final action in actions)
+            PopupMenuItem(
+              value: action,
+              enabled: action.enabled,
               child: Row(
                 children: [
                   Icon(
-                    act.icon,
+                    action.icon,
                     size: 20,
-                    color: act.enabled
-                        ? null
-                        : scheme.onSurface.withValues(alpha: 0.38),
+                    color: AppTokens.selectionActionColor(
+                      context,
+                      action.kind,
+                      enabled: action.enabled,
+                    ),
                   ),
                   const SizedBox(width: 12),
                   Text(
-                    act.badgeCount != null
-                        ? '${act.label} (${act.badgeCount})'
-                        : act.label,
-                    style: TextStyle(
-                      color: act.enabled
-                          ? null
-                          : scheme.onSurface.withValues(alpha: 0.38),
-                    ),
+                    action.badgeCount == null
+                        ? action.label
+                        : '${action.label} (${action.badgeCount})',
                   ),
                 ],
               ),
             ),
         ],
-      ),
-    );
-  }
+      );
 }

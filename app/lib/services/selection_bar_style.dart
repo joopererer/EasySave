@@ -8,7 +8,7 @@ enum SelectionBarStyle {
   /// Scheme A: fixed 5-icon bar + "更多" menu.
   a,
 
-  /// Scheme B (default): adaptive icon-only bar, up to 5 slots.
+  /// Scheme B (default): adaptive icon-only bar, six equal slots.
   b,
 
   /// Scheme C: collapsible 2x4 grid panel.
@@ -20,18 +20,18 @@ enum SelectionBarStyle {
 
 String selectionBarStyleTitle(SelectionBarStyle style) => switch (style) {
   SelectionBarStyle.legacy => '现行（对照）',
-  SelectionBarStyle.a => 'A · 固定图标栏（开发中）',
+  SelectionBarStyle.a => 'A · 固定图标栏',
   SelectionBarStyle.b => 'B · 自适应图标栏（默认）',
-  SelectionBarStyle.c => 'C · 网格面板（开发中）',
-  SelectionBarStyle.d => 'D · 竖向列表面板（开发中）',
+  SelectionBarStyle.c => 'C · 网格面板',
+  SelectionBarStyle.d => 'D · 竖向列表面板',
 };
 
 String selectionBarStyleDescription(SelectionBarStyle style) => switch (style) {
   SelectionBarStyle.legacy => '保留现行 4 个文字胶囊按钮 + 更多菜单',
-  SelectionBarStyle.a => '纯图标固定 5 槽位 + 更多菜单（当前回退为现行）',
+  SelectionBarStyle.a => '纯图标固定 5 槽位 + 更多菜单',
   SelectionBarStyle.b => '仅显示可用操作图标，最多 5 个，超出进更多',
-  SelectionBarStyle.c => '2×4 网格面板，支持下滑收起（当前回退为现行）',
-  SelectionBarStyle.d => '竖向列表显示可用数，支持下滑收起（当前回退为现行）',
+  SelectionBarStyle.c => '2×4 网格面板，支持下滑收起',
+  SelectionBarStyle.d => '竖向列表显示可用数，支持下滑收起',
 };
 
 /// Live value of the developer option so switching in 我的 → 开发者选项

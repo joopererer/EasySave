@@ -1,13 +1,13 @@
 import 'dart:convert';
 
 import 'package:easysave/core/dev_log.dart';
-import 'package:easysave/models/history_selection_model.dart';
 import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/services/download_manager.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/selection_bar_style.dart';
 import 'package:easysave/services/thumbnail_diagnostics.dart';
+import 'package:easysave/theme/app_theme.dart';
 import 'package:easysave/widgets/history_selection_bars.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';
 import 'package:flutter/material.dart';
@@ -99,6 +99,244 @@ void _installHarness(WidgetTester tester) {
 }
 
 void main() {
+  HistorySelectionModel panelModel({bool postMode = true, bool full = false}) =>
+      HistorySelectionModel.fromIndices(
+        totalSelectedCount: 2,
+        postMode: postMode,
+        showDeleted: full,
+        shareIndices: const [0],
+        backupIndices: full ? const [0] : const [],
+        freeSpaceIndices: full ? const [0] : const [],
+        downloadIndices: full ? const [0] : const [],
+        redownloadIndices: full ? const [0] : const [],
+        recoverDeletedIndices: full ? const [0] : const [],
+      );
+
+  Finder action(HistorySelectionActionKind kind) =>
+      find.byKey(Key('selection_action_${kind.name}'));
+  const handle = Key('selection_panel_handle');
+
+  testWidgets(
+    'A keeps fixed disabled slots, partial tooltip and both overflow actions',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: FixedIconSelectionBar(
+              model: panelModel(postMode: false),
+              onAction: (_) {},
+            ),
+          ),
+        ),
+      );
+      final kinds = [
+        HistorySelectionActionKind.share,
+        HistorySelectionActionKind.backup,
+        HistorySelectionActionKind.freeSpace,
+        HistorySelectionActionKind.download,
+        HistorySelectionActionKind.delete,
+      ];
+      expect(find.byType(IconButton), findsWidgets);
+      for (final kind in kinds) {
+        final button = tester.widget<IconButton>(action(kind));
+        expect(
+          button.onPressed != null,
+          kind == HistorySelectionActionKind.share,
+        );
+      }
+      expect(find.byType(SelectionCountBadge), findsOneWidget);
+      await tester.longPress(action(HistorySelectionActionKind.share));
+      await tester.pumpAndSettle();
+      expect(find.text('分享 (1/2)'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('selection_more_btn')));
+      await tester.pumpAndSettle();
+      for (final label in ['重下', '找回']) {
+        expect(
+          tester
+              .widget<PopupMenuItem>(
+                find.ancestor(
+                  of: find.text(label),
+                  matching: find.byType(
+                    PopupMenuItem<HistorySelectionActionItem>,
+                  ),
+                ),
+              )
+              .enabled,
+          isFalse,
+        );
+      }
+    },
+  );
+
+  testWidgets(
+    'C aligns seven actions in a two by four grid and supports collapse and expansion',
+    (tester) async {
+      var expanded = true;
+      HistorySelectionActionItem? tapped;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: StatefulBuilder(
+              builder: (context, setState) => PanelSelectionBar(
+                model: panelModel(),
+                onAction: (item) => tapped = item,
+                grid: true,
+                expanded: expanded,
+                onExpandedChanged: (value) => setState(() => expanded = value),
+              ),
+            ),
+          ),
+        ),
+      );
+      final share = action(HistorySelectionActionKind.share);
+      final redownload = action(HistorySelectionActionKind.redownload);
+      expect(tester.getCenter(share).dx, tester.getCenter(redownload).dx);
+      expect(
+        tester.getCenter(share).dy,
+        lessThan(tester.getCenter(redownload).dy),
+      );
+      expect(find.text('找回'), findsOneWidget);
+      expect(find.byType(SelectionCountBadge), findsOneWidget);
+      expect(find.byType(IconButton), findsNWidgets(7));
+      expect(tester.widget<IconButton>(redownload).onPressed, isNull);
+      await tester.tapAt(
+        Offset(
+          tester.getCenter(action(HistorySelectionActionKind.download)).dx,
+          tester.getCenter(redownload).dy,
+        ),
+      );
+      expect(tapped, isNull);
+      await tester.drag(find.byKey(handle), const Offset(0, 40));
+      await tester.pumpAndSettle();
+      expect(find.text('找回'), findsNothing);
+      expect(find.byTooltip('分享 (1/2)'), findsOneWidget);
+      expect(tester.getCenter(share).dy, tester.getCenter(redownload).dy);
+      await tester.drag(find.byKey(handle), const Offset(0, -40));
+      await tester.pumpAndSettle();
+      expect(find.text('找回'), findsOneWidget);
+      await tester.tap(find.byKey(handle));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(handle));
+      await tester.pumpAndSettle();
+      expect(find.text('找回'), findsOneWidget);
+    },
+  );
+
+  testWidgets('D animates available rows and shows post and media counts', (
+    tester,
+  ) async {
+    var model = panelModel();
+    var expanded = true;
+    late StateSetter update;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          bottomNavigationBar: StatefulBuilder(
+            builder: (context, setState) {
+              update = setState;
+              return PanelSelectionBar(
+                model: model,
+                onAction: (_) {},
+                grid: false,
+                expanded: expanded,
+                onExpandedChanged: (value) => setState(() => expanded = value),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    final panel = find.byType(PanelSelectionBar);
+    final before = tester.getSize(panel).height;
+    expect(find.text('1 个帖子可用'), findsOneWidget);
+    update(() => model = panelModel(full: true));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final during = tester.getSize(panel).height;
+    await tester.pumpAndSettle();
+    expect(during, greaterThan(before));
+    expect(tester.getSize(panel).height, greaterThan(during));
+    final list = find.descendant(of: panel, matching: find.byType(Scrollable));
+    final delete = action(HistorySelectionActionKind.delete);
+    await tester.scrollUntilVisible(delete, 100, scrollable: list);
+    expect(
+      tester.getCenter(delete).dy,
+      greaterThan(
+        tester.getCenter(action(HistorySelectionActionKind.recoverDeleted)).dy,
+      ),
+    );
+    await tester.drag(find.byKey(handle), const Offset(0, 40));
+    await tester.pumpAndSettle();
+    update(() => model = panelModel(postMode: false));
+    await tester.pumpAndSettle();
+    expect(find.byType(IconButton), findsOneWidget);
+    expect(find.byTooltip('分享 (1/2)'), findsOneWidget);
+    await tester.drag(find.byKey(handle), const Offset(0, -40));
+    await tester.pumpAndSettle();
+    expect(find.text('1 项可用'), findsOneWidget);
+    expect(find.text('删除'), findsNothing);
+  });
+
+  testWidgets('all seven action icons use the theme color or disabled grey', (
+    tester,
+  ) async {
+    for (final theme in [buildLightTheme(), buildDarkTheme()]) {
+      for (final full in [true, false]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            themeAnimationDuration: Duration.zero,
+            home: Scaffold(
+              bottomNavigationBar: PanelSelectionBar(
+                model: panelModel(full: full),
+                onAction: (_) {},
+                grid: true,
+                expanded: false,
+                onExpandedChanged: (_) {},
+              ),
+            ),
+          ),
+        );
+        for (final item in panelModel(full: full).allActions) {
+          final finder = action(item.kind);
+          final icon = tester.widget<IconButton>(finder).icon as Icon;
+          expect(
+            icon.color,
+            AppTokens.selectionActionColor(
+              tester.element(finder),
+              item.kind,
+              enabled: item.enabled,
+            ),
+          );
+          if (!item.enabled) {
+            expect(
+              icon.color,
+              Theme.of(
+                tester.element(finder),
+              ).colorScheme.onSurface.withValues(alpha: 0.38),
+            );
+          } else {
+            final foreground = icon.color!.computeLuminance();
+            final background = theme.colorScheme.surface.computeLuminance();
+            final contrast = foreground > background
+                ? (foreground + 0.05) / (background + 0.05)
+                : (background + 0.05) / (foreground + 0.05);
+            expect(contrast, greaterThanOrEqualTo(3), reason: item.label);
+            if (item.kind == HistorySelectionActionKind.redownload) {
+              if (theme.brightness == Brightness.dark) {
+                expect(icon.color, const Color(0xFFF28CB1));
+              }
+              expect(
+                HSLColor.fromColor(icon.color!).hue,
+                inInclusiveRange(330, 345),
+              );
+            }
+          }
+        }
+      }
+    }
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() {
@@ -107,52 +345,77 @@ void main() {
   });
 
   group('v1.16.1 Scheme B (AdaptiveIconSelectionBar)', () {
-    testWidgets('shows only enabled actions in global order with delete far right and no more when <= 5', (tester) async {
-      final model = HistorySelectionModel.fromIndices(
-        totalSelectedCount: 3,
-        postMode: true,
-        showDeleted: false,
-        shareIndices: const [0, 1],
-        backupIndices: const [],
-        freeSpaceIndices: const [0],
-        downloadIndices: const [],
-        redownloadIndices: const [2],
-        recoverDeletedIndices: const [],
-      );
-      HistorySelectionActionItem? tapped;
+    testWidgets(
+      'shows only enabled actions in global order with delete far right and no more when <= 5',
+      (tester) async {
+        final model = HistorySelectionModel.fromIndices(
+          totalSelectedCount: 3,
+          postMode: true,
+          showDeleted: false,
+          shareIndices: const [0, 1],
+          backupIndices: const [],
+          freeSpaceIndices: const [0],
+          downloadIndices: const [],
+          redownloadIndices: const [2],
+          recoverDeletedIndices: const [],
+        );
+        HistorySelectionActionItem? tapped;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            bottomNavigationBar: AdaptiveIconSelectionBar(
-              model: model,
-              onAction: (item) => tapped = item,
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              bottomNavigationBar: AdaptiveIconSelectionBar(
+                model: model,
+                onAction: (item) => tapped = item,
+              ),
             ),
           ),
-        ),
-      );
+        );
 
-      expect(find.byKey(const Key('selection_action_share')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_backup')), findsNothing);
-      expect(find.byKey(const Key('selection_action_freeSpace')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_download')), findsNothing);
-      expect(find.byKey(const Key('selection_action_redownload')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_delete')), findsOneWidget);
-      expect(find.byKey(const Key('selection_more_btn')), findsNothing);
+        expect(find.byKey(const Key('selection_action_share')), findsOneWidget);
+        expect(find.byKey(const Key('selection_action_backup')), findsNothing);
+        expect(
+          find.byKey(const Key('selection_action_freeSpace')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('selection_action_download')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('selection_action_redownload')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('selection_action_delete')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('selection_more_btn')), findsNothing);
 
-      final shareX = tester.getTopLeft(find.byKey(const Key('selection_action_share'))).dx;
-      final freeX = tester.getTopLeft(find.byKey(const Key('selection_action_freeSpace'))).dx;
-      final redownloadX = tester.getTopLeft(find.byKey(const Key('selection_action_redownload'))).dx;
-      final deleteX = tester.getTopLeft(find.byKey(const Key('selection_action_delete'))).dx;
-      expect(shareX, lessThan(freeX));
-      expect(freeX, lessThan(redownloadX));
-      expect(redownloadX, lessThan(deleteX));
+        final shareX = tester
+            .getTopLeft(find.byKey(const Key('selection_action_share')))
+            .dx;
+        final freeX = tester
+            .getTopLeft(find.byKey(const Key('selection_action_freeSpace')))
+            .dx;
+        final redownloadX = tester
+            .getTopLeft(find.byKey(const Key('selection_action_redownload')))
+            .dx;
+        final deleteX = tester
+            .getTopLeft(find.byKey(const Key('selection_action_delete')))
+            .dx;
+        expect(shareX, lessThan(freeX));
+        expect(freeX, lessThan(redownloadX));
+        expect(redownloadX, lessThan(deleteX));
 
-      await tester.tap(find.byKey(const Key('selection_action_freeSpace')));
-      expect(tapped?.kind, HistorySelectionActionKind.freeSpace);
-    });
+        await tester.tap(find.byKey(const Key('selection_action_freeSpace')));
+        expect(tapped?.kind, HistorySelectionActionKind.freeSpace);
+      },
+    );
 
-    testWidgets('shows 4 non-delete + more + delete on 320dp narrow screen when > 5 actions enabled', (tester) async {
+    testWidgets('fits six equal touch slots of at least 48dp at 320dp', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(320, 640);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -183,12 +446,37 @@ void main() {
 
       expect(find.byKey(const Key('selection_action_share')), findsOneWidget);
       expect(find.byKey(const Key('selection_action_backup')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_freeSpace')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_download')), findsOneWidget);
+      expect(
+        find.byKey(const Key('selection_action_freeSpace')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('selection_action_download')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
       expect(find.byKey(const Key('selection_action_delete')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_redownload')), findsNothing);
-      expect(find.byKey(const Key('selection_action_recoverDeleted')), findsNothing);
+      expect(
+        find.byKey(const Key('selection_action_redownload')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('selection_action_recoverDeleted')),
+        findsNothing,
+      );
+
+      final slots = [
+        for (final name in ['share', 'backup', 'freeSpace', 'download'])
+          find.byKey(Key('selection_action_$name')),
+        find.byKey(const Key('selection_more_btn')),
+        find.byKey(const Key('selection_action_delete')),
+      ].map(tester.getRect).toList();
+      for (var i = 0; i < slots.length; i++) {
+        expect(slots[i].width, closeTo(slots.first.width, 0.001));
+        expect(slots[i].width, greaterThanOrEqualTo(48));
+        expect(slots[i].height, greaterThanOrEqualTo(48));
+        if (i > 0) expect(slots[i].left, closeTo(slots[i - 1].right, 0.001));
+      }
 
       // Badge 105 renders as 99+.
       expect(find.text('99+'), findsOneWidget);
@@ -197,9 +485,15 @@ void main() {
       expect(find.byTooltip('删除'), findsOneWidget);
 
       // More sits immediately left of delete.
-      final downloadX = tester.getTopLeft(find.byKey(const Key('selection_action_download'))).dx;
-      final moreX = tester.getTopLeft(find.byKey(const Key('selection_more_btn'))).dx;
-      final deleteX = tester.getTopLeft(find.byKey(const Key('selection_action_delete'))).dx;
+      final downloadX = tester
+          .getTopLeft(find.byKey(const Key('selection_action_download')))
+          .dx;
+      final moreX = tester
+          .getTopLeft(find.byKey(const Key('selection_more_btn')))
+          .dx;
+      final deleteX = tester
+          .getTopLeft(find.byKey(const Key('selection_action_delete')))
+          .dx;
       expect(downloadX, lessThan(moreX));
       expect(moreX, lessThan(deleteX));
 
@@ -213,162 +507,217 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('media grid mode shows up to 5 actions directly and overflows > 5 to far-right more', (tester) async {
-      final fiveModel = HistorySelectionModel.fromIndices(
-        totalSelectedCount: 3,
-        postMode: false,
-        showDeleted: false,
-        shareIndices: const [0],
-        backupIndices: const [0],
-        freeSpaceIndices: const [0],
-        downloadIndices: const [1],
-        redownloadIndices: const [2],
-        recoverDeletedIndices: const [],
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            bottomNavigationBar: AdaptiveIconSelectionBar(
-              model: fiveModel,
-              onAction: (_) {},
+    testWidgets(
+      'media grid mode shows up to 5 actions directly and overflows > 5 to far-right more',
+      (tester) async {
+        final fiveModel = HistorySelectionModel.fromIndices(
+          totalSelectedCount: 3,
+          postMode: false,
+          showDeleted: false,
+          shareIndices: const [0],
+          backupIndices: const [0],
+          freeSpaceIndices: const [0],
+          downloadIndices: const [1],
+          redownloadIndices: const [2],
+          recoverDeletedIndices: const [],
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              bottomNavigationBar: AdaptiveIconSelectionBar(
+                model: fiveModel,
+                onAction: (_) {},
+              ),
             ),
           ),
-        ),
-      );
-      expect(find.byKey(const Key('selection_action_share')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_freeSpace')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_download')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_redownload')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_delete')), findsNothing);
-      expect(find.byKey(const Key('selection_more_btn')), findsNothing);
-    });
+        );
+        expect(find.byKey(const Key('selection_action_share')), findsOneWidget);
+        expect(
+          find.byKey(const Key('selection_action_freeSpace')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('selection_action_download')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('selection_action_redownload')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('selection_action_delete')), findsNothing);
+        expect(find.byKey(const Key('selection_more_btn')), findsNothing);
+      },
+    );
 
-    testWidgets('keeps delete fixed on far right and preceding buttons stationary when actions change', (tester) async {
-      tester.view.physicalSize = const Size(360, 640);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
+    testWidgets(
+      'keeps delete fixed on far right and preceding buttons stationary when actions change',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
 
-      final before = HistorySelectionModel.fromIndices(
-        totalSelectedCount: 2,
-        postMode: true,
-        showDeleted: false,
-        shareIndices: const [0],
-        backupIndices: const [0],
-        freeSpaceIndices: const [0],
-        downloadIndices: const [],
-        redownloadIndices: const [],
-        recoverDeletedIndices: const [],
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            bottomNavigationBar: AdaptiveIconSelectionBar(
-              model: before,
-              onAction: (_) {},
+        final before = HistorySelectionModel.fromIndices(
+          totalSelectedCount: 2,
+          postMode: true,
+          showDeleted: false,
+          shareIndices: const [0],
+          backupIndices: const [0],
+          freeSpaceIndices: const [0],
+          downloadIndices: const [],
+          redownloadIndices: const [],
+          recoverDeletedIndices: const [],
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              bottomNavigationBar: AdaptiveIconSelectionBar(
+                model: before,
+                onAction: (_) {},
+              ),
             ),
           ),
-        ),
-      );
-      final shareBefore = tester.getTopLeft(find.byKey(const Key('selection_action_share'))).dx;
-      final freeBefore = tester.getTopLeft(find.byKey(const Key('selection_action_freeSpace'))).dx;
-      final deleteBefore = tester.getTopLeft(find.byKey(const Key('selection_action_delete'))).dx;
+        );
+        final shareBefore = tester
+            .getTopLeft(find.byKey(const Key('selection_action_share')))
+            .dx;
+        final freeBefore = tester
+            .getTopLeft(find.byKey(const Key('selection_action_freeSpace')))
+            .dx;
+        final deleteBefore = tester
+            .getTopLeft(find.byKey(const Key('selection_action_delete')))
+            .dx;
 
-      // Remove backup (in between share and freeSpace); share and delete must not move.
-      final after = HistorySelectionModel.fromIndices(
-        totalSelectedCount: 2,
-        postMode: true,
-        showDeleted: false,
-        shareIndices: const [0],
-        backupIndices: const [],
-        freeSpaceIndices: const [0],
-        downloadIndices: const [],
-        redownloadIndices: const [],
-        recoverDeletedIndices: const [],
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            bottomNavigationBar: AdaptiveIconSelectionBar(
-              model: after,
-              onAction: (_) {},
+        // Remove backup (in between share and freeSpace); share and delete must not move.
+        final after = HistorySelectionModel.fromIndices(
+          totalSelectedCount: 2,
+          postMode: true,
+          showDeleted: false,
+          shareIndices: const [0],
+          backupIndices: const [],
+          freeSpaceIndices: const [0],
+          downloadIndices: const [],
+          redownloadIndices: const [],
+          recoverDeletedIndices: const [],
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              bottomNavigationBar: AdaptiveIconSelectionBar(
+                model: after,
+                onAction: (_) {},
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      final shareAfter = tester.getTopLeft(find.byKey(const Key('selection_action_share'))).dx;
-      final freeAfter = tester.getTopLeft(find.byKey(const Key('selection_action_freeSpace'))).dx;
-      final deleteAfter = tester.getTopLeft(find.byKey(const Key('selection_action_delete'))).dx;
-      expect(shareAfter, shareBefore);
-      expect(deleteAfter, deleteBefore);
-      expect(freeAfter, lessThan(freeBefore));
-    });
+        final shareAfter = tester
+            .getTopLeft(find.byKey(const Key('selection_action_share')))
+            .dx;
+        final freeAfter = tester
+            .getTopLeft(find.byKey(const Key('selection_action_freeSpace')))
+            .dx;
+        final deleteAfter = tester
+            .getTopLeft(find.byKey(const Key('selection_action_delete')))
+            .dx;
+        expect(shareAfter, shareBefore);
+        expect(deleteAfter, deleteBefore);
+        expect(freeAfter, lessThan(freeBefore));
+      },
+    );
 
-    testWidgets('long-pressing icon buttons shows tooltip overlay including partial count', (tester) async {
-      final model = HistorySelectionModel.fromIndices(
-        totalSelectedCount: 5,
-        postMode: true,
-        showDeleted: false,
-        shareIndices: const [0, 2],
-        backupIndices: const [],
-        freeSpaceIndices: const [],
-        downloadIndices: const [],
-        redownloadIndices: const [],
-        recoverDeletedIndices: const [],
-      );
+    testWidgets(
+      'long-pressing icon buttons shows tooltip overlay including partial count',
+      (tester) async {
+        final model = HistorySelectionModel.fromIndices(
+          totalSelectedCount: 5,
+          postMode: true,
+          showDeleted: false,
+          shareIndices: const [0, 2],
+          backupIndices: const [],
+          freeSpaceIndices: const [],
+          downloadIndices: const [],
+          redownloadIndices: const [],
+          recoverDeletedIndices: const [],
+        );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            bottomNavigationBar: AdaptiveIconSelectionBar(
-              model: model,
-              onAction: (_) {},
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              bottomNavigationBar: AdaptiveIconSelectionBar(
+                model: model,
+                onAction: (_) {},
+              ),
             ),
           ),
-        ),
-      );
+        );
 
-      await tester.longPress(find.byKey(const Key('selection_action_share')));
-      await tester.pump(const Duration(milliseconds: 800));
-      expect(find.text('分享 (2/5)'), findsOneWidget);
+        await tester.longPress(find.byKey(const Key('selection_action_share')));
+        await tester.pump(const Duration(milliseconds: 800));
+        expect(find.text('分享 (2/5)'), findsOneWidget);
 
-      await tester.longPress(find.byKey(const Key('selection_action_delete')));
-      await tester.pump(const Duration(milliseconds: 800));
-      expect(find.text('删除'), findsOneWidget);
-    });
+        await tester.longPress(
+          find.byKey(const Key('selection_action_delete')),
+        );
+        await tester.pump(const Duration(milliseconds: 800));
+        expect(find.text('删除'), findsOneWidget);
+      },
+    );
   });
 
   group('v1.16.1 HistoryPage Scheme B integration', () {
-    testWidgets('HistoryPage defaults to Scheme B: lost post shows redownload + delete icons and no more button', (tester) async {
-      SelectionBarStyleController.set(SelectionBarStyle.b);
-      addTearDown(() => SelectionBarStyleController.set(SelectionBarStyle.b));
-      _installHarness(tester);
-      tester.view.physicalSize = const Size(1170, 2532);
-      tester.view.devicePixelRatio = 3;
-      addTearDown(tester.view.reset);
+    testWidgets(
+      'HistoryPage defaults to Scheme B: lost post shows redownload and delete, and select all opens batch delete',
+      (tester) async {
+        SelectionBarStyleController.set(SelectionBarStyle.b);
+        addTearDown(() => SelectionBarStyleController.set(SelectionBarStyle.b));
+        _installHarness(tester);
+        tester.view.physicalSize = const Size(1170, 2532);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
 
-      await tester.runAsync(() async {
-        final db = await HistoryDb.instance(dbPath: ':memory:');
-        HistoryDb.setInstanceForTesting(db);
-        await db.clear();
-        await db.upsert(_post('lost_b1', '丢失帖子B', status: FileStatus.notFound));
-      });
+        await tester.runAsync(() async {
+          final db = await HistoryDb.instance(dbPath: ':memory:');
+          HistoryDb.setInstanceForTesting(db);
+          await db.clear();
+          await db.upsert(
+            _post('lost_b1', '丢失帖子B', status: FileStatus.notFound),
+          );
+          await db.upsert(
+            _post('lost_b2', '第二个丢失帖子', status: FileStatus.notFound),
+          );
+        });
 
-      await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await _settle(tester, steps: 12);
+        await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+        await _settle(tester, steps: 12);
 
-      await tester.longPress(find.text('丢失帖子B'));
-      await _settle(tester, steps: 6);
+        await tester.longPress(find.text('丢失帖子B'));
+        await _settle(tester, steps: 6);
 
-      expect(find.byType(AdaptiveIconSelectionBar), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_redownload')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_delete')), findsOneWidget);
-      expect(find.byKey(const Key('selection_action_share')), findsNothing);
-      expect(find.byKey(const Key('selection_more_btn')), findsNothing);
-      expect(find.byTooltip('重下'), findsOneWidget);
-      expect(find.byTooltip('删除'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
+        expect(find.byType(AdaptiveIconSelectionBar), findsOneWidget);
+        expect(
+          find.byKey(const Key('selection_action_redownload')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('selection_action_delete')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('selection_action_share')), findsNothing);
+        expect(find.byKey(const Key('selection_more_btn')), findsNothing);
+        expect(find.byTooltip('重下'), findsOneWidget);
+        expect(find.byTooltip('删除'), findsOneWidget);
+        await tester.tap(find.text('全选'));
+        await tester.pump();
+        expect(find.text('已选 2 项'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('selection_action_delete')));
+        await _settle(tester, steps: 6);
+        expect(find.text('删除 2 条记录？'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await _settle(tester, steps: 6);
+        expect(find.text('删除 2 条记录？'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }
