@@ -17,6 +17,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../core/dev_log.dart';
 import '../core/models.dart';
+import '../models/history_selection_model.dart';
 import '../services/auth.dart';
 import '../services/creator_sort.dart';
 import '../services/download_manager.dart';
@@ -33,6 +34,7 @@ import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
 import '../services/history_io.dart';
 import '../services/history_scroll_memory.dart';
+import '../services/selection_bar_style.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
@@ -55,12 +57,15 @@ import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/history_selection_bars.dart';
 import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
 import 'download_queue_page.dart';
 import 'upload_queue_page.dart';
 import 'login_page.dart';
 import 'preview_page.dart';
+
+export '../models/history_selection_model.dart';
 
 @visibleForTesting
 Widget historyGroupSliver({
@@ -88,16 +93,6 @@ String historyItemCountRange(int count) => count >= 10
     ? '2–4 项'
     : '1 项';
 
-enum HistorySelectionActionKind {
-  download,
-  share,
-  backup,
-  freeSpace,
-  redownload,
-  recoverDeleted,
-  delete,
-}
-
 /// One button of the multi-select bar: what it does, its label, and the
 /// positions in the selection it runs on.
 @visibleForTesting
@@ -115,6 +110,16 @@ class HistorySelectionAction {
   final List<int> targetIndices;
   final int? badgeCount;
   final bool enabled;
+
+  factory HistorySelectionAction.fromModelItem(
+    HistorySelectionActionItem item,
+  ) => HistorySelectionAction(
+    item.kind,
+    item.label,
+    item.targetIndices,
+    badgeCount: item.badgeCount,
+    enabled: item.enabled,
+  );
 }
 
 /// Decides which buttons the multi-select bar offers.
@@ -164,6 +169,118 @@ String buildPartialMoreActionConfirmMessage({
   };
 }
 
+HistorySelectionModel _buildSelectionModelFromFlags({
+  required List<bool> recoverable,
+  required List<bool> cloudOnly,
+  required bool postMode,
+  bool showDeleted = false,
+  List<bool>? shareable,
+  List<bool>? backupable,
+  List<int> freeableFileCounts = const [],
+  List<bool>? deletedRecoverable,
+}) {
+  final total = recoverable.length;
+  if (total == 0) {
+    return HistorySelectionModel.fromIndices(
+      totalSelectedCount: 0,
+      postMode: postMode,
+      showDeleted: showDeleted,
+      shareIndices: const [],
+      backupIndices: const [],
+      freeSpaceIndices: const [],
+      downloadIndices: const [],
+      redownloadIndices: const [],
+      recoverDeletedIndices: const [],
+    );
+  }
+  final shareIndices = shareable == null
+      ? [
+          for (var i = 0; i < total; i++)
+            if (recoverable[i]) i,
+        ]
+      : [
+          for (var i = 0; i < total; i++)
+            if (i < shareable.length && shareable[i]) i,
+        ];
+  final backupIndices = backupable == null
+      ? [
+          for (var i = 0; i < total; i++)
+            if (recoverable[i]) i,
+        ]
+      : [
+          for (var i = 0; i < total; i++)
+            if (i < backupable.length && backupable[i]) i,
+        ];
+  final freeSpaceIndices = [
+    for (var i = 0; i < total; i++)
+      if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
+  ];
+  final downloadIndices = [
+    for (var i = 0; i < total; i++)
+      if (i < cloudOnly.length && cloudOnly[i]) i,
+  ];
+  final redownloadIndices = [
+    for (var i = 0; i < total; i++)
+      if (!recoverable[i]) i,
+  ];
+  final recoverDeletedIndices = [
+    for (var i = 0; i < total; i++)
+      if (deletedRecoverable != null &&
+          i < deletedRecoverable.length &&
+          deletedRecoverable[i])
+        i,
+  ];
+  return HistorySelectionModel.fromIndices(
+    totalSelectedCount: total,
+    postMode: postMode,
+    showDeleted: showDeleted,
+    shareIndices: shareIndices,
+    backupIndices: backupIndices,
+    freeSpaceIndices: freeSpaceIndices,
+    downloadIndices: downloadIndices,
+    redownloadIndices: redownloadIndices,
+    recoverDeletedIndices: recoverDeletedIndices,
+  );
+}
+
+List<HistorySelectionAction> historySelectionActionsFromModel(
+  HistorySelectionModel model,
+) {
+  if (model.totalSelectedCount == 0) return const [];
+  final byKind = {for (final a in model.allActions) a.kind: a};
+  final share = byKind[HistorySelectionActionKind.share]!;
+  final backup = byKind[HistorySelectionActionKind.backup]!;
+  final freeSpace = byKind[HistorySelectionActionKind.freeSpace]!;
+  final delete = byKind[HistorySelectionActionKind.delete]!;
+  return [
+    if (model.postMode || share.enabled)
+      HistorySelectionAction.fromModelItem(share),
+    if (model.postMode) HistorySelectionAction.fromModelItem(backup),
+    if (model.postMode || freeSpace.enabled)
+      HistorySelectionAction.fromModelItem(freeSpace),
+    if (model.postMode) HistorySelectionAction.fromModelItem(delete),
+  ];
+}
+
+List<HistorySelectionAction> historySelectionMoreActionsFromModel(
+  HistorySelectionModel model,
+) {
+  if (model.totalSelectedCount == 0) return const [];
+  final byKind = {for (final a in model.allActions) a.kind: a};
+  return [
+    HistorySelectionAction.fromModelItem(
+      byKind[HistorySelectionActionKind.download]!,
+    ),
+    HistorySelectionAction.fromModelItem(
+      byKind[HistorySelectionActionKind.redownload]!,
+    ),
+    if (model.showDeleted)
+      HistorySelectionAction.fromModelItem(
+        byKind[HistorySelectionActionKind.recoverDeleted]!,
+      ),
+  ];
+}
+
 List<HistorySelectionAction> historySelectionActions({
   required List<bool> recoverable,
   required List<bool> cloudOnly,
@@ -173,62 +290,15 @@ List<HistorySelectionAction> historySelectionActions({
   List<bool>? backupable,
   List<int> freeableFileCounts = const [],
 }) {
-  final total = recoverable.length;
-  if (total == 0) return const [];
-  int? partialBadge(int count) => (count <= 0 || count == total) ? null : count;
-  final kept = [
-    for (var i = 0; i < total; i++)
-      if (recoverable[i]) i,
-  ];
-  final canShare = shareable == null
-      ? kept
-      : [
-          for (var i = 0; i < total; i++)
-            if (i < shareable.length && shareable[i]) i,
-        ];
-  final canBackup = backupable == null
-      ? kept
-      : [
-          for (var i = 0; i < total; i++)
-            if (i < backupable.length && backupable[i]) i,
-        ];
-  final freeableTargets = [
-    for (var i = 0; i < total; i++)
-      if (i < freeableFileCounts.length && freeableFileCounts[i] > 0) i,
-  ];
-  final allIndices = List<int>.unmodifiable(List.generate(total, (i) => i));
-  return [
-    if (postMode || canShare.isNotEmpty)
-      HistorySelectionAction(
-        HistorySelectionActionKind.share,
-        '分享',
-        canShare,
-        badgeCount: partialBadge(canShare.length),
-        enabled: canShare.isNotEmpty,
-      ),
-    if (postMode)
-      HistorySelectionAction(
-        HistorySelectionActionKind.backup,
-        '备份',
-        canBackup,
-        badgeCount: partialBadge(canBackup.length),
-        enabled: canBackup.isNotEmpty,
-      ),
-    if (postMode || freeableTargets.isNotEmpty)
-      HistorySelectionAction(
-        HistorySelectionActionKind.freeSpace,
-        '释放',
-        freeableTargets,
-        badgeCount: partialBadge(freeableTargets.length),
-        enabled: freeableTargets.isNotEmpty,
-      ),
-    if (postMode)
-      HistorySelectionAction(
-        HistorySelectionActionKind.delete,
-        '删除',
-        allIndices,
-      ),
-  ];
+  final model = _buildSelectionModelFromFlags(
+    recoverable: recoverable,
+    cloudOnly: cloudOnly,
+    postMode: postMode,
+    shareable: shareable,
+    backupable: backupable,
+    freeableFileCounts: freeableFileCounts,
+  );
+  return historySelectionActionsFromModel(model);
 }
 
 /// Secondary actions shown inside the far-right "更多" (⋮) menu of
@@ -239,62 +309,15 @@ List<HistorySelectionAction> historySelectionMoreActions({
   required bool showDeleted,
   List<bool>? deletedRecoverable,
 }) {
-  final total = recoverable.length;
-  if (total == 0) return const [];
-  int? partialBadge(int count) => (count <= 0 || count == total) ? null : count;
-  final cloud = [
-    for (var i = 0; i < total; i++)
-      if (i < cloudOnly.length && cloudOnly[i]) i,
-  ];
-  final lost = [
-    for (var i = 0; i < total; i++)
-      if (!recoverable[i]) i,
-  ];
-  final recoverDeleted = [
-    for (var i = 0; i < total; i++)
-      if (deletedRecoverable != null &&
-          i < deletedRecoverable.length &&
-          deletedRecoverable[i])
-        i,
-  ];
-  return [
-    HistorySelectionAction(
-      HistorySelectionActionKind.download,
-      '下载到本机',
-      cloud,
-      badgeCount: partialBadge(cloud.length),
-      enabled: cloud.isNotEmpty,
-    ),
-    HistorySelectionAction(
-      HistorySelectionActionKind.redownload,
-      '重下',
-      lost,
-      badgeCount: partialBadge(lost.length),
-      enabled: lost.isNotEmpty,
-    ),
-    if (showDeleted)
-      HistorySelectionAction(
-        HistorySelectionActionKind.recoverDeleted,
-        '找回',
-        recoverDeleted,
-        badgeCount: partialBadge(recoverDeleted.length),
-        enabled: recoverDeleted.isNotEmpty,
-      ),
-  ];
+  final model = _buildSelectionModelFromFlags(
+    recoverable: recoverable,
+    cloudOnly: cloudOnly,
+    postMode: true,
+    showDeleted: showDeleted,
+    deletedRecoverable: deletedRecoverable,
+  );
+  return historySelectionMoreActionsFromModel(model);
 }
-
-/// The icon of a multi-select action.
-IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
-    switch (kind) {
-      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
-      HistorySelectionActionKind.share => Icons.share,
-      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
-      HistorySelectionActionKind.freeSpace => Icons.cleaning_services_outlined,
-      HistorySelectionActionKind.redownload => Icons.refresh,
-      HistorySelectionActionKind.recoverDeleted =>
-        Icons.restore_from_trash_outlined,
-      HistorySelectionActionKind.delete => Icons.delete_outline,
-    };
 
 /// Bottom bar of the history multi-select mode, one button per action plus
 /// an optional "更多" overflow menu on the far right.
@@ -511,15 +534,20 @@ class HistoryPage extends StatefulWidget {
     this.onGoParse,
     this.onRedownloadPost,
     this.onSelectionModeChanged,
+    this.isActive = true,
+    this.navigationBottomInset,
+    this.navigationBarHeight,
     this.deletedSourceResolver = resolveDeletedSource,
   });
 
   final VoidCallback? onGoParse;
   final ValueChanged<String>? onRedownloadPost;
 
-  /// Notifies the shell to hide its bottom navigation while multi-select is
-  /// active (the page renders its own action bar in that state).
+  /// Lets the shell hide navigation while the page supplies selection actions.
   final ValueChanged<bool>? onSelectionModeChanged;
+  final bool isActive;
+  final double? navigationBottomInset;
+  final double? navigationBarHeight;
   final Future<DeletedSource> Function(HistoryRecord) deletedSourceResolver;
 
   @override
@@ -564,6 +592,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String? _author;
 
   bool _selectionMode = false;
+  final _selectionOverlay = OverlayPortalController();
+  final _selectionPanelKey = GlobalKey();
+  final _selectionViewportKey = GlobalKey();
+  double _selectionPanelOverlap = 0;
+  bool _selectionPanelGrew = false;
+  String? _selectionFocusKey;
 
   /// The [ModeSwitch] measurement of the switch in progress (v1.11 batch 3).
   ModeSwitchProbe? _modeSwitch;
@@ -617,6 +651,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    SelectionBarStyleController.notifier.addListener(_selectionStyleChanged);
     WidgetsBinding.instance.addObserver(this);
     GalleryLocatorService.instance.addListener(_onLocatorChanged);
     HostBridge.historyRevision.addListener(_onHostHistoryChanged);
@@ -805,6 +840,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    SelectionBarStyleController.notifier.removeListener(_selectionStyleChanged);
     _highlightTimer?.cancel();
     _historyRefresh.dispose();
     _modeSwitch?.dispose();
@@ -1791,8 +1827,87 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _selected
         ..clear()
         ..add(key);
+      _selectionFocusKey = _hasSelectionPanel ? key : null;
     });
+    _selectionOverlay.show();
     widget.onSelectionModeChanged?.call(true);
+    _checkSelectionPanel(reveal: true);
+  }
+
+  bool get _hasSelectionPanel => switch (SelectionBarStyleController.current) {
+    SelectionBarStyle.c || SelectionBarStyle.d => true,
+    _ => false,
+  };
+
+  double get _selectionFooterSpace => _selectionMode && _hasSelectionPanel
+      ? (_selectionPanelOverlap + 12).clamp(0.0, double.infinity)
+      : 0;
+
+  SliverToBoxAdapter _selectionFooter(double spacing) => SliverToBoxAdapter(
+    child: SizedBox(
+      key: const Key('history_selection_footer'),
+      height: spacing + _selectionFooterSpace,
+    ),
+  );
+
+  void _selectionStyleChanged() {
+    if (!_selectionMode) return;
+    setState(() {
+      _selectionPanelOverlap = 0;
+      _selectionPanelGrew = false;
+      _selectionFocusKey = null;
+    });
+    _checkSelectionPanel();
+  }
+
+  void _checkSelectionPanel({bool reveal = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_selectionMode || !_hasSelectionPanel) return;
+      final panel = _selectionPanelKey.currentContext?.findRenderObject();
+      final viewport = _selectionViewportKey.currentContext?.findRenderObject();
+      if (panel is! RenderBox ||
+          !panel.hasSize ||
+          viewport is! RenderBox ||
+          !viewport.hasSize) {
+        return;
+      }
+      final panelTop = panel.localToGlobal(Offset.zero).dy;
+      final viewportBottom = viewport
+          .localToGlobal(Offset(0, viewport.size.height))
+          .dy;
+      final overlap = viewportBottom - panelTop;
+      if (overlap != _selectionPanelOverlap) {
+        _selectionPanelGrew |= overlap > _selectionPanelOverlap;
+        setState(() => _selectionPanelOverlap = overlap);
+        if (reveal) {
+          _checkSelectionPanel(reveal: true);
+          return;
+        }
+      }
+      if (!reveal) return;
+
+      final focusKey = _selectionFocusKey;
+      final grew = _selectionPanelGrew;
+      _selectionFocusKey = null;
+      _selectionPanelGrew = false;
+      if (focusKey == null || !grew || !_activeAttached) return;
+      final card = _anchors[focusKey]?.currentContext?.findRenderObject();
+      if (card is! RenderBox || !card.hasSize) return;
+      final cardBottom = card.localToGlobal(Offset(0, card.size.height)).dy;
+      if (cardBottom <= panelTop) return;
+      final position = _activeController.position;
+      final target = (position.pixels + cardBottom - panelTop + 12).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      unawaited(
+        position.animateTo(
+          target,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    });
   }
 
   FreeSpaceLocalEstimate _freeableEstimateForRecord(
@@ -1949,8 +2064,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _exitSelection() {
     setState(() {
       _selectionMode = false;
+      _selectionPanelOverlap = 0;
+      _selectionPanelGrew = false;
+      _selectionFocusKey = null;
       _selected.clear();
     });
+    _selectionOverlay.hide();
     widget.onSelectionModeChanged?.call(false);
   }
 
@@ -1962,6 +2081,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _selected.add(key);
       }
     });
+    if (SelectionBarStyleController.current == SelectionBarStyle.d) {
+      _selectionFocusKey = key;
+      _selectionPanelGrew = false;
+    }
   }
 
   /// The set of all selectable keys in the current view.
@@ -1984,6 +2107,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _selectAll() {
     final keys = _allKeys;
     setState(() {
+      _selectionFocusKey = null;
       if (_selected.length == keys.length) {
         _selected.clear();
       } else {
@@ -3029,43 +3153,102 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: !_selectionMode,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _selectionMode) _exitSelection();
-      },
-      child: Scaffold(
-        appBar: _selectionMode ? _selectionAppBar() : _appBar(),
-        body: Column(
-          children: [
-            _permissionBanners(),
-            _videoBackfillHintBanner(),
-            if (!_selectionMode) _viewSwitcher(),
-            if (!_selectionMode) _activeFilterBar(),
-            if (_searchOpen && !_selectionMode) _searchField(),
-            Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(child: _body()),
-                  if (!_selectionMode)
-                    Positioned(
-                      top: 12,
-                      left: 0,
-                      right: 0,
-                      child: Center(child: _buildNewContentBanner()),
-                    ),
-                  if (!_selectionMode)
-                    Positioned(
-                      right: 16,
-                      bottom: 20,
-                      child: _buildScrollToTopButton(),
-                    ),
-                ],
+    final style = SelectionBarStyleController.current;
+    final legacy = style == SelectionBarStyle.legacy;
+    final preserveFilters = !_selectionMode || !legacy;
+    return OverlayPortal(
+      controller: _selectionOverlay,
+      overlayChildBuilder: (context) {
+        if (!_selectionMode || legacy || !widget.isActive) {
+          return const SizedBox.shrink();
+        }
+        final media = MediaQuery.of(context);
+        return Align(
+          alignment: Alignment.bottomCenter,
+          child: MediaQuery(
+            data: media.copyWith(
+              padding: media.padding.copyWith(
+                bottom: widget.navigationBottomInset ?? media.padding.bottom,
               ),
             ),
-          ],
+            child: _hasSelectionPanel
+                ? NotificationListener<SizeChangedLayoutNotification>(
+                    onNotification: (_) {
+                      _checkSelectionPanel();
+                      return true;
+                    },
+                    child: SizeChangedLayoutNotifier(
+                      key: _selectionPanelKey,
+                      child: _selectionBottomBar(style),
+                    ),
+                  )
+                : _selectionBottomBar(style),
+          ),
+        );
+      },
+      child: PopScope(
+        canPop: !_selectionMode,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _selectionMode) _exitSelection();
+        },
+        child: Scaffold(
+          appBar: _selectionMode ? _selectionAppBar() : _appBar(),
+          body: Column(
+            children: [
+              _permissionBanners(),
+              _videoBackfillHintBanner(),
+              if (preserveFilters)
+                ExcludeSemantics(
+                  excluding: _selectionMode,
+                  child: IgnorePointer(
+                    ignoring: _selectionMode,
+                    child: Column(
+                      children: [
+                        _viewSwitcher(),
+                        _activeFilterBar(),
+                        if (_searchOpen) _searchField(),
+                      ],
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: Stack(
+                  key: _selectionViewportKey,
+                  children: [
+                    Positioned.fill(
+                      child: NotificationListener<UserScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification.depth == 0 &&
+                              notification.direction != ScrollDirection.idle) {
+                            _selectionFocusKey = null;
+                          }
+                          return false;
+                        },
+                        child: _body(),
+                      ),
+                    ),
+                    if (!_selectionMode)
+                      Positioned(
+                        top: 12,
+                        left: 0,
+                        right: 0,
+                        child: Center(child: _buildNewContentBanner()),
+                      ),
+                    if (!_selectionMode)
+                      Positioned(
+                        right: 16,
+                        bottom: 20,
+                        child: _buildScrollToTopButton(),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          bottomNavigationBar: _selectionMode && legacy
+              ? _selectionBottomBar(style)
+              : null,
         ),
-        bottomNavigationBar: _selectionMode ? _selectionBottomBar() : null,
       ),
     );
   }
@@ -3078,11 +3261,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Widget _queueCircleButton({
     required Key key,
     required IconData icon,
+    required Color iconColor,
     required String tooltip,
     required VoidCallback onTap,
     int count = 0,
     bool failed = false,
-    Color? iconColor,
   }) {
     return Padding(
       key: key,
@@ -3156,12 +3339,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       builder: (context, summary, _) {
         final activeCount = summary.activeCount;
         final hasFailed = summary.failedCount > 0;
-        final isDark = Theme.of(context).brightness == Brightness.dark;
         return _queueCircleButton(
           key: const Key('upload_queue_button'),
           icon: Icons.cloud_upload_outlined,
-          // Blue upload glyph: #1E88E5 light / #64B5F6 dark (build 105).
-          iconColor: isDark ? const Color(0xFF64B5F6) : const Color(0xFF1E88E5),
+          iconColor: AppTokens.selectionActionColor(
+            context,
+            HistorySelectionActionKind.backup,
+          ),
           tooltip: activeCount > 0
               ? '云备份队列（$activeCount 项进行中/排队）'
               : (hasFailed ? '云备份队列（有失败任务）' : '云备份队列'),
@@ -3189,6 +3373,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           return _queueCircleButton(
             key: const Key('download_queue_button'),
             icon: Icons.download_for_offline_outlined,
+            iconColor: AppTokens.selectionActionColor(
+              context,
+              HistorySelectionActionKind.download,
+            ),
             tooltip: count > 0 ? '下载队列（$count 个待完成）' : '下载队列',
             onTap: () async {
               await Navigator.of(context).push(
@@ -3333,57 +3521,86 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         DriveBackupState.done;
   }
 
-  Widget _selectionBottomBar() {
+  Widget _selectionBottomBar(SelectionBarStyle style) {
     final targets = _selectionTargets();
-    final recoverableFlags = [
-      for (final target in targets)
-        _canRecoverFiles(target.record, target.files),
-    ];
-    final cloudOnlyFlags = [
-      for (final target in targets)
-        target.files.any((f) => _inCloudOnlyFilter(target.record, f)),
-    ];
-    final deletedRecoverableFlags = [
-      for (var i = 0; i < targets.length; i++)
-        targets[i].record.isDeleted && recoverableFlags[i],
-    ];
-    return HistorySelectionBar(
-      actions: historySelectionActions(
-        recoverable: recoverableFlags,
-        shareable: [for (final target in targets) _canShareTarget(target)],
-        backupable: [for (final target in targets) _canBackupTarget(target)],
-        cloudOnly: cloudOnlyFlags,
-        cloudOnlyFilter: _backupFilter == BackupStatusFilter.cloudOnly,
-        postMode: _view != HistoryView.all,
-        freeableFileCounts: [
-          for (final target in targets)
-            _freeableEstimateForRecord(
-              target.record,
-              onlyItemIndices: target.itemIndex == null
-                  ? null
-                  : {target.itemIndex!},
-            ).fileCount,
-        ],
-      ),
-      moreActions: historySelectionMoreActions(
-        recoverable: recoverableFlags,
-        cloudOnly: cloudOnlyFlags,
-        showDeleted: _showDeleted,
-        deletedRecoverable: deletedRecoverableFlags,
-      ),
-      onAction: (action) => _runSelectionAction(
-        action.kind,
-        [for (final i in action.targetIndices) targets[i]],
-        totalSelectedCount: targets.length,
-        cloudOnlySkippedCount: targets
-            .where(
-              (t) =>
-                  !_canShareTarget(t) &&
-                  t.files.any((f) => _inCloudOnlyFilter(t.record, f)),
-            )
-            .length,
-      ),
+    final shareIndices = <int>[];
+    final backupIndices = <int>[];
+    final freeSpaceIndices = <int>[];
+    final downloadIndices = <int>[];
+    final redownloadIndices = <int>[];
+    final recoverDeletedIndices = <int>[];
+    var cloudOnlySkippedCount = 0;
+
+    for (var i = 0; i < targets.length; i++) {
+      final target = targets[i];
+      final recoverable = _canRecoverFiles(target.record, target.files);
+      final canShare = _canShareTarget(target);
+      final hasCloudOnly = target.files.any(
+        (f) => _inCloudOnlyFilter(target.record, f),
+      );
+      if (canShare) shareIndices.add(i);
+      if (!canShare && hasCloudOnly) cloudOnlySkippedCount++;
+      if (_canBackupTarget(target)) backupIndices.add(i);
+      final freeableCount = _freeableEstimateForRecord(
+        target.record,
+        onlyItemIndices: target.itemIndex == null ? null : {target.itemIndex!},
+      ).fileCount;
+      if (freeableCount > 0) freeSpaceIndices.add(i);
+      if (hasCloudOnly) downloadIndices.add(i);
+      if (!recoverable) redownloadIndices.add(i);
+      if (target.record.isDeleted && recoverable) {
+        recoverDeletedIndices.add(i);
+      }
+    }
+
+    final model = HistorySelectionModel.fromIndices(
+      totalSelectedCount: targets.length,
+      postMode: _view != HistoryView.all,
+      showDeleted: _showDeleted,
+      shareIndices: shareIndices,
+      backupIndices: backupIndices,
+      freeSpaceIndices: freeSpaceIndices,
+      downloadIndices: downloadIndices,
+      redownloadIndices: redownloadIndices,
+      recoverDeletedIndices: recoverDeletedIndices,
     );
+
+    void dispatch(HistorySelectionActionKind kind, List<int> indices) {
+      _runSelectionAction(
+        kind,
+        [for (final i in indices) targets[i]],
+        totalSelectedCount: targets.length,
+        cloudOnlySkippedCount: cloudOnlySkippedCount,
+      );
+    }
+
+    final navigationHeight = widget.navigationBarHeight;
+    final barContentHeight = navigationHeight == null
+        ? kBottomNavigationBarHeight
+        : navigationHeight - (widget.navigationBottomInset ?? 0);
+    return switch (style) {
+      SelectionBarStyle.a => FixedIconSelectionBar(
+        model: model,
+        contentHeight: barContentHeight,
+        onAction: (item) => dispatch(item.kind, item.targetIndices),
+      ),
+      SelectionBarStyle.b => AdaptiveIconSelectionBar(
+        model: model,
+        contentHeight: barContentHeight,
+        onAction: (item) => dispatch(item.kind, item.targetIndices),
+      ),
+      SelectionBarStyle.c || SelectionBarStyle.d => PanelSelectionBar(
+        model: model,
+        onAction: (item) => dispatch(item.kind, item.targetIndices),
+        grid: style == SelectionBarStyle.c,
+        onSizeSettled: () => _checkSelectionPanel(reveal: true),
+      ),
+      SelectionBarStyle.legacy => HistorySelectionBar(
+        actions: historySelectionActionsFromModel(model),
+        moreActions: historySelectionMoreActionsFromModel(model),
+        onAction: (action) => dispatch(action.kind, action.targetIndices),
+      ),
+    };
   }
 
   Future<void> _runSelectionAction(
@@ -4552,7 +4769,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   },
                 ),
               ),
-            const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            _selectionFooter(96),
           ],
         ),
       ),
@@ -4730,7 +4947,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            const SliverToBoxAdapter(child: SizedBox(height: 24)),
+            _selectionFooter(24),
           ],
         ),
       ),
@@ -4829,7 +5046,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   },
                 ),
               ),
-            const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            _selectionFooter(96),
           ],
         ),
       ),

@@ -1,0 +1,176 @@
+import 'package:flutter/material.dart';
+
+enum HistorySelectionActionKind {
+  download,
+  share,
+  backup,
+  freeSpace,
+  redownload,
+  recoverDeleted,
+  delete,
+}
+
+/// The icon of a multi-select action.
+IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
+    switch (kind) {
+      HistorySelectionActionKind.download => Icons.cloud_download_outlined,
+      HistorySelectionActionKind.share => Icons.share,
+      HistorySelectionActionKind.backup => Icons.cloud_upload_outlined,
+      HistorySelectionActionKind.freeSpace => Icons.cleaning_services_outlined,
+      HistorySelectionActionKind.redownload => Icons.refresh,
+      HistorySelectionActionKind.recoverDeleted =>
+        Icons.restore_from_trash_outlined,
+      HistorySelectionActionKind.delete => Icons.delete_outline,
+    };
+
+String historySelectionActionLabel(HistorySelectionActionKind kind) =>
+    switch (kind) {
+      HistorySelectionActionKind.share => '分享',
+      HistorySelectionActionKind.backup => '备份',
+      HistorySelectionActionKind.freeSpace => '释放',
+      HistorySelectionActionKind.download => '下载到本机',
+      HistorySelectionActionKind.redownload => '重下',
+      HistorySelectionActionKind.recoverDeleted => '找回',
+      HistorySelectionActionKind.delete => '删除',
+    };
+
+/// One action item computed by [HistorySelectionModel] and shared across all
+/// multi-select bar schemes.
+@immutable
+class HistorySelectionActionItem {
+  const HistorySelectionActionItem({
+    required this.kind,
+    required this.label,
+    required this.icon,
+    required this.targetIndices,
+    required this.badgeCount,
+    required this.enabled,
+    required this.availabilitySummary,
+  });
+
+  final HistorySelectionActionKind kind;
+  final String label;
+  final IconData icon;
+  final List<int> targetIndices;
+  final int? badgeCount;
+  final bool enabled;
+  final String availabilitySummary;
+
+  int get applicableCount => targetIndices.length;
+}
+
+/// Single source of truth for multi-select action applicability, badges, and
+/// global ordering across all selection bar schemes.
+@immutable
+class HistorySelectionModel {
+  const HistorySelectionModel({
+    required this.totalSelectedCount,
+    required this.postMode,
+    required this.showDeleted,
+    required this.allActions,
+  });
+
+  static const List<HistorySelectionActionKind> globalOrder = [
+    HistorySelectionActionKind.share,
+    HistorySelectionActionKind.backup,
+    HistorySelectionActionKind.freeSpace,
+    HistorySelectionActionKind.download,
+    HistorySelectionActionKind.redownload,
+    HistorySelectionActionKind.recoverDeleted,
+    HistorySelectionActionKind.delete,
+  ];
+
+  final int totalSelectedCount;
+  final bool postMode;
+  final bool showDeleted;
+  final List<HistorySelectionActionItem> allActions;
+
+  List<HistorySelectionActionItem> get enabledActions =>
+      allActions.where((a) => a.enabled).toList(growable: false);
+
+  factory HistorySelectionModel.fromIndices({
+    required int totalSelectedCount,
+    required bool postMode,
+    required bool showDeleted,
+    required List<int> shareIndices,
+    required List<int> backupIndices,
+    required List<int> freeSpaceIndices,
+    required List<int> downloadIndices,
+    required List<int> redownloadIndices,
+    required List<int> recoverDeletedIndices,
+  }) {
+    if (totalSelectedCount <= 0) {
+      return HistorySelectionModel(
+        totalSelectedCount: 0,
+        postMode: postMode,
+        showDeleted: showDeleted,
+        allActions: const [],
+      );
+    }
+
+    int? partialBadge(int count) =>
+        (count <= 0 || count == totalSelectedCount) ? null : count;
+
+    String summary(int count) =>
+        postMode ? '$count 个帖子可用' : '$count 项可用';
+
+    final allIndices = List<int>.unmodifiable(
+      List.generate(totalSelectedCount, (i) => i),
+    );
+
+    HistorySelectionActionItem buildItem(
+      HistorySelectionActionKind kind,
+      List<int> indices, {
+      bool? enabledOverride,
+      int? Function(int count)? badgeOverride,
+    }) {
+      final frozen = List<int>.unmodifiable(indices);
+      final count = frozen.length;
+      final enabled = enabledOverride ?? count > 0;
+      return HistorySelectionActionItem(
+        kind: kind,
+        label: historySelectionActionLabel(kind),
+        icon: historySelectionActionIcon(kind),
+        targetIndices: frozen,
+        badgeCount: badgeOverride != null
+            ? badgeOverride(count)
+            : partialBadge(count),
+        enabled: enabled,
+        availabilitySummary: summary(count),
+      );
+    }
+
+    final items = <HistorySelectionActionItem>[
+      buildItem(HistorySelectionActionKind.share, shareIndices),
+      buildItem(
+        HistorySelectionActionKind.backup,
+        postMode ? backupIndices : const [],
+        enabledOverride: postMode && backupIndices.isNotEmpty,
+        badgeOverride: postMode ? null : (_) => null,
+      ),
+      buildItem(HistorySelectionActionKind.freeSpace, freeSpaceIndices),
+      buildItem(HistorySelectionActionKind.download, downloadIndices),
+      buildItem(HistorySelectionActionKind.redownload, redownloadIndices),
+      buildItem(
+        HistorySelectionActionKind.recoverDeleted,
+        (postMode && showDeleted) ? recoverDeletedIndices : const [],
+        enabledOverride:
+            postMode && showDeleted && recoverDeletedIndices.isNotEmpty,
+        badgeOverride: (postMode && showDeleted) ? null : (_) => null,
+      ),
+      buildItem(
+        HistorySelectionActionKind.delete,
+        postMode ? allIndices : const [],
+        enabledOverride: postMode,
+        badgeOverride: (_) => null,
+      ),
+    ];
+
+    return HistorySelectionModel(
+      totalSelectedCount: totalSelectedCount,
+      postMode: postMode,
+      showDeleted: showDeleted,
+      allActions: List<HistorySelectionActionItem>.unmodifiable(items),
+    );
+  }
+}

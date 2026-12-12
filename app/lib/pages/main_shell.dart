@@ -14,6 +14,7 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
+import '../services/selection_bar_style.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
@@ -38,6 +39,8 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _index = 0;
   bool _historySelectionMode = false;
+  final _navigationKey = GlobalKey();
+  double? _navigationHeight;
   final _historyKey = GlobalKey<HistoryPageState>();
   final _parseKey = GlobalKey<ParsePageState>();
 
@@ -191,7 +194,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<SelectionBarStyle>(
+    valueListenable: SelectionBarStyleController.notifier,
+    builder: (context, style, _) => _buildScaffold(context, style),
+  );
+
+  Widget _buildScaffold(BuildContext context, SelectionBarStyle style) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final height = _navigationKey.currentContext?.size?.height;
+      if (height != null && height != _navigationHeight) {
+        setState(() => _navigationHeight = height);
+      }
+    });
     return Scaffold(
       body: Column(
         children: [
@@ -208,6 +223,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 ),
                 HistoryPage(
                   key: _historyKey,
+                  isActive: _index == 1,
+                  navigationBottomInset: MediaQuery.paddingOf(context).bottom,
+                  navigationBarHeight: _navigationHeight,
                   onGoParse: () => _select(0),
                   onRedownloadPost: (link) {
                     _select(0);
@@ -223,11 +241,17 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
           ),
         ],
       ),
-      // Hide the nav bar while history multi-select is active; the history page
-      // supplies its own share/delete action bar in that state.
-      bottomNavigationBar: _historySelectionMode
+      // A–D cover this slot from the page's overlay. Keep the actual nav
+      // bar's layout, including its system inset.
+      bottomNavigationBar: _historySelectionMode && style == SelectionBarStyle.legacy
           ? null
-          : BottomNavigationBar(
+          : Visibility(
+            visible: !_historySelectionMode || _index != 1,
+            maintainState: true,
+            maintainAnimation: true,
+            maintainSize: true,
+            child: BottomNavigationBar(
+              key: _navigationKey,
               currentIndex: _index,
               onTap: _select,
               items: const [
@@ -236,6 +260,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 BottomNavigationBarItem(icon: Icon(Icons.person), label: '我的'),
               ],
             ),
+          ),
     );
   }
 

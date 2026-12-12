@@ -10,6 +10,7 @@ import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/services/download_manager.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/services/selection_bar_style.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 
 void main() {
@@ -322,6 +323,8 @@ void main() {
 
   group('v1.15 P2-0a: HistoryPage whole-post delete and undo Drive channel calls', () {
     testWidgets('deleting post without deleting Drive backup calls markPostsLocalDeleted, undo calls clearPostsLocalDeleted', (tester) async {
+      SelectionBarStyleController.set(SelectionBarStyle.legacy);
+      addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
       tester.view.physicalSize = const Size(1080, 2200);
       tester.view.devicePixelRatio = 2.0;
       addTearDown(tester.view.resetPhysicalSize);

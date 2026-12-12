@@ -12,6 +12,7 @@ import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/services/download_manager.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/services/selection_bar_style.dart';
 import 'package:easysave/services/thumbnail_diagnostics.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';
 import 'package:flutter/foundation.dart';
@@ -158,6 +159,8 @@ void main() {
 
   testWidgets('long-pressing a post that lost both copies enters multi-select directly', (tester) async {
     installHarness(tester);
+    SelectionBarStyleController.set(SelectionBarStyle.legacy);
+    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -182,6 +185,8 @@ void main() {
 
   testWidgets('long-pressing a downloading post enters multi-select directly', (tester) async {
     installHarness(tester);
+    SelectionBarStyleController.set(SelectionBarStyle.legacy);
+    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);

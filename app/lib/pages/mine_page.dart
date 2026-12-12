@@ -23,6 +23,7 @@ import '../services/history_backfill_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/image_format_preference.dart';
 import '../services/provenance_pair.dart';
+import '../services/selection_bar_style.dart';
 import '../services/backup/saf_service.dart';
 import '../services/dev_download_failure.dart';
 import '../services/settings.dart';
@@ -274,6 +275,41 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(show ? '已开启开发者选项' : '已隐藏开发者选项')),
     );
+  }
+
+  Future<void> _pickSelectionBarStyle() async {
+    final chosen = await showDialog<SelectionBarStyle>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('多选操作栏方案'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final style in SelectionBarStyle.values)
+                RadioListTile<SelectionBarStyle>(
+                  key: Key('selection_bar_style_opt_${style.name}'),
+                  value: style,
+                  groupValue: _settings.selectionBarStyle,
+                  title: Text(selectionBarStyleTitle(style)),
+                  subtitle: Text(selectionBarStyleDescription(style)),
+                  onChanged: (value) => Navigator.of(ctx).pop(value),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    setState(() => _settings.selectionBarStyle = chosen);
+    SelectionBarStyleController.set(chosen);
+    await _saveSettings();
   }
 
   Future<void> _load() async {
@@ -1263,6 +1299,13 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         await _saveSettings();
                       },
                     ),
+                  ),
+                  ListTile(
+                    key: const Key('selection_bar_style_tile'),
+                    title: const Text('多选操作栏方案'),
+                    subtitle: Text(selectionBarStyleTitle(_settings.selectionBarStyle)),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: _pickSelectionBarStyle,
                   ),
                   ListTile(
                     key: const Key('transfer_service_self_check'),

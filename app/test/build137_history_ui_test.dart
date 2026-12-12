@@ -11,6 +11,7 @@ import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/services/download_manager.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/services/selection_bar_style.dart';
 import 'package:easysave/services/thumbnail_diagnostics.dart';
 import 'package:easysave/widgets/balanced_masonry_view.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';
@@ -299,6 +300,8 @@ void main() {
   testWidgets('a post with no local or cloud copy offers redownload instead of '
       'share and backup', (tester) async {
     installHarness(tester);
+    SelectionBarStyleController.set(SelectionBarStyle.legacy);
+    addTearDown(() => SelectionBarStyleController.set(SelectionBarStyleController.defaultStyle));
     // A phone-sized screen, so both cards sit inside the viewport.
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;

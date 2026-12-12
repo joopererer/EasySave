@@ -58,7 +58,13 @@ void main() {
   group('HistoryDb coalesced notifyChanged', () {
     test('multiple recordDriveRestore calls for same post coalesce into one notification', () async {
       final db = await HistoryDb.instance();
-      db.coalesceNotifyDelay = const Duration(milliseconds: 80);
+      VoidCallback? pendingCallback;
+      var cancelCount = 0;
+      db.coalescedTimerFactoryForTesting = (_, callback) {
+        pendingCallback = callback;
+        return () => cancelCount++;
+      };
+      addTearDown(() => db.coalescedTimerFactoryForTesting = null);
 
       await db.upsert(
         HistoryRecord(
@@ -104,8 +110,11 @@ void main() {
 
       // Immediately after burst: coalesced timer hasn't fired yet
       expect(notifyCount, 0);
+      expect(cancelCount, 5);
+      expect(pendingCallback, isNotNull);
 
-      await Future<void>.delayed(const Duration(milliseconds: 160));
+      // Fire the coalesced timer deterministically.
+      pendingCallback!();
       expect(notifyCount, 1);
     });
   });

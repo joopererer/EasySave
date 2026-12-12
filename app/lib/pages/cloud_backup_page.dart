@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/dev_log.dart';
+import '../models/history_selection_model.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_post_json.dart';
 import '../services/drive_prototype_service.dart';
@@ -13,6 +14,7 @@ import '../services/drive_upload_service.dart';
 import '../services/free_space_service.dart';
 import '../services/history_db.dart';
 import '../services/settings.dart';
+import '../theme/app_theme.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
 import 'cloud_restore_page.dart';
 import 'free_space_page.dart';
@@ -1119,7 +1121,13 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                 Card(
                   child: ListTile(
                     key: const Key('cloud_upload_queue_entry'),
-                    leading: const Icon(Icons.queue_outlined),
+                    leading: Icon(
+                      Icons.queue_outlined,
+                      color: AppTokens.selectionActionColor(
+                        context,
+                        HistorySelectionActionKind.backup,
+                      ),
+                    ),
                     title: const Text('上传队列'),
                     subtitle: Text(
                       activeCount > 0
