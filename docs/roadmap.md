@@ -491,3 +491,7 @@ efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即�
     - 三项主要风险：1）快速滑出视口取消 CancellationSignal 与写盘缓存的竞态（必须先写临时文件再原子重命名，防止半截损坏）；2）mediaId 到图片/视频 ContentUri 的映射、视频首帧与 EXIF 旋转一致性，以及部分厂商 ROM 系统媒体服务 IPC 限流（并发度仍需控制在 4–6）；3）与 PreviewHdCache、SharedPreviewCache 叠加后的磁盘总预算与 LRU 淘汰协调。
   - **待办（超时拆分）**：build 146 为防止 inflight 永久卡住，已暂时将 5 秒看门狗改回在 _startWatchdogAdmitted()（进入队列时）启动；后续应将「排队等待超时」与「原生解码超时」拆开计时与上报，避免启动或突发请求排队时误报 queue_timeout。
 - [ ] **ProvenanceEmbedderTest 1.4GB 临时文件开销**：pp/test/provenance_embedder_test.dart 在测试大文件/边界场景时会构造约 1.4GB 的临时文件，占用较高磁盘 I/O 与空间；后续可改为稀疏文件、流式校验或更轻量的边界测试设计。
+
+### Instagram Reel 正文解析缺失
+
+- [ ] **修复 Reel caption 提取**。离线 fixture `spec/fixtures/instagram/ig_reel.html` 第 79 行的 `caption.text` 含正文及 `#かき氷 #fyp`，对应的 `spec/fixtures/instagram/ig_reel.expected.json` 中输出 `caption` 为空。受影响的 Reel 正文未保存到历史库，已保存页无法搜索这段正文及其话题。后续用这组 fixture 验证解析输出与历史搜索。本项排在 v1.17 之外。
