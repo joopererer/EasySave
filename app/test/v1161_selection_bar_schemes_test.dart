@@ -11,6 +11,7 @@ import 'package:easysave/theme/app_theme.dart';
 import 'package:easysave/widgets/history_selection_bars.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -114,7 +115,69 @@ void main() {
 
   Finder action(HistorySelectionActionKind kind) =>
       find.byKey(Key('selection_action_${kind.name}'));
-  const handle = Key('selection_panel_handle');
+
+  testWidgets('A and B fit short captions below their icons at 320dp', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    for (final (bar, model) in [
+      (
+        FixedIconSelectionBar(model: panelModel(full: true), onAction: (_) {}),
+        panelModel(full: true),
+      ),
+      (
+        AdaptiveIconSelectionBar(
+          model: panelModel(full: true),
+          onAction: (_) {},
+        ),
+        panelModel(full: true),
+      ),
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(bottomNavigationBar: bar)),
+      );
+      for (final (kind, short) in [
+        (HistorySelectionActionKind.share, '分享'),
+        (HistorySelectionActionKind.backup, '上传'),
+        (HistorySelectionActionKind.freeSpace, '释放'),
+        (HistorySelectionActionKind.download, '本地化'),
+        (HistorySelectionActionKind.delete, '删除'),
+      ]) {
+        final button = action(kind);
+        final glyph = find.descendant(of: button, matching: find.byType(Icon));
+        final caption = find.descendant(of: button, matching: find.text(short));
+        expect(
+          tester.getBottomLeft(glyph).dy,
+          lessThan(tester.getTopLeft(caption).dy),
+        );
+        expect(
+          tester.getRect(button).contains(tester.getCenter(caption)),
+          isTrue,
+        );
+        expect(
+          tester.renderObject<RenderParagraph>(caption).didExceedMaxLines,
+          isFalse,
+        );
+        final item = model.allActions.firstWhere((item) => item.kind == kind);
+        final tooltip = item.badgeCount == null
+            ? item.label
+            : '${item.label} (${item.badgeCount}/${model.totalSelectedCount})';
+        expect(find.byTooltip(tooltip), findsOneWidget);
+      }
+      final more = find.byKey(const Key('selection_more_btn'));
+      expect(
+        find.descendant(of: more, matching: find.text('更多')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getSize(find.byWidget(bar)).height,
+        kBottomNavigationBarHeight,
+      );
+      expect(tester.takeException(), isNull);
+    }
+  });
 
   testWidgets(
     'A keeps fixed disabled slots, partial tooltip and both overflow actions',
@@ -169,21 +232,16 @@ void main() {
   );
 
   testWidgets(
-    'C aligns seven actions in a two by four grid and supports collapse and expansion',
+    'C aligns seven actions in a two by four grid and leaves the eighth slot empty',
     (tester) async {
-      var expanded = true;
       HistorySelectionActionItem? tapped;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            bottomNavigationBar: StatefulBuilder(
-              builder: (context, setState) => PanelSelectionBar(
-                model: panelModel(),
-                onAction: (item) => tapped = item,
-                grid: true,
-                expanded: expanded,
-                onExpandedChanged: (value) => setState(() => expanded = value),
-              ),
+            bottomNavigationBar: PanelSelectionBar(
+              model: panelModel(),
+              onAction: (item) => tapped = item,
+              grid: true,
             ),
           ),
         ),
@@ -206,19 +264,6 @@ void main() {
         ),
       );
       expect(tapped, isNull);
-      await tester.drag(find.byKey(handle), const Offset(0, 40));
-      await tester.pumpAndSettle();
-      expect(find.text('找回'), findsNothing);
-      expect(find.byTooltip('分享 (1/2)'), findsOneWidget);
-      expect(tester.getCenter(share).dy, tester.getCenter(redownload).dy);
-      await tester.drag(find.byKey(handle), const Offset(0, -40));
-      await tester.pumpAndSettle();
-      expect(find.text('找回'), findsOneWidget);
-      await tester.tap(find.byKey(handle));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(handle));
-      await tester.pumpAndSettle();
-      expect(find.text('找回'), findsOneWidget);
     },
   );
 
@@ -226,7 +271,6 @@ void main() {
     tester,
   ) async {
     var model = panelModel();
-    var expanded = true;
     late StateSetter update;
     await tester.pumpWidget(
       MaterialApp(
@@ -238,8 +282,6 @@ void main() {
                 model: model,
                 onAction: (_) {},
                 grid: false,
-                expanded: expanded,
-                onExpandedChanged: (value) => setState(() => expanded = value),
               );
             },
           ),
@@ -265,13 +307,7 @@ void main() {
         tester.getCenter(action(HistorySelectionActionKind.recoverDeleted)).dy,
       ),
     );
-    await tester.drag(find.byKey(handle), const Offset(0, 40));
-    await tester.pumpAndSettle();
     update(() => model = panelModel(postMode: false));
-    await tester.pumpAndSettle();
-    expect(find.byType(IconButton), findsOneWidget);
-    expect(find.byTooltip('分享 (1/2)'), findsOneWidget);
-    await tester.drag(find.byKey(handle), const Offset(0, -40));
     await tester.pumpAndSettle();
     expect(find.text('1 项可用'), findsOneWidget);
     expect(find.text('删除'), findsNothing);
@@ -291,15 +327,15 @@ void main() {
                 model: panelModel(full: full),
                 onAction: (_) {},
                 grid: true,
-                expanded: false,
-                onExpandedChanged: (_) {},
               ),
             ),
           ),
         );
         for (final item in panelModel(full: full).allActions) {
           final finder = action(item.kind);
-          final icon = tester.widget<IconButton>(finder).icon as Icon;
+          final icon = tester.widget<Icon>(
+            find.descendant(of: finder, matching: find.byType(Icon)),
+          );
           expect(
             icon.color,
             AppTokens.selectionActionColor(
@@ -308,6 +344,19 @@ void main() {
               enabled: item.enabled,
             ),
           );
+          if (item.enabled) {
+            final dark = theme.brightness == Brightness.dark;
+            final expected = switch (item.kind) {
+              HistorySelectionActionKind.share =>
+                dark ? const Color(0xFF2EC4B6) : const Color(0xFF087F75),
+              HistorySelectionActionKind.backup =>
+                dark ? const Color(0xFF5AA9F0) : const Color(0xFF176BA9),
+              HistorySelectionActionKind.download =>
+                dark ? Colors.white : AppTokens.textPrimary,
+              _ => null,
+            };
+            if (expected != null) expect(icon.color, expected);
+          }
           if (!item.enabled) {
             expect(
               icon.color,
@@ -501,6 +550,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('重下 (1)'), findsOneWidget);
       expect(find.text('找回 (1)'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('重下 (1)'), findsNothing);
+      expect(find.byType(AdaptiveIconSelectionBar), findsOneWidget);
+      expect(tapped, isNull);
+      await tester.tap(find.byKey(const Key('selection_more_btn')));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('找回 (1)'));
       await tester.pumpAndSettle();
       expect(tapped?.kind, HistorySelectionActionKind.recoverDeleted);
@@ -660,7 +716,7 @@ void main() {
           find.byKey(const Key('selection_action_delete')),
         );
         await tester.pump(const Duration(milliseconds: 800));
-        expect(find.text('删除'), findsOneWidget);
+        expect(find.text('删除', findRichText: true), findsNWidgets(2));
       },
     );
   });

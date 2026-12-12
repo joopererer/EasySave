@@ -11,10 +11,10 @@ enum SelectionBarStyle {
   /// Scheme B (default): adaptive icon-only bar, six equal slots.
   b,
 
-  /// Scheme C: collapsible 2x4 grid panel.
+  /// Scheme C: 2x4 grid overlay.
   c,
 
-  /// Scheme D: collapsible vertical list panel.
+  /// Scheme D: vertical list overlay.
   d,
 }
 
@@ -28,10 +28,10 @@ String selectionBarStyleTitle(SelectionBarStyle style) => switch (style) {
 
 String selectionBarStyleDescription(SelectionBarStyle style) => switch (style) {
   SelectionBarStyle.legacy => '保留现行 4 个文字胶囊按钮 + 更多菜单',
-  SelectionBarStyle.a => '纯图标固定 5 槽位 + 更多菜单',
-  SelectionBarStyle.b => '仅显示可用操作图标，最多 5 个，超出进更多',
-  SelectionBarStyle.c => '2×4 网格面板，支持下滑收起',
-  SelectionBarStyle.d => '竖向列表显示可用数，支持下滑收起',
+  SelectionBarStyle.a => '固定 5 个图标和短名 + 更多菜单',
+  SelectionBarStyle.b => '仅显示可用操作，最多 5 个，超出进更多',
+  SelectionBarStyle.c => '2×4 网格浮层',
+  SelectionBarStyle.d => '竖向列表浮层，显示可用数',
 };
 
 /// Live value of the developer option so switching in 我的 → 开发者选项

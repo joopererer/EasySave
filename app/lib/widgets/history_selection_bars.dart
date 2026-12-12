@@ -48,10 +48,12 @@ class FixedIconSelectionBar extends StatelessWidget {
     super.key,
     required this.model,
     required this.onAction,
+    this.contentHeight = kBottomNavigationBarHeight,
   });
 
   final HistorySelectionModel model;
   final ValueChanged<HistorySelectionActionItem> onAction;
+  final double contentHeight;
 
   @override
   Widget build(BuildContext context) {
@@ -59,6 +61,7 @@ class FixedIconSelectionBar extends StatelessWidget {
     if (actions.isEmpty) return const SizedBox.shrink();
     return _BarSurface(
       child: _SlotRow(
+        height: contentHeight,
         children: [
           for (final action in actions.take(4))
             _ActionIcon(action, model, onAction),
@@ -76,10 +79,12 @@ class AdaptiveIconSelectionBar extends StatelessWidget {
     super.key,
     required this.model,
     required this.onAction,
+    this.contentHeight = kBottomNavigationBarHeight,
   });
 
   final HistorySelectionModel model;
   final ValueChanged<HistorySelectionActionItem> onAction;
+  final double contentHeight;
 
   @override
   Widget build(BuildContext context) {
@@ -94,6 +99,7 @@ class AdaptiveIconSelectionBar extends StatelessWidget {
       child: AnimatedSize(
         duration: const Duration(milliseconds: 150),
         child: _SlotRow(
+          height: contentHeight,
           children: [
             for (final action in primary) _ActionIcon(action, model, onAction),
             for (
@@ -111,172 +117,111 @@ class AdaptiveIconSelectionBar extends StatelessWidget {
   }
 }
 
-class PanelSelectionBar extends StatefulWidget {
+class PanelSelectionBar extends StatelessWidget {
   const PanelSelectionBar({
     super.key,
     required this.model,
     required this.onAction,
     required this.grid,
-    required this.expanded,
-    required this.onExpandedChanged,
     this.onSizeSettled,
   });
 
   final HistorySelectionModel model;
   final ValueChanged<HistorySelectionActionItem> onAction;
   final bool grid;
-  final bool expanded;
-  final ValueChanged<bool> onExpandedChanged;
   final VoidCallback? onSizeSettled;
 
   @override
-  State<PanelSelectionBar> createState() => _PanelSelectionBarState();
-}
-
-class _PanelSelectionBarState extends State<PanelSelectionBar> {
-  double _drag = 0;
-
-  @override
   Widget build(BuildContext context) {
-    final actions = widget.grid
-        ? widget.model.allActions
-        : widget.model.enabledActions;
+    final actions = grid ? model.allActions : model.enabledActions;
+    if (actions.isEmpty) return const SizedBox.shrink();
+
     return _BarSurface(
-      verticalPadding: 0,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onVerticalDragStart: (_) => _drag = 0,
-        onVerticalDragUpdate: (details) => _drag += details.delta.dy,
-        onVerticalDragEnd: (_) {
-          if (_drag.abs() >= 16) widget.onExpandedChanged(_drag < 0);
-        },
-        child: AnimatedSize(
-          alignment: Alignment.topCenter,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOutCubic,
-          onEnd: widget.onSizeSettled,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              GestureDetector(
-                key: const Key('selection_panel_handle'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () => widget.onExpandedChanged(!widget.expanded),
-                child: Semantics(
-                  button: true,
-                  label: widget.expanded ? '收起操作面板' : '展开操作面板',
-                  child: SizedBox(
-                    width: 96,
-                    height: 36,
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Container(
-                          width: 32,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.outline,
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                        ),
-                        Icon(
-                          widget.expanded
-                              ? Icons.expand_more
-                              : Icons.expand_less,
-                          size: 20,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              if (!widget.expanded)
-                _SlotRow(
-                  children: [
-                    for (final action in actions)
-                      _ActionIcon(action, widget.model, widget.onAction),
-                  ],
-                )
-              else if (widget.grid && actions.isNotEmpty)
+      child: grid
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
                 for (var row = 0; row < 2; row++)
                   _SlotRow(
                     height: 64,
                     children: [
                       for (final action in actions.skip(row * 4).take(4))
-                        _ActionIcon(
-                          action,
-                          widget.model,
-                          widget.onAction,
-                          label: true,
-                        ),
+                        _ActionIcon(action, model, onAction, fullLabel: true),
                       if (row == 1) const SizedBox.shrink(),
                     ],
-                  )
-              else if (!widget.grid)
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: MediaQuery.sizeOf(context).height * 0.42,
                   ),
-                  child: ListView(
-                    primary: false,
-                    padding: EdgeInsets.zero,
-                    shrinkWrap: true,
-                    children: [
-                      for (final action in actions)
-                        _ActionBadge(
-                          action,
-                          child: ListTile(
-                            key: Key('selection_action_${action.kind.name}'),
-                            leading: Icon(
-                              action.icon,
-                              color: AppTokens.selectionActionColor(
-                                context,
-                                action.kind,
-                              ),
-                            ),
-                            title: Text(action.label),
-                            trailing: Padding(
-                              padding: EdgeInsets.only(
-                                right: action.badgeCount == null ? 0 : 18,
-                              ),
-                              child: Text(action.availabilitySummary),
-                            ),
-                            onTap: () => widget.onAction(action),
-                          ),
-                        ),
-                    ],
-                  ),
+              ],
+            )
+          : AnimatedSize(
+              alignment: Alignment.topCenter,
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              onEnd: onSizeSettled,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.42,
                 ),
-            ],
-          ),
-        ),
-      ),
+                child: ListView(
+                  primary: false,
+                  padding: EdgeInsets.zero,
+                  shrinkWrap: true,
+                  children: [
+                    for (final action in actions)
+                      _ActionBadge(
+                        action,
+                        child: ListTile(
+                          key: Key('selection_action_${action.kind.name}'),
+                          leading: Icon(
+                            action.icon,
+                            color: AppTokens.selectionActionColor(
+                              context,
+                              action.kind,
+                            ),
+                          ),
+                          title: Text(action.label),
+                          trailing: Padding(
+                            padding: EdgeInsets.only(
+                              right: action.badgeCount == null ? 0 : 18,
+                            ),
+                            child: Text(action.availabilitySummary),
+                          ),
+                          onTap: () => onAction(action),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
     );
   }
 }
 
 class _BarSurface extends StatelessWidget {
-  const _BarSurface({required this.child, this.verticalPadding = 4});
+  const _BarSurface({required this.child});
 
   final Widget child;
-  final double verticalPadding;
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-    top: false,
-    child: Container(
-      padding: EdgeInsets.symmetric(horizontal: 8, vertical: verticalPadding),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        boxShadow: AppTokens.cardShadow,
+  Widget build(BuildContext context) => Container(
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.surface,
+      boxShadow: AppTokens.cardShadow,
+    ),
+    child: SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: child,
       ),
-      child: child,
     ),
   );
 }
 
 class _SlotRow extends StatelessWidget {
-  const _SlotRow({required this.children, this.height = 48});
+  const _SlotRow({
+    required this.children,
+    this.height = kBottomNavigationBarHeight,
+  });
 
   final List<Widget> children;
   final double height;
@@ -296,13 +241,13 @@ class _ActionIcon extends StatelessWidget {
     this.action,
     this.model,
     this.onAction, {
-    this.label = false,
+    this.fullLabel = false,
   });
 
   final HistorySelectionActionItem action;
   final HistorySelectionModel model;
   final ValueChanged<HistorySelectionActionItem> onAction;
-  final bool label;
+  final bool fullLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -322,24 +267,55 @@ class _ActionIcon extends StatelessWidget {
         child: IconButton(
           key: Key('selection_action_${action.kind.name}'),
           padding: EdgeInsets.zero,
-          tooltip: label ? null : tooltip,
+          tooltip: fullLabel ? null : tooltip,
           onPressed: action.enabled ? () => onAction(action) : null,
-          icon: label
-              ? Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    icon,
-                    Text(
-                      action.label,
-                      style: TextStyle(color: color, fontSize: 12),
-                    ),
-                  ],
-                )
-              : icon,
+          icon: _LabeledIcon(
+            icon: icon,
+            label: fullLabel
+                ? action.label
+                : switch (action.kind) {
+                    HistorySelectionActionKind.backup => '上传',
+                    HistorySelectionActionKind.download => '本地化',
+                    _ => action.label,
+                  },
+            color: color,
+            fontSize: fullLabel ? 12 : 11,
+          ),
         ),
       ),
     );
   }
+}
+
+class _LabeledIcon extends StatelessWidget {
+  const _LabeledIcon({
+    required this.icon,
+    required this.label,
+    this.color,
+    this.fontSize = 11,
+  });
+
+  final Icon icon;
+  final String label;
+  final Color? color;
+  final double fontSize;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      icon,
+      const SizedBox(height: 2),
+      FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          label,
+          maxLines: 1,
+          style: TextStyle(color: color, fontSize: fontSize),
+        ),
+      ),
+    ],
+  );
 }
 
 class _ActionBadge extends StatelessWidget {
@@ -382,7 +358,10 @@ class _MoreActions extends StatelessWidget {
       PopupMenuButton<HistorySelectionActionItem>(
         key: const Key('selection_more_btn'),
         padding: EdgeInsets.zero,
-        icon: const Icon(Icons.more_vert, size: 22),
+        icon: const _LabeledIcon(
+          icon: Icon(Icons.more_vert, size: 22),
+          label: '更多',
+        ),
         tooltip: '更多',
         onSelected: onAction,
         itemBuilder: (context) => [

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/pages/cloud_backup_page.dart';
 import 'package:easysave/pages/history_page.dart';
+import 'package:easysave/pages/main_shell.dart';
 import 'package:easysave/pages/mine_page.dart';
 import 'package:easysave/services/auth.dart';
 import 'package:easysave/services/download_manager.dart';
@@ -270,11 +271,29 @@ void main() {
     );
 
     testWidgets(
-      'selecting A, C, or D renders its bar, remembers collapse, and reveals the focused card',
+      'MainShell keeps the history viewport fixed for A/B/C/D and backs out of selection',
       (tester) async {
         tester.view.physicalSize = const Size(1170, 2532);
         tester.view.devicePixelRatio = 3;
+        tester.view.padding = const FakeViewPadding(bottom: 60);
+        tester.view.viewPadding = const FakeViewPadding(bottom: 60);
         addTearDown(tester.view.reset);
+        const packageInfo = MethodChannel(
+          'dev.fluttercommunity.plus/package_info',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          packageInfo,
+          (_) async => {
+            'appName': 'EasySave',
+            'packageName': 'com.easysave.app',
+            'version': '1.16.1',
+            'buildNumber': '161',
+          },
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(packageInfo, null),
+        );
         SharedPreferences.setMockInitialValues({'historyLayout': 'list'});
         HistoryDb.resetInstanceForTesting();
         GalleryLocatorService.instance.resetForTesting();
@@ -347,10 +366,17 @@ void main() {
             MaterialApp(
               theme: theme,
               themeAnimationDuration: Duration.zero,
-              home: const HistoryPage(),
+              home: const MainShell(),
             ),
           );
           await tester.pump();
+          final nav = find.byType(BottomNavigationBar);
+          if (tester.widget<BottomNavigationBar>(nav).currentIndex != 1) {
+            await tester.tap(
+              find.descendant(of: nav, matching: find.text('已保存')),
+            );
+            await tester.pump();
+          }
           for (final (button, glyph, kind) in [
             (
               'upload_queue_button',
@@ -380,105 +406,132 @@ void main() {
           await tester.pump(const Duration(milliseconds: 50));
         }
 
-        await tester.longPress(find.text('多选方案测试帖'));
-        for (var i = 0; i < 6; i++) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 25)),
-          );
-          await tester.pump(const Duration(milliseconds: 50));
+        Future<void> finishAnimation() async {
+          // The offstage developer-option previews have ongoing animations.
+          await tester.pump();
+          for (var frame = 0; frame < 6; frame++) {
+            await tester.pump(const Duration(milliseconds: 120));
+          }
         }
 
-        SelectionBarStyleController.set(SelectionBarStyle.legacy);
-        await tester.pump();
-        expect(find.byType(HistorySelectionBar), findsOneWidget);
-        final deleteIcon = tester.widget<Icon>(
-          find.descendant(
-            of: find.byType(HistorySelectionBar),
-            matching: find.byIcon(
-              historySelectionActionIcon(HistorySelectionActionKind.delete),
-            ),
-          ),
-        );
-        expect(deleteIcon.color, isNull);
-
-        SelectionBarStyleController.set(SelectionBarStyle.a);
-        await tester.pump();
-        expect(find.byType(FixedIconSelectionBar), findsOneWidget);
-
-        for (final style in [SelectionBarStyle.c, SelectionBarStyle.d]) {
-          SelectionBarStyleController.set(style);
-          await tester.pumpAndSettle();
-          final panel = find.byType(PanelSelectionBar);
-          expect(
-            tester.widget<PanelSelectionBar>(panel).grid,
-            style == SelectionBarStyle.c,
-          );
-          expect(tester.widget<PanelSelectionBar>(panel).expanded, isTrue);
-          await tester.binding.handlePopRoute();
-          await tester.pumpAndSettle();
-          expect(tester.widget<PanelSelectionBar>(panel).expanded, isFalse);
-          await tester.tap(find.text('多选方案测试帖'));
-          await tester.pumpAndSettle();
-          expect(tester.widget<PanelSelectionBar>(panel).expanded, isFalse);
-          await tester.binding.handlePopRoute();
-          await tester.pumpAndSettle();
-          expect(panel, findsNothing);
-          await tester.longPress(find.text('多选方案测试帖'));
-          await tester.pumpAndSettle();
-          expect(tester.widget<PanelSelectionBar>(panel).expanded, isTrue);
-        }
-        final panel = find.byType(PanelSelectionBar);
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
-
-        SelectionBarStyleController.set(SelectionBarStyle.c);
+        final firstCard = find.text('多选方案测试帖');
         final scrollView = find.byKey(
           const PageStorageKey<String>('history_scroll_posts_list'),
         );
         final scrollable = find
             .descendant(of: scrollView, matching: find.byType(Scrollable))
             .first;
-        Future<void> putNearBottom(Finder card) async {
-          await tester.scrollUntilVisible(card, 160, scrollable: scrollable);
-          await tester.pumpAndSettle();
-          final position = tester.state<ScrollableState>(scrollable).position;
-          final bottom = tester.getBottomLeft(scrollView).dy;
-          position.jumpTo(
-            position.pixels + tester.getCenter(card).dy - (bottom - 32),
-          );
-          await tester.pumpAndSettle();
-          expect(tester.getCenter(card).dy, greaterThan(bottom - 80));
+        final position = tester.state<ScrollableState>(scrollable).position;
+        final panel = find.byType(PanelSelectionBar);
+        final nav = find.byType(BottomNavigationBar);
+        final historyToolbar = find.descendant(
+          of: find.byType(HistoryPage),
+          matching: find.byType(AppBar),
+        );
+        final baseline = tester.getRect(scrollView);
+        final toolbar = tester.getRect(historyToolbar);
+        final navRect = tester.getRect(nav);
+        for (final (style, barType) in [
+          (SelectionBarStyle.a, FixedIconSelectionBar),
+          (SelectionBarStyle.b, AdaptiveIconSelectionBar),
+          (SelectionBarStyle.c, PanelSelectionBar),
+          (SelectionBarStyle.d, PanelSelectionBar),
+          (SelectionBarStyle.legacy, HistorySelectionBar),
+        ]) {
+          SelectionBarStyleController.set(style);
+          await finishAnimation();
+          await tester.longPress(firstCard);
+          await finishAnimation();
+          final bar = find.byType(barType);
+          expect(bar, findsOneWidget);
+          expect(tester.getRect(historyToolbar), toolbar);
+          if (style == SelectionBarStyle.legacy) {
+            expect(tester.getRect(scrollView), isNot(baseline));
+            final deleteIcon = tester.widget<Icon>(
+              find.descendant(
+                of: bar,
+                matching: find.byIcon(
+                  historySelectionActionIcon(HistorySelectionActionKind.delete),
+                ),
+              ),
+            );
+            expect(deleteIcon.color, isNull);
+          } else {
+            expect(tester.getRect(scrollView), baseline);
+          }
+          if (style == SelectionBarStyle.a || style == SelectionBarStyle.b) {
+            expect(tester.getRect(bar), navRect);
+          } else if (style == SelectionBarStyle.c ||
+              style == SelectionBarStyle.d) {
+            expect(
+              tester.widget<PanelSelectionBar>(bar).grid,
+              style == SelectionBarStyle.c,
+            );
+            final panelRect = tester.getRect(bar);
+            expect(panelRect.bottom, navRect.bottom);
+            final footer = tester.widget<SizedBox>(
+              find.byKey(
+                const Key('history_selection_footer'),
+                skipOffstage: false,
+              ),
+            );
+            expect(footer.height, 24 + panelRect.height - navRect.height + 12);
+          }
+          if (style == SelectionBarStyle.a ||
+              style == SelectionBarStyle.legacy) {
+            await tester.tap(find.byKey(const Key('selection_more_btn')));
+            await finishAnimation();
+            expect(find.text('重下'), findsOneWidget);
+            await tester.binding.handlePopRoute();
+            await finishAnimation();
+            expect(find.text('重下'), findsNothing);
+            expect(bar, findsOneWidget);
+          }
+          await tester.binding.handlePopRoute();
+          await finishAnimation();
+          expect(bar, findsNothing);
+          expect(tester.getRect(scrollView), baseline);
         }
 
+        Future<void> putAt(Finder card, double y) async {
+          await tester.scrollUntilVisible(card, 160, scrollable: scrollable);
+          await finishAnimation();
+          position.jumpTo(position.pixels + tester.getCenter(card).dy - y);
+          await finishAnimation();
+          expect(tester.getCenter(card).dy, closeTo(y, 1));
+        }
+
+        SelectionBarStyleController.set(SelectionBarStyle.c);
         final focused = find.text('多选测试帖 6');
-        await putNearBottom(focused);
+        await putAt(focused, baseline.bottom - 24);
+        final beforeEntry = position.pixels;
         await tester.longPress(focused);
-        await tester.pumpAndSettle();
-        expect(tester.widget<PanelSelectionBar>(panel).expanded, isTrue);
+        await finishAnimation();
+        expect(position.pixels, greaterThan(beforeEntry));
         expect(
           tester.getBottomLeft(focused).dy,
           lessThan(tester.getTopLeft(panel).dy),
         );
+        expect(tester.getRect(scrollView), baseline);
+        await tester.binding.handlePopRoute();
+        await finishAnimation();
 
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
         SelectionBarStyleController.set(SelectionBarStyle.d);
         await tester.longPress(focused);
-        await tester.pumpAndSettle();
+        await finishAnimation();
         final before = tester.getSize(panel).height;
         final tapped = find.text('多选测试帖 7');
-        await putNearBottom(tapped);
+        await putAt(tapped, tester.getTopLeft(panel).dy - 20);
+        final beforeTap = position.pixels;
         await tester.tap(tapped);
-        await tester.pumpAndSettle();
+        await finishAnimation();
         expect(tester.getSize(panel).height, greaterThan(before));
+        expect(position.pixels, greaterThan(beforeTap));
         expect(
           tester.getBottomLeft(tapped).dy,
           lessThan(tester.getTopLeft(panel).dy),
         );
+        expect(tester.getRect(scrollView), baseline);
         expect(tester.takeException(), isNull);
       },
     );

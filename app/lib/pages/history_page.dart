@@ -534,15 +534,20 @@ class HistoryPage extends StatefulWidget {
     this.onGoParse,
     this.onRedownloadPost,
     this.onSelectionModeChanged,
+    this.isActive = true,
+    this.navigationBottomInset,
+    this.navigationBarHeight,
     this.deletedSourceResolver = resolveDeletedSource,
   });
 
   final VoidCallback? onGoParse;
   final ValueChanged<String>? onRedownloadPost;
 
-  /// Notifies the shell to hide its bottom navigation while multi-select is
-  /// active (the page renders its own action bar in that state).
+  /// Lets the shell hide navigation while the page supplies selection actions.
   final ValueChanged<bool>? onSelectionModeChanged;
+  final bool isActive;
+  final double? navigationBottomInset;
+  final double? navigationBarHeight;
   final Future<DeletedSource> Function(HistoryRecord) deletedSourceResolver;
 
   @override
@@ -587,7 +592,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String? _author;
 
   bool _selectionMode = false;
-  bool _selectionPanelExpanded = true;
+  final _selectionOverlay = OverlayPortalController();
+  final _selectionPanelKey = GlobalKey();
+  final _selectionViewportKey = GlobalKey();
+  double _selectionPanelOverlap = 0;
+  bool _selectionPanelGrew = false;
   String? _selectionFocusKey;
 
   /// The [ModeSwitch] measurement of the switch in progress (v1.11 batch 3).
@@ -642,6 +651,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    SelectionBarStyleController.notifier.addListener(_selectionStyleChanged);
     WidgetsBinding.instance.addObserver(this);
     GalleryLocatorService.instance.addListener(_onLocatorChanged);
     HostBridge.historyRevision.addListener(_onHostHistoryChanged);
@@ -830,6 +840,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    SelectionBarStyleController.notifier.removeListener(_selectionStyleChanged);
     _highlightTimer?.cancel();
     _historyRefresh.dispose();
     _modeSwitch?.dispose();
@@ -1813,13 +1824,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     HapticFeedback.mediumImpact();
     setState(() {
       _selectionMode = true;
-      _selectionPanelExpanded = true;
       _selected
         ..clear()
         ..add(key);
+      _selectionFocusKey = _hasSelectionPanel ? key : null;
     });
+    _selectionOverlay.show();
     widget.onSelectionModeChanged?.call(true);
-    _rememberSelectionFocus(key);
+    _checkSelectionPanel(reveal: true);
   }
 
   bool get _hasSelectionPanel => switch (SelectionBarStyleController.current) {
@@ -1827,52 +1839,74 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _ => false,
   };
 
-  void _setSelectionPanelExpanded(bool expanded) {
-    if (_selectionPanelExpanded == expanded) return;
-    setState(() => _selectionPanelExpanded = expanded);
+  double get _selectionFooterSpace => _selectionMode && _hasSelectionPanel
+      ? (_selectionPanelOverlap + 12).clamp(0.0, double.infinity)
+      : 0;
+
+  SliverToBoxAdapter _selectionFooter(double spacing) => SliverToBoxAdapter(
+    child: SizedBox(
+      key: const Key('history_selection_footer'),
+      height: spacing + _selectionFooterSpace,
+    ),
+  );
+
+  void _selectionStyleChanged() {
+    if (!_selectionMode) return;
+    setState(() {
+      _selectionPanelOverlap = 0;
+      _selectionPanelGrew = false;
+      _selectionFocusKey = null;
+    });
+    _checkSelectionPanel();
   }
 
-  void _backFromSelection() {
-    if (_hasSelectionPanel && _selectionPanelExpanded) {
-      _setSelectionPanelExpanded(false);
-    } else {
-      _exitSelection();
-    }
-  }
-
-  void _rememberSelectionFocus(String key, {bool checkAfterLayout = true}) {
-    if (!_hasSelectionPanel) return;
-    _selectionFocusKey = key;
-    if (checkAfterLayout) _scheduleSelectionFocusCheck();
-  }
-
-  void _scheduleSelectionFocusCheck() {
+  void _checkSelectionPanel({bool reveal = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          !_selectionMode ||
-          !_hasSelectionPanel ||
-          !_selectionPanelExpanded ||
-          !_activeAttached) {
+      if (!mounted || !_selectionMode || !_hasSelectionPanel) return;
+      final panel = _selectionPanelKey.currentContext?.findRenderObject();
+      final viewport = _selectionViewportKey.currentContext?.findRenderObject();
+      if (panel is! RenderBox ||
+          !panel.hasSize ||
+          viewport is! RenderBox ||
+          !viewport.hasSize) {
         return;
       }
-      final card = _anchors[_selectionFocusKey]?.currentContext;
-      final box = card?.findRenderObject();
-      if (card == null || box is! RenderBox || !box.hasSize) return;
-      final viewport = RenderAbstractViewport.maybeOf(box);
-      if (viewport == null) return;
-      final position = _activeController.position;
-      final bottom = viewport.getOffsetToReveal(box, 1).offset;
-      if (bottom > position.pixels + 0.5) {
-        unawaited(
-          Scrollable.ensureVisible(
-            card,
-            alignment: 1,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOutCubic,
-          ),
-        );
+      final panelTop = panel.localToGlobal(Offset.zero).dy;
+      final viewportBottom = viewport
+          .localToGlobal(Offset(0, viewport.size.height))
+          .dy;
+      final overlap = viewportBottom - panelTop;
+      if (overlap != _selectionPanelOverlap) {
+        _selectionPanelGrew |= overlap > _selectionPanelOverlap;
+        setState(() => _selectionPanelOverlap = overlap);
+        if (reveal) {
+          _checkSelectionPanel(reveal: true);
+          return;
+        }
       }
+      if (!reveal) return;
+
+      final focusKey = _selectionFocusKey;
+      final grew = _selectionPanelGrew;
+      _selectionFocusKey = null;
+      _selectionPanelGrew = false;
+      if (focusKey == null || !grew || !_activeAttached) return;
+      final card = _anchors[focusKey]?.currentContext?.findRenderObject();
+      if (card is! RenderBox || !card.hasSize) return;
+      final cardBottom = card.localToGlobal(Offset(0, card.size.height)).dy;
+      if (cardBottom <= panelTop) return;
+      final position = _activeController.position;
+      final target = (position.pixels + cardBottom - panelTop + 12).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      unawaited(
+        position.animateTo(
+          target,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        ),
+      );
     });
   }
 
@@ -2030,9 +2064,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _exitSelection() {
     setState(() {
       _selectionMode = false;
+      _selectionPanelOverlap = 0;
+      _selectionPanelGrew = false;
       _selectionFocusKey = null;
       _selected.clear();
     });
+    _selectionOverlay.hide();
     widget.onSelectionModeChanged?.call(false);
   }
 
@@ -2044,7 +2081,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _selected.add(key);
       }
     });
-    _rememberSelectionFocus(key, checkAfterLayout: false);
+    if (SelectionBarStyleController.current == SelectionBarStyle.d) {
+      _selectionFocusKey = key;
+      _selectionPanelGrew = false;
+    }
   }
 
   /// The set of all selectable keys in the current view.
@@ -3113,54 +3153,102 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: !_selectionMode,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _selectionMode) _backFromSelection();
-      },
-      child: Scaffold(
-        appBar: _selectionMode ? _selectionAppBar() : _appBar(),
-        body: Column(
-          children: [
-            _permissionBanners(),
-            _videoBackfillHintBanner(),
-            if (!_selectionMode) _viewSwitcher(),
-            if (!_selectionMode) _activeFilterBar(),
-            if (_searchOpen && !_selectionMode) _searchField(),
-            Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    child: NotificationListener<UserScrollNotification>(
-                      onNotification: (notification) {
-                        if (notification.depth == 0 &&
-                            notification.direction != ScrollDirection.idle) {
-                          _selectionFocusKey = null;
-                        }
-                        return false;
-                      },
-                      child: _body(),
-                    ),
-                  ),
-                  if (!_selectionMode)
-                    Positioned(
-                      top: 12,
-                      left: 0,
-                      right: 0,
-                      child: Center(child: _buildNewContentBanner()),
-                    ),
-                  if (!_selectionMode)
-                    Positioned(
-                      right: 16,
-                      bottom: 20,
-                      child: _buildScrollToTopButton(),
-                    ),
-                ],
+    final style = SelectionBarStyleController.current;
+    final legacy = style == SelectionBarStyle.legacy;
+    final preserveFilters = !_selectionMode || !legacy;
+    return OverlayPortal(
+      controller: _selectionOverlay,
+      overlayChildBuilder: (context) {
+        if (!_selectionMode || legacy || !widget.isActive) {
+          return const SizedBox.shrink();
+        }
+        final media = MediaQuery.of(context);
+        return Align(
+          alignment: Alignment.bottomCenter,
+          child: MediaQuery(
+            data: media.copyWith(
+              padding: media.padding.copyWith(
+                bottom: widget.navigationBottomInset ?? media.padding.bottom,
               ),
             ),
-          ],
+            child: _hasSelectionPanel
+                ? NotificationListener<SizeChangedLayoutNotification>(
+                    onNotification: (_) {
+                      _checkSelectionPanel();
+                      return true;
+                    },
+                    child: SizeChangedLayoutNotifier(
+                      key: _selectionPanelKey,
+                      child: _selectionBottomBar(style),
+                    ),
+                  )
+                : _selectionBottomBar(style),
+          ),
+        );
+      },
+      child: PopScope(
+        canPop: !_selectionMode,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _selectionMode) _exitSelection();
+        },
+        child: Scaffold(
+          appBar: _selectionMode ? _selectionAppBar() : _appBar(),
+          body: Column(
+            children: [
+              _permissionBanners(),
+              _videoBackfillHintBanner(),
+              if (preserveFilters)
+                ExcludeSemantics(
+                  excluding: _selectionMode,
+                  child: IgnorePointer(
+                    ignoring: _selectionMode,
+                    child: Column(
+                      children: [
+                        _viewSwitcher(),
+                        _activeFilterBar(),
+                        if (_searchOpen) _searchField(),
+                      ],
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: Stack(
+                  key: _selectionViewportKey,
+                  children: [
+                    Positioned.fill(
+                      child: NotificationListener<UserScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification.depth == 0 &&
+                              notification.direction != ScrollDirection.idle) {
+                            _selectionFocusKey = null;
+                          }
+                          return false;
+                        },
+                        child: _body(),
+                      ),
+                    ),
+                    if (!_selectionMode)
+                      Positioned(
+                        top: 12,
+                        left: 0,
+                        right: 0,
+                        child: Center(child: _buildNewContentBanner()),
+                      ),
+                    if (!_selectionMode)
+                      Positioned(
+                        right: 16,
+                        bottom: 20,
+                        child: _buildScrollToTopButton(),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          bottomNavigationBar: _selectionMode && legacy
+              ? _selectionBottomBar(style)
+              : null,
         ),
-        bottomNavigationBar: _selectionMode ? _selectionBottomBar() : null,
       ),
     );
   }
@@ -3433,7 +3521,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         DriveBackupState.done;
   }
 
-  Widget _selectionBottomBar() {
+  Widget _selectionBottomBar(SelectionBarStyle style) {
     final targets = _selectionTargets();
     final shareIndices = <int>[];
     final backupIndices = <int>[];
@@ -3486,39 +3574,33 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       );
     }
 
-    return ValueListenableBuilder<SelectionBarStyle>(
-      valueListenable: SelectionBarStyleController.notifier,
-      builder: (context, style, _) {
-        switch (style) {
-          case SelectionBarStyle.b:
-            return AdaptiveIconSelectionBar(
-              model: model,
-              onAction: (item) => dispatch(item.kind, item.targetIndices),
-            );
-          case SelectionBarStyle.a:
-            return FixedIconSelectionBar(
-              model: model,
-              onAction: (item) => dispatch(item.kind, item.targetIndices),
-            );
-          case SelectionBarStyle.c:
-          case SelectionBarStyle.d:
-            return PanelSelectionBar(
-              model: model,
-              onAction: (item) => dispatch(item.kind, item.targetIndices),
-              grid: style == SelectionBarStyle.c,
-              expanded: _selectionPanelExpanded,
-              onExpandedChanged: _setSelectionPanelExpanded,
-              onSizeSettled: _scheduleSelectionFocusCheck,
-            );
-          case SelectionBarStyle.legacy:
-            return HistorySelectionBar(
-              actions: historySelectionActionsFromModel(model),
-              moreActions: historySelectionMoreActionsFromModel(model),
-              onAction: (action) => dispatch(action.kind, action.targetIndices),
-            );
-        }
-      },
-    );
+    final navigationHeight = widget.navigationBarHeight;
+    final barContentHeight = navigationHeight == null
+        ? kBottomNavigationBarHeight
+        : navigationHeight - (widget.navigationBottomInset ?? 0);
+    return switch (style) {
+      SelectionBarStyle.a => FixedIconSelectionBar(
+        model: model,
+        contentHeight: barContentHeight,
+        onAction: (item) => dispatch(item.kind, item.targetIndices),
+      ),
+      SelectionBarStyle.b => AdaptiveIconSelectionBar(
+        model: model,
+        contentHeight: barContentHeight,
+        onAction: (item) => dispatch(item.kind, item.targetIndices),
+      ),
+      SelectionBarStyle.c || SelectionBarStyle.d => PanelSelectionBar(
+        model: model,
+        onAction: (item) => dispatch(item.kind, item.targetIndices),
+        grid: style == SelectionBarStyle.c,
+        onSizeSettled: () => _checkSelectionPanel(reveal: true),
+      ),
+      SelectionBarStyle.legacy => HistorySelectionBar(
+        actions: historySelectionActionsFromModel(model),
+        moreActions: historySelectionMoreActionsFromModel(model),
+        onAction: (action) => dispatch(action.kind, action.targetIndices),
+      ),
+    };
   }
 
   Future<void> _runSelectionAction(
@@ -4687,7 +4769,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   },
                 ),
               ),
-            const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            _selectionFooter(96),
           ],
         ),
       ),
@@ -4865,7 +4947,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            const SliverToBoxAdapter(child: SizedBox(height: 24)),
+            _selectionFooter(24),
           ],
         ),
       ),
@@ -4964,7 +5046,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   },
                 ),
               ),
-            const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            _selectionFooter(96),
           ],
         ),
       ),

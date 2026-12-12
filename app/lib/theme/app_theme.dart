@@ -10,13 +10,13 @@ abstract final class AppTokens {
   static const gradientStart = Color(0xFFFC494C);
   static const gradientEnd = Color(0xFFFA662E);
   static const _actionColors = {
-    HistorySelectionActionKind.share: (Color(0xFF176BA9), Color(0xFF5AA9F0)),
-    HistorySelectionActionKind.backup: (Color(0xFF087F75), Color(0xFF2EC4B6)),
+    HistorySelectionActionKind.share: (Color(0xFF087F75), Color(0xFF2EC4B6)),
+    HistorySelectionActionKind.backup: (Color(0xFF176BA9), Color(0xFF5AA9F0)),
     HistorySelectionActionKind.freeSpace: (
       Color(0xFF976505),
       Color(0xFFF5B841),
     ),
-    HistorySelectionActionKind.download: (Color(0xFF7044C4), Color(0xFFA98BF5)),
+    HistorySelectionActionKind.download: (textPrimary, Colors.white),
     HistorySelectionActionKind.redownload: (
       Color(0xFFAB3A67),
       Color(0xFFF28CB1),
