@@ -33,6 +33,7 @@ import '../services/frame_timing_log.dart';
 import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
 import '../services/history_io.dart';
+import '../services/history_search.dart';
 import '../services/history_scroll_memory.dart';
 import '../services/selection_bar_style.dart';
 import '../services/host_bridge.dart';
@@ -57,6 +58,7 @@ import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/history_search_widgets.dart';
 import '../widgets/history_selection_bars.dart';
 import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
@@ -72,6 +74,7 @@ Widget historyGroupSliver({
   required String title,
   required Color background,
   required Widget content,
+  Widget? summary,
 }) {
   return SliverMainAxisGroup(
     slivers: [
@@ -80,6 +83,7 @@ Widget historyGroupSliver({
           pinned: true,
           delegate: _StickyHeaderDelegate(title: title, background: background),
         ),
+      if (summary != null) SliverToBoxAdapter(child: summary),
       content,
     ],
   );
@@ -586,6 +590,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   bool _searchOpen = false;
   String _query = '';
   final _searchController = TextEditingController();
+  Timer? _searchDebounce;
+  int _searchRevision = 0;
+  HistorySearchScope _searchScope = HistorySearchScope.all;
+  Set<int> _selectedSearchTags = const {};
+  HistoryTagCatalog _searchTags = const HistoryTagCatalog();
+  String? _searchedPostKey;
+  List<HistoryRecord>? _indexedRecords;
+  HistoryTagCatalog? _indexedTags;
+  HistorySearchIndex? _searchIndex;
+  Map<String, HistorySearchResult>? _cachedSearchResults;
   String _platform = 'all';
   BackupStatusFilter _backupFilter = BackupStatusFilter.all;
   bool _showDeleted = false;
@@ -865,6 +879,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     for (final notifier in _recordStates.values) {
       notifier.dispose();
     }
+    _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -1013,6 +1028,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         deadline: _historyRefresh.deadline,
       );
       if (!mounted) return;
+      if (_searchOpen) await _refreshSearchTags(rebuild: false);
+      if (!mounted) return;
       final newRecords = _showDeleted
           ? records
           : dropDeletedRecords(
@@ -1062,7 +1079,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Same posts in the same order: swap the records without a grid rebuild
     // and notify only the cards whose content changed.
     _records = newRecords;
-    if (_loading || _dbError != null) {
+    if (_loading || _dbError != null || _searchOpen) {
       setState(() {
         _loading = false;
         _dbError = null;
@@ -1239,20 +1256,110 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   List<HistoryRecord> get _filtered {
-    final q = _query.trim().toLowerCase();
-    return _records.where((r) {
+    final matches = _searchActive
+        ? _searchResults.values.map((r) => r.record)
+        : _records;
+    return matches.where((r) {
       if (_platform != 'all' &&
-          !SiteRegistry.current.sameSite(r.platform, _platform))
+          !SiteRegistry.current.sameSite(r.platform, _platform)) {
         return false;
+      }
       if (!_matchesBackupFilter(r)) return false;
       if (_author != null && (r.authorName ?? '') != _author) return false;
-      if (q.isNotEmpty) {
-        final title = (r.title ?? '').toLowerCase();
-        final author = (r.authorName ?? '').toLowerCase();
-        if (!title.contains(q) && !author.contains(q)) return false;
-      }
       return true;
     }).toList();
+  }
+
+  bool get _searchActive =>
+      _query.trim().isNotEmpty || _selectedSearchTags.isNotEmpty;
+
+  Map<String, HistorySearchResult> get _searchResults {
+    if (!identical(_records, _indexedRecords) ||
+        !identical(_searchTags, _indexedTags)) {
+      _indexedRecords = _records;
+      _indexedTags = _searchTags;
+      _searchIndex = HistorySearchIndex(_records, _searchTags);
+      _cachedSearchResults = null;
+    }
+    return _cachedSearchResults ??= {
+      for (final result in _searchIndex!.search(
+        _query,
+        scope: _searchScope,
+        tagIds: _selectedSearchTags,
+        linkedPostKey: _searchedPostKey,
+      ))
+        result.record.postKey: result,
+    };
+  }
+
+  Future<void> _refreshSearchTags({bool rebuild = true}) async {
+    try {
+      final tags = await (await HistoryDb.instance()).readTagCatalog();
+      if (!mounted || !_searchOpen) return;
+      void update() {
+        _searchTags = tags;
+        _selectedSearchTags = _selectedSearchTags.intersection({
+          for (final tag in tags.tags) tag.id,
+        });
+      }
+
+      if (rebuild) {
+        setState(update);
+        _updateItemCount();
+      } else {
+        update();
+      }
+    } catch (error) {
+      DevLog.write('HIST', 'read history tags: $error');
+    }
+  }
+
+  void _searchInputChanged(String value) {
+    _searchDebounce?.cancel();
+    final revision = ++_searchRevision;
+    if (value.trim().isEmpty) {
+      _applySearchQuery('', null);
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 200), () async {
+      String? postKey;
+      if (isHistorySearchLink(value.trim())) {
+        try {
+          postKey = await (await HistoryDb.instance()).findSavedPostKeyByLink(
+            value.trim(),
+          );
+        } catch (error) {
+          DevLog.write('HIST', 'resolve history search link: $error');
+        }
+      }
+      if (mounted && _searchOpen && revision == _searchRevision) {
+        _applySearchQuery(value, postKey);
+      }
+    });
+  }
+
+  void _applySearchQuery(String query, String? postKey) {
+    setState(() {
+      _query = query;
+      _searchedPostKey = postKey;
+      _cachedSearchResults = null;
+    });
+    _afterPositionKeyChange();
+    _updateItemCount();
+  }
+
+  void _resetSearch() {
+    _searchDebounce?.cancel();
+    _searchRevision++;
+    _searchController.clear();
+    _query = '';
+    _searchScope = HistorySearchScope.all;
+    _selectedSearchTags = const {};
+    _searchedPostKey = null;
+    _cachedSearchResults = null;
+    _searchIndex = null;
+    _indexedRecords = null;
+    _indexedTags = null;
   }
 
   void _clearFilters() {
@@ -1261,9 +1368,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _backupFilter = BackupStatusFilter.all;
       _showDeleted = false;
       _author = null;
-      _query = '';
       _searchOpen = false;
-      _searchController.clear();
+      _resetSearch();
     });
     unawaited(_reload());
     _afterPositionKeyChange();
@@ -1279,7 +1385,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     author: _author,
     platform: _platform,
     backup: _backupFilter.name,
-    query: _query,
+    query: _selectedSearchTags.isEmpty && _searchScope == HistorySearchScope.all
+        ? _query
+        : '$_query|${_searchScope.name}|${(_selectedSearchTags.toList()..sort()).join(",")}',
     sort: _sort.name,
     creatorSort: _creatorSort.name,
     creatorSortDescending: _creatorSortDescending,
@@ -3002,6 +3110,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   static const _kindOrder = ['视频', 'Live 图', 'GIF', '图片'];
 
   List<_PostGroup> _groupPosts(List<HistoryRecord> posts) {
+    if (_searchActive) return [_PostGroup('', posts)];
     switch (_sort) {
       case HistorySort.latest:
       case HistorySort.earliest:
@@ -3062,7 +3171,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   List<_MediaGroup> _groupMedia(List<HistoryRecord> records) {
     final all = <HistThumbRef>[];
+    final searchGroups = <_MediaGroup>[];
     for (final r in records) {
+      final start = all.length;
       final sourceFiles = _showDeleted
           ? r.catalogFilesWithDeleted
           : r.catalogFiles;
@@ -3070,7 +3181,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         if (!_mediaEntryMatchesBackupFilter(r, entry)) continue;
         all.add(HistThumbRef(r, entry.itemIndex));
       }
+      if (_searchActive && all.length > start) {
+        searchGroups.add(
+          _MediaGroup(
+            r.title?.trim().isNotEmpty == true
+                ? r.title!
+                : r.authorName ?? r.postId,
+            all.sublist(start),
+            searchPostKey: r.postKey,
+          ),
+        );
+      }
     }
+    if (_searchActive) return searchGroups;
     switch (_sort) {
       case HistorySort.latest:
       case HistorySort.earliest:
@@ -3426,18 +3549,28 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           icon: Icons.search,
           active: _searchOpen || _query.trim().isNotEmpty,
           tooltip: '搜索',
-          onTap: () => setState(() {
-            _searchOpen = !_searchOpen;
-            if (!_searchOpen) {
-              _query = '';
-              _searchController.clear();
-            }
-          }),
+          onTap: () {
+            setState(() {
+              _searchOpen = !_searchOpen;
+              if (!_searchOpen) {
+                _resetSearch();
+              } else if (_view == HistoryView.creators) {
+                _view = HistoryView.posts;
+              }
+            });
+            if (_searchOpen) unawaited(_refreshSearchTags());
+            _afterPositionKeyChange();
+            _updateItemCount();
+          },
         ),
         _platformMenu(),
         _backupStatusMenu(),
-        if (_view == HistoryView.creators) _creatorSortMenu() else _sortMenu(),
-        if (_view == HistoryView.posts)
+        if (!_searchOpen)
+          if (_view == HistoryView.creators)
+            _creatorSortMenu()
+          else
+            _sortMenu(),
+        if (_view == HistoryView.posts && !_searchOpen)
           _toolbarButton(
             icon: _layout == HistoryLayout.waterfall
                 ? Icons.view_list
@@ -3863,9 +3996,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _viewSwitcher() {
     final segments = <(HistoryView, String)>[
-      (HistoryView.posts, '帖子'),
-      (HistoryView.all, '全部'),
-      (HistoryView.creators, '创作者'),
+      (HistoryView.posts, _searchOpen ? '帖子列表' : '帖子'),
+      (HistoryView.all, _searchOpen ? '图片视频' : '全部'),
+      if (!_searchOpen) (HistoryView.creators, '创作者'),
     ];
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -3982,40 +4115,55 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _searchField() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: TextField(
-        controller: _searchController,
-        autofocus: true,
-        onChanged: (v) {
-          if (v == _query) return;
-          setState(() => _query = v);
-          _afterPositionKeyChange();
-        },
-        decoration: InputDecoration(
-          hintText: '搜索标题或作者',
-          prefixIcon: const Icon(Icons.search, size: 20),
-          suffixIcon: _query.isEmpty
-              ? null
-              : IconButton(
-                  icon: const Icon(Icons.close, size: 18),
-                  onPressed: () {
-                    setState(() {
-                      _query = '';
-                      _searchController.clear();
-                    });
-                    _afterPositionKeyChange();
-                  },
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _searchController,
+            builder: (context, value, _) => TextField(
+              controller: _searchController,
+              autofocus: true,
+              onChanged: _searchInputChanged,
+              decoration: InputDecoration(
+                hintText: '搜索标题、作者、标签、话题或粘贴链接',
+                prefixIcon: const Icon(Icons.search, size: 20),
+                suffixIcon: value.text.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () {
+                          _searchController.clear();
+                          _searchInputChanged('');
+                        },
+                      ),
+                filled: true,
+                fillColor: Theme.of(context).cardColor,
+                contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  borderSide: BorderSide.none,
                 ),
-          filled: true,
-          fillColor: Theme.of(context).cardColor,
-          contentPadding: const EdgeInsets.symmetric(vertical: 0),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
-            borderSide: BorderSide.none,
+              ),
+            ),
           ),
         ),
-      ),
+        HistorySearchFacets(
+          scope: _searchScope,
+          catalog: _searchTags,
+          selectedTags: _selectedSearchTags,
+          onScope: (scope) {
+            _searchScope = scope;
+            _applySearchQuery(_query, _searchedPostKey);
+          },
+          onTag: (id) {
+            final ids = {..._selectedSearchTags};
+            if (!ids.add(id)) ids.remove(id);
+            _selectedSearchTags = ids;
+            _applySearchQuery(_query, _searchedPostKey);
+          },
+        ),
+      ],
     );
   }
 
@@ -4203,6 +4351,21 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
+    final decorated = _withDeletedBadge(record, card);
+    final matches = _searchActive
+        ? _searchResults[record.postKey]?.matches
+        : null;
+    if (matches == null || matches.isEmpty) return decorated;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        decorated,
+        HistorySearchMatches(matches: matches),
+      ],
+    );
+  }
+
+  Widget _withDeletedBadge(HistoryRecord record, Widget card) {
     final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
     final showDeletedBadge = _showDeleted && deletedFileCount > 0;
     final cloudOnlyCount = partialCloudOnlyItemCount(record);
@@ -4457,7 +4620,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
     final child = switch (view) {
       HistoryView.posts =>
-        _layout == HistoryLayout.waterfall
+        !_searchOpen && _layout == HistoryLayout.waterfall
             ? _postsWaterfall(controller)
             : _postsList(controller),
       HistoryView.all => _allWaterfall(controller),
@@ -4971,6 +5134,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               historyGroupSliver(
                 title: groups[gi].title,
                 background: Theme.of(context).scaffoldBackgroundColor,
+                summary: _mediaSearchSummary(groups[gi]),
                 content: _groupMasonry(
                   itemKeys: [
                     for (final ref in groups[gi].media)
@@ -5015,30 +5179,36 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         _fileSavedAt(ref),
                         _highlightWrapper(
                           ref.record.postId,
-                          AllMediaCard(
-                            key: ValueKey(
-                              'all-${ref.record.id}-${ref.itemIndex}',
+                          _wrapMediaSearchCard(
+                            ref,
+                            AllMediaCard(
+                              key: ValueKey(
+                                'all-${ref.record.id}-${ref.itemIndex}',
+                              ),
+                              record: ref.record,
+                              itemIndex: ref.itemIndex,
+                              selectionMode: _selectionMode,
+                              selected: _selected.contains(key),
+                              isDeleted: _showDeleted && isDeletedItem,
+                              canRecover: canRecoverItem,
+                              onRecover:
+                                  (_showDeleted &&
+                                      isDeletedItem &&
+                                      ref.record.id != null)
+                                  ? () async {
+                                      await _recoverFiles(
+                                        ref.record,
+                                        itemFiles,
+                                      );
+                                    }
+                                  : null,
+                              onTap: () => _openRecord(
+                                ref.record,
+                                highlightItemIndex: ref.itemIndex,
+                              ),
+                              onLongPress: () => _enterSelection(key),
+                              onToggleSelect: () => _toggleSelection(key),
                             ),
-                            record: ref.record,
-                            itemIndex: ref.itemIndex,
-                            selectionMode: _selectionMode,
-                            selected: _selected.contains(key),
-                            isDeleted: _showDeleted && isDeletedItem,
-                            canRecover: canRecoverItem,
-                            onRecover:
-                                (_showDeleted &&
-                                    isDeletedItem &&
-                                    ref.record.id != null)
-                                ? () async {
-                                    await _recoverFiles(ref.record, itemFiles);
-                                  }
-                                : null,
-                            onTap: () => _openRecord(
-                              ref.record,
-                              highlightItemIndex: ref.itemIndex,
-                            ),
-                            onLongPress: () => _enterSelection(key),
-                            onToggleSelect: () => _toggleSelection(key),
                           ),
                         ),
                       ),
@@ -5047,6 +5217,46 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 ),
               ),
             _selectionFooter(96),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget? _mediaSearchSummary(_MediaGroup group) {
+    final key = group.searchPostKey;
+    if (key == null) return null;
+    final matches = _searchResults[key]!.matches
+        .where((match) => match.field != HistorySearchField.filename)
+        .toList();
+    return matches.isEmpty ? null : HistorySearchMatches(matches: matches);
+  }
+
+  Widget _wrapMediaSearchCard(HistThumbRef ref, Widget card) {
+    if (!_searchActive) return card;
+    final matches = _searchResults[ref.record.postKey]!.matches
+        .where(
+          (match) =>
+              match.field == HistorySearchField.filename &&
+              match.itemIndex == ref.itemIndex,
+        )
+        .toList();
+    if (matches.isEmpty) return card;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border.all(
+          color: HistorySearchMatches.amber(context),
+          width: 2,
+        ),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            card,
+            HistorySearchMatches(matches: matches),
           ],
         ),
       ),
@@ -5304,9 +5514,10 @@ class _PostGroup {
 }
 
 class _MediaGroup {
-  _MediaGroup(this.title, this.media);
+  _MediaGroup(this.title, this.media, {this.searchPostKey});
   final String title;
   final List<HistThumbRef> media;
+  final String? searchPostKey;
 }
 
 class _CreatorGroup implements CreatorSortable {

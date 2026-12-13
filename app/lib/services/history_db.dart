@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:characters/characters.dart';
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -13,8 +14,11 @@ import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
 import 'drive_upload_service.dart' show DriveUploadJobStatus;
 import 'gallery_locator_service.dart';
+import 'history_text_normalization.dart';
 import 'media_header_service.dart';
 import 'site_registry.dart';
+
+part 'history_db_tags.dart';
 
 enum FileStatus {
   /// Never resolved against the album (a legacy guess, or a row written before
@@ -637,6 +641,7 @@ class HistoryRecord {
     List<HistoryFile>? files,
     this.isDeleted = false,
     this.downloadError,
+    this.tagsUpdatedAt,
   }) : platformDisplayName =
            platformDisplayName ??
            SiteRegistry.current.byId(platform)?.displayName,
@@ -644,6 +649,7 @@ class HistoryRecord {
 
   final int? id;
   final String platform;
+  String get postKey => DriveBackupCoordinator.postKey(platform, postId);
   final String? platformDisplayName;
   final String postId;
   final String? authorName;
@@ -742,6 +748,7 @@ class HistoryRecord {
   /// It keeps a failed post retryable when no download batch exists (after a
   /// restart or a backup restore).
   final String? downloadError;
+  final int? tagsUpdatedAt;
 
   /// Rebuild the parsed post from the stored `items_json`. Shared by the
   /// history cards and the preview page so both decode identically. Falls back
@@ -896,6 +903,7 @@ class HistoryRecord {
     'files_json': jsonEncode([for (final f in files) f.toMap()]),
     'is_deleted': isDeleted ? 1 : 0,
     'download_error': downloadError,
+    'tags_updated_at': tagsUpdatedAt,
   };
 
   static HistoryRecord fromMap(Map<String, Object?> map) {
@@ -951,6 +959,7 @@ class HistoryRecord {
       files: resolvedFiles,
       isDeleted: isDeleted,
       downloadError: map['download_error'] as String?,
+      tagsUpdatedAt: map['tags_updated_at'] as int?,
     );
   }
 }
@@ -1334,7 +1343,7 @@ class HistoryDb {
     final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
     final db = await openDatabase(
       path,
-      version: 10,
+      version: 11,
       // Two engines (main UI isolate + background isolate) can hold a
       // connection to the same file. WAL lets readers work while a writer is
       // active, and busy_timeout makes a writer wait for the lock instead of
@@ -1365,6 +1374,7 @@ class HistoryDb {
           'CREATE INDEX IF NOT EXISTS history_post_id_folded '
           'ON history_records(LOWER(post_id))',
         );
+        await _deleteOrphanPostTags(db);
       },
       onCreate: (db, version) async {
         await db.execute(
@@ -1385,9 +1395,11 @@ class HistoryDb {
           'items_json TEXT,'
           'files_json TEXT,'
           'is_deleted INTEGER DEFAULT 0,'
-          'download_error TEXT)',
+          'download_error TEXT,'
+          'tags_updated_at INTEGER)',
         );
         await db.execute(_createFreeSpaceJournalSql);
+        await _createHistoryTagTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -1457,6 +1469,12 @@ class HistoryDb {
         }
         if (oldVersion < 10) {
           await db.execute(_createFreeSpaceJournalSql);
+        }
+        if (oldVersion < 11) {
+          await db.execute(
+            'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
+          );
+          await _createHistoryTagTables(db);
         }
       },
     );
@@ -1758,6 +1776,9 @@ class HistoryDb {
           // The newest write states the download outcome: a placeholder or a
           // successful save clears it, a failed terminal write or restore sets it.
           downloadError: resolvedDownloadError,
+          tagsUpdatedAt: existing.postKey == record.postKey
+              ? existing.tagsUpdatedAt
+              : await _historyTagVersion(txn, record.postKey),
         );
         final nextMap = mergedRecord.toMap();
         final prevMap = existing.toMap();
@@ -1778,13 +1799,16 @@ class HistoryDb {
         return mergedFiles.length;
       }
 
+      final tagVersion = await _historyTagVersion(txn, record.postKey);
       final insertedId = await txn.insert('history_records', {
         ...record.toMap(),
         'file_count': record.savedFiles.length,
+        'tags_updated_at': tagVersion,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
       committedRecord = HistoryRecord.fromMap({
         ...record.toMap(),
         'id': insertedId,
+        'tags_updated_at': tagVersion,
       });
       return record.files.length;
     });
@@ -2394,6 +2418,40 @@ class HistoryDb {
     return null;
   }
 
+  /// History search gives the exact saved URL priority over remembered aliases.
+  Future<String?> findSavedPostKeyByLink(String link) async {
+    final exact = await _getByPostUrl(_db, link);
+    if (exact != null) return exact.postKey;
+    final alias = await _db.query(
+      'resolved_post_links',
+      where: 'link_key = ?',
+      whereArgs: [linkKey(link)],
+      limit: 1,
+    );
+    if (alias.isNotEmpty) {
+      final row = alias.single;
+      final key = DriveBackupCoordinator.postKey(
+        row['platform'] as String,
+        row['post_id'] as String,
+      );
+      final rows = await _db.rawQuery(
+        'SELECT 1 FROM history_records WHERE $_historyPostKeySql = ? LIMIT 1',
+        [key],
+      );
+      if (rows.isNotEmpty) return key;
+    }
+    final canonical = SiteRegistry.current.canonicalUrl(link);
+    if (canonical != null) {
+      final saved = await _getByPostUrl(_db, canonical);
+      if (saved != null) return saved.postKey;
+    }
+    final id = postIdOfUrl(link);
+    final site = SiteRegistry.current.match(link);
+    return id == null || site == null
+        ? null
+        : DriveBackupCoordinator.postKey(site.platform, id);
+  }
+
   Future<List<HistoryRecord>> recent({int limit = 50}) async {
     final watch = Stopwatch()..start();
     final rows = await _db.query(
@@ -2465,7 +2523,7 @@ class HistoryDb {
           'platform': records.first['platform'],
           'post_id': records.first['post_id'],
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
-        return txn.delete('history_records', where: 'id = ?', whereArgs: [id]);
+        return _hardDeleteHistoryPost(txn, id);
       }
       String nextFilesJson = '[]';
       if (records.isNotEmpty) {
@@ -2506,18 +2564,19 @@ class HistoryDb {
 
   Future<void> permanentlyDelete(int id) async {
     // Hard delete only used for testing or cleanup
-    final rows = await _db.delete(
-      'history_records',
-      where: 'id = ?',
-      whereArgs: [id],
+    final rows = await _writeTransaction(
+      (txn) => _hardDeleteHistoryPost(txn, id),
     );
     notifyChanged('permanentlyDelete id=$id rows=$rows');
     _knownRecords.removeWhere((_, record) => record.id == id);
   }
 
   Future<void> clear() async {
-    final rows = await _db.delete('history_records');
-    await _db.delete('free_space_journal');
+    final rows = await _writeTransaction((txn) async {
+      await txn.delete('post_tags');
+      await txn.delete('free_space_journal');
+      return txn.delete('history_records');
+    });
     _knownRecords.clear();
     notifyChanged('clear rows=$rows');
   }
@@ -2542,10 +2601,12 @@ class HistoryDb {
       throw StateError('Refusing shadow restore write on default HistoryDb');
     }
     await _writeTransaction<void>((txn) async {
+      final tagVersions = await _historyTagVersions(txn);
       await txn.delete('history_records');
       for (final record in records) {
         final map = record.toMap()
           ..remove('id')
+          ..['tags_updated_at'] = tagVersions[record.postKey]
           ..['file_count'] = record.savedFiles.length;
         await txn.insert(
           'history_records',
@@ -2553,6 +2614,7 @@ class HistoryDb {
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+      await _deleteOrphanPostTags(txn);
     });
   }
 
@@ -2565,6 +2627,7 @@ class HistoryDb {
   }) async {
     late List<HistoryRecord> committed;
     await _writeTransaction<void>((txn) async {
+      final tagVersions = await _historyTagVersions(txn);
       await txn.delete('history_records');
       for (final record in records) {
         final removed = await txn.query(
@@ -2575,6 +2638,7 @@ class HistoryDb {
         if (removed.isNotEmpty) continue;
         final map = record.toMap()
           ..remove('id')
+          ..['tags_updated_at'] = tagVersions[record.postKey]
           ..['file_count'] = record.savedFiles.length;
         await txn.insert(
           'history_records',
@@ -2582,6 +2646,7 @@ class HistoryDb {
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+      await _deleteOrphanPostTags(txn);
       final rows = await txn.query(
         'history_records',
         orderBy: 'created_at DESC, id DESC',
@@ -2685,6 +2750,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: false,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2771,6 +2837,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: false,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2847,6 +2914,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: existing.isDeleted,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2896,6 +2964,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: existing.isDeleted,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -3074,13 +3143,17 @@ class HistoryDb {
   /// deleted does not come back by itself. [reason] shows up in the device log
   /// to make that distinction visible.
   Future<void> reinsert(HistoryRecord record, {String reason = 'undo'}) async {
-    final id = await _db.insert(
-      'history_records',
-      record.toMap()
-        ..remove('id')
-        ..['is_deleted'] = 0,
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    final id = await _writeTransaction((txn) async {
+      final version = await _historyTagVersion(txn, record.postKey);
+      return txn.insert(
+        'history_records',
+        record.toMap()
+          ..remove('id')
+          ..['tags_updated_at'] = version
+          ..['is_deleted'] = 0,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
     notifyChanged('reinsert ($reason) post=${record.postId} id=$id');
   }
 

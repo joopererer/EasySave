@@ -806,7 +806,7 @@ void main() {
     expect(after!.files.single.status, FileStatus.found);
   });
 
-  test('v9 history_db upgrades to v10, preserves existing rows, and creates usable free_space_journal', () async {
+  test('v9 history_db upgrades to v11, preserves existing rows, and creates usable free_space_journal', () async {
     final v9Path = '${tempDir.path}/legacy_v9_${DateTime.now().microsecondsSinceEpoch}.db';
     final legacyDb = await databaseFactoryFfi.openDatabase(
       v9Path,
@@ -888,7 +888,7 @@ void main() {
     final checkDb = await databaseFactoryFfi.openDatabase(v9Path);
     try {
       final versionRows = await checkDb.rawQuery('PRAGMA user_version');
-      expect((versionRows.first.values.first as num).toInt(), 10);
+      expect((versionRows.first.values.first as num).toInt(), 11);
     } finally {
       await checkDb.close();
     }
