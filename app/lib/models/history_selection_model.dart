@@ -7,6 +7,7 @@ enum HistorySelectionActionKind {
   freeSpace,
   redownload,
   recoverDeleted,
+  tag,
   delete,
 }
 
@@ -20,6 +21,7 @@ IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
       HistorySelectionActionKind.redownload => Icons.refresh,
       HistorySelectionActionKind.recoverDeleted =>
         Icons.restore_from_trash_outlined,
+      HistorySelectionActionKind.tag => Icons.label_outline,
       HistorySelectionActionKind.delete => Icons.delete_outline,
     };
 
@@ -31,6 +33,7 @@ String historySelectionActionLabel(HistorySelectionActionKind kind) =>
       HistorySelectionActionKind.download => '下载到本机',
       HistorySelectionActionKind.redownload => '重下',
       HistorySelectionActionKind.recoverDeleted => '找回',
+      HistorySelectionActionKind.tag => '标签',
       HistorySelectionActionKind.delete => '删除',
     };
 
@@ -57,6 +60,10 @@ class HistorySelectionActionItem {
   final String availabilitySummary;
 
   int get applicableCount => targetIndices.length;
+
+  String get displayLabel => kind == HistorySelectionActionKind.tag
+      ? '$label（$availabilitySummary）'
+      : label;
 }
 
 /// Single source of truth for multi-select action applicability, badges, and
@@ -77,6 +84,7 @@ class HistorySelectionModel {
     HistorySelectionActionKind.download,
     HistorySelectionActionKind.redownload,
     HistorySelectionActionKind.recoverDeleted,
+    HistorySelectionActionKind.tag,
     HistorySelectionActionKind.delete,
   ];
 
@@ -98,6 +106,7 @@ class HistorySelectionModel {
     required List<int> downloadIndices,
     required List<int> redownloadIndices,
     required List<int> recoverDeletedIndices,
+    List<int>? tagPostIndices,
   }) {
     if (totalSelectedCount <= 0) {
       return HistorySelectionModel(
@@ -111,8 +120,7 @@ class HistorySelectionModel {
     int? partialBadge(int count) =>
         (count <= 0 || count == totalSelectedCount) ? null : count;
 
-    String summary(int count) =>
-        postMode ? '$count 个帖子可用' : '$count 项可用';
+    String summary(int count) => postMode ? '$count 个帖子可用' : '$count 项可用';
 
     final allIndices = List<int>.unmodifiable(
       List.generate(totalSelectedCount, (i) => i),
@@ -123,6 +131,7 @@ class HistorySelectionModel {
       List<int> indices, {
       bool? enabledOverride,
       int? Function(int count)? badgeOverride,
+      bool countPosts = false,
     }) {
       final frozen = List<int>.unmodifiable(indices);
       final count = frozen.length;
@@ -136,7 +145,7 @@ class HistorySelectionModel {
             ? badgeOverride(count)
             : partialBadge(count),
         enabled: enabled,
-        availabilitySummary: summary(count),
+        availabilitySummary: countPosts ? '$count 个帖子' : summary(count),
       );
     }
 
@@ -159,6 +168,12 @@ class HistorySelectionModel {
         badgeOverride: (postMode && showDeleted) ? null : (_) => null,
       ),
       buildItem(
+        HistorySelectionActionKind.tag,
+        tagPostIndices ?? allIndices,
+        badgeOverride: (_) => null,
+        countPosts: true,
+      ),
+      buildItem(
         HistorySelectionActionKind.delete,
         postMode ? allIndices : const [],
         enabledOverride: postMode,
@@ -173,4 +188,13 @@ class HistorySelectionModel {
       allActions: List<HistorySelectionActionItem>.unmodifiable(items),
     );
   }
+}
+
+/// Keep the first selected item for each canonical post, in selection order.
+List<int> selectionPostIndices(Iterable<String> postKeys) {
+  final seen = <String>{};
+  return [
+    for (final (index, key) in postKeys.indexed)
+      if (seen.add(key)) index,
+  ];
 }

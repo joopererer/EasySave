@@ -32,6 +32,7 @@ import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
 import 'cloud_backup_page.dart';
+import 'tag_management_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
 import 'transfer_self_check_page.dart';
@@ -946,6 +947,12 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     ),
               ],
             ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.label_outline),
+            title: const Text('标签管理'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => TagManagementPage.open(context),
           ),
           const _GroupTitle('下载设置'),
           Card(

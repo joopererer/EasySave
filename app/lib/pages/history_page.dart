@@ -60,11 +60,13 @@ import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
 import '../widgets/history_search_widgets.dart';
 import '../widgets/history_selection_bars.dart';
+import '../widgets/tag_batch_sheet.dart';
 import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
 import 'download_queue_page.dart';
 import 'upload_queue_page.dart';
 import 'login_page.dart';
+import 'tag_management_page.dart';
 import 'preview_page.dart';
 
 export '../models/history_selection_model.dart';
@@ -119,7 +121,7 @@ class HistorySelectionAction {
     HistorySelectionActionItem item,
   ) => HistorySelectionAction(
     item.kind,
-    item.label,
+    item.displayLabel,
     item.targetIndices,
     badgeCount: item.badgeCount,
     enabled: item.enabled,
@@ -2508,6 +2510,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             postUrl: record0.postUrl,
             aiLabel: record0.aiLabel,
             aiLabelSource: record0.aiLabelSource,
+            tagPost: record0,
             onRedownloadItems: (indices) =>
                 redownloadRecordItems(browserContext, record0, indices),
             onCheckDeletedSource: browsingDeleted
@@ -3696,6 +3699,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       downloadIndices: downloadIndices,
       redownloadIndices: redownloadIndices,
       recoverDeletedIndices: recoverDeletedIndices,
+      tagPostIndices: selectionPostIndices(
+        targets.map((target) => target.record.postKey),
+      ),
     );
 
     void dispatch(HistorySelectionActionKind kind, List<int> indices) {
@@ -3730,7 +3736,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       ),
       SelectionBarStyle.legacy => HistorySelectionBar(
         actions: historySelectionActionsFromModel(model),
-        moreActions: historySelectionMoreActionsFromModel(model),
+        moreActions: [
+          ...historySelectionMoreActionsFromModel(model),
+          for (final item in model.allActions)
+            if (item.kind == HistorySelectionActionKind.tag)
+              HistorySelectionAction.fromModelItem(item),
+        ],
         onAction: (action) => dispatch(action.kind, action.targetIndices),
       ),
     };
@@ -3839,6 +3850,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         for (final record in records) {
           await _recoverRecord(record);
         }
+      case HistorySelectionActionKind.tag:
+        await TagBatchSheet.show(context, records);
       case HistorySelectionActionKind.delete:
         await _deleteRecords(records);
     }
@@ -4162,6 +4175,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _selectedSearchTags = ids;
             _applySearchQuery(_query, _searchedPostKey);
           },
+          onManage: () async {
+            await TagManagementPage.open(context);
+            if (mounted && _searchOpen) await _refreshSearchTags();
+          },
         ),
       ],
     );
@@ -4352,15 +4369,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
     final decorated = _withDeletedBadge(record, card);
-    final matches = _searchActive
-        ? _searchResults[record.postKey]?.matches
-        : null;
-    if (matches == null || matches.isEmpty) return decorated;
+    final result = _searchActive ? _searchResults[record.postKey] : null;
+    if (result == null) return decorated;
+    final tags = _searchTags.byPost[record.postKey] ?? const <HistoryTag>[];
+    if (tags.isEmpty && result.matches.isEmpty) return decorated;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         decorated,
-        HistorySearchMatches(matches: matches),
+        if (tags.isNotEmpty) HistorySearchTags(tags: tags),
+        if (result.matches.isNotEmpty)
+          HistorySearchMatches(matches: result.matches),
       ],
     );
   }
@@ -5229,7 +5248,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final matches = _searchResults[key]!.matches
         .where((match) => match.field != HistorySearchField.filename)
         .toList();
-    return matches.isEmpty ? null : HistorySearchMatches(matches: matches);
+    final tags = _searchTags.byPost[key] ?? const <HistoryTag>[];
+    if (matches.isEmpty && tags.isEmpty) return null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (tags.isNotEmpty) HistorySearchTags(tags: tags),
+        if (matches.isNotEmpty) HistorySearchMatches(matches: matches),
+      ],
+    );
   }
 
   Widget _wrapMediaSearchCard(HistThumbRef ref, Widget card) {

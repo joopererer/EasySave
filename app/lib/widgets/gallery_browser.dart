@@ -17,6 +17,7 @@ import 'package:video_player/video_player.dart';
 import '../core/models.dart';
 import '../core/dev_log.dart';
 import '../core/media_request.dart';
+import '../models/history_selection_model.dart';
 import '../pages/login_page.dart';
 import '../services/drive_upload_service.dart';
 import '../services/drive_backup_state.dart';
@@ -30,6 +31,7 @@ import '../services/preview_hd_cache.dart';
 import '../services/preview_video.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/perf_trace.dart';
+import '../theme/app_theme.dart';
 import 'shared.dart';
 import 'decoded_image_keeper.dart';
 import 'staged_photo.dart';
@@ -37,6 +39,7 @@ import 'verified_asset_image.dart';
 import 'ai_label_badge.dart';
 import 'drive_backup_badge.dart';
 import 'cloud_thumbnail.dart';
+import 'tag_batch_sheet.dart';
 
 /// How many live photos started their motion clip (v1.11 batch 3).
 ///
@@ -1072,6 +1075,7 @@ class GalleryBrowserPage extends StatefulWidget {
     this.onRestoreRefresh,
     this.onCheckDeletedSource,
     this.onRedownloadDeletedItem,
+    this.tagPost,
   });
 
   final List<GalleryBrowserItem> items;
@@ -1080,6 +1084,7 @@ class GalleryBrowserPage extends StatefulWidget {
   final String title;
   final String platform;
   final String postUrl;
+  final HistoryRecord? tagPost;
   final String? aiLabel;
   final String? aiLabelSource;
   final DriveBackupState? driveBackupState;
@@ -2680,6 +2685,19 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           source: widget.aiLabelSource,
                           onMedia: true,
                         ),
+                        if (widget.tagPost case final HistoryRecord post)
+                          IconButton(
+                            key: const ValueKey('gallery_edit_tags'),
+                            tooltip: '标签',
+                            icon: Icon(
+                              Icons.label_outline,
+                              color: AppTokens.selectionActionColor(
+                                context,
+                                HistorySelectionActionKind.tag,
+                              ),
+                            ),
+                            onPressed: () => TagBatchSheet.show(context, [post]),
+                          ),
                         // Selection tools: 全选 and 取消选择 only make sense once
                         // something is selected, and they belong next to the
                         // circle that starts the selection.

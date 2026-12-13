@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../models/history_selection_model.dart';
 import '../services/history_db.dart';
 import '../services/history_search.dart';
+import '../theme/app_theme.dart';
 
 class HistorySearchFacets extends StatelessWidget {
   const HistorySearchFacets({
@@ -11,6 +13,7 @@ class HistorySearchFacets extends StatelessWidget {
     required this.selectedTags,
     required this.onScope,
     required this.onTag,
+    this.onManage,
   });
 
   final HistorySearchScope scope;
@@ -18,6 +21,7 @@ class HistorySearchFacets extends StatelessWidget {
   final Set<int> selectedTags;
   final ValueChanged<HistorySearchScope> onScope;
   final ValueChanged<int> onTag;
+  final VoidCallback? onManage;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -33,25 +37,40 @@ class HistorySearchFacets extends StatelessWidget {
       ]),
       KeyedSubtree(
         key: const ValueKey('history_tag_search_filters'),
-        child: catalog.tags.isEmpty
-            ? Padding(
-                padding: const EdgeInsets.fromLTRB(16, 3, 16, 6),
-                child: Text(
-                  '暂无可筛选的标签',
-                  style: Theme.of(context).textTheme.bodySmall,
+        child: Row(
+          children: [
+            Expanded(
+              child: catalog.tags.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 3, 16, 6),
+                      child: Text(
+                        '暂无可筛选的标签',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    )
+                  : _row([
+                      for (final tag in catalog.tags)
+                        FilterChip(
+                          key: ValueKey('history_search_tag_${tag.id}'),
+                          label: Text(
+                            '${tag.name}（${catalog.activeCounts[tag.id] ?? 0}）',
+                          ),
+                          selected: selectedTags.contains(tag.id),
+                          onSelected: (_) => onTag(tag.id),
+                        ),
+                    ]),
+            ),
+            if (onManage != null)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: TextButton(
+                  key: const ValueKey('history_manage_tags'),
+                  onPressed: onManage,
+                  child: const Text('管理'),
                 ),
-              )
-            : _row([
-                for (final tag in catalog.tags)
-                  FilterChip(
-                    key: ValueKey('history_search_tag_${tag.id}'),
-                    label: Text(
-                      '${tag.name}（${catalog.activeCounts[tag.id] ?? 0}）',
-                    ),
-                    selected: selectedTags.contains(tag.id),
-                    onSelected: (_) => onTag(tag.id),
-                  ),
-              ]),
+              ),
+          ],
+        ),
       ),
     ],
   );
@@ -66,6 +85,40 @@ class HistorySearchFacets extends StatelessWidget {
       ],
     ),
   );
+}
+
+class HistorySearchTags extends StatelessWidget {
+  const HistorySearchTags({super.key, required this.tags});
+
+  final List<HistoryTag> tags;
+
+  @override
+  Widget build(BuildContext context) {
+    final purple = AppTokens.selectionActionColor(
+      context,
+      HistorySelectionActionKind.tag,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        children: [
+          for (final tag in tags)
+            DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border.all(color: purple),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                child: Text(tag.name, style: TextStyle(color: purple)),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class HistorySearchMatches extends StatelessWidget {

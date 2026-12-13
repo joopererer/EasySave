@@ -44,6 +44,7 @@ void main() {
         HistorySelectionActionKind.download,
         HistorySelectionActionKind.redownload,
         HistorySelectionActionKind.recoverDeleted,
+        HistorySelectionActionKind.tag,
         HistorySelectionActionKind.delete,
       ]);
       expect(model.allActions.last.kind, HistorySelectionActionKind.delete);
@@ -114,7 +115,14 @@ void main() {
       expect(mediaModel.allActions[0].availabilitySummary, '3 项可用');
       expect(mediaModel.allActions[1].enabled, isFalse); // backup disabled
       expect(mediaModel.allActions[5].enabled, isFalse); // recoverDeleted disabled
-      expect(mediaModel.allActions[6].enabled, isFalse); // delete disabled
+      expect(
+        mediaModel.allActions
+            .firstWhere(
+              (action) => action.kind == HistorySelectionActionKind.delete,
+            )
+            .enabled,
+        isFalse,
+      ); // delete disabled
     });
 
     test('legacy adapter functions derive identically from HistorySelectionModel', () {

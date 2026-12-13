@@ -1,7 +1,7 @@
 part of 'history_db.dart';
 
 const _historyPostKeySql = "(LOWER(TRIM(platform)) || ':' || post_id)";
-const _maxHistoryTags = 20;
+const historyTagLimit = 20;
 
 Future<void> _createHistoryTagTables(DatabaseExecutor db) async {
   await db.execute(
@@ -72,7 +72,7 @@ Future<void> _touchPostTags(Transaction txn, String key, int now) async {
   );
 }
 
-String _historyTagDisplayName(String input) {
+String normalizeHistoryTagName(String input) {
   final name = collapseHistoryWhitespace(foldHistoryWidth(input));
   if (name.isEmpty ||
       name.characters.length > 20 ||
@@ -84,6 +84,12 @@ String _historyTagDisplayName(String input) {
     );
   }
   return name;
+}
+
+class HistoryTagLimitException implements Exception {
+  const HistoryTagLimitException(this.postKeys);
+
+  final Set<String> postKeys;
 }
 
 class HistoryTag {
@@ -156,7 +162,7 @@ extension HistoryDbTags on HistoryDb {
   });
 
   Future<HistoryTag> createHistoryTag(String input) async {
-    final name = _historyTagDisplayName(input);
+    final name = normalizeHistoryTagName(input);
     final key = historyTagKey(name);
     final now = DateTime.now().millisecondsSinceEpoch;
     final id = await _writeTransaction(
@@ -184,53 +190,81 @@ extension HistoryDbTags on HistoryDb {
       for (final entry in tagIdsByPost.entries) {
         final key = entry.key;
         final ids = entry.value;
-        if (ids.length > _maxHistoryTags || !knownIds.containsAll(ids)) {
+        if (ids.length > historyTagLimit || !knownIds.containsAll(ids)) {
           throw ArgumentError.value(
             ids,
             'tagIds',
             'Expected up to 20 existing tags',
           );
         }
-        final rows = await txn.rawQuery(
-          'SELECT 1 FROM history_records WHERE $_historyPostKeySql = ? LIMIT 1',
-          [key],
-        );
-        if (rows.isEmpty) {
-          throw ArgumentError.value(key, 'postKey', 'Unknown post');
+        final previous = await _readPostTagIds(txn, key);
+        if (await _writePostTagIds(txn, key, previous, ids, now)) {
+          changed = true;
         }
-        final previous = {
-          for (final row in await txn.query(
-            'post_tags',
-            columns: ['tag_id'],
-            where: 'post_key = ?',
-            whereArgs: [key],
-          ))
-            row['tag_id'] as int,
-        };
-        if (setEquals(ids, previous)) continue;
-        final batch = txn.batch();
-        for (final id in previous.difference(ids)) {
-          batch.delete(
-            'post_tags',
-            where: 'post_key = ? AND tag_id = ?',
-            whereArgs: [key, id],
-          );
-        }
-        for (final id in ids.difference(previous)) {
-          batch.insert('post_tags', {'post_key': key, 'tag_id': id});
-          batch.update(
-            'tags',
-            {'last_used_at': now},
-            where: 'id = ?',
-            whereArgs: [id],
-          );
-        }
-        await batch.commit(noResult: true);
-        await _touchPostTags(txn, key, now);
-        changed = true;
       }
     });
     if (changed) notifyChanged('set post tags');
+  }
+
+  /// Apply only the tags edited in the sheet, preserving concurrent edits to
+  /// the other tags. Names drafted in the UI are created in the same commit.
+  Future<int> applyHistoryTagEdits(
+    Set<String> postKeys, {
+    required Set<int> addIds,
+    required Set<int> removeIds,
+    required Iterable<String> newNames,
+  }) async {
+    final names = {
+      for (final name in newNames)
+        historyTagKey(name): normalizeHistoryTagName(name),
+    };
+    if (postKeys.isEmpty ||
+        (addIds.isEmpty && removeIds.isEmpty && names.isEmpty)) {
+      return 0;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final count = await _writeTransaction((txn) async {
+      final tags = await txn.query('tags', columns: ['id', 'normalized_name']);
+      final existingIds = {for (final tag in tags) tag['id'] as int};
+      if (!existingIds.containsAll(addIds)) {
+        throw StateError('A selected tag no longer exists');
+      }
+      final idsByName = {
+        for (final tag in tags)
+          tag['normalized_name'] as String: tag['id'] as int,
+      };
+      final additions = {...addIds};
+      for (final entry in names.entries) {
+        additions.add(
+          idsByName[entry.key] ??
+              await txn.insert('tags', {
+                'name': entry.value,
+                'normalized_name': entry.key,
+                'created_at': now,
+                'updated_at': now,
+              }),
+        );
+      }
+      final previous = <String, Set<int>>{};
+      final next = <String, Set<int>>{};
+      final overLimit = <String>{};
+      for (final key in postKeys) {
+        final current = previous[key] = await _readPostTagIds(txn, key);
+        final updated = next[key] = current.difference(removeIds)
+          ..addAll(additions);
+        if (updated.length > historyTagLimit) overLimit.add(key);
+      }
+      if (overLimit.isNotEmpty) throw HistoryTagLimitException(overLimit);
+      var changed = 0;
+      for (final key in postKeys) {
+        if (await _writePostTagIds(txn, key, previous[key]!, next[key]!, now)) {
+          changed++;
+        }
+      }
+      return changed;
+    });
+    if (count > 0) notifyChanged('edit post tags');
+    return count;
   }
 
   Future<void> renameHistoryTag(
@@ -238,7 +272,7 @@ extension HistoryDbTags on HistoryDb {
     String input, {
     bool merge = false,
   }) async {
-    final name = _historyTagDisplayName(input);
+    final name = normalizeHistoryTagName(input);
     final key = historyTagKey(name);
     final now = DateTime.now().millisecondsSinceEpoch;
     final changed = await _writeTransaction((txn) async {
@@ -301,6 +335,53 @@ extension HistoryDbTags on HistoryDb {
     });
     if (removed > 0) notifyChanged('delete history tag');
   }
+}
+
+Future<Set<int>> _readPostTagIds(Transaction txn, String key) async {
+  final rows = await txn.rawQuery(
+    'SELECT 1 FROM history_records WHERE $_historyPostKeySql = ? LIMIT 1',
+    [key],
+  );
+  if (rows.isEmpty) throw ArgumentError.value(key, 'postKey', 'Unknown post');
+  return {
+    for (final row in await txn.query(
+      'post_tags',
+      columns: ['tag_id'],
+      where: 'post_key = ?',
+      whereArgs: [key],
+    ))
+      row['tag_id'] as int,
+  };
+}
+
+Future<bool> _writePostTagIds(
+  Transaction txn,
+  String key,
+  Set<int> previous,
+  Set<int> next,
+  int now,
+) async {
+  if (setEquals(next, previous)) return false;
+  final batch = txn.batch();
+  for (final id in previous.difference(next)) {
+    batch.delete(
+      'post_tags',
+      where: 'post_key = ? AND tag_id = ?',
+      whereArgs: [key, id],
+    );
+  }
+  for (final id in next.difference(previous)) {
+    batch.insert('post_tags', {'post_key': key, 'tag_id': id});
+    batch.update(
+      'tags',
+      {'last_used_at': now},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+  await batch.commit(noResult: true);
+  await _touchPostTags(txn, key, now);
+  return true;
 }
 
 Future<List<String>> _tagPostKeys(Transaction txn, int id) async => [
