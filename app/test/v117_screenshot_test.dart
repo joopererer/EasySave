@@ -240,7 +240,7 @@ void main() {
           builder: (context) => TextButton(
             onPressed: () => TagBatchSheet.show(
               context,
-              posts.where((post) => post.postId != 'socks'),
+              posts.where((post) => post.postId != 'sunset'),
             ),
             child: const Text('打开标签面板'),
           ),
@@ -253,6 +253,31 @@ void main() {
       expect(find.byKey(ValueKey('tag_batch_${tag.id}')), findsOneWidget);
     }
     expect(find.text('1/3'), findsOneWidget);
+    final selected = tester
+        .widget<TagBatchSheet>(find.byType(TagBatchSheet))
+        .posts;
+    expect(selected, hasLength(3));
+    for (final (name, count, label) in [
+      ('旅行灵感', 3, '全部有'),
+      ('想去的店', 1, '部分有，1/3'),
+      ('穿搭参考', 0, '都没有'),
+    ]) {
+      final tag = catalog.tags.singleWhere((tag) => tag.name == name);
+      final actual = selected.where(
+        (post) =>
+            catalog.byPost[post.postKey]?.any((t) => t.id == tag.id) ?? false,
+      );
+      expect(actual.length, count, reason: '$name $count/3');
+      final chip = find.byKey(ValueKey('tag_batch_${tag.id}'));
+      final state = tester.widget<Semantics>(chip).properties;
+      expect(state.label, '$name，$label');
+      expect(state.checked, count == 3);
+      expect(state.mixed, count == 1);
+      expect(
+        find.descendant(of: chip, matching: find.byIcon(Icons.check)),
+        count == 3 ? findsOneWidget : findsNothing,
+      );
+    }
     await _capture(tester, 'tag_batch_three_states.png', output);
   });
 
