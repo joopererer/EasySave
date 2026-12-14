@@ -23,6 +23,7 @@ import 'site_registry.dart';
 import 'transfer_headers.dart';
 
 part 'preview_hd_cache_disk.dart';
+part 'preview_hd_cache_identity.dart';
 
 enum PreviewHdCacheStage {
   payloadStaged,
@@ -147,10 +148,10 @@ class PreviewHdCache {
     required int itemIndex,
     required String candidateUrl,
   }) {
-    return sha256
-        .convert(utf8.encode('$platform|$postId|$itemIndex|$candidateUrl'))
-        .toString();
+    return _HdIdentity.of(platform, candidateUrl).key(platform, postId, itemIndex);
   }
+
+  final _urlHistory = _HdUrlHistory();
 
   static String shortHash(String key) =>
       key.length <= 8 ? key : key.substring(0, 8);
@@ -293,16 +294,13 @@ class PreviewHdCache {
     if (resolved == null) {
       return const PreviewHdLoadResult(failed: true);
     }
-    final key = buildKey(
-      platform: platform,
-      postId: postId,
-      itemIndex: itemIndex,
-      candidateUrl: resolved.candidateUrl,
-    );
-    final shortKey = shortHash(key);
+    final identity = _HdIdentity.of(platform, resolved.candidateUrl);
+    final key = identity.key(platform, postId, itemIndex);
+    _urlHistory.observe(platform, postId, itemIndex, resolved.candidateUrl, shortHash(key));
+    final logIdentity = 'key=${shortHash(key)} ${identity.logFields}';
 
     if (cancelToken?.isCancelled == true) {
-      _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
+      _logLoad(logIdentity, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
       return const PreviewHdLoadResult(cancelled: true);
     }
 
@@ -316,7 +314,7 @@ class PreviewHdCache {
     if (cached != null) {
       final elapsed = sw.elapsedMilliseconds;
       _logLoad(
-        shortKey, entry, 'cache', cached.bytes, elapsed, 'ok',
+        logIdentity, entry, 'cache', cached.bytes, elapsed, 'ok',
         lookupMs: elapsed - lookupStart,
       );
       return PreviewHdLoadResult(entry: cached);
@@ -329,7 +327,7 @@ class PreviewHdCache {
 
     final future = _fetchAndCache(
       key: key,
-      shortKey: shortKey,
+      logIdentity: logIdentity,
       entry: entry,
       platform: platform,
       postId: postId,
@@ -350,7 +348,7 @@ class PreviewHdCache {
 
   Future<PreviewHdLoadResult> _fetchAndCache({
     required String key,
-    required String shortKey,
+    required String logIdentity,
     required String entry,
     required String platform,
     required String postId,
@@ -376,7 +374,7 @@ class PreviewHdCache {
     try {
       final authorized = await resolved.policy.authorize(resolved.resource);
       if (cancelToken?.isCancelled == true) {
-        _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
+        _logLoad(logIdentity, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
         return const PreviewHdLoadResult(cancelled: true);
       }
 
@@ -388,11 +386,11 @@ class PreviewHdCache {
       final req = http.Request('GET', authorized.uri)..headers.addAll(headers);
       final resp = await client.send(req);
       if (cancelToken?.isCancelled == true) {
-        _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
+        _logLoad(logIdentity, entry, 'network', 0, sw.elapsedMilliseconds, 'cancelled');
         return const PreviewHdLoadResult(cancelled: true);
       }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, 'failed');
+        _logLoad(logIdentity, entry, 'network', 0, sw.elapsedMilliseconds, 'failed');
         return const PreviewHdLoadResult(failed: true);
       }
 
@@ -400,7 +398,7 @@ class PreviewHdCache {
       await for (final chunk in resp.stream) {
         if (cancelToken?.isCancelled == true) {
           _logLoad(
-            shortKey,
+            logIdentity,
             entry,
             'network',
             builder.length,
@@ -421,15 +419,15 @@ class PreviewHdCache {
         candidateUrl: resolved.candidateUrl,
       );
       if (stored == null) {
-        _logLoad(shortKey, entry, 'network', bytes.length, sw.elapsedMilliseconds, 'failed');
+        _logLoad(logIdentity, entry, 'network', bytes.length, sw.elapsedMilliseconds, 'failed');
         return const PreviewHdLoadResult(failed: true);
       }
-      _logLoad(shortKey, entry, 'network', stored.bytes, sw.elapsedMilliseconds, 'ok');
+      _logLoad(logIdentity, entry, 'network', stored.bytes, sw.elapsedMilliseconds, 'ok');
       return PreviewHdLoadResult(entry: stored);
     } catch (_) {
       final result =
           cancelToken?.isCancelled == true ? 'cancelled' : 'failed';
-      _logLoad(shortKey, entry, 'network', 0, sw.elapsedMilliseconds, result);
+      _logLoad(logIdentity, entry, 'network', 0, sw.elapsedMilliseconds, result);
       return PreviewHdLoadResult(
         cancelled: cancelToken?.isCancelled == true,
         failed: cancelToken?.isCancelled != true,
@@ -440,7 +438,7 @@ class PreviewHdCache {
   }
 
   void _logLoad(
-    String shortKey,
+    String logIdentity,
     String entry,
     String source,
     int bytes,
@@ -454,7 +452,7 @@ class PreviewHdCache {
     unawaited(
       DevLog.write(
         'PREVIEW',
-        'hd_load key=$shortKey entry=$entry source=$source bytes=$bytes ms=$ms result=$result$timing',
+        'hd_load $logIdentity entry=$entry source=$source bytes=$bytes ms=$ms result=$result$timing',
       ),
     );
   }
@@ -462,6 +460,7 @@ class PreviewHdCache {
   @visibleForTesting
   void resetForTesting() {
     _inFlight.clear();
+    _urlHistory._recent.clear();
     _disk.reset();
     maxBytesForTesting = defaultMaxBytes;
     maxAgeForTesting = defaultMaxAge;

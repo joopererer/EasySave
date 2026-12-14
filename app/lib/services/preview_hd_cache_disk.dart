@@ -34,6 +34,8 @@ class _GenerationMeta {
   const _GenerationMeta({
     required this.bytes,
     required this.sha256Hex,
+    required this.sourceDigest,
+    required this.identityRule,
     required this.createdAt,
     required this.payloadModified,
     required this.payloadChanged,
@@ -47,6 +49,18 @@ class _GenerationMeta {
 
   final int bytes;
   final String sha256Hex;
+  final String sourceDigest;
+  final String identityRule;
+
+  bool matches(_HdIdentity identity, String key) {
+    // Low-level callers may supply a precomputed key without source metadata.
+    if (identityRule == 'key') {
+      return candidateHash == null && sourceDigest == key;
+    }
+    return identityRule == identity.rule &&
+        sourceDigest == identity.sourceDigest;
+  }
+
   final int createdAt;
   final int payloadModified;
   final int payloadChanged;
@@ -71,20 +85,19 @@ class _GenerationMeta {
 
   Uint8List encode(_CacheGeneration generation) => utf8.encode(
     jsonEncode({
-      'schema': 2,
+      'schema': 3,
+      'sourceDigest': sourceDigest,
+      'identityRule': identityRule,
       'key': generation.key,
       'payload': '${generation.id}/payload.bin',
       'bytes': bytes,
       'sha256': sha256Hex,
       'createdAt': createdAt,
-      'payloadModified': payloadModified,
-      'payloadChanged': payloadChanged,
-      'width': width,
-      'height': height,
-      'platform': platform,
-      'postId': postId,
-      'itemIndex': itemIndex,
-      'candidateHash': candidateHash,
+      // Compact tuples keep the new identity fields within the disk budget.
+      'stamp': [payloadModified, payloadChanged],
+      'size': [width, height],
+      if (candidateHash != null)
+        'origin': [platform, postId, itemIndex, candidateHash],
     }),
   );
 
@@ -95,10 +108,18 @@ class _GenerationMeta {
       final json = jsonDecode(raw) as Map<String, dynamic>;
       final bytes = json['bytes'] as int;
       final digest = json['sha256'] as String;
-      final width = json['width'] as int?;
-      final height = json['height'] as int?;
-      if (json['schema'] != 2 ||
-          json['key'] != generation.key ||
+      if (json['schema'] != 3) return null;
+      final stamp = json['stamp'] as List;
+      final size = json['size'] as List;
+      final origin = json['origin'] as List?;
+      if (stamp.length != 2 ||
+          size.length != 2 ||
+          (origin != null && origin.length != 4)) {
+        return null;
+      }
+      final width = size[0] as int?;
+      final height = size[1] as int?;
+      if (json['key'] != generation.key ||
           json['payload'] != '${generation.id}/payload.bin' ||
           bytes <= 0 ||
           !_cacheKeyPattern.hasMatch(digest) ||
@@ -109,15 +130,17 @@ class _GenerationMeta {
       return _GenerationMeta(
         bytes: bytes,
         sha256Hex: digest,
+        sourceDigest: json['sourceDigest'] as String,
+        identityRule: json['identityRule'] as String,
         createdAt: json['createdAt'] as int,
-        payloadModified: json['payloadModified'] as int,
-        payloadChanged: json['payloadChanged'] as int,
+        payloadModified: stamp[0] as int,
+        payloadChanged: stamp[1] as int,
         width: width,
         height: height,
-        platform: json['platform'] as String?,
-        postId: json['postId'] as String?,
-        itemIndex: json['itemIndex'] as int?,
-        candidateHash: json['candidateHash'] as String?,
+        platform: origin?[0] as String?,
+        postId: origin?[1] as String?,
+        itemIndex: origin?[2] as int?,
+        candidateHash: origin?[3] as String?,
       );
     } on FormatException {
       return null;
@@ -271,12 +294,8 @@ class _PreviewHdDisk {
     final candidate = PreviewHdCache.shortUrlHash(candidateUrl);
     final saveFields =
         'platform=$platform postId=$postId itemIndex=$itemIndex cand=$candidate';
-    final key = PreviewHdCache.buildKey(
-      platform: platform,
-      postId: postId,
-      itemIndex: itemIndex,
-      candidateUrl: candidateUrl,
-    );
+    final identity = _HdIdentity.of(platform, candidateUrl);
+    final key = identity.key(platform, postId, itemIndex);
     final miss = PreviewHdLookupResult(
       missReason: 'no_entry',
       saveFields: saveFields,
@@ -317,6 +336,8 @@ class _PreviewHdDisk {
       final String? invalid;
       if (meta == null) {
         invalid = 'validate_failed';
+      } else if (!meta.matches(identity, key)) {
+        invalid = 'identity_mismatch';
       } else if (expired) {
         invalid = 'expired';
       } else if (stat.type != FileSystemEntityType.file ||
@@ -472,6 +493,16 @@ class _PreviewHdDisk {
       return null;
     }
 
+    final identity = candidateUrl == null
+        ? null
+        : _HdIdentity.of(platform ?? '', candidateUrl);
+    if (identity != null &&
+        platform != null &&
+        postId != null &&
+        itemIndex != null &&
+        identity.key(platform, postId, itemIndex) != key) {
+      return null;
+    }
     final data = Uint8List.fromList(bytes);
     final root = await _root();
     final keyDir = Directory('${root.path}/$key');
@@ -502,6 +533,8 @@ class _PreviewHdDisk {
         ) => _GenerationMeta(
           bytes: data.length,
           sha256Hex: digest,
+          sourceDigest: identity?.sourceDigest ?? key,
+          identityRule: identity?.rule ?? 'key',
           createdAt: created.millisecondsSinceEpoch,
           payloadModified: modified,
           payloadChanged: changed,
