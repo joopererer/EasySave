@@ -519,6 +519,9 @@ class HostService : Service() {
                             }
                         }
                     },
+                    onHdDecodeFailed = { idx, path ->
+                        channel?.invokeMethod("previewHdDecodeFailed", mapOf("index" to idx, "path" to path))
+                    },
                     onCancelPreviewHd = { idx ->
                         handler.post {
                             channel?.invokeMethod("cancelPreviewHd", idx?.let { mapOf("index" to it) })

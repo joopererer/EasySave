@@ -69,6 +69,7 @@ class SelectPanelView(
     private val onPolicyRejected: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     private val onOpenPreview: () -> Unit = {},
     private val onRequestPreviewHd: ((Int, (String?) -> Unit) -> Unit)? = null,
+    private val onHdDecodeFailed: (Int, String) -> Unit = { _, _ -> },
     private val onCancelPreviewHd: ((Int?) -> Unit)? = null,
     private val onResult: (List<Int>?) -> Unit,
 ) : FrameLayout(context) {
@@ -224,6 +225,9 @@ class SelectPanelView(
     }
 
     private class Cell(
+        val originalSize: PreviewBounds?,
+        val gif: Boolean,
+        val hasSeparateThumb: Boolean,
         val thumbRequest: NativeMediaRequest,
         val imageRequest: NativeMediaRequest,
         val videoRequest: NativeMediaRequest,
@@ -317,6 +321,11 @@ class SelectPanelView(
         it.release()
     }
     private var previewIndex = -1
+    private enum class StillState { IDLE, LOADING, READY, FAILED }
+    private var stillState = StillState.IDLE
+    private var stillAttempt = 0
+    private var stillFrame: PreviewBounds? = null
+    private lateinit var previewFailure: TextView
     private var previewGeneration = 0
     private var previewFrameTimeout: Runnable? = null
     private var previewOpenedAt = 0L
@@ -405,6 +414,12 @@ class SelectPanelView(
                 } ?: emptyList()
             cells.add(
                 Cell(
+                    originalSize = PreviewBounds(
+                        (m["imageWidth"] as? Number)?.toInt() ?: 0,
+                        (m["imageHeight"] as? Number)?.toInt() ?: 0,
+                    ).takeIf { it.width > 0 && it.height > 0 },
+                    gif = m["gif"] == true,
+                    hasSeparateThumb = m["hasSeparateThumb"] != false,
                     thumbRequest = request("thumbRequest"),
                     imageRequest = request("imageRequest"),
                     videoRequest = request("videoRequest"),
@@ -653,6 +668,9 @@ class SelectPanelView(
         }
 
         val contentContainer = FrameLayout(context)
+        contentContainer.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            stillFrame?.let { fitStillFrame(view, it) }
+        }
         overlay.addView(
             contentContainer,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -859,6 +877,26 @@ class SelectPanelView(
             }
         )
 
+        previewFailure = TextView(context).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            minHeight = dp(48)
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            background = GradientDrawable().apply {
+                setColor(0xCC202020.toInt())
+                cornerRadius = dp(24).toFloat()
+            }
+            setOnClickListener {
+                if (isStickyPreview && stillState == StillState.FAILED) {
+                    requestStillHd(previewIndex, previewGeneration)
+                }
+            }
+        }
+        overlay.addView(previewFailure, LayoutParams(
+            LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ))
         previewOverlay = overlay
         return overlay
     }
@@ -1143,6 +1181,8 @@ class SelectPanelView(
         cancelHoldPreview()
         previewIndex = index
         val generation = ++previewGeneration
+        resetStill()
+        previewImage?.setImageBitmap(null)
         previewOpenedAt = SystemClock.uptimeMillis()
         val cell = cells[index]
         val playMotion = previewUsesVideo(cell.video, cell.live)
@@ -1243,18 +1283,12 @@ class SelectPanelView(
             if (cell.saved && !cell.video && savedId != null) {
                 loadSavedImage(savedId, generation)
             } else {
-                val hasHdBridge = onRequestPreviewHd != null && !cell.video
-                val thumbReqs = listOf(cell.thumbRequest) + cell.thumbFallbacks
-                if (hasHdBridge && thumbReqs.any { !it.requiresAppPreview }) {
-                    loadImage(thumbReqs, generation, keepProgress = true)
-                    onRequestPreviewHd?.invoke(index) { hdPath ->
-                        if (!previewCurrent(generation)) return@invoke
-                        if (hdPath != null) {
-                            loadLocalHdFile(hdPath, generation, cell)
-                        } else {
-                            loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
-                        }
+                if (onRequestPreviewHd != null && !cell.gif) {
+                    stillFrame = cell.originalSize
+                    if (cell.hasSeparateThumb && !cell.thumbRequest.requiresAppPreview) {
+                        loadStillThumbnail(cell, generation)
                     }
+                    requestStillHd(index, generation)
                 } else {
                     loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
                 }
@@ -1298,28 +1332,100 @@ class SelectPanelView(
         }
     }
 
-    private fun loadLocalHdFile(hdPath: String, generation: Int, cell: Cell) {
-        val target = previewImage ?: return
-        val maxDim = resources.displayMetrics.widthPixels.coerceAtLeast(resources.displayMetrics.heightPixels)
+    private fun resetStill() {
+        stillAttempt++
+        stillState = StillState.IDLE
+        stillFrame = null
+        previewFailure.visibility = View.GONE
+    }
+
+    private fun loadStillThumbnail(cell: Cell, generation: Int) {
+        val thumb = cell.thumbRequest
+        val pixels = (resources.displayMetrics.widthPixels - dp(28) - dp(8) * (COLS - 1)) / COLS
+        val memory = if (thumb.canUseMemory()) NativeThumbBitmaps.get(thumb.bitmapKey(pixels)) else null
+        if (memory != null) {
+            acceptStillThumbnail(memory, generation)
+            return
+        }
+        // Never walk the HD fallback ladder while the Flutter request is running.
         pool.execute {
-            val bitmap = runCatching {
-                val uri = android.net.Uri.fromFile(java.io.File(hdPath))
-                NativeLocalBitmap.decode(context, uri, maxDim)
-            }.getOrNull()
-            main.post {
-                if (!previewCurrent(generation)) return@post
-                if (bitmap != null) {
-                    val parent = target.parent as? View
-                    val fit = stillLetterbox(bitmap.width, bitmap.height,
-                        parent?.width ?: target.width, parent?.height ?: target.height)
-                    target.scaleType = ImageView.ScaleType.FIT_CENTER
-                    if (fit != null) target.layoutParams = LayoutParams(fit.width, fit.height, Gravity.CENTER)
-                    target.setImageBitmap(bitmap)
-                    previewProgress?.visibility = View.GONE
-                } else {
-                    loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
+            val bitmap = decodeFirstImage(listOf(thumb), pixels).first ?: return@execute
+            main.post { acceptStillThumbnail(bitmap, generation) }
+        }
+    }
+
+    private fun acceptStillThumbnail(bitmap: Bitmap, generation: Int) {
+        if (!previewCurrent(generation) || stillState == StillState.READY) return
+        if (!previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) return
+        displayStill(bitmap)
+    }
+
+    private fun displayStill(bitmap: Bitmap) {
+        val target = previewImage ?: return
+        val frame = stillFrame ?: PreviewBounds(bitmap.width, bitmap.height).also { stillFrame = it }
+        target.scaleType = ImageView.ScaleType.FIT_CENTER
+        target.setImageBitmap(bitmap)
+        fitStillFrame(target.parent as? View ?: return, frame)
+    }
+
+    private fun fitStillFrame(parent: View, frame: PreviewBounds) {
+        val target = previewImage ?: return
+        val bounds = stillLetterbox(frame.width, frame.height, parent.width, parent.height) ?: return
+        val lp = target.layoutParams
+        if (lp.width != bounds.width || lp.height != bounds.height) {
+            target.layoutParams = LayoutParams(bounds.width, bounds.height, Gravity.CENTER)
+        }
+    }
+
+    private fun requestStillHd(index: Int, generation: Int) {
+        if (!previewCurrent(generation) || stillState == StillState.LOADING) return
+        val request = onRequestPreviewHd ?: return
+        val attempt = ++stillAttempt
+        stillState = StillState.LOADING
+        previewFailure.visibility = View.GONE
+        previewProgress?.visibility = View.VISIBLE
+        request(index) { path ->
+            if (!stillPending(generation, attempt)) return@request
+            if (path.isNullOrBlank()) {
+                failStill()
+                return@request
+            }
+            val maxDim = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+            pool.execute {
+                val bitmap = runCatching {
+                    NativeLocalBitmap.decode(context, Uri.fromFile(java.io.File(path)), maxDim)
+                }.getOrNull()
+                main.post {
+                    if (!stillPending(generation, attempt)) return@post
+                    if (bitmap == null) {
+                        onHdDecodeFailed(index, path)
+                        failStill()
+                    } else {
+                        if (cells[index].originalSize == null &&
+                            !previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) {
+                            stillFrame = null
+                        }
+                        stillState = StillState.READY
+                        displayStill(bitmap)
+                        previewProgress?.visibility = View.GONE
+                    }
                 }
             }
+        }
+    }
+
+    private fun stillPending(generation: Int, attempt: Int) =
+        previewCurrent(generation) && stillAttempt == attempt && stillState == StillState.LOADING
+
+    private fun failStill() {
+        stillState = StillState.FAILED
+        previewProgress?.visibility = View.GONE
+        previewFailure.apply {
+            val sticky = isStickyPreview
+            text = if (sticky) "加载失败，点击重试" else "加载失败"
+            isClickable = sticky
+            isFocusable = sticky
+            visibility = View.VISIBLE
         }
     }
 
@@ -1514,6 +1620,7 @@ class SelectPanelView(
         cancelHoldPreview()
         previewIndex = -1
         previewGeneration++
+        resetStill()
         releasePlayer()
         previewOverlay?.visibility = View.GONE
         previewImage?.setImageBitmap(null)

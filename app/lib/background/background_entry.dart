@@ -4,6 +4,7 @@
 // refresh the main UI / show an error notification.
 
 import 'dart:async';
+import 'dart:io' show FileSystemException;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -104,6 +105,8 @@ List<Map<String, Object?>> Function(ParsedPost post)?
 Completer<List<int>?>? _selectCompleter;
 ParsedPost? _activeSelectPost;
 final Map<int, PreviewHdCancelToken> _bubbleHdTokens = {};
+final _bubblePublished = <int, PreviewHdEntry>{};
+final _bubbleDiscards = <String, Future<void>>{};
 
 /// Entry point executed by [HostService]'s FlutterEngine (see `backgroundMain`
 /// in `main.dart`).
@@ -130,11 +133,30 @@ void backgroundEntry() {
         final c = _selectCompleter;
         _selectCompleter = null;
         _activeSelectPost = null;
+        _bubblePublished.clear();
         for (final t in _bubbleHdTokens.values) {
           t.cancel();
         }
         _bubbleHdTokens.clear();
         if (c != null && !c.isCompleted) c.complete(picked);
+        break;
+      case 'previewHdDecodeFailed':
+        final args = call.arguments as Map? ?? const {};
+        final idx = (args['index'] as num?)?.toInt();
+        final entry = _bubblePublished[idx];
+        // Never construct a file from a platform argument.
+        if (entry == null || entry.file.path != args['path']) return null;
+        _bubblePublished.remove(idx);
+        final discard = PreviewHdCache.instance.discardUndecodable(entry)
+            .onError<FileSystemException>((_, _) {});
+        _bubbleDiscards[entry.key] = discard;
+        try {
+          await discard;
+        } finally {
+          if (identical(_bubbleDiscards[entry.key], discard)) {
+            _bubbleDiscards.remove(entry.key);
+          }
+        }
         break;
       case 'loadPreviewHd':
         final args = (call.arguments as Map?) ?? const {};
@@ -147,6 +169,10 @@ void backgroundEntry() {
         final token = PreviewHdCancelToken();
         _bubbleHdTokens[idx] = token;
         try {
+          if (_bubbleDiscards.isNotEmpty) {
+            await Future.wait(_bubbleDiscards.values.toList());
+            if (token.isCancelled) return null;
+          }
           final res = await PreviewHdCache.instance.loadHdImage(
             platform: post.platform,
             postId: post.id,
@@ -155,7 +181,10 @@ void backgroundEntry() {
             cancelToken: token,
             entry: 'bubble',
           );
-          return res.entry?.file.path;
+          if (token.isCancelled || !identical(post, _activeSelectPost)) return null;
+          final entry = res.entry;
+          if (entry != null) _bubblePublished[idx] = entry;
+          return entry?.file.path;
         } finally {
           if (identical(_bubbleHdTokens[idx], token)) {
             _bubbleHdTokens.remove(idx);
@@ -699,6 +728,10 @@ Future<void> _handleSubmit(
           }
 
           panelItems.add({
+            if ((item.width ?? 0) > 0) 'imageWidth': item.width!.toInt(),
+            if ((item.height ?? 0) > 0) 'imageHeight': item.height!.toInt(),
+            'gif': item.isGif ?? false,
+            'hasSeparateThumb': thumbUrl != null && thumbUrl != item.url,
             'thumbRequest': await forUrl(thumbUrl),
             'imageRequest': await forUrl(item.url, full: true),
             'thumbFallbacks': await imageFallbacks(thumbUrl),
@@ -718,6 +751,7 @@ Future<void> _handleSubmit(
           });
         }
         } // else (real panel items construction)
+        _bubblePublished.clear();
         _activeSelectPost = post;
         await _invoke(channel, 'showSelectPanel', {
           'stickyPreview': settings.bubblePreviewSticky,

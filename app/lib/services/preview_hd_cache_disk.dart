@@ -657,6 +657,20 @@ class _PreviewHdDisk {
     return false;
   }
 
+  Future<void> discardUndecodable(PreviewHdEntry entry) async {
+    if (!_cacheKeyPattern.hasMatch(entry.key)) return;
+    final root = await _root();
+    final dir = Directory('${root.path}/${entry.key}');
+    await _withCacheLock(root, () async {
+      for (final generation in await _generations(dir)) {
+        if (generation.payload.path == entry.file.path) {
+          await _retire(generation);
+          return;
+        }
+      }
+    });
+  }
+
   Future<void> _retire(_CacheGeneration generation) async {
     if (!await generation.manifest.exists()) return;
     await generation.retired.create();

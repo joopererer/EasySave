@@ -230,6 +230,11 @@ class PreviewHdCache {
     candidateUrl: candidateUrl,
   );
 
+  /// A native decoder rejected this exact published file. A concurrent
+  /// publication for the same key must survive the failure.
+  Future<void> discardUndecodable(PreviewHdEntry entry) =>
+      _disk.discardUndecodable(entry);
+
   /// Stores an immutable image generation and atomically publishes its manifest.
   Future<PreviewHdEntry?> store({
     required String key,
