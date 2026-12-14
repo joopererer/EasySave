@@ -47,7 +47,9 @@ void main() {
     ];
     for (final (index, caption) in captions.indexed) {
       final summary = await _pumpSearchSummary(tester, caption, '袜子');
-      expect(summary.textSpan!.toPlainText().startsWith('…'), index != 0);
+      final text = summary.textSpan!.toPlainText();
+      expect(text.startsWith('…'), index != 0);
+      expect(text.startsWith('...'), isFalse);
       _expectSummaryHighlight(tester, '袜子');
     }
   });
@@ -79,7 +81,7 @@ void main() {
       const context = '👩‍💻é甲乙丙丁戊己庚辛壬癸';
       final summary = await _pumpSearchSummary(
         tester,
-        '省略这部分${context}袜子',
+        '省略这部分$context袜子',
         '袜子',
         width: 390,
       );

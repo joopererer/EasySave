@@ -94,6 +94,14 @@
   重试或等进程退出；**不要强行结束不是你启动的进程**。
 - 测试启动慢是常态（`flutter test` 约 2–6 分钟，`gradlew` 约 1–3 分钟）。
 
+### 3.1 显式运行 v1.17 性能与截图测试
+
+在 `app/` 中运行。常规 `flutter test` 在未设置对应环境变量时会跳过这些用例。
+
+- 性能测试（PowerShell）：`$env:EASYSAVE_RUN_PERF='1'; flutter test --tags perf`。
+- 截图测试（PowerShell）：`$env:EASYSAVE_SCREENSHOT_DIR='D:\dev-cache\screens\v117'; $env:EASYSAVE_SCREENSHOT_FONT='build/v117-screenshot-font.ttf'; flutter test --tags screenshots`。将字体路径替换为本机已有的中文字体文件。缺少目录参数或字体文件时会提示并跳过，截图写入指定的仓库外目录。
+- 回到常规测试前清除这些变量：`Remove-Item Env:EASYSAVE_RUN_PERF,Env:EASYSAVE_SCREENSHOT_DIR,Env:EASYSAVE_SCREENSHOT_FONT -ErrorAction SilentlyContinue`。
+
 ## 4. 安全与流程约束（硬性）
 
 - **签名密钥**（APK keystore、parser 签名私钥）不得读取、打印或复制；

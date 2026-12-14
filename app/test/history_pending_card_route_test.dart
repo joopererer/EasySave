@@ -5,6 +5,7 @@ import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/services/download_manager.dart';
 import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/services/shared_preview_cache.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 import 'package:easysave/widgets/history_cards.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +13,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/pump_until_ui.dart';
 
 DownloadBatch _batch(JobState state) => DownloadBatch(
   batchId: 'pending-four', album: 'EasySave', platform: 'instagram',
@@ -51,9 +54,16 @@ void main() {
     const channel = MethodChannel('com.fluttercandies/photo_manager');
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (_) async => 0);
+    // Route assertions exercise the browser without remote thumbnail retries.
+    messenger.setMockMethodCallHandler(sharedPreviewChannel, (call) async {
+      return call.method == 'thumbnailRead'
+          ? 'test/fixtures/build24/portrait.png'
+          : null;
+    });
     addTearDown(() async {
       await tester.pumpWidget(const SizedBox.shrink());
       messenger.setMockMethodCallHandler(channel, null);
+      messenger.setMockMethodCallHandler(sharedPreviewChannel, null);
       manager.clearBatchesForTesting();
       GalleryLocatorService.instance.resetForTesting();
       HistoryDb.resetInstanceForTesting();
@@ -75,11 +85,13 @@ void main() {
     });
     manager.setBatchForTesting(batch);
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-    await tester.runAsync(() async {
-      await Future<void>.delayed(const Duration(milliseconds: 400));
-    });
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
+    await pumpUntilUi(
+      tester,
+      description: '${batch.title} card and download overlay',
+      ready: () =>
+          find.text(batch.title!).evaluate().isNotEmpty &&
+          (earlierSaved || find.byType(DownloadingOverlay).evaluate().isNotEmpty),
+    );
     expect(find.text('Selected pending post'), findsOneWidget);
   }
 
@@ -103,11 +115,15 @@ void main() {
             matching: find.text('Selected pending post'));
         await tester.ensureVisible(pendingTitle);
         await tester.tap(pendingTitle);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
+        await pumpUntilUi(
+          tester,
+          description: '$state pending card opens the gallery',
+          ready: () => find.byType(GalleryBrowserPage).evaluate().isNotEmpty,
+        );
         // v1.12 build 68 (5a): tapping upper card in any state must open preview (GalleryBrowserPage), not queue
         expect(find.byType(GalleryBrowserPage), findsOneWidget);
         expect(find.byType(DownloadQueuePage), findsNothing);
+        await waitForHistoryCatalogTransactions(tester);
       });
     }
   }
@@ -118,13 +134,17 @@ void main() {
         matching: find.text('Selected pending post'));
     await tester.ensureVisible(savedTitle);
     await tester.tap(savedTitle);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    await pumpUntilUi(
+      tester,
+      description: 'gallery opens for the previously saved item',
+      ready: () => find.byType(GalleryBrowserPage).evaluate().isNotEmpty,
+    );
     expect(find.byType(DownloadQueuePage), findsNothing);
     final browser = tester.widget<GalleryBrowserPage>(find.byType(GalleryBrowserPage));
     expect(browser.items, hasLength(1));
     expect(browser.items.single.index, 2);
     expect(browser.items.single.url, 'https://scontent.cdninstagram.com/3.jpg');
     expect(browser.items.single.filename, 'earlier-3.jpg');
+    await waitForHistoryCatalogTransactions(tester);
   });
 }

@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(sqfliteFfiInit);
@@ -47,16 +49,15 @@ void main() {
       // Storage becomes available. The pending first native operation never
       // answers, so retry must not reuse the poisoned singleton future.
       await tester.tap(find.text('重试'));
-      for (var i = 0; i < 20; i++) {
-        await tester.pump();
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        });
-      }
-      await tester.pump();
+      await pumpUntilUi(
+        tester,
+        description: 'empty history after retrying the database open',
+        ready: () => find.text('还没有下载记录，去首页解析第一条帖子吧').evaluate().isNotEmpty,
+      );
       expect(opening.isCompleted, isFalse);
       expect(find.textContaining('记录读取失败'), findsNothing);
       expect(find.text('还没有下载记录，去首页解析第一条帖子吧'), findsOneWidget);
+      await waitForHistoryCatalogTransactions(tester);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(photos, null);

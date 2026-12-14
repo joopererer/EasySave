@@ -21,6 +21,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 String _postJson({
   required String platform,
   required String postId,
@@ -1062,10 +1064,11 @@ void main() {
         onRedownloadPost: redownloadLinks.add,
       )),
     ));
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
-    for (var i = 0; i < 8; i++) {
-      await tester.pump(const Duration(milliseconds: 50));
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'active Mixed Post card after loading history',
+      ready: () => find.text('Mixed Post').evaluate().isNotEmpty,
+    );
 
     // Switch OFF: active post visible, deleted post hidden, no deleted-files badge.
     expect(find.text('Mixed Post'), findsOneWidget);
@@ -1081,9 +1084,7 @@ void main() {
 
     // Toggle "显示已删除" ON.
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
-    for (var i = 0; i < 6; i++) {
-      await tester.pump(const Duration(milliseconds: 50));
-    }
+    await tester.pumpAndSettle();
     final deletedOption = find.byKey(const ValueKey('toggle_show_deleted'));
     final checkbox = find.descendant(
       of: deletedOption,
@@ -1097,11 +1098,12 @@ void main() {
     );
     expect(uncheckedSize.height, tester.getSize(otherOption).height);
     await tester.tap(deletedOption);
-    for (var i = 0; i < 12; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      await tester.pump(const Duration(milliseconds: 50));
-      if (find.text('Soft Deleted Post').evaluate().isNotEmpty) break;
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'soft-deleted card after enabling the filter',
+      ready: () => find.text('Soft Deleted Post').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 16),
+    );
 
     // Switch ON: both posts visible, mixed post shows "含 2 个已删除", soft-deleted post has "找回".
     expect(find.text('Soft Deleted Post'), findsOneWidget);
@@ -1117,10 +1119,13 @@ void main() {
 
     // Switch to "全部" view: deleted media items appear with 找回 / 无法找回.
     await tester.tap(find.text('全部'));
-    for (var i = 0; i < 10; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      await tester.pump(const Duration(milliseconds: 50));
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'both deleted-media actions after changing views',
+      ready: () =>
+          find.byKey(const Key('unhide_media_p_mixed_2')).evaluate().isNotEmpty &&
+          find.byKey(const Key('unhide_media_p_mixed_3')).evaluate().isNotEmpty,
+    );
     expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsOneWidget);
     expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsOneWidget);
 
@@ -1132,17 +1137,22 @@ void main() {
     expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsNothing);
 
     // Toggle "显示已删除" OFF again: deleted media disappear from "全部".
+    final history = tester.state<HistoryPageState>(find.byType(HistoryPage));
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
-    for (var i = 0; i < 6; i++) {
-      await tester.pump(const Duration(milliseconds: 50));
-    }
+    await tester.pumpAndSettle();
     expect(tester.widget<Checkbox>(checkbox).value, isTrue);
     expect(tester.getSize(deletedOption), uncheckedSize);
     await tester.tap(deletedOption);
-    for (var i = 0; i < 10; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      await tester.pump(const Duration(milliseconds: 50));
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'deleted-media actions disappear and history refresh completes',
+      ready: () =>
+          find.byKey(const Key('unhide_media_p_mixed_2')).evaluate().isEmpty &&
+          find.byKey(const Key('unhide_media_p_mixed_3')).evaluate().isEmpty &&
+          // The filter hides the actions before the database read finishes.
+          !history.recordsForTesting.any((record) => record.isDeleted),
+      frameDuration: const Duration(milliseconds: 16),
+    );
     expect(find.byKey(const Key('unhide_media_p_mixed_2')), findsNothing);
     expect(find.byKey(const Key('unhide_media_p_mixed_3')), findsNothing);
   });

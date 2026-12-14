@@ -1,4 +1,3 @@
-import 'package:characters/characters.dart';
 import 'package:flutter/material.dart';
 
 import '../models/history_selection_model.dart';
@@ -270,6 +269,8 @@ class HistorySearchMatches extends StatelessWidget {
       Wrap(spacing: 4, runSpacing: 4, children: capsules(context, matches));
 }
 
+const _excerptEllipsis = '…';
+
 class HistorySearchSummary extends StatelessWidget {
   const HistorySearchSummary({
     super.key,
@@ -340,7 +341,7 @@ class HistorySearchSummary extends StatelessWidget {
             final start = boundaries[index];
             painter.text = TextSpan(
               text:
-                  '${start == 0 ? '' : '…'}${caption.substring(start, aligned.first.end)}',
+                  '${start == 0 ? '' : _excerptEllipsis}${caption.substring(start, aligned.first.end)}',
               style: DefaultTextStyle.of(context).style.merge(style),
             );
             painter.layout(maxWidth: constraints.maxWidth);
@@ -364,7 +365,7 @@ class HistorySearchSummary extends StatelessWidget {
                 hit.end - start,
               ),
           ],
-          prefix: start == 0 ? '' : '…',
+          prefix: start == 0 ? '' : _excerptEllipsis,
           style: style,
           maxLines: 2,
         );
