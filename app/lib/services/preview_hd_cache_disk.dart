@@ -172,10 +172,13 @@ class _PreviewHdDisk {
   Future<Directory> _init() async {
     final base =
         await (cache.cacheDirForTesting?.call() ?? getTemporaryDirectory());
-    final root = await Directory(
-      '${base.path}/preview_hd_v2',
-    ).create(recursive: true);
-    await _cleanLegacy(root.parent);
+    final root = Directory('${base.path}/preview_hd_v2');
+    // Only the first migration needs immediate legacy cleanup. A second
+    // engine opening v2 must not scan unrelated files before a hit.
+    if (!await root.exists()) {
+      await root.create(recursive: true);
+      await _cleanLegacy(root.parent);
+    }
     _scheduleMaintenance(const Duration(seconds: 1));
     return root;
   }
@@ -400,6 +403,10 @@ class _PreviewHdDisk {
       return true;
     }
 
+    await cache.onDiskStageForTesting?.call(
+      PreviewHdCacheStage.fullValidation,
+      generation.key,
+    );
     final file = generation.payload;
     final handle = await file.open();
     try {

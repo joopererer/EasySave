@@ -37,7 +37,6 @@ import android.widget.GridLayout
 import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import android.content.res.ColorStateList
 import android.graphics.Canvas
@@ -172,6 +171,32 @@ class SelectPanelView(
         }
     }
 
+    /** Same geometry and animation in the translucent Activity and the service overlay. */
+    private class PreviewSpinner(context: Context) : View(context) {
+        private val disk = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x99000000.toInt()
+        }
+        private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 3f * resources.displayMetrics.density
+        }
+        private val startedAt = SystemClock.uptimeMillis()
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val radius = minOf(cx, cy)
+            canvas.drawCircle(cx, cy, radius, disk)
+            val r = radius * 14f / 24f
+            val elapsed = SystemClock.uptimeMillis() - startedAt
+            val angle = (elapsed % 1000L) * 0.36f
+            canvas.drawArc(cx - r, cy - r, cx + r, cy + r, angle, 240f, false, arc)
+            if (isShown) postInvalidateOnAnimation()
+        }
+    }
+
     private class HoldProgressView(context: Context) : View(context) {
         var progress = 0f
             set(value) { field = value; invalidate() }
@@ -283,7 +308,7 @@ class SelectPanelView(
     private var previewOverlay: FrameLayout? = null
     private var previewImage: ImageView? = null
     private var previewTexture: TextureView? = null
-    private var previewProgress: ProgressBar? = null
+    private var previewProgress: PreviewSpinner? = null
     private var previewTitle: TextView? = null
     private var previewCloseBtn: TextView? = null
     private var mediaPlayer: ExoPlayer? = null
@@ -723,14 +748,8 @@ class SelectPanelView(
             }
         )
 
-        previewProgress = ProgressBar(context).apply {
+        previewProgress = PreviewSpinner(context).apply {
             visibility = View.GONE
-            indeterminateTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0x99000000.toInt())
-            }
-            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         overlay.addView(
             previewProgress,

@@ -28,6 +28,7 @@ enum PreviewHdCacheStage {
   payloadStaged,
   beforePublish,
   beforeValidate,
+  fullValidation,
   maintenanceSnapshot,
 }
 
@@ -305,6 +306,7 @@ class PreviewHdCache {
       return const PreviewHdLoadResult(cancelled: true);
     }
 
+    final lookupStart = sw.elapsedMilliseconds;
     final cached = await lookupValidated(
       platform: platform,
       postId: postId,
@@ -312,7 +314,11 @@ class PreviewHdCache {
       candidateUrl: resolved.candidateUrl,
     );
     if (cached != null) {
-      _logLoad(shortKey, entry, 'cache', cached.bytes, sw.elapsedMilliseconds, 'ok');
+      final elapsed = sw.elapsedMilliseconds;
+      _logLoad(
+        shortKey, entry, 'cache', cached.bytes, elapsed, 'ok',
+        lookupMs: elapsed - lookupStart,
+      );
       return PreviewHdLoadResult(entry: cached);
     }
 
@@ -439,12 +445,16 @@ class PreviewHdCache {
     String source,
     int bytes,
     int ms,
-    String result,
-  ) {
+    String result, {
+    int? lookupMs,
+  }) {
+    final timing = lookupMs == null
+        ? ''
+        : ' resolve_ms=${ms - lookupMs} lookup_ms=$lookupMs';
     unawaited(
       DevLog.write(
         'PREVIEW',
-        'hd_load key=$shortKey entry=$entry source=$source bytes=$bytes ms=$ms result=$result',
+        'hd_load key=$shortKey entry=$entry source=$source bytes=$bytes ms=$ms result=$result$timing',
       ),
     );
   }
