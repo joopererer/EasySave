@@ -343,7 +343,8 @@ void main() {
   test('LRU eviction enforces byte budget and TTL expires old entries', () async {
     var now = DateTime(2026, 12, 8, 12, 0, 0);
     PreviewHdCache.instance.clockForTesting = () => now;
-    PreviewHdCache.instance.maxBytesForTesting = _validPng1x1.length * 2;
+    // Two images and their v2 manifests fit; a third pair does not.
+    PreviewHdCache.instance.maxBytesForTesting = 1040;
     PreviewHdCache.instance.maxAgeForTesting = const Duration(hours: 24);
 
     final k1 = PreviewHdCache.buildKey(
@@ -776,7 +777,7 @@ void main() {
       candidateUrl: 'https://example.com/b.png',
     );
 
-    await Future.wait([
+    final stores = await Future.wait([
       writerA.store(
         key: sharedKey,
         bytes: _validPng1x1,
@@ -810,6 +811,11 @@ void main() {
         candidateUrl: 'https://example.com/b.png',
       ),
     ]);
+
+    expect(stores, everyElement(isNotNull));
+    for (final entry in stores) {
+      expect(await entry!.file.readAsBytes(), orderedEquals(_validPng1x1));
+    }
 
     expect(
       await writerB.lookupValidated(
@@ -848,7 +854,7 @@ void main() {
     final evictor = PreviewHdCache();
     evictor.cacheDirForTesting = () async => tempDir;
     evictor.clockForTesting = () => now;
-    evictor.maxBytesForTesting = _validPng1x1.length * 2;
+    evictor.maxBytesForTesting = 1100;
 
     for (var i = 1; i <= 5; i++) {
       final k = PreviewHdCache.buildKey(
@@ -898,9 +904,10 @@ void main() {
       itemIndex: 1,
       candidateUrl: 'https://example.com/orphan.png',
     );
-    await reader.store(key: orphanKey, bytes: _validPng1x1);
-    final cacheSubdir = Directory('${tempDir.path}${Platform.pathSeparator}preview_hd');
-    await File('${cacheSubdir.path}${Platform.pathSeparator}$orphanKey.bin').delete();
+    final orphan = await reader.store(key: orphanKey, bytes: _validPng1x1);
+    final keyDir = orphan!.file.parent.parent;
+    final orphanManifest = await keyDir.list().where((file) => file.path.endsWith('.json')).single;
+    await orphan.file.delete();
     expect(
       await reader.lookupValidated(
         platform: 'xiaohongshu',
@@ -911,7 +918,7 @@ void main() {
       isNull,
     );
     expect(
-      await File('${cacheSubdir.path}${Platform.pathSeparator}$orphanKey.json').exists(),
+      await File(orphanManifest.path).exists(),
       isFalse,
     );
   });
