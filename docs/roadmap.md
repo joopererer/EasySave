@@ -130,6 +130,7 @@
 
 ### 待办
 
+- [ ] F2（实况组角色判断、MD5 补救）待新日志复现后再定，168 起日志已包含帖子前缀、角色与原因。
 - [ ] 搜索摘要截断起点对齐：截取起点优先对齐到空格、标点或话题边界，避免从'[话题]#'中间开始（James 在 build 166 发现，择期优化）。
 
 - [ ] 选择并添加开源许可证（由项目所有者决定；在此之前不添加 `LICENSE` 文件）。
@@ -505,6 +506,9 @@ efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即�
   - **待办（超时拆分）**：build 146 为防止 inflight 永久卡住，已暂时将 5 秒看门狗改回在 _startWatchdogAdmitted()（进入队列时）启动；后续应将「排队等待超时」与「原生解码超时」拆开计时与上报，避免启动或突发请求排队时误报 queue_timeout。
 - [ ] **ProvenanceEmbedderTest 1.4GB 临时文件开销**：pp/test/provenance_embedder_test.dart 在测试大文件/边界场景时会构造约 1.4GB 的临时文件，占用较高磁盘 I/O 与空间；后续可改为稀疏文件、流式校验或更轻量的边界测试设计。
 
-### Instagram Reel 正文解析缺失
+### Instagram 解析器改进
+
+- [ ] Instagram 解析器提供同比例低清预览候选 `previewUrl`，保留列表缩略图，避免大图使用已裁切的封面。
+- [ ] 两项改进一起走 parser 发布流程（manifestVersion +1、parser-v* tag、旧版 App 兼容验证）。
 
 - [ ] **修复 Reel caption 提取**。离线 fixture `spec/fixtures/instagram/ig_reel.html` 第 79 行的 `caption.text` 含正文及 `#かき氷 #fyp`，对应的 `spec/fixtures/instagram/ig_reel.expected.json` 中输出 `caption` 为空。受影响的 Reel 正文未保存到历史库，已保存页无法搜索这段正文及其话题。后续用这组 fixture 验证解析输出与历史搜索。本项排在 v1.17 之外。

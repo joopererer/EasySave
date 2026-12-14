@@ -9,8 +9,7 @@
 // [StagedPhoto] gives both layers the *same* box — the final frame's aspect
 // ratio, i.e. the display frame of the sharp image — so:
 //
-//   * the placeholder fills the frame from the first frame (stretched to the
-//     final aspect ratio, never shown smaller and then enlarged);
+//   * a compatible thumbnail is contained in the original frame;
 //   * the full-resolution image fades in on top over [kStagedPhotoCrossfade],
 //     inside the same frame, so nothing moves;
 //   * only thumbnails are used as placeholders, never the original bytes;
@@ -19,6 +18,8 @@
 //
 // A GIF does not use this: it is an animation from the first frame, so there is
 // nothing to fade into.
+
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -44,6 +45,7 @@ class StagedPhoto extends StatefulWidget {
     required this.aspectRatio,
     required this.placeholder,
     required this.buildFull,
+    this.loadingIndicator,
   });
 
   /// Width / height of the final image, or null when the source did not say.
@@ -52,6 +54,7 @@ class StagedPhoto extends StatefulWidget {
 
   /// The low-resolution layer: a thumbnail that is usually already decoded.
   final Widget placeholder;
+  final Widget? loadingIndicator;
 
   /// Builds the full-resolution layer. It must report through [signals].
   final Widget Function(StagedPhotoSignals signals) buildFull;
@@ -87,7 +90,13 @@ class _StagedPhotoState extends State<StagedPhoto> {
       fit: StackFit.passthrough,
       alignment: Alignment.center,
       children: [
-        widget.placeholder,
+        const Positioned.fill(child: ColoredBox(color: Colors.black)),
+        _ThumbnailStage(
+          waiting: !_fullVisible && widget.loadingIndicator == null,
+          child: widget.placeholder,
+        ),
+        if (!_fullVisible && widget.loadingIndicator != null)
+          Positioned.fill(child: widget.loadingIndicator!),
         AnimatedOpacity(
           opacity: _fullVisible ? 1 : 0,
           duration: kStagedPhotoCrossfade,
@@ -106,4 +115,166 @@ class _StagedPhotoState extends State<StagedPhoto> {
 double? stagedAspectRatio(num? width, num? height) {
   if (width == null || height == null || width <= 0 || height <= 0) return null;
   return width / height;
+}
+
+// Only spin for a local thumbnail once it is known to be a crop.
+// Stop as soon as the original succeeds or reports failure.
+class _ThumbnailStage extends InheritedWidget {
+  const _ThumbnailStage({required this.waiting, required super.child});
+  final bool waiting;
+  @override
+  bool updateShouldNotify(_ThumbnailStage oldWidget) =>
+      oldWidget.waiting != waiting;
+}
+
+/// Keep the decoded thumbnail off screen until its composition can be checked.
+/// A square album crop is not a safe stand-in for a portrait, even with contain.
+class ViewerThumbnail extends StatefulWidget {
+  const ViewerThumbnail({
+    super.key,
+    required this.provider,
+    required this.aspect,
+    this.onFrame,
+  });
+
+  final ImageProvider provider;
+  final double aspect;
+  final VoidCallback? onFrame;
+
+  @override
+  State<ViewerThumbnail> createState() => _ViewerThumbnailState();
+}
+
+class _ViewerThumbnailState extends State<ViewerThumbnail> {
+  ImageStream? _stream;
+  ImageInfo? _frame;
+  bool _mismatch = false;
+  late final _listener = ImageStreamListener(_received, onError: (_, _) {});
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(ViewerThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.provider != widget.provider ||
+        oldWidget.aspect != widget.aspect) {
+      _resolve();
+    }
+  }
+
+  void _resolve() {
+    _stream?.removeListener(_listener);
+    _frame?.dispose();
+    _frame = null;
+    _mismatch = false;
+    _stream = widget.provider.resolve(createLocalImageConfiguration(context));
+    _stream!.addListener(_listener);
+  }
+
+  void _received(ImageInfo info, bool synchronous) {
+    final image = info.image;
+    final expectedWidth = widget.aspect * image.height;
+    if ((image.width - expectedWidth).abs() > expectedWidth * .01 + 1e-8) {
+      info.dispose();
+      _frame?.dispose();
+      _frame = null;
+      _mismatch = true;
+      if (!synchronous) setState(() {});
+      return;
+    }
+    _frame?.dispose();
+    _mismatch = false;
+    _frame = info;
+    widget.onFrame?.call();
+    if (!synchronous) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _stream?.removeListener(_listener);
+    _frame?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final image = RawImage(image: _frame?.image, fit: BoxFit.contain);
+    if (!_mismatch) return image;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        image,
+        Builder(
+          builder: (context) =>
+              context
+                      .dependOnInheritedWidgetOfExactType<_ThumbnailStage>()
+                      ?.waiting ==
+                  true
+              ? const ViewerLoadingIndicator()
+              : const SizedBox.shrink(),
+        ),
+      ],
+    );
+  }
+}
+
+// Matches SelectPanelView.PreviewSpinner, independent of Flutter theme.
+class ViewerLoadingIndicator extends StatefulWidget {
+  const ViewerLoadingIndicator({super.key});
+  @override
+  State<ViewerLoadingIndicator> createState() => _ViewerLoadingIndicatorState();
+}
+
+class _ViewerLoadingIndicatorState extends State<ViewerLoadingIndicator>
+    with SingleTickerProviderStateMixin {
+  late final _spin = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 1),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _spin.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: Center(
+      child: RotationTransition(
+        turns: _spin,
+        child: const CustomPaint(
+          size: Size.square(48),
+          painter: _ViewerSpinnerPainter(),
+        ),
+      ),
+    ),
+  );
+}
+
+class _ViewerSpinnerPainter extends CustomPainter {
+  const _ViewerSpinnerPainter();
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    canvas.drawCircle(center, 24, Paint()..color = const Color(0x99000000));
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: 14),
+      0,
+      4 * math.pi / 3,
+      false,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_ViewerSpinnerPainter oldDelegate) => false;
 }

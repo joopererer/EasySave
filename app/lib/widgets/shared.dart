@@ -319,12 +319,15 @@ class CdnImage extends ImageProvider<CdnImage> {
     required this.platform,
     this.cacheWidth,
     this.thumbnailCache,
+    this.thumbnailOnly = false,
   });
 
   final MediaItem item;
   final String platform;
   final int? cacheWidth;
   final SharedThumbnailCache? thumbnailCache;
+  // A managed fullscreen still already has one owner for original bytes.
+  final bool thumbnailOnly;
 
   String get cacheIdentity => thumbnailIdentity(
     platform,
@@ -397,7 +400,7 @@ class CdnImage extends ImageProvider<CdnImage> {
     final ordered = <MediaRequestResource>[];
     for (final url in [
       if (item.thumbnailUrl != null) item.thumbnailUrl!,
-      ...urlsFor(item),
+      if (!thumbnailOnly) ...urlsFor(item),
     ]) {
       final resource = resources.where((r) => r.url == url).firstOrNull;
       if (resource != null && !ordered.contains(resource)) {
@@ -528,10 +531,11 @@ class CdnImage extends ImageProvider<CdnImage> {
   bool operator ==(Object other) =>
       other is CdnImage &&
       other.cacheIdentity == cacheIdentity &&
+      other.thumbnailOnly == thumbnailOnly &&
       other.cacheWidth == cacheWidth;
 
   @override
-  int get hashCode => Object.hash(cacheIdentity, cacheWidth);
+  int get hashCode => Object.hash(cacheIdentity, cacheWidth, thumbnailOnly);
 }
 
 /// Codec creation is cheap; getNextFrame is where pixel decoding happens.
