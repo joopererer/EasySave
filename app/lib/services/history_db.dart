@@ -2026,6 +2026,36 @@ class HistoryDb {
     });
   }
 
+  /// A download, restore or intentional deletion may have raced the album probe.
+  Future<void> markReleaseAbsent(HistoryRecord observed, HistoryFile file) async {
+    final id = observed.id;
+    if (id == null || file.status != FileStatus.found) return;
+    await withPostLock(id, () async {
+      final changed = await _writeTransaction((txn) async {
+        final rows = await txn.query('history_records', where: 'id = ?', whereArgs: [id]);
+        if (rows.isEmpty) return false;
+        final current = HistoryRecord.fromMap(rows.single);
+        if (current.isDeleted || current.postKey != observed.postKey) return false;
+        final files = current.files.toList();
+        final index = files.indexWhere((f) =>
+            f.itemIndex == file.itemIndex && f.isImage == file.isImage);
+        if (index < 0 || jsonEncode(files[index].toMap()) != jsonEncode(file.toMap())) {
+          return false;
+        }
+        files[index] = file.copyWith(status: FileStatus.notFound);
+        await txn.update('history_records', {
+          'files_json': jsonEncode([for (final f in files) f.toMap()]),
+          'file_count': files.where(isSavedHistoryFile).length,
+        }, where: 'id = ?', whereArgs: [id]);
+        return true;
+      });
+      if (changed) {
+        _knownRecords.remove(observed.postKey);
+        notifyChanged('release album absence');
+      }
+    });
+  }
+
   /// Apply scan results to the current database rows, not the snapshot that
   /// was read before the asynchronous album lookup.
   Future<List<HistoryFile>> syncScannedFiles(

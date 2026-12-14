@@ -500,15 +500,31 @@ void main() {
         ),
       );
 
-      expect(find.text('已释放 2 项，节省 1.50 MB'), findsOneWidget);
+      expect(find.text('已释放 2 个文件，节省 1.50 MB'), findsOneWidget);
       expect(
         find.textContaining('部分手机（如小米）会把删除的文件暂存在系统相册的"最近删除"中'),
         findsOneWidget,
       );
-      expect(find.text('${reasons.length} 项未释放'), findsOneWidget);
+      expect(find.text('1 个帖子有项目未释放'), findsOneWidget);
+
+      expect(resWithFreed.summary.blockedPostCount, 1);
+      expect(resWithFreed.summary.directFailureCount, 11);
+      for (final line in const [
+        '1 个帖子还没备份',
+        '1 组实况照片不完整',
+        '2 个文件本地与云端不一致',
+        '1 个文件无法校验文件完整性',
+        '1 个文件无法生成预览图',
+        '1 个文件正在上传或下载',
+        '1 个文件无法确认云端状态',
+        '1 个文件已取消或未执行',
+        '1 个文件仍在相册中',
+      ]) {
+        expect(find.text(line), findsOneWidget);
+      }
 
       // Expand skipped items and verify every user-friendly reason string.
-      await tester.tap(find.text('${reasons.length} 项未释放'));
+      await tester.tap(find.text('1 个帖子有项目未释放'));
       await tester.pumpAndSettle();
 
       for (final reason in reasons) {
@@ -588,7 +604,9 @@ void main() {
           ),
         ),
       );
-      expect(find.text('已释放 0 项，节省 0.00 MB'), findsOneWidget);
+      expect(find.text('已释放 0 个文件，节省 0.00 MB'), findsOneWidget);
+      expect(find.text('1 个帖子有项目未释放'), findsOneWidget);
+      expect(find.text('1 个帖子还没备份'), findsOneWidget);
       expect(
         find.textContaining('最近删除'),
         findsNothing,

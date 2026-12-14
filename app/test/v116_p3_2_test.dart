@@ -280,7 +280,9 @@ void main() {
       db: db,
       supportsBatchDelete: () async => true,
       loadDriveSnapshot: () async => snapshot,
-      isMediaPresent: (id) async => id != 'm_1',
+      probeReleasePresence: (id) async => id == 'm_1'
+          ? ReleasePresence.absent
+          : ReleasePresence.present,
       isRestoringAsset: (assetId) => assetId == 'xhs:p_reasons#4:main',
       hasActiveDownload: (_, _, idx, _) async => idx == 5,
       verifyDriveFiles: (ids) async => [
@@ -340,7 +342,17 @@ void main() {
     expect(res.skipReasons[FreeSpaceSkipReason.thumbFailed], 1);
 
     final after = await db.getById(record.id!);
-    expect(after!.files.every((f) => f.status == FileStatus.found), isTrue);
+    expect(after!.files, hasLength(12));
+    expect(
+      after.files.singleWhere((f) => f.mediaId == 'm_1').status,
+      FileStatus.notFound,
+    );
+    expect(after.files.where((f) => f.mediaId != 'm_1'), hasLength(11));
+    expect(
+      after.files.where((f) => f.mediaId != 'm_1')
+          .every((f) => f.status == FileStatus.found),
+      isTrue,
+    );
   });
 
   test('Live photo group is atomic across candidate, MD5, and thumb checks', () async {
@@ -450,8 +462,20 @@ void main() {
     expect(deleteCalled, isFalse);
     expect(res.freedCount, 0);
     expect(res.skippedCount, 4);
-    expect(res.skipReasons[FreeSpaceSkipReason.livePairIncomplete], 3);
+    expect(res.skipReasons[FreeSpaceSkipReason.notBackedUp], 1);
+    expect(res.skipReasons[FreeSpaceSkipReason.groupBlocked], 2);
     expect(res.skipReasons[FreeSpaceSkipReason.md5Mismatch], 1);
+    expect(res.summary.blockedPostCount, 1);
+    expect(res.summary.directFailureCount, 2);
+    expect(res.summary.incompleteLiveGroupCount, 2);
+    expect(res.fileOutcomes, hasLength(4));
+    expect(res.fileOutcomes.every((o) => !o.freed), isTrue);
+    expect({for (final o in res.fileOutcomes) o.assetId: o.skipReason}, {
+      'xhs:p_live#1:main': FreeSpaceSkipReason.groupBlocked,
+      'xhs:p_live#1:live_video': FreeSpaceSkipReason.notBackedUp,
+      'xhs:p_live#2:main': FreeSpaceSkipReason.groupBlocked,
+      'xhs:p_live#2:live_video': FreeSpaceSkipReason.md5Mismatch,
+    });
   });
 
   test('batches >200 URIs: cancelling batch 2 keeps batch 1 freed, batch 2 remains found', () async {

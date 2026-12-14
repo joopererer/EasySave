@@ -19,6 +19,8 @@ import 'media_header_service.dart';
 import 'provenance_pair.dart';
 import 'settings.dart';
 
+enum ReleasePresence { present, absent, unknown }
+
 class GalleryLocatorService extends ChangeNotifier {
   final Map<String, DateTime> _unreadableIds = {};
   final Map<String, DateTime> _recentlyPublishedIds = {};
@@ -245,6 +247,24 @@ class GalleryLocatorService extends ChangeNotifier {
     final clean = prefix.trim();
     if (clean.isEmpty || !_diagnosedPrefixes.add(clean)) return;
     await diagnoseMediaDup(clean, rowMediaId: rowMediaId);
+  }
+
+  Future<ReleasePresence> probeReleasePresence(String id) async {
+    if (id.trim().isEmpty) return ReleasePresence.unknown;
+    await _ensureEffectiveAlbumsLoaded();
+    try {
+      final state = await _mediaChannel.invokeMethod<String>(
+        'probeReleasePresence',
+        {'id': id, 'albums': _effectiveAlbumsCache},
+      ).timeout(lookupTimeout);
+      return switch (state) {
+        'present' => ReleasePresence.present,
+        'absent' => ReleasePresence.absent,
+        _ => ReleasePresence.unknown,
+      };
+    } catch (_) {
+      return ReleasePresence.unknown;
+    }
   }
 
   Future<bool> isPresent(String id) async {

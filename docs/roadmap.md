@@ -130,6 +130,8 @@
 
 ### 待办
 
+- [ ] 搜索摘要截断起点对齐：截取起点优先对齐到空格、标点或话题边界，避免从'[话题]#'中间开始（James 在 build 166 发现，择期优化）。
+
 - [ ] 选择并添加开源许可证（由项目所有者决定；在此之前不添加 `LICENSE` 文件）。
 - [ ] **XhsDomain 反复切换**：小红书解析时域名在 `xiaohongshu.com` 与 `rednote.com`
       之间来回选择（真机日志 `event=choose … reason=alias_valid` 连续 15–17 次，

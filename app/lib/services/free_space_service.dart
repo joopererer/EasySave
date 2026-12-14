@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 
@@ -13,6 +14,9 @@ import 'media_delete_service.dart';
 
 /// Machine-readable skip reasons for P3-2 free-space verification and deletion.
 class FreeSpaceSkipReason {
+  static const albumUnknown = 'album_unknown';
+  static const groupBlocked = 'group_blocked';
+  static const notAttempted = 'not_attempted';
   static const notFoundInAlbum = 'not_found_in_album';
   static const notBackedUp = 'not_backed_up';
   static const transferInProgress = 'transfer_in_progress';
@@ -73,6 +77,8 @@ class FreeSpaceFileOutcome {
     required this.freed,
     this.bytes = 0,
     this.skipReason,
+    this.postKey,
+    this.liveGroup,
   });
 
   final String assetId;
@@ -81,6 +87,75 @@ class FreeSpaceFileOutcome {
   final bool freed;
   final int bytes;
   final String? skipReason;
+  final String? postKey;
+  final String? liveGroup;
+}
+
+class FreeSpaceSummary {
+  FreeSpaceSummary(List<FreeSpaceFileOutcome> outcomes) {
+    final blocked = <String>{};
+    final released = <String>{};
+    final groups = <String>{};
+    final seen = <(String, String)>{};
+    for (final outcome in outcomes) {
+      final post = outcome.postKey ?? outcome.recordId.toString();
+      if (!seen.add((post, outcome.fileKey))) continue;
+      if (outcome.freed) {
+        released.add(post);
+        continue;
+      }
+      final reason = outcome.skipReason ?? FreeSpaceSkipReason.albumUnknown;
+      if (reason == FreeSpaceSkipReason.groupBlocked) {
+        blocked.add(post);
+        groupBlockedCount++;
+        continue;
+      }
+      final cancelled = reason == FreeSpaceSkipReason.userCancelled ||
+          reason == FreeSpaceSkipReason.notAttempted;
+      if (!cancelled) {
+        if (outcome.liveGroup != null) groups.add(outcome.liveGroup!);
+        if (reason != FreeSpaceSkipReason.notFoundInAlbum) {
+          blocked.add(post);
+          directFailureCount++;
+        }
+      }
+      _reasonFiles.update(reason, (n) => n + 1, ifAbsent: () => 1);
+      _reasonPosts.putIfAbsent(reason, () => <String>{}).add(post);
+      final category = switch (reason) {
+        FreeSpaceSkipReason.cloudNotFound || FreeSpaceSkipReason.cloudTrashed =>
+          FreeSpaceSkipReason.notBackedUp,
+        FreeSpaceSkipReason.sizeMismatch => FreeSpaceSkipReason.md5Mismatch,
+        FreeSpaceSkipReason.notAttempted => FreeSpaceSkipReason.userCancelled,
+        _ => reason,
+      };
+      fileCounts.update(category, (n) => n + 1, ifAbsent: () => 1);
+      _posts.putIfAbsent(category, () => <String>{}).add(post);
+    }
+    blockedPostCount = blocked.length;
+    releasedPostCount = released.length;
+    incompleteLiveGroupCount = groups.length + (fileCounts[FreeSpaceSkipReason.livePairIncomplete] ?? 0);
+  }
+
+  final _reasonFiles = <String, int>{};
+  final _reasonPosts = <String, Set<String>>{};
+  final fileCounts = <String, int>{};
+  final _posts = <String, Set<String>>{};
+  int postsFor(String reason) => _posts[reason]?.length ?? 0;
+  late final int blockedPostCount;
+  late final int releasedPostCount;
+  late final int incompleteLiveGroupCount;
+  int directFailureCount = 0;
+  int groupBlockedCount = 0;
+
+  String get logCounts => [
+    'released_posts=$releasedPostCount',
+    'blocked_posts=$blockedPostCount',
+    'direct_failures=$directFailureCount',
+    'incomplete_groups=$incompleteLiveGroupCount',
+    'group_blocked=$groupBlockedCount',
+    for (final entry in _reasonFiles.entries)
+      '${entry.key}_files=${entry.value} ${entry.key}_posts=${_reasonPosts[entry.key]!.length}',
+  ].join(' ');
 }
 
 class FreeSpaceResult {
@@ -111,6 +186,8 @@ class FreeSpaceResult {
   final int completedBatches;
   final Map<String, int> skipReasons;
   final List<FreeSpaceFileOutcome> fileOutcomes;
+
+  FreeSpaceSummary get summary => FreeSpaceSummary(fileOutcomes);
 }
 
 /// Time threshold filter for candidate free-space scanning.
@@ -513,7 +590,7 @@ class FreeSpaceService {
         discarded: 0,
       );
     }
-    final presentFn = isMediaPresent ?? locator.isPresent;
+
 
     var freed = 0;
     var discarded = 0;
@@ -522,14 +599,18 @@ class FreeSpaceService {
     final toDeleteAssetIds = <String>[];
 
     for (final entry in entries) {
-      var present = true;
+      final ReleasePresence presence;
       try {
-        present = await presentFn(entry.mediaId);
+        presence = isMediaPresent == null
+            ? await locator.probeReleasePresence(entry.mediaId)
+            : await isMediaPresent(entry.mediaId)
+                ? ReleasePresence.present : ReleasePresence.absent;
       } catch (_) {
-        present = true;
+        continue;
       }
+      if (presence == ReleasePresence.unknown) continue;
       toDeleteAssetIds.add(entry.assetId);
-      if (!present) {
+      if (presence == ReleasePresence.absent) {
         byRecord.putIfAbsent(entry.recordId, () => {})[entry.fileKey] =
             entry.driveFileId;
         final prevTs = freedAtByRecord[entry.recordId] ?? 0;
@@ -550,7 +631,7 @@ class FreeSpaceService {
       );
     }
     await historyDb.deleteFreeSpaceJournalEntries(toDeleteAssetIds);
-    if (markDoneOnSuccess) {
+    if (markDoneOnSuccess && toDeleteAssetIds.length == entries.length) {
       _journalRecoveredThisLaunch = true;
     }
 
@@ -577,6 +658,87 @@ class FreeSpaceService {
     Future<bool> Function()? supportsBatchDelete,
     Future<List<DriveUploadJobStatus>> Function()? loadDriveSnapshot,
     Future<bool> Function(String mediaId)? isMediaPresent,
+    Future<ReleasePresence> Function(String mediaId)? probeReleasePresence,
+    Future<void> Function()? forceRescanAlbum,
+    bool Function(String assetId)? isRestoringAsset,
+    Future<bool> Function(
+      String platform,
+      String postId,
+      int itemIndex,
+      bool isImage,
+    )? hasActiveDownload,
+    Future<List<DriveFileMetadata>> Function(List<String> fileIds)?
+        verifyDriveFiles,
+    Future<MediaMd5Result> Function(String mediaId)? computeMediaMd5,
+    Future<FreedThumbGenBatchResult> Function(List<Map<String, String>> items)?
+        generateFreedThumbs,
+    Future<MediaDeleteOutcome> Function(List<MediaRef> media)? deleteMedia,
+    Future<Map<String, String>> Function(List<String> assetIds)?
+        handleCloudMissing,
+    Future<void> Function()? refreshDriveBackupState,
+    int? nowMs,
+  }) async {
+    final outcomes = <FreeSpaceFileOutcome>[];
+    final run = Random.secure().nextInt(1 << 32).toRadixString(16);
+    FreeSpaceResult? result;
+    try {
+      result = await _executeRelease(
+        records,
+        outcomes,
+        run,
+        onlyItemIndices: onlyItemIndices,
+        onlyItemIndicesByRecordId: onlyItemIndicesByRecordId,
+        cancelToken: cancelToken,
+        onProgress: onProgress,
+        db: db,
+        supportsBatchDelete: supportsBatchDelete,
+        loadDriveSnapshot: loadDriveSnapshot,
+        isMediaPresent: isMediaPresent,
+        probeReleasePresence: probeReleasePresence,
+        forceRescanAlbum: forceRescanAlbum,
+        isRestoringAsset: isRestoringAsset,
+        hasActiveDownload: hasActiveDownload,
+        verifyDriveFiles: verifyDriveFiles,
+        computeMediaMd5: computeMediaMd5,
+        generateFreedThumbs: generateFreedThumbs,
+        deleteMedia: deleteMedia,
+        handleCloudMissing: handleCloudMissing,
+        refreshDriveBackupState: refreshDriveBackupState,
+        nowMs: nowMs,
+      );
+      return result;
+    } finally {
+      final state = result == null ? 'error'
+          : result.unsupportedPlatform ? 'unsupported'
+          : result.cancelled || result.userCancelled ? 'cancelled'
+          : result.totalCandidates == 0 ? 'empty' : 'done';
+      _logResult(state, outcomes);
+    }
+  }
+
+  void _logResult(String state, List<FreeSpaceFileOutcome> outcomes) {
+    final summary = FreeSpaceSummary(outcomes);
+    DevLog.write('FREE', 'result state=$state '
+        'released_files=${outcomes.where((o) => o.freed).length} '
+        'cancelled=${outcomes.where((o) => o.skipReason == FreeSpaceSkipReason.userCancelled).length} '
+        'not_attempted=${outcomes.where((o) => o.skipReason == FreeSpaceSkipReason.notAttempted).length} '
+        '${summary.logCounts}');
+  }
+
+  Future<FreeSpaceResult> _executeRelease(
+    List<HistoryRecord> records,
+    List<FreeSpaceFileOutcome> outcomes,
+    String run, {
+    Set<int>? onlyItemIndices,
+    Map<int, Set<int>>? onlyItemIndicesByRecordId,
+    FreeSpaceCancelToken? cancelToken,
+    void Function(FreeSpaceProgress progress)? onProgress,
+    // Test / dependency-injection seams:
+    HistoryDb? db,
+    Future<bool> Function()? supportsBatchDelete,
+    Future<List<DriveUploadJobStatus>> Function()? loadDriveSnapshot,
+    Future<bool> Function(String mediaId)? isMediaPresent,
+    Future<ReleasePresence> Function(String mediaId)? probeReleasePresence,
     Future<void> Function()? forceRescanAlbum,
     bool Function(String assetId)? isRestoringAsset,
     Future<bool> Function(
@@ -609,7 +771,19 @@ class FreeSpaceService {
 
     final historyDb = db ?? await HistoryDb.instance();
     final locator = GalleryLocatorService.instance;
-    final presentFn = isMediaPresent ?? locator.isPresent;
+    Future<ReleasePresence> probe(String id, {bool afterDelete = false}) async {
+      try {
+        if (probeReleasePresence != null) return await probeReleasePresence(id);
+        if (isMediaPresent != null) {
+          if (await isMediaPresent(id)) return ReleasePresence.present;
+          // Legacy delete-confirmation seam. A boolean precheck cannot prove absence.
+          return afterDelete ? ReleasePresence.absent : ReleasePresence.unknown;
+        }
+        return await locator.probeReleasePresence(id);
+      } catch (_) {
+        return ReleasePresence.unknown;
+      }
+    }
     final rescanFn = forceRescanAlbum ??
         () => locator
             .scanAlbum(force: true)
@@ -653,36 +827,38 @@ class FreeSpaceService {
         if (!j.isPostJson) j.assetId: j,
     };
 
-    final outcomes = <FreeSpaceFileOutcome>[];
+    int skippedFiles() => outcomes.where((o) => !o.freed && !o.fileKey.endsWith('_xmp')).length;
+    final liveGroups = <String>{};
+    var stage = 'precheck';
     final skipCounts = <String, int>{};
     void addSkip(
       HistoryRecord record,
       HistoryFile file,
       String assetId,
       String reason, {
-      bool log = true,
+      String? role,
     }) {
       skipCounts[reason] = (skipCounts[reason] ?? 0) + 1;
       outcomes.add(
         FreeSpaceFileOutcome(
           assetId: assetId,
+          postKey: record.postKey,
+          liveGroup: liveGroups.lookup('${record.postKey}#${file.itemIndex}'),
           recordId: record.id ?? 0,
-          fileKey: '${file.itemIndex}_${file.isImage}',
+          fileKey: role == 'xmp' ? '${file.itemIndex}_xmp' : '${file.itemIndex}_${file.isImage}',
           freed: false,
           skipReason: reason,
         ),
       );
-      if (log) {
-        DevLog.write(
-          'FREE',
-          'verify_skip asset=${shortHash(assetId)} reason=$reason',
-        );
-      }
+      final sourceRole = role ?? DriveBackupCoordinator.roleForFile(file);
+      final group = shortHash('${record.postKey}#${file.itemIndex}');
+      DevLog.write('FREE', 'verify_skip run=$run post=${shortHash(record.postKey)} '
+          'group=$group asset=${shortHash(assetId)} role=$sourceRole stage=$stage reason=$reason');
     }
 
     // 1. Collect eligible candidates (with Live-photo group atomicity).
     final candidates = <_CandidateFile>[];
-    final candidatesByGroup = <String, List<_CandidateFile>>{};
+    final seen = <(String, int)>{};
 
     for (final record in records) {
       if (record.id == null || record.isDeleted) continue;
@@ -700,11 +876,13 @@ class FreeSpaceService {
         final groupFiles = entry.value;
         final isLiveGroup =
             groupFiles.length > 1 || groupFiles.any((f) => f.pairId != null);
-        final groupKey = '${record.platform}:${record.postId}#$itemIndex';
+        if (!seen.add((record.postKey, itemIndex))) continue;
+        final groupKey = '${record.postKey}#$itemIndex';
+        if (isLiveGroup) liveGroups.add(groupKey);
 
         final xmpAssetId = '$groupKey:xmp';
         final xmpJob = mediaJobsByAssetId[xmpAssetId];
-        var xmpReady = true;
+        String? xmpIssue;
         String? xmpDriveId;
         if (xmpJob != null) {
           final xmpActive =
@@ -714,7 +892,8 @@ class FreeSpaceService {
               xmpJob.state != DriveBackupState.done ||
               xmpDriveId == null ||
               xmpDriveId.isEmpty) {
-            xmpReady = false;
+            xmpIssue = xmpActive ? FreeSpaceSkipReason.transferInProgress
+                : FreeSpaceSkipReason.notBackedUp;
           }
         }
 
@@ -725,22 +904,21 @@ class FreeSpaceService {
           final fileKey = '${f.itemIndex}_${f.isImage}';
           final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
           final mediaId = f.mediaId?.trim() ?? '';
+          if (isDeletedHistoryFile(f) || isCloudOnlyHistoryFile(f)) continue;
           if (f.status != FileStatus.found || mediaId.isEmpty) {
-            if (f.status == FileStatus.cloudOnly) {
-              // Already freed: ignore without counting as candidate/failure.
-              continue;
-            }
+            groupReasons[fileKey] = f.status == FileStatus.notFound
+                ? FreeSpaceSkipReason.notFoundInAlbum
+                : FreeSpaceSkipReason.albumUnknown;
+            continue;
+          }
+          final presence = await probe(mediaId);
+          if (presence == ReleasePresence.absent) {
+            await historyDb.markReleaseAbsent(record, f);
             groupReasons[fileKey] = FreeSpaceSkipReason.notFoundInAlbum;
             continue;
           }
-          var present = false;
-          try {
-            present = await presentFn(mediaId);
-          } catch (_) {
-            present = false;
-          }
-          if (!present) {
-            groupReasons[fileKey] = FreeSpaceSkipReason.notFoundInAlbum;
+          if (presence == ReleasePresence.unknown) {
+            groupReasons[fileKey] = FreeSpaceSkipReason.albumUnknown;
             continue;
           }
           final job = mediaJobsByAssetId[assetId];
@@ -763,13 +941,6 @@ class FreeSpaceService {
             groupReasons[fileKey] = FreeSpaceSkipReason.notBackedUp;
             continue;
           }
-          if (!xmpReady) {
-            groupReasons[fileKey] = isLiveGroup
-                ? FreeSpaceSkipReason.livePairIncomplete
-                : FreeSpaceSkipReason.notBackedUp;
-            continue;
-          }
-
           groupCandidates.add(
             _CandidateFile(
               record: record,
@@ -784,38 +955,43 @@ class FreeSpaceService {
           );
         }
 
-        // If any file in a Live group failed eligibility, skip the whole group.
-        final expectedLiveMembers = groupFiles
-            .where((f) => f.status != FileStatus.cloudOnly)
-            .length;
-        if (isLiveGroup &&
-            (groupReasons.isNotEmpty ||
-                groupCandidates.length != expectedLiveMembers)) {
-          for (final f in groupFiles) {
-            if (f.status == FileStatus.cloudOnly) continue;
-            final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
-            addSkip(record, f, assetId, FreeSpaceSkipReason.livePairIncomplete);
-          }
+        if (groupReasons.isEmpty && xmpIssue == null) {
+          candidates.addAll(groupCandidates);
           continue;
         }
-
-        for (final f in groupFiles) {
-          final fileKey = '${f.itemIndex}_${f.isImage}';
-          final reason = groupReasons[fileKey];
-          if (reason != null) {
-            final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
-            addSkip(record, f, assetId, reason);
-          }
+        if (xmpIssue != null && (groupCandidates.isNotEmpty || groupReasons.isNotEmpty)) {
+          addSkip(record, groupFiles.first, xmpAssetId, xmpIssue, role: 'xmp');
         }
-
-        if (groupCandidates.isNotEmpty) {
-          candidates.addAll(groupCandidates);
-          candidatesByGroup[groupKey] = groupCandidates;
+        for (final f in groupFiles) {
+          if (isCloudOnlyHistoryFile(f) || isDeletedHistoryFile(f)) continue;
+          final reason = groupReasons['${f.itemIndex}_${f.isImage}'];
+          addSkip(record, f, DriveBackupCoordinator.assetIdForFile(record, f),
+              reason ?? FreeSpaceSkipReason.groupBlocked);
         }
       }
     }
 
-    final totalInitialCandidates = outcomes.length + candidates.length;
+    void markRemaining() {
+      final done = {for (final o in outcomes) (o.recordId, o.fileKey)};
+      for (final c in candidates) {
+        if (!done.contains((c.record.id, c.fileKey))) {
+          addSkip(c.record, c.file, c.assetId, FreeSpaceSkipReason.notAttempted);
+        }
+      }
+    }
+
+    final totalInitialCandidates = skippedFiles() + candidates.length;
+    FreeSpaceResult finishVerification({bool cancelled = false}) {
+      if (cancelled) markRemaining();
+      return FreeSpaceResult(
+        cancelled: cancelled,
+        totalCandidates: totalInitialCandidates,
+        skippedCount: skippedFiles(),
+        skipReasons: skipCounts,
+        fileOutcomes: outcomes,
+      );
+    }
+
     DevLog.write('FREE', 'verify_start count=${candidates.length}');
 
     if (candidates.isEmpty) {
@@ -823,24 +999,14 @@ class FreeSpaceService {
         'FREE',
         'verify_done candidates=0 passed=0 skipped=${outcomes.length}',
       );
-      return FreeSpaceResult(
-        totalCandidates: totalInitialCandidates,
-        skippedCount: outcomes.length,
-        skipReasons: skipCounts,
-        fileOutcomes: outcomes,
-      );
+      return finishVerification(cancelled: cancelToken?.isCancelled == true);
     }
 
     if (cancelToken?.isCancelled == true) {
-      return FreeSpaceResult(
-        cancelled: true,
-        totalCandidates: totalInitialCandidates,
-        skippedCount: outcomes.length,
-        skipReasons: skipCounts,
-        fileOutcomes: outcomes,
-      );
+      return finishVerification(cancelled: true);
     }
 
+    stage = 'verify';
     // 2. Drive metadata check (chunks of 16, 4-way concurrent natively).
     onProgress?.call(
       FreeSpaceProgress(
@@ -858,13 +1024,7 @@ class FreeSpaceService {
     const chunkSize = 16;
     for (var offset = 0; offset < uniqueDriveIds.length; offset += chunkSize) {
       if (cancelToken?.isCancelled == true) {
-        return FreeSpaceResult(
-          cancelled: true,
-          totalCandidates: totalInitialCandidates,
-          skippedCount: outcomes.length,
-          skipReasons: skipCounts,
-          fileOutcomes: outcomes,
-        );
+        return finishVerification(cancelled: true);
       }
       final end = (offset + chunkSize).clamp(0, uniqueDriveIds.length);
       final chunk = uniqueDriveIds.sublist(offset, end);
@@ -896,17 +1056,11 @@ class FreeSpaceService {
     );
     final failedCandidates = <_CandidateFile, String>{};
     final cloudMissingAssets = <String>{};
-    final md5Passed = <_CandidateFile>[];
+    final xmpFailures = <String>{};
 
     for (var i = 0; i < candidates.length; i++) {
       if (cancelToken?.isCancelled == true) {
-        return FreeSpaceResult(
-          cancelled: true,
-          totalCandidates: totalInitialCandidates,
-          skippedCount: outcomes.length,
-          skipReasons: skipCounts,
-          fileOutcomes: outcomes,
-        );
+        return finishVerification(cancelled: true);
       }
       final c = candidates[i];
       final meta = metaByDriveId[c.driveFileId];
@@ -935,7 +1089,10 @@ class FreeSpaceService {
               : xmpMeta?.status == 'cloud_trashed'
                   ? FreeSpaceSkipReason.cloudTrashed
                   : FreeSpaceSkipReason.cloudError;
-          failedCandidates[c] = reason;
+          if (xmpFailures.add(c.groupKey)) {
+            addSkip(c.record, c.file, '${c.groupKey}:xmp', reason, role: 'xmp');
+          }
+          failedCandidates[c] = FreeSpaceSkipReason.groupBlocked;
           if (reason == FreeSpaceSkipReason.cloudNotFound ||
               reason == FreeSpaceSkipReason.cloudTrashed) {
             cloudMissingAssets.add('${c.groupKey}:xmp');
@@ -971,7 +1128,7 @@ class FreeSpaceService {
         failedCandidates[c] = FreeSpaceSkipReason.md5Mismatch;
         continue;
       }
-      md5Passed.add(c);
+
       onProgress?.call(
         FreeSpaceProgress(
           phase: FreeSpacePhase.computingMd5,
@@ -1023,7 +1180,7 @@ class FreeSpaceService {
           c.record,
           c.file,
           c.assetId,
-          FreeSpaceSkipReason.livePairIncomplete,
+          FreeSpaceSkipReason.groupBlocked,
         );
         continue;
       }
@@ -1035,22 +1192,11 @@ class FreeSpaceService {
         'FREE',
         'verify_done candidates=${candidates.length} passed=0 skipped=${candidates.length}',
       );
-      return FreeSpaceResult(
-        totalCandidates: totalInitialCandidates,
-        skippedCount: outcomes.length,
-        skipReasons: skipCounts,
-        fileOutcomes: outcomes,
-      );
+      return finishVerification(cancelled: cancelToken?.isCancelled == true);
     }
 
     if (cancelToken?.isCancelled == true) {
-      return FreeSpaceResult(
-        cancelled: true,
-        totalCandidates: totalInitialCandidates,
-        skippedCount: outcomes.length,
-        skipReasons: skipCounts,
-        fileOutcomes: outcomes,
-      );
+      return finishVerification(cancelled: true);
     }
 
     // 4. Generate freed_thumbs (per visual item: main image or video).
@@ -1101,6 +1247,7 @@ class FreeSpaceService {
       for (final r in thumbResult.results) r.assetId: r.ok,
     };
 
+    stage = 'thumbnail';
     final verifiedGroups = <List<_CandidateFile>>[];
     final verifiedCount = <int>[0];
     for (final groupKey in thumbByGroup.keys) {
@@ -1111,7 +1258,8 @@ class FreeSpaceService {
           .toList();
       if (!ok) {
         for (final m in members) {
-          addSkip(m.record, m.file, m.assetId, FreeSpaceSkipReason.thumbFailed);
+          addSkip(m.record, m.file, m.assetId, m == rep
+              ? FreeSpaceSkipReason.thumbFailed : FreeSpaceSkipReason.groupBlocked);
         }
       } else {
         verifiedGroups.add(members);
@@ -1126,24 +1274,14 @@ class FreeSpaceService {
     );
 
     if (verifiedGroups.isEmpty) {
-      return FreeSpaceResult(
-        totalCandidates: totalInitialCandidates,
-        skippedCount: outcomes.length,
-        skipReasons: skipCounts,
-        fileOutcomes: outcomes,
-      );
+      return finishVerification(cancelled: cancelToken?.isCancelled == true);
     }
 
     if (cancelToken?.isCancelled == true) {
-      return FreeSpaceResult(
-        cancelled: true,
-        totalCandidates: totalInitialCandidates,
-        skippedCount: outcomes.length,
-        skipReasons: skipCounts,
-        fileOutcomes: outcomes,
-      );
+      return finishVerification(cancelled: true);
     }
 
+    stage = 'delete';
     // 5. Pack verified groups into <= 200 URI batches (never splitting a group).
     final batches = <List<_CandidateFile>>[];
     var currentBatch = <_CandidateFile>[];
@@ -1229,7 +1367,6 @@ class FreeSpaceService {
             c.file,
             c.assetId,
             FreeSpaceSkipReason.userCancelled,
-            log: false,
           );
         }
         DevLog.write(
@@ -1257,15 +1394,16 @@ class FreeSpaceService {
       final freedByRecord = <int, Map<String, String>>{};
       var batchFreed = 0;
       var batchStillPresent = 0;
+      final confirmed = <String>[];
 
       for (final c in batch) {
-        var stillPresent = true;
-        try {
-          stillPresent = await presentFn(c.file.mediaId!);
-        } catch (_) {
-          stillPresent = true;
+        final presence = await probe(c.file.mediaId!, afterDelete: true);
+        if (presence == ReleasePresence.unknown) {
+          addSkip(c.record, c.file, c.assetId, FreeSpaceSkipReason.albumUnknown);
+          continue;
         }
-        if (!stillPresent) {
+        confirmed.add(c.assetId);
+        if (presence == ReleasePresence.absent) {
           freedByRecord.putIfAbsent(c.record.id!, () => {})[c.fileKey] =
               c.driveFileId;
           batchFreed++;
@@ -1274,6 +1412,7 @@ class FreeSpaceService {
           outcomes.add(
             FreeSpaceFileOutcome(
               assetId: c.assetId,
+              postKey: c.record.postKey,
               recordId: c.record.id!,
               fileKey: c.fileKey,
               freed: true,
@@ -1287,7 +1426,6 @@ class FreeSpaceService {
             c.file,
             c.assetId,
             FreeSpaceSkipReason.stillPresent,
-            log: false,
           );
         }
       }
@@ -1300,9 +1438,7 @@ class FreeSpaceService {
           freedAtMs: freedAtTimestamp,
         );
       }
-      await historyDb.deleteFreeSpaceJournalEntries(
-        batch.map((c) => c.assetId),
-      );
+      await historyDb.deleteFreeSpaceJournalEntries(confirmed);
 
       DevLog.write(
         'FREE',
@@ -1319,14 +1455,14 @@ class FreeSpaceService {
       ),
     );
 
-    final skippedCount = outcomes.where((o) => !o.freed).length;
+    if (cancelled || userCancelled) markRemaining();
     return FreeSpaceResult(
       cancelled: cancelled,
       userCancelled: userCancelled,
       totalCandidates: totalInitialCandidates,
       freedCount: freedCount,
       freedBytes: freedBytes,
-      skippedCount: skippedCount,
+      skippedCount: skippedFiles(),
       totalBatches: totalBatches,
       completedBatches: completedBatches,
       skipReasons: skipCounts,
@@ -1562,8 +1698,15 @@ class FreeSpaceService {
     HistoryDb? db,
     int? nowMs,
   }) async {
-    final scan = await scanCandidates(criteria: criteria, db: db, nowMs: nowMs);
+    final FreeSpaceCandidateScanResult scan;
+    try {
+      scan = await scanCandidates(criteria: criteria, db: db, nowMs: nowMs);
+    } catch (_) {
+      _logResult('error', const []);
+      rethrow;
+    }
     if (scan.posts.isEmpty) {
+      _logResult('empty', const []);
       return const FreeSpaceResult();
     }
     final records = [for (final p in scan.posts) p.record];
