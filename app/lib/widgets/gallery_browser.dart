@@ -2198,9 +2198,25 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     }
   }
 
+  int _tagCount = 0;
+
+  Future<void> _refreshTagCount() async {
+    final post = widget.tagPost;
+    if (post == null) return;
+    try {
+      final catalog = await (await HistoryDb.instance()).readTagCatalog();
+      if (mounted && widget.tagPost?.postKey == post.postKey) {
+        setState(() => _tagCount = catalog.byPost[post.postKey]?.length ?? 0);
+      }
+    } catch (error) {
+      DevLog.write('HIST', 'read gallery tag count: $error');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    unawaited(_refreshTagCount());
     if (widget.onRestoreRefresh != null) {
       HostBridge.historyRevision.addListener(_refreshRestoredItems);
     }
@@ -2686,17 +2702,70 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           onMedia: true,
                         ),
                         if (widget.tagPost case final HistoryRecord post)
-                          IconButton(
-                            key: const ValueKey('gallery_edit_tags'),
-                            tooltip: '标签',
-                            icon: Icon(
-                              Icons.label_outline,
-                              color: AppTokens.selectionActionColor(
+                          Builder(
+                            builder: (_) {
+                              final tagCount = _tagCount;
+                              final purple = AppTokens.selectionActionColor(
                                 context,
                                 HistorySelectionActionKind.tag,
-                              ),
-                            ),
-                            onPressed: () => TagBatchSheet.show(context, [post]),
+                              );
+                              return Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  IconButton(
+                                    key: const ValueKey('gallery_edit_tags'),
+                                    tooltip: tagCount == 0
+                                        ? '标签'
+                                        : '标签（$tagCount 个标签）',
+                                    icon: Icon(
+                                      Icons.label_outline,
+                                      color: purple,
+                                    ),
+                                    onPressed: () async {
+                                      await TagBatchSheet.show(context, [post]);
+                                      if (mounted) await _refreshTagCount();
+                                    },
+                                  ),
+                                  if (tagCount > 0)
+                                    Positioned(
+                                      top: 6,
+                                      right: 4,
+                                      child: IgnorePointer(
+                                        child: Container(
+                                          height: 16,
+                                          constraints: const BoxConstraints(
+                                            minWidth: 16,
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 4,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: purple,
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
+                                          ),
+                                          child: Center(
+                                            widthFactor: 1,
+                                            child: Text(
+                                              '$tagCount',
+                                              style: TextStyle(
+                                                fontSize: 9,
+                                                color: AppTokens.tagColor(
+                                                  context,
+                                                  AppTokens.tagOnSolid,
+                                                ),
+                                                fontWeight: FontWeight.w600,
+                                                height: 1.0,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
                           ),
                         // Selection tools: 全选 and 取消选择 only make sense once
                         // something is selected, and they belong next to the

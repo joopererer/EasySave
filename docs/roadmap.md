@@ -145,6 +145,17 @@
 - [ ] **技术债（对负载敏感的测试）**：以下测试在高负载下（如 v1.16.0 发布门禁全量 `flutter test` 用时 7m39s）偶发超时，单独运行全部通过，后续需继续排查固定等待或共享状态：
       - [x] `v115_preview_hd_cache_test`（v1.16.1 改为事件/完成信号驱动，移除 3s 墙钟轮询）；
       - [x] `history_platform_alias_test`（已在 5bd54c2 修复）。
+      - [ ] `drive_restore_p2_2b_test.dart` 的 `HistoryPage show-deleted works for both active post with deleted files and soft-deleted post`（v1.17 build 165 门禁发现）。历史记录尚未刷新到界面就执行断言，找不到 `Mixed Post`。
+      - [ ] `history_pending_card_route_test.dart` 的 `waterfall history pending JobState.active card opens its four jobs`（v1.17 build 165 门禁发现）。固定等待窗口内记录刷新未完成，断言时找不到 `Selected pending post`。
+      - [ ] `history_pending_card_route_test.dart` 的 `waterfall history pending JobState.failed card opens its four jobs`（v1.17 build 165 门禁发现）。固定等待窗口内记录刷新未完成，断言时找不到 `Selected pending post`。
+      - [ ] `history_retry_recovery_test.dart` 的 `HistoryPage retry starts a fresh database read after timed-out open`（v1.17 build 165 门禁发现）。固定等待窗口不足，数据库在断言之后才重开成功，当时未显示空历史提示。
+      - [ ] `p04a_transfer_pipeline_test.dart` 的 `candidate fallback re-enqueues next candidate on failure until exhausted`（v1.17 build 165 门禁发现）。固定等待窗口不足，第二个候选在断言后才入队，断言时只观察到 1 次入队，预期为 2 次。
+      - [ ] perf / screenshots 测试改为由环境变量控制是否运行，去掉 `dart_test.yaml` 的 `exclude_tags`，避免显式运行时需要临时移动配置文件。
+- [ ] **技术债（`PreviewPoster` 封面请求失败与 build 164 `CdnImage`）**
+      - build 147 的小红书与 Instagram CDN 出现 `REQUEST_FAILED HttpException`，候选原因包括 HTTP 状态、请求头（Referer/UA）、签名 URL 过期和并发限流。见 [v1.16 释放空间研究](tasks/v1.16-free-space-research.md)。
+      - build 164 的 `StateError` 栈顶为 `CdnImage._fetchBytes → CdnImage._loadAsync → MultiFrameImageStreamCompleter._handleCodecReady`。`_fetchBytes` 在没有获准图片候选、或所有候选加载失败时抛出 `StateError('all image urls failed')`。单个候选失败记录为 `REQUEST_FAILED`，策略拒绝抛出 `MediaPolicyException`，解码失败走 `DECODE_FAILED`。栈摘要无法确认底层触发条件，当前没有请求取消、重复完成或流关闭的证据。
+      - 两批日志经过同一封面加载链路。用 build 164 同一次加载的 `NO_COVER_DECLARED`、`REQUEST_FAILED`、`ALL_FAILED candidates=N` 和异常消息区分候选为空与候选耗尽，再判断是否与 build 147 同源。
+      - 后续为无候选、候选耗尽和预期取消使用独立错误类型，保留最后一个候选异常和堆栈。用脱敏的候选数、失败阶段、HTTP 状态和耗时关联事件，覆盖无封面、全失败和取消的回归，再排查 CDN 请求原因。
 - [ ] **技术债（`FreedThumbStore` 跨层查库）**：`FreedThumbStore` 目前在原生层直接只读查询
       `easysave_history.db` 判断哪些缩略图仍处于 `cloudOnly` 释放状态；以后可考虑改为由 Dart 层传入。
 

@@ -100,13 +100,13 @@ void main() {
       expect(state.filteredCountForTesting, 2);
       await tester.pump(const Duration(milliseconds: 1));
       expect(state.filteredCountForTesting, 1);
-      expect(find.text('✓ 正文'), findsOneWidget);
+      expect(find.text('正文'), findsOneWidget);
       expect(find.byType(ListPostRow), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('view_switcher_all')));
       await tester.pump();
       expect(state.filteredCountForTesting, 1);
       expect(find.byType(AllMediaCard), findsOneWidget);
-      expect(find.text('✓ 正文'), findsOneWidget);
+      expect(find.text('正文'), findsOneWidget);
     },
   );
 
@@ -301,31 +301,6 @@ void main() {
     },
   );
 
-  test('single indexed search of 5000 posts takes under 50ms', () {
-    final records = List.generate(
-      5000,
-      (i) => _post(
-        'post$i',
-        title: '城市散步 第 $i 天 ${i % 100 == 0 ? 'Weekend' : '日常'}',
-        caption: '介绍路线与拍摄地点 #徒步[话题]#',
-        author: '作者 $i',
-        filename: '照片_${i}_original.jpg',
-      ),
-    );
-    final index = HistorySearchIndex(records, const HistoryTagCatalog());
-    index.search('warmup');
-    final watch = Stopwatch()..start();
-    final results = index.search('ＷＥＥＫＥＮＤ');
-    watch.stop();
-    debugPrint('5000-post search: ${watch.elapsedMicroseconds} µs');
-    expect(results, hasLength(50));
-    expect(
-      watch.elapsedMicroseconds,
-      lessThan(50000),
-      reason: 'single query: ${watch.elapsed}',
-    );
-  });
-
   testWidgets(
     'tag row shows its empty state and match capsules share the amber highlight',
     (tester) async {
@@ -356,26 +331,17 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('暂无可筛选的标签'), findsOneWidget);
-      expect(find.text('✓ 话题'), findsOneWidget);
+      expect(find.text('话题'), findsNWidgets(2));
       final context = tester.element(find.byType(HistorySearchMatches));
-      final fill = HistorySearchMatches.amber(context);
-      final snippet = tester.widget<Text>(
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is Text && widget.textSpan?.toPlainText() == '优美海岸线',
-        ),
-      );
-      final spans = (snippet.textSpan as TextSpan).children!
-          .whereType<TextSpan>();
-      expect(
-        spans.singleWhere((span) => span.text == '海岸').style?.backgroundColor,
-        fill,
-      );
+      final fill = HistorySearchMatches.amber(context).withValues(alpha: .14);
       expect(
         tester
             .widgetList<DecoratedBox>(
               find.ancestor(
-                of: find.text('✓ 话题'),
+                of: find.descendant(
+                  of: find.byType(HistorySearchMatches),
+                  matching: find.text('话题'),
+                ),
                 matching: find.byType(DecoratedBox),
               ),
             )

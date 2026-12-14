@@ -118,11 +118,13 @@ class HistoryTagCatalog {
     this.tags = const [],
     this.byPost = const {},
     this.activeCounts = const {},
+    this.activePostKeys = const {},
   });
 
   final List<HistoryTag> tags;
   final Map<String, List<HistoryTag>> byPost;
   final Map<int, int> activeCounts;
+  final Set<String> activePostKeys;
 }
 
 extension HistoryDbTags on HistoryDb {
@@ -158,7 +160,12 @@ extension HistoryDbTags on HistoryDb {
       final count = (counts[b.id] ?? 0).compareTo(counts[a.id] ?? 0);
       return count != 0 ? count : a.normalizedName.compareTo(b.normalizedName);
     });
-    return HistoryTagCatalog(tags: tags, byPost: byPost, activeCounts: counts);
+    return HistoryTagCatalog(
+      tags: tags,
+      byPost: byPost,
+      activeCounts: counts,
+      activePostKeys: active,
+    );
   });
 
   Future<HistoryTag> createHistoryTag(String input) async {

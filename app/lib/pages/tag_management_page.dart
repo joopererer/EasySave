@@ -28,23 +28,35 @@ class _TagManagementPageState extends State<TagManagementPage> {
   Future<HistoryTagCatalog> _readCatalog() async =>
       (await _database).readTagCatalog();
 
-  Future<void> _rename(HistoryTag tag, HistoryTagCatalog catalog) async {
-    final name = await showDialog<String>(
-      context: context,
-      builder: (_) => _RenameTagDialog(name: tag.name),
+  final _name = TextEditingController();
+  int? _editingId;
+  String? _nameError;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _edit(HistoryTag tag) {
+    _name.value = TextEditingValue(
+      text: tag.name,
+      selection: TextSelection.collapsed(offset: tag.name.length),
     );
-    if (!mounted || name == null) return;
-    final key = historyTagKey(name);
-    final target = catalog.tags
-        .where((other) => other.normalizedName == key && other.id != tag.id)
-        .firstOrNull;
-    if (target != null) {
-      final confirmed = await _confirm(
-        title: '合并标签',
-        message: '标签「${target.name}」已存在。将「${tag.name}」合并到该标签？',
-        action: '合并',
-      );
-      if (!mounted || !confirmed) return;
+    setState(() {
+      _editingId = tag.id;
+      _nameError = null;
+    });
+  }
+
+  Future<void> _rename(HistoryTag tag, HistoryTag? target) async {
+    if (_busy) return;
+    final String name;
+    try {
+      name = normalizeHistoryTagName(_name.text);
+    } on ArgumentError {
+      setState(() => _nameError = '名称须为 1–20 个字，且不能包含 # 或 @');
+      return;
     }
     await _modify(
       (db) => db.renameHistoryTag(tag.id, name, merge: target != null),
@@ -89,7 +101,12 @@ class _TagManagementPageState extends State<TagManagementPage> {
     setState(() => _busy = true);
     try {
       await change(await _database);
-      if (mounted) setState(() => _catalog = _readCatalog());
+      if (mounted) {
+        setState(() {
+          _editingId = null;
+          _catalog = _readCatalog();
+        });
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -119,91 +136,203 @@ class _TagManagementPageState extends State<TagManagementPage> {
         if (catalog == null) {
           return const Center(child: CircularProgressIndicator());
         }
-        if (catalog.tags.isEmpty) return const Center(child: Text('暂无标签'));
-        return ListView.builder(
-          itemCount: catalog.tags.length,
-          itemBuilder: (context, index) {
-            final tag = catalog.tags[index];
-            return ListTile(
-              key: ValueKey('managed_tag_${tag.id}'),
-              leading: Icon(
-                Icons.label_outline,
-                color: AppTokens.selectionActionColor(
-                  context,
-                  HistorySelectionActionKind.tag,
+        final colors = Theme.of(context).colorScheme;
+        final purple = AppTokens.selectionActionColor(
+          context,
+          HistorySelectionActionKind.tag,
+        );
+        return ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Text(
+                '把标签改成已有的名字，就会合并成一个。',
+                style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (catalog.tags.isEmpty)
+              const Center(child: Text('暂无标签'))
+            else
+              Material(
+                color: Theme.of(context).cardColor,
+                borderRadius: BorderRadius.circular(14),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    for (final (index, tag) in catalog.tags.indexed) ...[
+                      if (index > 0)
+                        Divider(height: 1, color: colors.outlineVariant),
+                      KeyedSubtree(
+                        key: ValueKey('managed_tag_${tag.id}'),
+                        child: _editingId == tag.id
+                            ? _editor(catalog, tag, purple)
+                            : SizedBox(
+                                height: 56,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(
+                                    left: 14,
+                                    right: 8,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.label_outline,
+                                        size: 16,
+                                        color: purple,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          tag.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 15),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Text(
+                                        '${catalog.activeCounts[tag.id] ?? 0} 个帖子',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: colors.onSurfaceVariant,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      _action(
+                                        '重命名',
+                                        colors.onSurfaceVariant,
+                                        _busy ? null : () => _edit(tag),
+                                      ),
+                                      _action(
+                                        '删除',
+                                        colors.error,
+                                        _busy ? null : () => _delete(tag),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-              title: Text(tag.name),
-              subtitle: Text('${catalog.activeCounts[tag.id] ?? 0} 个帖子'),
-              trailing: PopupMenuButton<String>(
-                tooltip: '管理「${tag.name}」',
-                enabled: !_busy,
-                onSelected: (action) async {
-                  if (action == 'rename') {
-                    await _rename(tag, catalog);
-                  } else {
-                    await _delete(tag);
-                  }
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'rename', child: Text('重命名')),
-                  PopupMenuItem(value: 'delete', child: Text('删除')),
-                ],
-              ),
-            );
-          },
+          ],
         );
       },
     ),
   );
-}
 
-class _RenameTagDialog extends StatefulWidget {
-  const _RenameTagDialog({required this.name});
-
-  final String name;
-
-  @override
-  State<_RenameTagDialog> createState() => _RenameTagDialogState();
-}
-
-class _RenameTagDialogState extends State<_RenameTagDialog> {
-  late final _input = TextEditingController(text: widget.name);
-  String? _error;
-
-  void _submit() {
-    try {
-      Navigator.pop(context, normalizeHistoryTagName(_input.text));
-    } on ArgumentError {
-      setState(() => _error = '名称须为 1–20 个字，且不能包含 # 或 @');
+  Widget _editor(HistoryTagCatalog catalog, HistoryTag tag, Color purple) {
+    final colors = Theme.of(context).colorScheme;
+    final key = historyTagKey(_name.text);
+    final target = catalog.tags
+        .where((other) => other.id != tag.id && other.normalizedName == key)
+        .firstOrNull;
+    final count = catalog.activeCounts[tag.id] ?? 0;
+    var hint = '修改后会更新 $count 个帖子';
+    if (target != null) {
+      final overlap = catalog.byPost.entries
+          .where(
+            (entry) =>
+                entry.value.any((value) => value.id == tag.id) &&
+                entry.value.any((value) => value.id == target.id) &&
+                catalog.activePostKeys.contains(entry.key),
+          )
+          .length;
+      final total = count + (catalog.activeCounts[target.id] ?? 0) - overlap;
+      hint = '「${target.name}」已存在，保存后两个标签会合并（共 $total 个帖子）';
     }
-  }
-
-  @override
-  void dispose() {
-    _input.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('重命名标签'),
-    content: TextField(
-      key: const ValueKey('rename_history_tag_input'),
-      controller: _input,
-      autofocus: true,
-      decoration: InputDecoration(labelText: '名称', errorText: _error),
-      onChanged: (_) {
-        if (_error != null) setState(() => _error = null);
-      },
-      onSubmitted: (_) => _submit(),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 10, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 8,
+        children: [
+          Row(
+            spacing: 8,
+            children: [
+              Expanded(
+                child: Container(
+                  height: 38,
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceContainerHigh,
+                    border: Border.all(color: purple),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: TextField(
+                    key: const ValueKey('rename_history_tag_input'),
+                    controller: _name,
+                    enabled: !_busy,
+                    autofocus: true,
+                    style: const TextStyle(fontSize: 14),
+                    textAlignVertical: TextAlignVertical.center,
+                    onChanged: (_) => setState(() => _nameError = null),
+                    onSubmitted: (_) => _rename(tag, target),
+                    decoration: const InputDecoration(
+                      hintText: '新名字',
+                      isDense: true,
+                      contentPadding: EdgeInsets.zero,
+                      border: InputBorder.none,
+                    ),
+                  ),
+                ),
+              ),
+              _action(
+                '取消',
+                colors.onSurfaceVariant,
+                _busy ? null : () => setState(() => _editingId = null),
+              ),
+              _action(
+                target == null ? '保存' : '合并',
+                AppTokens.tagColor(context, AppTokens.tagOnSolid),
+                _busy ? null : () => _rename(tag, target),
+                background: purple,
+              ),
+            ],
+          ),
+          Text(
+            _nameError ?? hint,
+            style: TextStyle(
+              fontSize: 12,
+              color: _nameError != null
+                  ? colors.error
+                  : target == null
+                  ? colors.onSurfaceVariant
+                  : AppTokens.selectionActionColor(
+                      context,
+                      HistorySelectionActionKind.freeSpace,
+                    ),
+            ),
+          ),
+        ],
       ),
-      FilledButton(onPressed: _submit, child: const Text('保存')),
-    ],
+    );
+  }
+
+  Widget _action(
+    String label,
+    Color color,
+    VoidCallback? onPressed, {
+    Color? background,
+  }) => TextButton(
+    onPressed: onPressed,
+    style: TextButton.styleFrom(
+      foregroundColor: color,
+      backgroundColor: background,
+      minimumSize: Size(0, background == null ? 34 : 36),
+      padding: EdgeInsets.symmetric(horizontal: background == null ? 10 : 12),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+        fontSize: 13,
+        fontWeight: background == null ? null : FontWeight.w600,
+      ),
+    ),
+    child: Text(label),
   );
 }

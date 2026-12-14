@@ -25,7 +25,7 @@ abstract final class AppTokens {
       Color(0xFF1A8A7D),
       Color(0xFF2EC4B6),
     ),
-    HistorySelectionActionKind.tag: (Color(0xFF6B3FCC), Color(0xFFA98BF5)),
+    HistorySelectionActionKind.tag: tagPurple,
     HistorySelectionActionKind.delete: (primary, primary),
   };
 
@@ -66,6 +66,24 @@ abstract final class AppTokens {
 
   static const cardRadius = 24.0;
   static const thumbRadius = 16.0;
+
+  // ── Tag palette (v1.17) ──────────────────────────────────────────
+  // Light-theme values first, then dark-theme values.
+  static const tagPurple = (Color(0xFF6B3FCC), Color(0xFFA98BF5));
+  static const tagLightPurple = (
+    Color(0xFF7A55DD),
+    Color(0xFFC7B6F7),
+  ); // "some" state text
+  static const tagStroke = (
+    Color(0xFF4A3D6E),
+    Color(0xFF5B4B86),
+  ); // capsule border
+  static const tagOnSolid = (
+    Color(0xFFF5ECE6),
+    Color(0xFF1C1430),
+  ); // text on solid fill
+  static Color tagColor(BuildContext context, (Color, Color) pair) =>
+      Theme.of(context).brightness == Brightness.dark ? pair.$2 : pair.$1;
 }
 
 ThemeData buildLightTheme() {

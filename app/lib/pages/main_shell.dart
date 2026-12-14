@@ -235,7 +235,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     if (mounted) setState(() => _historySelectionMode = active);
                   },
                 ),
-                const MinePage(),
+                MinePage(isActive: _index == 2),
               ],
             ),
           ),

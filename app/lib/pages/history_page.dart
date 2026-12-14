@@ -367,34 +367,56 @@ class HistorySelectionBar extends StatelessWidget {
                     PopupMenuItem<HistorySelectionAction>(
                       value: act,
                       enabled: act.enabled,
-                      child: Row(
-                        children: [
-                          Icon(
-                            historySelectionActionIcon(act.kind),
-                            size: 20,
-                            color: act.enabled
-                                ? null
-                                : scheme.onSurface.withValues(alpha: 0.38),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            act.badgeCount != null
-                                ? '${act.label} (${act.badgeCount})'
-                                : act.label,
-                            style: TextStyle(
-                              color: act.enabled
-                                  ? null
-                                  : scheme.onSurface.withValues(alpha: 0.38),
-                            ),
-                          ),
-                        ],
-                      ),
+                      child: _menuAction(context, act),
                     ),
                 ],
               ),
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _menuAction(BuildContext context, HistorySelectionAction action) {
+    final colors = Theme.of(context).colorScheme;
+    final tag = action.kind == HistorySelectionActionKind.tag;
+    final color = tag
+        ? AppTokens.selectionActionColor(
+            context,
+            action.kind,
+            enabled: action.enabled,
+          )
+        : action.enabled
+        ? null
+        : colors.onSurface.withValues(alpha: .38);
+    final count = action.badgeCount;
+    final row = Row(
+      spacing: 12,
+      children: [
+        Icon(historySelectionActionIcon(action.kind), size: 20, color: color),
+        Text(
+          tag || count == null ? action.label : '${action.label} ($count)',
+          style: TextStyle(color: action.enabled ? null : color),
+        ),
+      ],
+    );
+    if (!tag) return row;
+    return Tooltip(
+      message: '${action.label}（${action.targetIndices.length} 个帖子）',
+      child: Stack(
+        children: [
+          row,
+          if (count != null)
+            Positioned(
+              right: 0,
+              top: 0,
+              child: _SelectionCountBadge(
+                count: count,
+                backgroundColor: AppTokens.primary,
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -597,6 +619,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   HistorySearchScope _searchScope = HistorySearchScope.all;
   Set<int> _selectedSearchTags = const {};
   HistoryTagCatalog _searchTags = const HistoryTagCatalog();
+  bool _requestedInitialTags = false;
+  int _tagReadRevision = 0;
   String? _searchedPostKey;
   List<HistoryRecord>? _indexedRecords;
   HistoryTagCatalog? _indexedTags;
@@ -704,6 +728,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // records; reloading the whole page per scanned post would storm the DB.
     if (reason.startsWith('gallery scan') || reason.startsWith('file repair')) {
       return;
+    }
+    if (!_searchOpen && (reason.endsWith(' tag') || reason.endsWith(' tags'))) {
+      unawaited(_refreshSearchTags());
     }
     unawaited(_reload());
   }
@@ -1040,6 +1067,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               postKeys: _suppressedPostKeys(readStartedAt),
             );
       _applyRecords(newRecords);
+      if (!_searchOpen && !_requestedInitialTags) {
+        _requestedInitialTags = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_searchOpen) unawaited(_refreshSearchTags());
+        });
+      }
       // Reads are serialised (one refresh at a time), so a delete older than
       // this read has served its purpose and can no longer be needed.
       _forgetDeletionsBefore(readStartedAt);
@@ -1295,9 +1328,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshSearchTags({bool rebuild = true}) async {
+    final revision = ++_tagReadRevision;
     try {
       final tags = await (await HistoryDb.instance()).readTagCatalog();
-      if (!mounted || !_searchOpen) return;
+      if (!mounted || revision != _tagReadRevision) return;
+      if (_searchTags.tags.isEmpty && tags.tags.isEmpty) return;
       void update() {
         _searchTags = tags;
         _selectedSearchTags = _selectedSearchTags.intersection({
@@ -3113,7 +3148,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   static const _kindOrder = ['视频', 'Live 图', 'GIF', '图片'];
 
   List<_PostGroup> _groupPosts(List<HistoryRecord> posts) {
-    if (_searchActive) return [_PostGroup('', posts)];
+    if (_searchOpen) return [_PostGroup('', posts)];
     switch (_sort) {
       case HistorySort.latest:
       case HistorySort.earliest:
@@ -3184,7 +3219,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         if (!_mediaEntryMatchesBackupFilter(r, entry)) continue;
         all.add(HistThumbRef(r, entry.itemIndex));
       }
-      if (_searchActive && all.length > start) {
+      if (_searchOpen && all.length > start) {
         searchGroups.add(
           _MediaGroup(
             r.title?.trim().isNotEmpty == true
@@ -3196,7 +3231,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         );
       }
     }
-    if (_searchActive) return searchGroups;
+    if (_searchOpen) return searchGroups;
     switch (_sort) {
       case HistorySort.latest:
       case HistorySort.earliest:
@@ -3313,16 +3348,27 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         );
       },
       child: PopScope(
-        canPop: !_selectionMode,
+        canPop: !_selectionMode && !_searchOpen,
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && _selectionMode) _exitSelection();
+          if (didPop) return;
+          if (_selectionMode) {
+            _exitSelection();
+          } else if (_searchOpen) {
+            _toggleSearch();
+          }
         },
         child: Scaffold(
-          appBar: _selectionMode ? _selectionAppBar() : _appBar(),
+          appBar: _selectionMode
+              ? _selectionAppBar()
+              : _searchOpen
+              ? null
+              : _appBar(),
           body: Column(
             children: [
-              _permissionBanners(),
-              _videoBackfillHintBanner(),
+              if (!_searchOpen) ...[
+                _permissionBanners(),
+                _videoBackfillHintBanner(),
+              ],
               if (preserveFilters)
                 ExcludeSemantics(
                   excluding: _selectionMode,
@@ -3330,9 +3376,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     ignoring: _selectionMode,
                     child: Column(
                       children: [
+                        if (_searchOpen) _searchField(),
                         _viewSwitcher(),
                         _activeFilterBar(),
-                        if (_searchOpen) _searchField(),
                       ],
                     ),
                   ),
@@ -3552,19 +3598,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           icon: Icons.search,
           active: _searchOpen || _query.trim().isNotEmpty,
           tooltip: '搜索',
-          onTap: () {
-            setState(() {
-              _searchOpen = !_searchOpen;
-              if (!_searchOpen) {
-                _resetSearch();
-              } else if (_view == HistoryView.creators) {
-                _view = HistoryView.posts;
-              }
-            });
-            if (_searchOpen) unawaited(_refreshSearchTags());
-            _afterPositionKeyChange();
-            _updateItemCount();
-          },
+          onTap: _toggleSearch,
         ),
         _platformMenu(),
         _backupStatusMenu(),
@@ -4017,6 +4051,21 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: Row(
         children: [
+          if (_searchOpen)
+            Expanded(
+              child: ValueListenableBuilder<int>(
+                valueListenable: _itemCount,
+                builder: (context, _, _) => Text(
+                  _view == HistoryView.posts
+                      ? '找到 ${_filtered.length} 个帖子'
+                      : '${_filtered.length} 个帖子 · ${_groupMedia(_filtered).fold(0, (count, group) => count + group.media.length)} 个图片 / 视频',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
           Container(
             padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(
@@ -4072,9 +4121,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ],
             ),
           ),
-          const Spacer(),
-          _uploadQueueButton(),
-          _queueButton(),
+          if (!_searchOpen) ...[
+            const Spacer(),
+            _uploadQueueButton(),
+            _queueButton(),
+          ],
         ],
       ),
     );
@@ -4127,37 +4178,103 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return HistoryFilterBar(tags: tags);
   }
 
+  void _toggleSearch() {
+    setState(() {
+      _searchOpen = !_searchOpen;
+      if (!_searchOpen) {
+        _resetSearch();
+      } else if (_view == HistoryView.creators) {
+        _view = HistoryView.posts;
+      }
+    });
+    if (_searchOpen) unawaited(_refreshSearchTags());
+    _afterPositionKeyChange();
+    _updateItemCount();
+  }
+
   Widget _searchField() {
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: ValueListenableBuilder<TextEditingValue>(
-            valueListenable: _searchController,
-            builder: (context, value, _) => TextField(
-              controller: _searchController,
-              autofocus: true,
-              onChanged: _searchInputChanged,
-              decoration: InputDecoration(
-                hintText: '搜索标题、作者、标签、话题或粘贴链接',
-                prefixIcon: const Icon(Icons.search, size: 20),
-                suffixIcon: value.text.isEmpty
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () {
-                          _searchController.clear();
-                          _searchInputChanged('');
-                        },
-                      ),
-                filled: true,
-                fillColor: Theme.of(context).cardColor,
-                contentPadding: const EdgeInsets.symmetric(vertical: 0),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide.none,
+        SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            child: Row(
+              spacing: 6,
+              children: [
+                IconButton(
+                  tooltip: '返回',
+                  onPressed: _toggleSearch,
+                  icon: const Icon(Icons.arrow_back_ios_new, size: 22),
+                  constraints: const BoxConstraints.tightFor(
+                    width: 40,
+                    height: 40,
+                  ),
+                  padding: EdgeInsets.zero,
                 ),
-              ),
+                Expanded(
+                  child: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _searchController,
+                    builder: (context, value, _) {
+                      final colors = Theme.of(context).colorScheme;
+                      return SizedBox(
+                        height: 42,
+                        child: TextField(
+                          controller: _searchController,
+                          autofocus: true,
+                          onChanged: _searchInputChanged,
+                          style: const TextStyle(fontSize: 13),
+                          textAlignVertical: TextAlignVertical.center,
+                          decoration: InputDecoration(
+                            hintText: '标题、正文、作者、标签、话题、文件名',
+                            hintStyle: TextStyle(
+                              fontSize: 13,
+                              color: colors.onSurfaceVariant,
+                            ),
+                            prefixIcon: Icon(
+                              Icons.search,
+                              size: 18,
+                              color: colors.onSurfaceVariant,
+                            ),
+                            prefixIconConstraints: const BoxConstraints(
+                              minWidth: 42,
+                            ),
+                            suffixIcon: value.text.isEmpty
+                                ? null
+                                : Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: IconButton.filledTonal(
+                                      tooltip: '清空',
+                                      constraints:
+                                          const BoxConstraints.tightFor(
+                                            width: 28,
+                                            height: 28,
+                                          ),
+                                      padding: EdgeInsets.zero,
+                                      icon: const Icon(Icons.close, size: 14),
+                                      onPressed: () {
+                                        _searchController.clear();
+                                        _searchInputChanged('');
+                                      },
+                                    ),
+                                  ),
+                            suffixIconConstraints: const BoxConstraints(
+                              minWidth: 34,
+                            ),
+                            filled: true,
+                            fillColor: colors.surfaceContainerHigh,
+                            contentPadding: EdgeInsets.zero,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(21),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
             ),
           ),
         ),
@@ -4368,20 +4485,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
-    final decorated = _withDeletedBadge(record, card);
-    final result = _searchActive ? _searchResults[record.postKey] : null;
-    if (result == null) return decorated;
-    final tags = _searchTags.byPost[record.postKey] ?? const <HistoryTag>[];
-    if (tags.isEmpty && result.matches.isEmpty) return decorated;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        decorated,
-        if (tags.isNotEmpty) HistorySearchTags(tags: tags),
-        if (result.matches.isNotEmpty)
-          HistorySearchMatches(matches: result.matches),
-      ],
-    );
+    return _withDeletedBadge(record, card);
   }
 
   Widget _withDeletedBadge(HistoryRecord record, Widget card) {
@@ -4600,7 +4704,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ),
       );
     }
-    if (_records.isEmpty) {
+    if (_records.isEmpty && !_searchOpen) {
       return _emptyAll();
     }
     if (_filtered.isEmpty) {
@@ -4891,6 +4995,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                             WaterfallPostCard(
                                               key: ValueKey('wf-${record.id}'),
                                               record: record,
+                                              tagCount:
+                                                  _searchTags
+                                                      .byPost[record.postKey]
+                                                      ?.length ??
+                                                  0,
                                               showDeleted: _showDeleted,
                                               selectionMode: _selectionMode,
                                               selected: _selected.contains(key),
@@ -4973,7 +5082,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 title: groups[gi].title,
                 background: Theme.of(context).scaffoldBackgroundColor,
                 content: SliverPadding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: _searchOpen ? 12 : 16,
+                  ),
                   sliver: SliverList(
                     delegate: SliverChildBuilderDelegate((context, index) {
                       final record = groups[gi].posts[index];
@@ -4986,7 +5097,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                           _highlightWrapper(
                             record.postId,
                             Padding(
-                              padding: const EdgeInsets.only(bottom: 12),
+                              padding: EdgeInsets.only(
+                                bottom: _searchOpen ? 8 : 12,
+                              ),
                               child: Dismissible(
                                 key: ValueKey('row-${record.id}'),
                                 direction: _selectionMode
@@ -5055,6 +5168,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                                   record,
                                                   ListPostRow(
                                                     record: record,
+                                                    tagCount:
+                                                        _searchTags
+                                                            .byPost[record
+                                                                .postKey]
+                                                            ?.length ??
+                                                        0,
+                                                    searchMatches: _searchOpen
+                                                        ? _searchResults[record
+                                                                      .postKey]
+                                                                  ?.matches ??
+                                                              const []
+                                                        : null,
+                                                    searchTags:
+                                                        _searchTags
+                                                            .byPost[record
+                                                            .postKey] ??
+                                                        const [],
                                                     showDeleted: _showDeleted,
                                                     selectionMode:
                                                         _selectionMode,
@@ -5138,9 +5268,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   Widget _allWaterfall(ScrollController controller) {
     final groups = _groupMedia(_filtered);
-    if (groups.isEmpty) {
-      return _emptyFiltered();
-    }
+    if (groups.isEmpty) return _emptyFiltered();
     return _refreshWrapper(
       KeyedSubtree(
         key: _scrollContainerKey,
@@ -5150,91 +5278,42 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           slivers: [
             const SliverToBoxAdapter(child: SizedBox(height: 8)),
             for (var gi = 0; gi < groups.length; gi++)
-              historyGroupSliver(
-                title: groups[gi].title,
-                background: Theme.of(context).scaffoldBackgroundColor,
-                summary: _mediaSearchSummary(groups[gi]),
-                content: _groupMasonry(
-                  itemKeys: [
-                    for (final ref in groups[gi].media)
-                      'all-${ref.record.id}-${ref.itemIndex}',
-                  ],
-                  estimatedHeightOf: (index, columnWidth) {
-                    final ref = groups[gi].media[index];
-                    return allMediaCardHeight(
-                      allMediaItemFor(ref.record, ref.itemIndex),
-                      columnWidth,
-                    );
-                  },
-                  itemBuilder: (context, index) {
-                    final ref = groups[gi].media[index];
-                    final key = _mediaKey(ref.record, ref.itemIndex);
-                    final itemFiles = ref.record.files
-                        .where((f) => f.itemIndex == ref.itemIndex)
-                        .toList();
-                    final isDeletedItem =
-                        ref.record.isDeleted ||
-                        itemFiles.any(isDeletedHistoryFile);
-                    final locator = GalleryLocatorService.instance;
-                    final canRecoverItem =
-                        _showDeleted &&
-                        isDeletedItem &&
-                        itemFiles.any((f) {
-                          final localPresent = locator.hasAccess
-                              ? (locator.getAssetById(f.mediaId) != null ||
-                                    locator.locateAsset(f, ref.record.postId) !=
-                                        null)
-                              : null;
-                          return HistoryDb.canRecoverFile(
-                            ref.record,
-                            f,
-                            localPresent: localPresent,
-                          );
-                        });
-                    return _wrapFirstRow(
-                      gi == 0 && index == 0,
-                      _anchored(
-                        key,
-                        _fileSavedAt(ref),
-                        _highlightWrapper(
-                          ref.record.postId,
-                          _wrapMediaSearchCard(
-                            ref,
-                            AllMediaCard(
-                              key: ValueKey(
-                                'all-${ref.record.id}-${ref.itemIndex}',
-                              ),
-                              record: ref.record,
-                              itemIndex: ref.itemIndex,
-                              selectionMode: _selectionMode,
-                              selected: _selected.contains(key),
-                              isDeleted: _showDeleted && isDeletedItem,
-                              canRecover: canRecoverItem,
-                              onRecover:
-                                  (_showDeleted &&
-                                      isDeletedItem &&
-                                      ref.record.id != null)
-                                  ? () async {
-                                      await _recoverFiles(
-                                        ref.record,
-                                        itemFiles,
-                                      );
-                                    }
-                                  : null,
-                              onTap: () => _openRecord(
-                                ref.record,
-                                highlightItemIndex: ref.itemIndex,
-                              ),
-                              onLongPress: () => _enterSelection(key),
-                              onToggleSelect: () => _toggleSelection(key),
-                            ),
-                          ),
+              if (_searchOpen) ...[
+                SliverToBoxAdapter(child: _mediaSearchHeading(groups[gi])),
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+                  sliver: SliverGrid.builder(
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 4,
+                          mainAxisSpacing: 4,
+                          crossAxisSpacing: 4,
                         ),
-                      ),
-                    );
-                  },
+                    itemCount: groups[gi].media.length,
+                    itemBuilder: (_, index) =>
+                        _historyMediaCard(groups[gi], index, gi == 0),
+                  ),
                 ),
-              ),
+              ] else
+                historyGroupSliver(
+                  title: groups[gi].title,
+                  background: Theme.of(context).scaffoldBackgroundColor,
+                  content: _groupMasonry(
+                    itemKeys: [
+                      for (final ref in groups[gi].media)
+                        'all-${ref.record.id}-${ref.itemIndex}',
+                    ],
+                    estimatedHeightOf: (index, columnWidth) {
+                      final ref = groups[gi].media[index];
+                      return allMediaCardHeight(
+                        allMediaItemFor(ref.record, ref.itemIndex),
+                        columnWidth,
+                      );
+                    },
+                    itemBuilder: (_, index) =>
+                        _historyMediaCard(groups[gi], index, gi == 0),
+                  ),
+                ),
             _selectionFooter(96),
           ],
         ),
@@ -5242,49 +5321,89 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget? _mediaSearchSummary(_MediaGroup group) {
-    final key = group.searchPostKey;
-    if (key == null) return null;
-    final matches = _searchResults[key]!.matches
-        .where((match) => match.field != HistorySearchField.filename)
-        .toList();
-    final tags = _searchTags.byPost[key] ?? const <HistoryTag>[];
-    if (matches.isEmpty && tags.isEmpty) return null;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (tags.isNotEmpty) HistorySearchTags(tags: tags),
-        if (matches.isNotEmpty) HistorySearchMatches(matches: matches),
-      ],
+  Widget _mediaSearchHeading(_MediaGroup group) {
+    final matches =
+        _searchResults[group.searchPostKey]?.matches ??
+        const <HistoryFieldMatch>[];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              group.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+          ),
+          if (matches.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            Flexible(flex: 2, child: HistorySearchMatches(matches: matches)),
+          ],
+        ],
+      ),
     );
   }
 
-  Widget _wrapMediaSearchCard(HistThumbRef ref, Widget card) {
-    if (!_searchActive) return card;
-    final matches = _searchResults[ref.record.postKey]!.matches
-        .where(
-          (match) =>
-              match.field == HistorySearchField.filename &&
-              match.itemIndex == ref.itemIndex,
-        )
+  Widget _historyMediaCard(_MediaGroup group, int index, bool firstGroup) {
+    final ref = group.media[index];
+    final matches = _searchOpen
+        ? _searchResults[ref.record.postKey]?.matches ??
+              const <HistoryFieldMatch>[]
+        : const <HistoryFieldMatch>[];
+    final key = _mediaKey(ref.record, ref.itemIndex);
+    final itemFiles = ref.record.files
+        .where((f) => f.itemIndex == ref.itemIndex)
         .toList();
-    if (matches.isEmpty) return card;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border.all(
-          color: HistorySearchMatches.amber(context),
-          width: 2,
-        ),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(2),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            card,
-            HistorySearchMatches(matches: matches),
-          ],
+    final isDeletedItem =
+        ref.record.isDeleted || itemFiles.any(isDeletedHistoryFile);
+    final locator = GalleryLocatorService.instance;
+    final canRecoverItem =
+        _showDeleted &&
+        isDeletedItem &&
+        itemFiles.any((f) {
+          final localPresent = locator.hasAccess
+              ? (locator.getAssetById(f.mediaId) != null ||
+                    locator.locateAsset(f, ref.record.postId) != null)
+              : null;
+          return HistoryDb.canRecoverFile(
+            ref.record,
+            f,
+            localPresent: localPresent,
+          );
+        });
+    return _wrapFirstRow(
+      firstGroup && index == 0,
+      _anchored(
+        key,
+        _fileSavedAt(ref),
+        _highlightWrapper(
+          ref.record.postId,
+          AllMediaCard(
+            key: ValueKey('all-${ref.record.id}-${ref.itemIndex}'),
+            record: ref.record,
+            searchLayout: _searchOpen,
+            filenameMatch: matches.any(
+              (match) =>
+                  match.field == HistorySearchField.filename &&
+                  match.itemIndex == ref.itemIndex,
+            ),
+            itemIndex: ref.itemIndex,
+            selectionMode: _selectionMode,
+            selected: _selected.contains(key),
+            isDeleted: _showDeleted && isDeletedItem,
+            canRecover: canRecoverItem,
+            onRecover: (_showDeleted && isDeletedItem && ref.record.id != null)
+                ? () async {
+                    await _recoverFiles(ref.record, itemFiles);
+                  }
+                : null,
+            onTap: () =>
+                _openRecord(ref.record, highlightItemIndex: ref.itemIndex),
+            onLongPress: () => _enterSelection(key),
+            onToggleSelect: () => _toggleSelection(key),
+          ),
         ),
       ),
     );

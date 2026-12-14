@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多选批量打标签</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; background: #1C1716; color: #EDE6E3; font-family: 'PingFang SC','Noto Sans SC','Microsoft YaHei',system-ui,sans-serif; display: flex; flex-direction: column; position: relative; overflow: hidden; border-radius: 32px">
+
+<div style="height: 56px; flex-shrink: 0; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: #2B2523">
+<button aria-label="退出多选" style="width: 44px; height: 44px; border: 0; background: none; color: #EDE6E3; display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
+<div style="flex: 1; font-size: 18px; font-weight: 600">已选 3 项</div>
+</div>
+
+<div style="flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px">
+<sc-for list="{{posts}}" as="p" hint-placeholder-count="3">
+<div style="display: flex; gap: 12px; padding: 10px; border-radius: 14px; background: #2B2523; border: 2px solid #E8737A">
+<div style="width: 56px; height: 56px; border-radius: 10px; background: {{p.tint}}; flex-shrink: 0"></div>
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px">
+<span style="font-size: 14px; font-weight: 600">{{p.title}}</span>
+<div style="display: flex; gap: 6px; flex-wrap: wrap">
+<sc-for list="{{p.tags}}" as="g"><span style="font-size: 11px; padding: 2px 8px; border-radius: 10px; border: 1px solid #5B4B86; color: #C7B6F7">{{g}}</span></sc-for>
+<sc-if value="{{p.noTags}}" hint-placeholder-val="{{false}}"><span style="font-size: 11px; color: #7D736F">还没有标签</span></sc-if>
+</div>
+</div>
+</div>
+</sc-for>
+</div>
+
+<div style="flex-shrink: 0; background: #2B2523; border-radius: 18px 18px 0 0; box-shadow: 0 -6px 18px rgba(0,0,0,0.4)">
+<div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 14px 10px 12px">
+<sc-for list="{{cells}}" as="c" hint-placeholder-count="8">
+<button onClick="{{c.tap}}" style="position: relative; height: 72px; border: 0; border-radius: 14px; background: {{c.bg}}; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; font-family: inherit">
+<dc-import name="Icon" kind="{{c.k}}" color="{{c.color}}" size="26" hint-size="26px,26px"></dc-import>
+<span style="font-size: 12px; color: {{c.label}}; white-space: nowrap">{{c.l}}</span>
+</button>
+</sc-for>
+</div>
+</div>
+<div style="height: 44px; flex-shrink: 0; background: #2B2523"></div>
+
+<sc-if value="{{toastOn}}" hint-placeholder-val="{{false}}">
+<div style="position: absolute; left: 12px; right: 12px; bottom: 240px; background: #3A3330; color: #EDE6E3; font-size: 13px; line-height: 1.5; padding: 10px 14px; border-radius: 10px; box-shadow: 0 6px 18px rgba(0,0,0,0.4); z-index: 4">{{toast}}</div>
+</sc-if>
+
+<sc-if value="{{open}}" hint-placeholder-val="{{true}}">
+<div style="position: absolute; inset: 0; background: rgba(0,0,0,0.5); z-index: 5; display: flex; flex-direction: column; justify-content: flex-end">
+<div style="background: #2B2523; border-radius: 20px 20px 0 0; padding: 10px 16px 20px; display: flex; flex-direction: column; gap: 14px">
+<div style="align-self: center; width: 40px; height: 4px; border-radius: 2px; background: #5A504C"></div>
+<div style="display: flex; align-items: baseline; justify-content: space-between">
+<span style="font-size: 17px; font-weight: 600">给 3 个帖子打标签</span>
+<span style="font-size: 12px; color: #A39894">点一下切换</span>
+</div>
+<label style="height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 12px; border-radius: 12px; background: #352E2B">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#A39894" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12V4h8l10 10-8 8z"></path><circle cx="7.5" cy="8.5" r="1.3"></circle></svg>
+<input aria-label="新建或搜索标签" value="{{draft}}" onInput="{{onDraft}}" placeholder="搜索或新建标签" style="flex: 1; min-width: 0; border: 0; outline: none; background: none; color: #EDE6E3; font-size: 14px; font-family: inherit">
+<sc-if value="{{canCreate}}" hint-placeholder-val="{{false}}"><button onClick="{{create}}" style="height: 32px; padding: 0 12px; border: 0; border-radius: 10px; background: #A98BF5; color: #1C1430; font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer">新建「{{draft}}」</button></sc-if>
+</label>
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<sc-for list="{{chips}}" as="t" hint-placeholder-count="6">
+<button onClick="{{t.tap}}" aria-pressed="{{t.pressed}}" style="height: 30px; padding: 0 11px; border-radius: 15px; border: 1.5px {{t.borderStyle}} {{t.border}}; background: {{t.bg}}; color: {{t.fg}}; font-size: 13px; font-family: inherit; display: flex; align-items: center; gap: 6px; cursor: pointer">
+<sc-if value="{{t.isAll}}" hint-placeholder-val="{{false}}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg></sc-if>
+<sc-if value="{{t.isSome}}" hint-placeholder-val="{{false}}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"></path></svg></sc-if>
+<span>{{t.name}}</span>
+<sc-if value="{{t.isSome}}" hint-placeholder-val="{{false}}"><span style="font-size: 11px; opacity: 0.85">{{t.some}}</span></sc-if>
+</button>
+</sc-for>
+</div>
+<div style="font-size: 12px; color: #A39894; line-height: 1.6">实心 ✓ = 全部都有　紫框 2/3 = 部分有（不动则保持）　虚线 = 都没有</div>
+<div style="display: flex; gap: 10px">
+<button onClick="{{cancel}}" style="flex: 1; height: 44px; border: 1px solid #5A504C; border-radius: 22px; background: none; color: #EDE6E3; font-size: 15px; font-family: inherit; cursor: pointer">取消</button>
+<button onClick="{{apply}}" style="flex: 1; height: 44px; border: 0; border-radius: 22px; background: #E8737A; color: #1C1716; font-size: 15px; font-weight: 600; font-family: inherit; cursor: pointer">应用</button>
+</div>
+</div>
+</div>
+</sc-if>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      open: true, draft: '', toast: null,
+      posts: [
+        { title: '巴黎左岸咖啡馆合集', tint: '#5E4B40', tags: ['想去的店'] },
+        { title: '蒙马特高地拍照机位', tint: '#5E4047', tags: ['旅行灵感', '想去的店'] },
+        { title: 'Sunset at Étretat', tint: '#4B405E', tags: [] }
+      ],
+      names: ['想去的店', '旅行灵感', '穿搭参考', '菜谱', '家居', '想买的'],
+      edit: null
+    };
+  }
+  componentWillUnmount() { clearTimeout(this.t); }
+  baseState() {
+    const m = {};
+    this.state.names.forEach((n) => {
+      const c = this.state.posts.filter((p) => p.tags.includes(n)).length;
+      m[n] = c === 0 ? 'none' : c === this.state.posts.length ? 'all' : 'some';
+    });
+    return m;
+  }
+  openSheet() { this.setState({ open: true, edit: this.baseState(), draft: '' }); }
+  renderVals() {
+    const s = this.state;
+    const edit = s.edit || this.baseState();
+    const total = s.posts.length;
+    const q = s.draft.trim();
+    const chips = s.names.filter((n) => !q || n.includes(q)).map((n) => {
+      const st = edit[n] || 'none';
+      const c = s.posts.filter((p) => p.tags.includes(n)).length;
+      const next = st === 'all' ? 'none' : 'all';
+      return {
+        name: n, isAll: st === 'all', isSome: st === 'some', some: c + '/' + total,
+        pressed: st === 'all' ? 'true' : st === 'some' ? 'mixed' : 'false',
+        bg: st === 'all' ? '#A98BF5' : st === 'some' ? 'rgba(169,139,245,0.12)' : 'transparent',
+        fg: st === 'all' ? '#1C1430' : st === 'some' ? '#C7B6F7' : '#A39894',
+        border: st === 'none' ? '#6E6560' : '#A98BF5',
+        borderStyle: st === 'none' ? 'dashed' : 'solid',
+        tap: () => this.setState({ edit: { ...edit, [n]: next } })
+      };
+    });
+    const canCreate = q.length > 0 && !s.names.includes(q);
+    const cellsDef = [
+      ['share', '分享', '#EDE6E3'], ['backup', '备份', '#5AA9F0'], ['free', '释放', '#F5B841'], ['download', '下载到本机', '#8BD46E'],
+      ['redownload', '重下', '#F28CB1'], ['recover', '找回', '#2EC4B6'], ['delete', '删除', '#EF5350'], ['tag', '标签', '#A98BF5']
+    ];
+    const cells = cellsDef.map(([k, l, color]) => ({
+      k, l, color, label: k === 'delete' ? '#EF5350' : '#CFC6C2', bg: k === 'tag' ? '#3A3150' : '#352E2B',
+      tap: k === 'tag' ? () => this.openSheet() : () => {}
+    }));
+    return {
+      open: s.open, draft: s.draft, canCreate, chips, cells,
+      posts: s.posts.map((p) => ({ title: p.title, tint: p.tint, tags: p.tags, noTags: p.tags.length === 0 })),
+      toastOn: !!s.toast, toast: s.toast || '',
+      onDraft: (e) => this.setState({ draft: e.target.value }),
+      create: () => this.setState({ names: [q].concat(s.names), edit: { ...edit, [q]: 'all' }, draft: '' }),
+      cancel: () => this.setState({ open: false, edit: null }),
+      apply: () => {
+        let changed = 0;
+        const posts = s.posts.map((p) => {
+          let tags = p.tags.slice();
+          Object.keys(edit).forEach((n) => {
+            if (edit[n] === 'all' && !tags.includes(n)) tags.push(n);
+            if (edit[n] === 'none') tags = tags.filter((x) => x !== n);
+          });
+          if (tags.join('|') !== p.tags.join('|')) changed++;
+          return { ...p, tags };
+        });
+        clearTimeout(this.t);
+        this.setState({ posts, open: false, edit: null, toast: changed ? '已更新 ' + changed + ' 个帖子的标签 · 稍后同步到 Google Drive' : '标签没有变化' });
+        this.t = setTimeout(() => this.setState({ toast: null }), 2600);
+      }
+    };
+  }
+}
+</script>
+</body>
+</html>

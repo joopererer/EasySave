@@ -61,9 +61,7 @@ class HistorySelectionActionItem {
 
   int get applicableCount => targetIndices.length;
 
-  String get displayLabel => kind == HistorySelectionActionKind.tag
-      ? '$label（$availabilitySummary）'
-      : label;
+  String get displayLabel => label;
 }
 
 /// Single source of truth for multi-select action applicability, badges, and
@@ -170,7 +168,7 @@ class HistorySelectionModel {
       buildItem(
         HistorySelectionActionKind.tag,
         tagPostIndices ?? allIndices,
-        badgeOverride: (_) => null,
+        badgeOverride: postMode ? (_) => null : partialBadge,
         countPosts: true,
       ),
       buildItem(

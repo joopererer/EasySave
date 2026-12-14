@@ -121,7 +121,7 @@ void main() {
     'A, B, C and D place the tag action and expose the distinct post count',
     (tester) async {
       const tag = HistorySelectionActionKind.tag;
-      const label = '标签（2 个帖子）';
+      const label = '标签';
       final tagItem = _model().allActions.singleWhere((a) => a.kind == tag);
       expect(tagItem.targetIndices, [0, 2]);
       expect(tagItem.enabled, isTrue);
@@ -164,14 +164,14 @@ void main() {
       await pumpBar(
         PanelSelectionBar(model: _model(), grid: true, onAction: (_) {}),
       );
-      expect(find.byTooltip(label), findsOneWidget);
+      expect(_action(tag), findsOneWidget);
       expect(
         tester.getCenter(_action(tag)).dx,
         lessThan(
           tester.getCenter(_action(HistorySelectionActionKind.delete)).dx,
         ),
       );
-      expect(tester.widget<IconButton>(_action(tag)).tooltip, label);
+      expect(tester.widget<IconButton>(_action(tag)).tooltip, '标签（2 个帖子）');
 
       await pumpBar(
         PanelSelectionBar(model: _model(), grid: false, onAction: (_) {}),
@@ -180,7 +180,7 @@ void main() {
         _action(HistorySelectionActionKind.delete),
         80,
       );
-      expect(find.text(label), findsOneWidget);
+      expect(_action(tag), findsOneWidget);
       expect(
         tester.getCenter(_action(tag)).dy,
         lessThan(
@@ -212,7 +212,10 @@ void main() {
       expect(find.text('已选 2 项'), findsOneWidget);
       await tester.tap(find.byKey(const Key('selection_more_btn')));
       await tester.pumpAndSettle();
-      final label = find.text('标签（1 个帖子）');
+      final label = find.descendant(
+        of: find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+        matching: find.text('标签'),
+      );
       expect(label, findsOneWidget);
       final icon = tester.widget<Icon>(
         find.descendant(
@@ -223,7 +226,12 @@ void main() {
           matching: find.byIcon(Icons.label_outline),
         ),
       );
-      expect(icon.color, isNull);
+      final context = tester.element(label);
+      expect(
+        icon.color,
+        AppTokens.selectionActionColor(context, HistorySelectionActionKind.tag),
+      );
+      expect(find.byTooltip('标签（1 个帖子）'), findsOneWidget);
       await tester.tap(label);
       await _settle(tester);
       expect(find.text('给 1 个帖子打标签'), findsOneWidget);
@@ -398,7 +406,7 @@ void main() {
   );
 
   testWidgets(
-    'management renames display case, confirms merge and deletes soft-deleted links',
+    'management renames and previews merges inline, then deletes soft-deleted links',
     (tester) async {
       await startDb(tester);
       final posts = [_post('A'), _post('B')];
@@ -425,33 +433,32 @@ void main() {
         findsOneWidget,
       );
 
-      Future<void> rename(String before, String after) async {
-        await tester.tap(find.byTooltip('管理「$before」'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('重命名'));
+      Future<void> edit(String after) async {
+        await tester.tap(
+          find.descendant(of: sourceTile, matching: find.text('重命名')),
+        );
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('rename_history_tag_input')),
           after,
         );
-        await tester.tap(find.text('保存'));
-        await _settle(tester);
+        await tester.pump();
       }
 
-      await rename('Travel', 'TRAVEL');
+      await edit('TRAVEL');
+      await tester.tap(find.text('保存'));
+      await _settle(tester);
       expect(
         find.descendant(of: sourceTile, matching: find.text('TRAVEL')),
         findsOneWidget,
       );
-      await rename('TRAVEL', 'ＦＯＯＤ');
-      expect(find.text('合并标签'), findsOneWidget);
+      await edit('ＦＯＯＤ');
+      expect(find.text('「Food」已存在，保存后两个标签会合并（共 1 个帖子）'), findsOneWidget);
       await tester.tap(find.text('合并'));
       await _settle(tester);
       final merged = (await tester.runAsync(db.readTagCatalog))!;
       expect(merged.tags.single.id, target.id);
       expect(merged.byPost[posts[1].postKey]!.single.id, target.id);
-      await tester.tap(find.byTooltip('管理「Food」'));
-      await tester.pumpAndSettle();
       await tester.tap(find.text('删除'));
       await tester.pumpAndSettle();
       expect(find.text('删除标签'), findsOneWidget);
@@ -468,12 +475,13 @@ void main() {
     (tester) async {
       await startDb(tester);
       final posts = [_post('A', files: 1), _post('B')];
+      late HistoryTag travel, food;
       await tester.runAsync(() async {
         for (final post in posts) {
           await db.upsert(post);
         }
-        final travel = await db.createHistoryTag('Travel');
-        final food = await db.createHistoryTag('Food');
+        travel = await db.createHistoryTag('Travel');
+        food = await db.createHistoryTag('Food');
         await db.setHistoryTags({
           posts[0].postKey: {travel.id},
           posts[1].postKey: {travel.id, food.id},
@@ -484,20 +492,33 @@ void main() {
       await _settle(tester);
       await tester.tap(find.byTooltip('搜索'));
       await _settle(tester);
-      expect(find.text('Travel（1）'), findsOneWidget);
-      expect(find.text('Food（0）'), findsOneWidget);
-      expect(
-        tester.getCenter(find.text('Travel（1）')).dx,
-        lessThan(tester.getCenter(find.text('Food（0）')).dx),
+      final travelCapsule = find.byKey(
+        ValueKey('history_search_tag_${travel.id}'),
       );
-      await tester.tap(find.text('Travel（1）'));
+      final foodCapsule = find.byKey(ValueKey('history_search_tag_${food.id}'));
+      expect(
+        find.descendant(of: travelCapsule, matching: find.text('1')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: foodCapsule, matching: find.text('0')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getCenter(travelCapsule).dx,
+        lessThan(tester.getCenter(foodCapsule).dx),
+      );
+      await tester.tap(travelCapsule);
       await _settle(tester);
       final chip = find.descendant(
         of: find.byType(HistorySearchTags),
         matching: find.text('Travel'),
       );
       expect(chip, findsOneWidget);
-      expect(tester.widget<Text>(chip).style?.color, const Color(0xFF6B3FCC));
+      expect(
+        tester.widget<Text>(chip).style?.color,
+        AppTokens.tagLightPurple.$1,
+      );
       await tester.tap(find.byKey(const ValueKey('history_manage_tags')));
       await _settle(tester);
       expect(find.byType(TagManagementPage), findsOneWidget);

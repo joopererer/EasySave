@@ -168,26 +168,29 @@ class PanelSelectionBar extends StatelessWidget {
                     for (final action in actions)
                       _ActionBadge(
                         action,
-                        child: ListTile(
-                          key: Key('selection_action_${action.kind.name}'),
-                          leading: Icon(
-                            action.icon,
-                            color: AppTokens.selectionActionColor(
-                              context,
-                              action.kind,
+                        child: _TagActionTooltip(
+                          action,
+                          child: ListTile(
+                            key: Key('selection_action_${action.kind.name}'),
+                            leading: Icon(
+                              action.icon,
+                              color: AppTokens.selectionActionColor(
+                                context,
+                                action.kind,
+                              ),
                             ),
-                          ),
-                          title: Text(action.displayLabel),
-                          trailing:
-                              action.kind == HistorySelectionActionKind.tag
-                              ? null
-                              : Padding(
-                                  padding: EdgeInsets.only(
-                                    right: action.badgeCount == null ? 0 : 18,
+                            title: Text(action.displayLabel),
+                            trailing:
+                                action.kind == HistorySelectionActionKind.tag
+                                ? null
+                                : Padding(
+                                    padding: EdgeInsets.only(
+                                      right: action.badgeCount == null ? 0 : 18,
+                                    ),
+                                    child: Text(action.availabilitySummary),
                                   ),
-                                  child: Text(action.availabilitySummary),
-                                ),
-                          onTap: () => onAction(action),
+                            onTap: () => onAction(action),
+                          ),
                         ),
                       ),
                   ],
@@ -279,7 +282,9 @@ class _ActionIcon extends StatelessWidget {
         child: IconButton(
           key: Key('selection_action_${action.kind.name}'),
           padding: EdgeInsets.zero,
-          tooltip: fullLabel && action.kind != HistorySelectionActionKind.tag
+          tooltip: action.kind == HistorySelectionActionKind.tag
+              ? '${action.label}（${action.applicableCount} 个帖子）'
+              : fullLabel
               ? null
               : tooltip,
           onPressed: action.enabled ? () => onAction(action) : null,
@@ -332,16 +337,33 @@ class _LabeledIcon extends StatelessWidget {
   );
 }
 
-class _ActionBadge extends StatelessWidget {
-  const _ActionBadge(this.action, {required this.child});
+class _TagActionTooltip extends StatelessWidget {
+  const _TagActionTooltip(this.action, {required this.child});
 
   final HistorySelectionActionItem action;
   final Widget child;
 
   @override
+  Widget build(BuildContext context) =>
+      action.kind == HistorySelectionActionKind.tag
+      ? Tooltip(
+          message: '${action.label}（${action.applicableCount} 个帖子）',
+          child: child,
+        )
+      : child;
+}
+
+class _ActionBadge extends StatelessWidget {
+  const _ActionBadge(this.action, {required this.child, this.showBadge = true});
+
+  final HistorySelectionActionItem action;
+  final Widget child;
+  final bool showBadge;
+
+  @override
   Widget build(BuildContext context) {
     final count = action.badgeCount;
-    if (count == null) return child;
+    if (!showBadge || count == null) return child;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -385,24 +407,32 @@ class _MoreActions extends StatelessWidget {
             PopupMenuItem(
               value: action,
               enabled: action.enabled,
-              child: Row(
-                children: [
-                  Icon(
-                    action.icon,
-                    size: 20,
-                    color: AppTokens.selectionActionColor(
-                      context,
-                      action.kind,
-                      enabled: action.enabled,
-                    ),
+              child: _TagActionTooltip(
+                action,
+                child: _ActionBadge(
+                  action,
+                  showBadge: action.kind == HistorySelectionActionKind.tag,
+                  child: Row(
+                    children: [
+                      Icon(
+                        action.icon,
+                        size: 20,
+                        color: AppTokens.selectionActionColor(
+                          context,
+                          action.kind,
+                          enabled: action.enabled,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        action.kind == HistorySelectionActionKind.tag ||
+                                action.badgeCount == null
+                            ? action.displayLabel
+                            : '${action.label} (${action.badgeCount})',
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
-                  Text(
-                    action.badgeCount == null
-                        ? action.displayLabel
-                        : '${action.label} (${action.badgeCount})',
-                  ),
-                ],
+                ),
               ),
             ),
         ],
