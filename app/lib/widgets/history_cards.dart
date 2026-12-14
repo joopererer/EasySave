@@ -1130,7 +1130,12 @@ class WaterfallPostCard extends StatelessWidget {
                       right: 0,
                       bottom: downloadProgress != null ? 44 : 0,
                       child: Container(
-                        padding: EdgeInsets.fromLTRB(10, 22, 10, tagCount > 0 ? 22 : 10),
+                        padding: EdgeInsets.fromLTRB(
+                          10,
+                          22,
+                          10,
+                          tagCount > 0 ? 22 : 10,
+                        ),
                         decoration: const BoxDecoration(
                           gradient: LinearGradient(
                             begin: Alignment.topCenter,
@@ -1175,7 +1180,9 @@ class WaterfallPostCard extends StatelessWidget {
                       context,
                       cover: cover,
                       itemCount: itemCount,
-                      notOriginal: record.catalogFiles.any((f) => f.notOriginal),
+                      notOriginal: record.catalogFiles.any(
+                        (f) => f.notOriginal,
+                      ),
                     ),
                     if (tagCount > 0)
                       Positioned(
@@ -1602,20 +1609,17 @@ class ListPostRow extends StatelessWidget {
         record.platformDisplayName ??
         SiteRegistry.current.byId(record.platform)?.displayName ??
         record.platform;
-    final snippet = matches
-        .where(
-          (match) =>
-              match.field != HistorySearchField.title &&
-              match.field != HistorySearchField.author,
-        )
+    final filename = matches
+        .where((match) => match.field == HistorySearchField.filename)
         .firstOrNull;
-    final summary = snippet?.text ?? record.caption ?? '';
-    final prefix = switch (snippet?.field) {
-      HistorySearchField.tag => '标签：',
-      HistorySearchField.topic => '话题：#',
-      HistorySearchField.filename => '文件：',
-      _ => '',
-    };
+    final caption = record.caption ?? '';
+    final hasCaptionHit = matches.any((match) => match.captionOffset != null);
+    final useCaption = hasCaptionHit || filename == null;
+    final summaryStyle = TextStyle(
+      fontSize: 13,
+      height: 1.45,
+      color: colors.onSurfaceVariant,
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: 4,
@@ -1635,17 +1639,21 @@ class ListPostRow extends StatelessWidget {
           style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
           maxLines: 1,
         ),
-        if (summary.isNotEmpty)
+        if (useCaption && caption.isNotEmpty)
+          HistorySearchSummary(
+            caption: caption,
+            matches: matches,
+            style: summaryStyle,
+          )
+        else if (!useCaption)
           historySearchText(
             context,
-            summary,
-            matches,
-            prefix: prefix,
-            style: TextStyle(
-              fontSize: 13,
-              height: 1.45,
-              color: colors.onSurfaceVariant,
+            filename.text,
+            matches.where(
+              (match) => match.field == HistorySearchField.filename,
             ),
+            prefix: '文件：',
+            style: summaryStyle,
             maxLines: 2,
           ),
         if (searchTags.isNotEmpty || matches.isNotEmpty)

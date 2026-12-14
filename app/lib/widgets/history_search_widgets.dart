@@ -1,3 +1,4 @@
+import 'package:characters/characters.dart';
 import 'package:flutter/material.dart';
 
 import '../models/history_selection_model.dart';
@@ -267,6 +268,109 @@ class HistorySearchMatches extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       Wrap(spacing: 4, runSpacing: 4, children: capsules(context, matches));
+}
+
+class HistorySearchSummary extends StatelessWidget {
+  const HistorySearchSummary({
+    super.key,
+    required this.caption,
+    required this.matches,
+    required this.style,
+  });
+
+  final String caption;
+  final List<HistoryFieldMatch> matches;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) {
+    final hits = [
+      for (final match in matches)
+        if (match.captionOffset case final int offset)
+          (start: offset + match.start, end: offset + match.end),
+    ]..sort((a, b) => a.start.compareTo(b.start));
+    if (hits.isEmpty) {
+      return historySearchText(
+        context,
+        caption,
+        const [],
+        style: style,
+        maxLines: 2,
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final boundaries = <int>[0];
+        for (final cluster in caption.characters) {
+          boundaries.add(boundaries.last + cluster.length);
+        }
+
+        int boundaryAtOrBefore(int offset) {
+          var low = 0;
+          var high = boundaries.length;
+          while (low + 1 < high) {
+            final middle = (low + high) ~/ 2;
+            if (boundaries[middle] <= offset) {
+              low = middle;
+            } else {
+              high = middle;
+            }
+          }
+          return low;
+        }
+
+        final aligned = [
+          for (final hit in hits)
+            (
+              start: boundaries[boundaryAtOrBefore(hit.start)],
+              end: boundaries[boundaryAtOrBefore(hit.end - 1) + 1],
+            ),
+        ];
+        final firstIndex = boundaryAtOrBefore(aligned.first.start);
+        var index = (firstIndex - 12).clamp(0, firstIndex);
+        final painter = TextPainter(
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        );
+        try {
+          // Keep the first highlighted span on screen even when the 12
+          // preceding graphemes include newlines or especially wide glyphs.
+          while (index < firstIndex) {
+            final start = boundaries[index];
+            painter.text = TextSpan(
+              text:
+                  '${start == 0 ? '' : '…'}${caption.substring(start, aligned.first.end)}',
+              style: DefaultTextStyle.of(context).style.merge(style),
+            );
+            painter.layout(maxWidth: constraints.maxWidth);
+            if (!painter.didExceedMaxLines) break;
+            index++;
+          }
+        } finally {
+          painter.dispose();
+        }
+        final start = boundaries[index];
+        final excerpt = caption.substring(start);
+        return historySearchText(
+          context,
+          excerpt,
+          [
+            for (final hit in aligned)
+              HistoryFieldMatch(
+                HistorySearchField.caption,
+                excerpt,
+                hit.start - start,
+                hit.end - start,
+              ),
+          ],
+          prefix: start == 0 ? '' : '…',
+          style: style,
+          maxLines: 2,
+        );
+      },
+    );
+  }
 }
 
 Widget historySearchText(

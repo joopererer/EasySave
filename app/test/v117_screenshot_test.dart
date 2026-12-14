@@ -120,6 +120,14 @@ void main() {
     _post('left', '巴黎左岸咖啡馆合集', '整理了 8 家适合工作的店，附营业时间和插座位置', 4),
     _post('toast', '5 分钟早餐：牛油果吐司', '牛油果加溏心蛋，配一杯冰美式咖啡刚好', 2),
     _post(
+      'socks',
+      '出门前整理行李',
+      '提前一天把常用的物件收好，方便出门时直接带走。'
+          '先收外套和雨伞，再把洗漱用品装进小袋，最后给这双袜子留个位置。'
+          '#旅行袜子[话题]#',
+      1,
+    ),
+    _post(
       'sunset',
       'Sunset at Étretat',
       'Golden hour on the cliffs of Normandy',
@@ -200,6 +208,13 @@ void main() {
     expect(find.byType(ListPostRow), findsNWidgets(2));
     await _capture(tester, 'search_results.png', output);
 
+    await tester.enterText(input, '袜子');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await _settle(tester);
+    expect(find.byType(ListPostRow), findsOneWidget);
+    expect(find.text('袜子'), findsWidgets);
+    await _capture(tester, 'search_late_caption.png', output);
+
     await tester.enterText(input, 'coffee_left');
     FocusManager.instance.primaryFocus?.unfocus();
     await _settle(tester);
@@ -223,7 +238,10 @@ void main() {
       Scaffold(
         body: Builder(
           builder: (context) => TextButton(
-            onPressed: () => TagBatchSheet.show(context, posts),
+            onPressed: () => TagBatchSheet.show(
+              context,
+              posts.where((post) => post.postId != 'socks'),
+            ),
             child: const Text('打开标签面板'),
           ),
         ),

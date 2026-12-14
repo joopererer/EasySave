@@ -44,6 +44,7 @@ class HistoryFieldMatch {
     this.start,
     this.end, {
     this.itemIndex,
+    this.captionOffset,
   });
 
   final HistorySearchField field;
@@ -51,6 +52,7 @@ class HistoryFieldMatch {
   final int start;
   final int end;
   final int? itemIndex;
+  final int? captionOffset;
 
   String get matchedText => text.substring(start, end);
 }
@@ -71,7 +73,16 @@ final _instagramTopic = RegExp(
   caseSensitive: false,
 );
 
-List<String> historyCaptionTopics(String platform, String? caption) {
+List<String> historyCaptionTopics(String platform, String? caption) =>
+    _historyCaptionTopicLocations(
+      platform,
+      caption,
+    ).map((topic) => topic.name).toList();
+
+List<({String name, int offset})> _historyCaptionTopicLocations(
+  String platform,
+  String? caption,
+) {
   if (caption == null || caption.isEmpty) return const [];
   final pattern = switch (SiteRegistry.current.canonicalId(
     platform.trim().toLowerCase(),
@@ -84,9 +95,10 @@ List<String> historyCaptionTopics(String platform, String? caption) {
   final keys = <String>{};
   return [
     for (final match in pattern.allMatches(caption))
-      if (match.group(1)?.trim() case final String name
-          when name.isNotEmpty && keys.add(historyTagKey(name)))
-        name,
+      if (match.group(1) case final String raw)
+        if (raw.trim() case final name
+            when name.isNotEmpty && keys.add(historyTagKey(name)))
+          (name: name, offset: match.start + 1 + raw.indexOf(name)),
   ];
 }
 
@@ -137,12 +149,17 @@ class _SearchText {
 }
 
 class _SearchFieldValue {
-  _SearchFieldValue(this.field, String value, {this.itemIndex})
-    : text = _SearchText(value);
+  _SearchFieldValue(
+    this.field,
+    String value, {
+    this.itemIndex,
+    this.captionOffset,
+  }) : text = _SearchText(value);
 
   final HistorySearchField field;
   final _SearchText text;
   final int? itemIndex;
+  final int? captionOffset;
 }
 
 class _SearchDocument {
@@ -152,16 +169,24 @@ class _SearchDocument {
         if (record.title case final String title)
           _SearchFieldValue(HistorySearchField.title, title),
         if (record.caption case final String caption)
-          _SearchFieldValue(HistorySearchField.caption, caption),
+          _SearchFieldValue(
+            HistorySearchField.caption,
+            caption,
+            captionOffset: 0,
+          ),
         if (record.authorName case final String author)
           _SearchFieldValue(HistorySearchField.author, author),
         for (final tag in tags)
           _SearchFieldValue(HistorySearchField.tag, tag.name),
-        for (final topic in historyCaptionTopics(
+        for (final topic in _historyCaptionTopicLocations(
           record.platform,
           record.caption,
         ))
-          _SearchFieldValue(HistorySearchField.topic, topic),
+          _SearchFieldValue(
+            HistorySearchField.topic,
+            topic.name,
+            captionOffset: topic.offset,
+          ),
         for (final file in record.files)
           _SearchFieldValue(
             HistorySearchField.filename,
@@ -245,6 +270,7 @@ class HistorySearchIndex {
                 start,
                 end,
                 itemIndex: value.itemIndex,
+                captionOffset: value.captionOffset,
               ),
             );
           }

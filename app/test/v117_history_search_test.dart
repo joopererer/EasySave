@@ -36,6 +36,76 @@ HistoryRecord _post(
 );
 
 void main() {
+  testWidgets('summary keeps early, middle and final matches visible', (
+    tester,
+  ) async {
+    const lead = '没有命中的正文内容';
+    final captions = [
+      '袜子放在第一行，${lead * 8}',
+      '${lead * 8}袜子在中间，${lead * 8}',
+      '${lead * 8}袜子',
+    ];
+    for (final (index, caption) in captions.indexed) {
+      final summary = await _pumpSearchSummary(tester, caption, '袜子');
+      expect(summary.textSpan!.toPlainText().startsWith('…'), index != 0);
+      _expectSummaryHighlight(tester, '袜子');
+    }
+  });
+
+  testWidgets('summary uses the earliest caption position in either scope', (
+    tester,
+  ) async {
+    const lead = '与关键词无关的铺垫文字';
+    final caption = '${lead * 6}甲乙丙丁戊己庚辛壬癸子#袜子[话题]#${lead * 6}再次提到袜子';
+    final summary = await _pumpSearchSummary(
+      tester,
+      caption,
+      '#袜子',
+      scope: HistorySearchScope.topic,
+    );
+    expect(summary.textSpan!.toPlainText(), startsWith('…甲乙丙丁戊己庚辛壬癸子#'));
+    _expectSummaryHighlight(tester, '袜子');
+    await _pumpSearchSummary(
+      tester,
+      '${lead * 6}袜子在正文${lead * 6}#袜子[话题]#',
+      '袜子',
+    );
+    _expectSummaryHighlight(tester, '袜子');
+  });
+
+  testWidgets(
+    'summary crops at complete emoji and combining-character boundaries',
+    (tester) async {
+      const context = '👩‍💻é甲乙丙丁戊己庚辛壬癸';
+      final summary = await _pumpSearchSummary(
+        tester,
+        '省略这部分${context}袜子',
+        '袜子',
+        width: 390,
+      );
+      expect(summary.textSpan!.toPlainText(), startsWith('…$context'));
+      _expectSummaryHighlight(tester, '袜子');
+    },
+  );
+
+  testWidgets(
+    'a title-only match leaves the summary starting at the caption opening',
+    (tester) async {
+      final caption = '这是正文的开头，${'后续内容' * 16}';
+      final summary = await _pumpSearchSummary(
+        tester,
+        caption,
+        '袜子',
+        title: '袜子',
+      );
+      expect(summary.textSpan!.toPlainText(), caption);
+      expect(
+        (summary.textSpan! as TextSpan).children!.whereType<WidgetSpan>(),
+        isEmpty,
+      );
+    },
+  );
+
   testWidgets(
     'saved page debounces for 200ms and keeps ranked results across its two views',
     (tester) async {
@@ -350,4 +420,57 @@ void main() {
       );
     },
   );
+}
+
+Future<Text> _pumpSearchSummary(
+  WidgetTester tester,
+  String caption,
+  String query, {
+  String? title,
+  double width = 250,
+  HistorySearchScope scope = HistorySearchScope.all,
+}) async {
+  final post = _post('summary', title: title, caption: caption);
+  final result = HistorySearchIndex([
+    post,
+  ], const HistoryTagCatalog()).search(query, scope: scope).single;
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: width,
+            child: HistorySearchSummary(
+              caption: caption,
+              matches: result.matches,
+              style: const TextStyle(fontSize: 13, height: 1.45),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return tester.widget<Text>(
+    find.descendant(
+      of: find.byType(HistorySearchSummary),
+      matching: find.byWidgetPredicate(
+        (widget) => widget is Text && widget.maxLines == 2,
+      ),
+    ),
+  );
+}
+
+void _expectSummaryHighlight(WidgetTester tester, String label) {
+  final highlight = find
+      .descendant(
+        of: find.byType(HistorySearchSummary),
+        matching: find.text(label),
+      )
+      .first;
+  final summary = tester.getRect(find.byType(HistorySearchSummary));
+  final span = tester.getRect(highlight);
+  expect(span.top, greaterThanOrEqualTo(summary.top));
+  expect(span.bottom, lessThanOrEqualTo(summary.bottom));
+  expect(span.width, greaterThan(0));
 }
