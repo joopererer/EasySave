@@ -3858,7 +3858,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _trace.dispose();
+    if (widget.item.type == 'live') _trace.dispose();
     _hideTimer?.cancel();
     _livePreloadTimer?.cancel();
     _liveClipGeneration++;
@@ -4790,7 +4790,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                     placeholder: viewerStillPlaceholder(
                       item: it,
                       platform: widget.platform,
-                      onFrame: _trace.placeholderShown,
+                      trace: _trace,
                     ),
                     buildFull: (signals) => viewerFullStill(
                       item: it,
@@ -4952,6 +4952,30 @@ double? stillAspectOf(GalleryBrowserItem item) {
   return stagedAspectRatio(asset.width, asset.height);
 }
 
+// XHS includes WB_PRV/H5_PRV in both infoList and fallbacks.
+// The CDN hostname alone cannot distinguish a preview from a full candidate.
+bool _isXhsThumbnail(String platform, String url) {
+  if (platform != 'xhs' && platform != 'xiaohongshu') return false;
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !(uri.host.endsWith('.xhscdn.com') ||
+          uri.host.endsWith('.xiaohongshu.com'))) {
+    return false;
+  }
+  final path = uri.path.toLowerCase();
+  if (RegExp(r'!(nd|h5|wb)_prv(?:_|$)').hasMatch(path)) return true;
+  return uri.query
+      .toLowerCase()
+      .split('&')
+      .any(
+        (part) =>
+            RegExp(r'^(?:imagescene=)?(?:wb|h5)_prv$').hasMatch(part) ||
+            RegExp(
+              r'^imageview2/(?:[^/]+/)*(?:w/\d+|h/\d+|thumbnail/[^/]+)(?:/|$)',
+            ).hasMatch(part),
+      );
+}
+
 /// The low-resolution layer of a still in the viewer (v1.11 batch 3).
 ///
 /// A local file shows the same medium-tier thumbnail its card uses, so it is
@@ -4960,10 +4984,10 @@ double? stillAspectOf(GalleryBrowserItem item) {
 Widget viewerStillPlaceholder({
   required GalleryBrowserItem item,
   required String platform,
-  VoidCallback? onFrame,
+  required ViewerImageProbe trace,
 }) {
   final aspect = stillAspectOf(item);
-  if (aspect == null) return const SizedBox.expand();
+
   final asset = item.asset;
   if (asset != null) {
     return ViewerThumbnail(
@@ -4972,15 +4996,19 @@ Widget viewerStillPlaceholder({
         thumbnailSize: LocalThumbnailTiers.medium,
       ),
       aspect: aspect,
-      onFrame: onFrame,
+      onFrame: trace.placeholderShown,
+      onSkipped: trace.placeholderSkipped,
     );
   }
   final thumb = item.thumbnailUrl;
-  if (thumb == null ||
-      thumb.isEmpty ||
-      thumb == item.url ||
-      item.fallbacks.contains(thumb) ||
-      item.downloadOrder.contains(thumb)) {
+  if (thumb == null || thumb.isEmpty) {
+    trace.placeholderSkipped(ViewerPlaceholderState.noThumb);
+    return const SizedBox.expand();
+  }
+  if (thumb == item.url ||
+      item.downloadOrder.contains(thumb) ||
+      (item.fallbacks.contains(thumb) && !_isXhsThumbnail(platform, thumb))) {
+    trace.placeholderSkipped(ViewerPlaceholderState.duplicateHd);
     return const SizedBox.expand();
   }
   return ViewerThumbnail(
@@ -4991,7 +5019,8 @@ Widget viewerStillPlaceholder({
       thumbnailOnly: true,
     ),
     aspect: aspect,
-    onFrame: onFrame,
+    onFrame: trace.placeholderShown,
+    onSkipped: trace.placeholderSkipped,
   );
 }
 
@@ -5197,7 +5226,13 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
       frameBuilder: (_, child, frame, _) {
         if (frame != null) {
           _trace.fullShown();
-          signals.onFrame();
+          final bitmap = child is RawImage ? child.image : null;
+          signals.decoded(
+            stagedAspectRatio(
+              bitmap?.width ?? entry.width,
+              bitmap?.height ?? entry.height,
+            ),
+          );
         }
         return child;
       },
@@ -5287,7 +5322,7 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
             placeholder: viewerStillPlaceholder(
               item: widget.item,
               platform: widget.platform,
-              onFrame: _trace.placeholderShown,
+              trace: _trace,
             ),
             buildFull: (signals) => widget.onRetryHd != null
                 ? _managedFull(signals)

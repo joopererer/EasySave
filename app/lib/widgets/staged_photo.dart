@@ -24,12 +24,27 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../services/perf_trace.dart';
+
 /// Cross-fade from the placeholder to the full-resolution frame.
 const Duration kStagedPhotoCrossfade = Duration(milliseconds: 200);
 
 /// The signals a full-resolution layer must report.
 class StagedPhotoSignals {
-  const StagedPhotoSignals({required this.onFrame, required this.onFailure});
+  const StagedPhotoSignals({
+    required this.onFrame,
+    required this.onFailure,
+    this.onDecoded,
+  });
+
+  final ValueChanged<double?>? onDecoded;
+  void decoded(double? aspect) {
+    if (onDecoded != null) {
+      onDecoded!(aspect);
+    } else {
+      onFrame();
+    }
+  }
 
   /// The first frame of the full-resolution image painted.
   final VoidCallback onFrame;
@@ -66,7 +81,24 @@ class StagedPhoto extends StatefulWidget {
 class _StagedPhotoState extends State<StagedPhoto> {
   bool _fullVisible = false;
 
-  void _revealFull() {
+  double? _thumbnailAspect;
+  double? _fullAspect;
+  bool _cut = false;
+
+  void _thumbnailDecoded(double aspect) {
+    if (widget.aspectRatio != null ||
+        _thumbnailAspect != null ||
+        _fullVisible) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_fullVisible && _thumbnailAspect == null) {
+        setState(() => _thumbnailAspect = aspect);
+      }
+    });
+  }
+
+  void _revealFull([double? decoded]) {
     if (_fullVisible || !mounted) return;
     // A frame can arrive while this very subtree is being built (a decoded
     // image resolves synchronously inside `Image`); setState during build is
@@ -74,17 +106,31 @@ class _StagedPhotoState extends State<StagedPhoto> {
     if (SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _revealFull();
+        if (mounted) _revealFull(decoded);
       });
       return;
     }
-    setState(() => _fullVisible = true);
+    setState(() {
+      _fullVisible = true;
+      if (widget.aspectRatio != null) return;
+      final thumb = _thumbnailAspect;
+      final same =
+          thumb != null &&
+          decoded != null &&
+          viewerAspectMatches(thumb, decoded);
+      _cut = !same && decoded != null;
+      _fullAspect = same ? thumb : decoded;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final full = widget.buildFull(
-      StagedPhotoSignals(onFrame: _revealFull, onFailure: _revealFull),
+      StagedPhotoSignals(
+        onFrame: _revealFull,
+        onFailure: _revealFull,
+        onDecoded: _revealFull,
+      ),
     );
     final layers = Stack(
       fit: StackFit.passthrough,
@@ -93,21 +139,27 @@ class _StagedPhotoState extends State<StagedPhoto> {
         const Positioned.fill(child: ColoredBox(color: Colors.black)),
         _ThumbnailStage(
           waiting: !_fullVisible && widget.loadingIndicator == null,
-          child: widget.placeholder,
+          child: _cut ? const SizedBox.expand() : widget.placeholder,
         ),
         if (!_fullVisible && widget.loadingIndicator != null)
           Positioned.fill(child: widget.loadingIndicator!),
         AnimatedOpacity(
           opacity: _fullVisible ? 1 : 0,
-          duration: kStagedPhotoCrossfade,
+          duration: _cut ? Duration.zero : kStagedPhotoCrossfade,
           curve: Curves.easeOut,
           child: full,
         ),
       ],
     );
-    final aspect = widget.aspectRatio;
-    if (aspect == null || !aspect.isFinite || aspect <= 0) return layers;
-    return AspectRatio(aspectRatio: aspect, child: layers);
+    final aspect = widget.aspectRatio ?? _fullAspect ?? _thumbnailAspect;
+    // Keep the stream subtrees mounted as an unknown aspect becomes known.
+    return LayoutBuilder(
+      builder: (_, bounds) {
+        final ratio = aspect ?? bounds.biggest.aspectRatio;
+        if (!ratio.isFinite || ratio <= 0) return layers;
+        return AspectRatio(aspectRatio: ratio, child: layers);
+      },
+    );
   }
 }
 
@@ -127,6 +179,9 @@ class _ThumbnailStage extends InheritedWidget {
       oldWidget.waiting != waiting;
 }
 
+bool viewerAspectMatches(double actual, double expected) =>
+    (actual - expected).abs() <= expected * .01 + 1e-8;
+
 /// Keep the decoded thumbnail off screen until its composition can be checked.
 /// A square album crop is not a safe stand-in for a portrait, even with contain.
 class ViewerThumbnail extends StatefulWidget {
@@ -135,10 +190,12 @@ class ViewerThumbnail extends StatefulWidget {
     required this.provider,
     required this.aspect,
     this.onFrame,
+    this.onSkipped,
   });
 
   final ImageProvider provider;
-  final double aspect;
+  final double? aspect;
+  final ValueChanged<ViewerPlaceholderState>? onSkipped;
   final VoidCallback? onFrame;
 
   @override
@@ -149,7 +206,12 @@ class _ViewerThumbnailState extends State<ViewerThumbnail> {
   ImageStream? _stream;
   ImageInfo? _frame;
   bool _mismatch = false;
-  late final _listener = ImageStreamListener(_received, onError: (_, _) {});
+  late final _listener = ImageStreamListener(
+    _received,
+    onError: (_, _) {
+      widget.onSkipped?.call(ViewerPlaceholderState.decodeFailed);
+    },
+  );
 
   @override
   void didChangeDependencies() {
@@ -177,8 +239,10 @@ class _ViewerThumbnailState extends State<ViewerThumbnail> {
 
   void _received(ImageInfo info, bool synchronous) {
     final image = info.image;
-    final expectedWidth = widget.aspect * image.height;
-    if ((image.width - expectedWidth).abs() > expectedWidth * .01 + 1e-8) {
+    final actual = image.width / image.height;
+    final expected = widget.aspect;
+    if (expected != null && !viewerAspectMatches(actual, expected)) {
+      widget.onSkipped?.call(ViewerPlaceholderState.aspectMismatch);
       info.dispose();
       _frame?.dispose();
       _frame = null;
@@ -189,6 +253,11 @@ class _ViewerThumbnailState extends State<ViewerThumbnail> {
     _frame?.dispose();
     _mismatch = false;
     _frame = info;
+    if (expected == null) {
+      context.findAncestorStateOfType<_StagedPhotoState>()?._thumbnailDecoded(
+        actual,
+      );
+    }
     widget.onFrame?.call();
     if (!synchronous) setState(() {});
   }
