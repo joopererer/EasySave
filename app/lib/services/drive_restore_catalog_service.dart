@@ -79,7 +79,10 @@ class RestoreCloudPostFile {
 
 /// Full parsed representation of one post in Drive `posts/*.json`.
 class RestoreCloudPost {
+  final RestoreTags? tags;
+
   const RestoreCloudPost({
+    this.tags,
     required this.driveFileId,
     required this.platform,
     required this.postId,
@@ -148,6 +151,7 @@ class RestoreCloudPost {
       }
 
       return RestoreCloudPost(
+        tags: RestoreTags.parse(map),
         driveFileId: driveFileId,
         platform: platform,
         postId: postId,
@@ -310,6 +314,7 @@ class DriveRestoreCatalogService {
   /// and [galleryAssets] following L1/L2/L3 + Decisions 1, 2, 3.
   static Future<List<HistoryRecord>> buildMergedRecords({
     required List<RestoreCloudPost> cloudPosts,
+    Map<String, RestoreTags>? tagSnapshots,
     required List<DryRunCloudMedia> cloudMedia,
     required List<HistoryRecord> realRecords,
     required List<DryRunGalleryAsset> galleryAssets,
@@ -327,8 +332,14 @@ class DriveRestoreCatalogService {
 
     // 2. Deduplicate cloud posts by postKey.
     final cloudPostByKey = <String, RestoreCloudPost>{};
+    // Keep the original media winner even if another copy has newer tags.
+    final latestTags = <String, RestoreTags>{};
     for (final cp in cloudPosts) {
       cloudPostByKey.putIfAbsent(cp.postKey, () => cp);
+      final tags = cp.tags;
+      if (tags != null && tags.version > (latestTags[cp.postKey]?.version ?? 0)) {
+        latestTags[cp.postKey] = tags;
+      }
     }
 
     // 3. Index live cloud media by driveFileId and assetId.
@@ -457,6 +468,8 @@ class DriveRestoreCatalogService {
       final cp = entry.value;
       handledKeys.add(postKey);
       final local = realByKey[postKey];
+      final tags = latestTags[postKey];
+      if (tags != null) tagSnapshots?[postKey] = tags;
 
       // Decision 1 & 3: post-level deletion state.
       final allCloudFilesDeleted =
@@ -681,6 +694,9 @@ class DriveRestoreCatalogService {
           title: pickStr(local?.title, cp.title),
           authorName: pickStr(local?.authorName, cp.authorName),
           caption: local?.caption,
+          tagsUpdatedAt: tags != null && tags.version > (local?.tagsUpdatedAt ?? 0)
+              ? tags.version
+              : local?.tagsUpdatedAt,
           thumbnailUrl: local?.thumbnailUrl,
           fileCount: savedCount,
           createdAt: createdAt,
@@ -999,7 +1015,9 @@ class DriveRestoreCatalogService {
     final gallery = await (galleryLoaderForTesting?.call() ??
         DriveRestoreDryRunService.loadGalleryReadOnly());
 
+    final tagSnapshots = <String, RestoreTags>{};
     final merged = await buildMergedRecords(
+      tagSnapshots: tagSnapshots,
       cloudPosts: cloudPosts,
       cloudMedia: cloudMedia,
       realRecords: realRecords,
@@ -1016,7 +1034,10 @@ class DriveRestoreCatalogService {
       persistedShadow = await shadowWriterForTesting!(targetPath, merged);
     } else {
       final shadowDb = await HistoryDb.instance(dbPath: targetPath);
-      await shadowDb.replaceAllForShadow(merged);
+      await shadowDb.replaceAllForShadow(merged,
+        source: realRecordsLoaderForTesting == null ? await HistoryDb.instance() : null,
+        cloudTags: tagSnapshots,
+      );
       persistedShadow = await shadowDb.getAllIncludingDeletedReadOnly();
     }
 
@@ -1102,7 +1123,9 @@ class DriveRestoreCatalogService {
     final gallery = await (galleryLoaderForTesting?.call() ??
         DriveRestoreDryRunService.loadGalleryReadOnly());
 
+    final tagSnapshots = <String, RestoreTags>{};
     final merged = await buildMergedRecords(
+      tagSnapshots: tagSnapshots,
       cloudPosts: cloudPosts,
       cloudMedia: cloudMedia,
       realRecords: realRecords,
@@ -1120,7 +1143,10 @@ class DriveRestoreCatalogService {
       persistedShadow = await shadowWriterForTesting!(targetPath, merged);
     } else {
       final shadowDb = await HistoryDb.instance(dbPath: targetPath);
-      await shadowDb.replaceAllForShadow(merged);
+      await shadowDb.replaceAllForShadow(merged,
+        source: realRecordsLoaderForTesting == null ? await HistoryDb.instance() : null,
+        cloudTags: tagSnapshots,
+      );
       persistedShadow = await shadowDb.getAllIncludingDeletedReadOnly();
     }
 
@@ -1210,6 +1236,7 @@ class DriveRestoreCatalogService {
     }
 
     return RestorePlan(
+      cloudTags: tagSnapshots,
       mergedRecords: persistedShadow,
       realRecords: realRecords,
       shadowReport: report,
@@ -1308,6 +1335,7 @@ class DriveRestoreCatalogService {
     try {
       await realDb.applyRestoreTransactionally(
         plan.mergedRecords,
+        cloudTags: plan.cloudTags,
         verifyInTxn: (written) async {
           final verifyDiff = computeDiffReport(
             realRecords: written,
@@ -1436,7 +1464,10 @@ class DriveRestoreCatalogService {
 
 /// Prepared P2-2b restore plan derived from the shadow DB & diff report.
 class RestorePlan {
+  final Map<String, RestoreTags> cloudTags;
+
   const RestorePlan({
+    this.cloudTags = const {},
     required this.mergedRecords,
     required this.realRecords,
     required this.shadowReport,

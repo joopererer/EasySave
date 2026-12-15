@@ -267,7 +267,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 9
+        const val DB_VERSION = 10
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -359,7 +359,9 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 ai_label_source TEXT,
                 downloaded_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
-                local_deleted_at INTEGER
+                local_deleted_at INTEGER,
+                last_written_tags_json TEXT,
+                last_written_tags_updated_at INTEGER
             )
             """.trimIndent(),
         )
@@ -454,6 +456,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             // v1.15 P2-1: local cache for cloud post JSONs and remote media listings.
             createPostCacheTable(db)
             createRemoteMediaCacheTable(db)
+        }
+        if (oldVersion < 10) {
+            val cols = tableColumns(db, TABLE_POSTS)
+            if ("last_written_tags_json" !in cols) db.execSQL("ALTER TABLE $TABLE_POSTS ADD COLUMN last_written_tags_json TEXT")
+            if ("last_written_tags_updated_at" !in cols) db.execSQL("ALTER TABLE $TABLE_POSTS ADD COLUMN last_written_tags_updated_at INTEGER")
         }
         if (oldVersion < 9 && "added_at" !in tableColumns(db, TABLE_JOBS)) {
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN added_at INTEGER")
@@ -623,11 +630,6 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
     }
 
     override fun upsertPostMeta(meta: DrivePostMeta) {
-        val existingDeletedAt = if (meta.localDeletedAt == null) {
-            getPostMeta(meta.postKey)?.localDeletedAt
-        } else {
-            meta.localDeletedAt
-        }
         val cv = ContentValues().apply {
             put("post_key", meta.postKey)
             put("platform", meta.platform)
@@ -639,13 +641,39 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("ai_label_source", meta.aiLabelSource)
             put("downloaded_at", meta.downloadedAt)
             put("updated_at", meta.updatedAt)
-            if (existingDeletedAt != null) {
-                put("local_deleted_at", existingDeletedAt)
-            } else {
-                putNull("local_deleted_at")
-            }
+            meta.localDeletedAt?.let { put("local_deleted_at", it) }
         }
-        writableDatabase.insertWithOnConflict(TABLE_POSTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        // Never replace a row: a concurrent worker owns the two snapshot columns.
+        writableDatabase.insertWithOnConflict(TABLE_POSTS, null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        writableDatabase.update(TABLE_POSTS, cv, "post_key = ?", arrayOf(meta.postKey))
+    }
+
+    internal fun writtenTags(key: String): PostTags = readableDatabase.query(
+        TABLE_POSTS, arrayOf("last_written_tags_json", "last_written_tags_updated_at"),
+        "post_key = ?", arrayOf(key), null, null, null,
+    ).use { c ->
+        if (!c.moveToFirst() || c.isNull(0)) PostTags()
+        else PostTags.from(org.json.JSONArray(c.getString(0)), c.getLong(1))
+    }
+
+    internal fun recordWrittenTags(key: String, tags: PostTags) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("INSERT OR IGNORE INTO $TABLE_POSTS(post_key,platform,post_id,updated_at) VALUES(?,?,?,?)",
+                arrayOf(key, key.substringBefore(':'), key.substringAfter(':'), System.currentTimeMillis()))
+            db.execSQL("UPDATE $TABLE_POSTS SET last_written_tags_json=?,last_written_tags_updated_at=? WHERE post_key=?",
+                arrayOf(org.json.JSONArray(tags.names).toString(), tags.version, key))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    internal fun writtenTagVersions(): Map<String, Long> = buildMap {
+        readableDatabase.rawQuery("SELECT post_key,last_written_tags_updated_at FROM $TABLE_POSTS", null).use { c ->
+            while (c.moveToNext()) put(c.getString(0), c.getLong(1))
+        }
     }
 
     override fun getPostMeta(postKey: String): DrivePostMeta? {

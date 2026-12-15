@@ -24,7 +24,7 @@ class NativePostJsonBuilder(
     private val thumbIdFor: (DriveUploadJob) -> String? = { null },
 ) {
     companion object {
-        const val SCHEMA = 1
+        const val SCHEMA = 2
 
         fun postKey(platform: String, postId: String) = "$platform:$postId"
 
@@ -46,7 +46,7 @@ class NativePostJsonBuilder(
      * Returns the JSON body for this post, or null when nothing of it is backed
      * up (a post JSON describing zero files would be a lie).
      */
-    fun build(platform: String, postId: String): String? {
+    fun build(platform: String, postId: String, tags: PostTags = PostTags()): String? {
         val canonicalPlatform = platform.trim().lowercase()
         val canonicalPost = postId.trim()
         if (canonicalPlatform.isBlank() || canonicalPost.isBlank()) return null
@@ -81,6 +81,8 @@ class NativePostJsonBuilder(
 
         val root = JSONObject()
         root.put("schema", SCHEMA)
+        root.put("tags", JSONArray(tags.names))
+        root.put("tagsUpdatedAt", tags.version)
         root.put("platform", canonicalPlatform)
         root.put("postId", canonicalPost)
         meta?.sourceUrl?.takeIf { it.isNotBlank() }?.let { root.put("sourceUrl", it) }

@@ -703,7 +703,7 @@ class DriveApiClient(
     /**
      * Creates or updates `posts/<platform>_<postId>.json` by [postKey] (never a
      * duplicate): existing -> files.update on the same driveFileId, otherwise a
-     * new file in the posts folder. appProperties = kind=post, postKey, schema=1.
+     * new file in the posts folder. appProperties = kind=post, postKey, schema=2.
      */
     suspend fun upsertPost(
         postKey: String,
@@ -713,9 +713,11 @@ class DriveApiClient(
         folderCache: DriveFolderCache? = null,
         networkChecker: NetworkCapabilityChecker? = null,
         waitForNetwork: (suspend () -> Unit)? = null,
+        updateOnly: Boolean = false,
     ): DriveUploadResult {
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
         val existing = findPostByPostKey(postKey, tokenProvider)
+        if (updateOnly && existing == null) throw DriveApiException("post_missing", "Post no longer exists")
         val folderId = if (existing == null) {
             ensurePostsFolder(tokenProvider, folderCache, verifyCached = true)
         } else {
@@ -725,7 +727,7 @@ class DriveApiClient(
             "assetId" to "post:$postKey",
             "kind" to "post",
             "postKey" to postKey,
-            "schema" to "1",
+            "schema" to NativePostJsonBuilder.SCHEMA.toString(),
         )
         return uploadSourceResumable(
             uploadId = "post:$postKey",

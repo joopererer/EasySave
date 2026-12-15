@@ -8,7 +8,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../core/dev_log.dart';
 import '../models/history_selection_model.dart';
 import '../services/drive_backup_state.dart';
-import '../services/drive_post_json.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/free_space_service.dart';
@@ -176,34 +175,24 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       );
       if (prefs.getBool('drive_post_backfill_done') == true) return;
       final records = await widget.gateway.loadAllRecords();
-      final jobs = await widget.gateway.getQueueSnapshot();
-      final driveFileIdFor = <String, String>{};
-      for (final j in jobs) {
-        if (j.driveFileId != null && j.driveFileId!.isNotEmpty) {
-          driveFileIdFor[j.assetId] = j.driveFileId!;
-        }
-      }
       var posted = 0;
       for (final r in records) {
-        if (r.isDeleted) continue;
-        if (!DriveBackupCoordinator.instance.hasAnyDriveBackup(r)) continue;
-        final json = jsonEncode(
-          PostJson.build(r, driveFileIdFor: (assetId) => driveFileIdFor[assetId]),
-        );
-        await DriveUploadService.upsertPost(
+        if (r.isDeleted || !DriveBackupCoordinator.instance.hasAnyDriveBackup(r)) continue;
+        if (await DriveUploadService.enqueuePostJson(
           platform: r.platform,
           postId: r.postId,
-          json: json,
-        );
-        posted++;
+          reason: 'backfill',
+        )) {
+          posted++;
+        }
       }
       await prefs.setBool('drive_post_backfill_done', true);
       DevLog.write('DRIVE', '[DRIVE] backfill posts=$posted', level: DevLogLevel.info);
       if (!mounted) return;
       setState(() {
         _notice = _notice == null || _notice!.isEmpty
-            ? '已补齐 $posted 条帖子元数据'
-            : '$_notice · 已补齐 $posted 条帖子元数据';
+            ? '已排队补写 $posted 条帖子元数据'
+            : '$_notice · 已排队补写 $posted 条帖子元数据';
       });
     } catch (_) {}
   }
@@ -439,6 +428,10 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
           await _refreshQueueOnly();
         }
       }
+      if (checkAccountSwitch && widget.gateway is DefaultCloudBackupGateway &&
+          resolvedAuth.signedIn && resolvedAuth.hasDriveScope && !resolvedAuth.needsReauth) {
+        unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -630,6 +623,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       shouldEnqueueExisting = confirm == true;
     }
     await widget.gateway.saveSettings(settings);
+    if (enabled) unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
     if (!mounted) return;
     setState(() {
       _settings = settings;

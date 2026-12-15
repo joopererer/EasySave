@@ -128,6 +128,14 @@ class HistoryTagCatalog {
 }
 
 extension HistoryDbTags on HistoryDb {
+  void _tagsChanged(String reason, Iterable<String> keys) {
+    notifyChanged(reason);
+    if (!isShadowInstance ||
+        identical(this, HistoryDb._readyInstances[HistoryDb._defaultKey])) {
+      unawaited(DriveUploadService.notifyPostTagsChanged(keys));
+    }
+  }
+
   Future<HistoryTagCatalog> readTagCatalog() => _db.transaction((txn) async {
     final tags = (await txn.query(
       'tags',
@@ -188,7 +196,7 @@ extension HistoryDbTags on HistoryDb {
   Future<void> setHistoryTags(Map<String, Set<int>> tagIdsByPost) async {
     if (tagIdsByPost.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    var changed = false;
+    final changed = <String>{};
     await _writeTransaction((txn) async {
       final knownIds = {
         for (final row in await txn.query('tags', columns: ['id']))
@@ -206,11 +214,11 @@ extension HistoryDbTags on HistoryDb {
         }
         final previous = await _readPostTagIds(txn, key);
         if (await _writePostTagIds(txn, key, previous, ids, now)) {
-          changed = true;
+          changed.add(key);
         }
       }
     });
-    if (changed) notifyChanged('set post tags');
+    if (changed.isNotEmpty) _tagsChanged('set post tags', changed);
   }
 
   /// Apply only the tags edited in the sheet, preserving concurrent edits to
@@ -230,6 +238,7 @@ extension HistoryDbTags on HistoryDb {
       return 0;
     }
     final now = DateTime.now().millisecondsSinceEpoch;
+    final affected = <String>{};
     final count = await _writeTransaction((txn) async {
       final tags = await txn.query('tags', columns: ['id', 'normalized_name']);
       final existingIds = {for (final tag in tags) tag['id'] as int};
@@ -265,12 +274,13 @@ extension HistoryDbTags on HistoryDb {
       var changed = 0;
       for (final key in postKeys) {
         if (await _writePostTagIds(txn, key, previous[key]!, next[key]!, now)) {
+          affected.add(key);
           changed++;
         }
       }
       return changed;
     });
-    if (count > 0) notifyChanged('edit post tags');
+    if (count > 0) _tagsChanged('edit post tags', affected);
     return count;
   }
 
@@ -282,6 +292,7 @@ extension HistoryDbTags on HistoryDb {
     final name = normalizeHistoryTagName(input);
     final key = historyTagKey(name);
     final now = DateTime.now().millisecondsSinceEpoch;
+    final affected = <String>{};
     final changed = await _writeTransaction((txn) async {
       final source = await txn.query('tags', where: 'id = ?', whereArgs: [id]);
       if (source.isEmpty) throw ArgumentError.value(id, 'id', 'Unknown tag');
@@ -292,6 +303,7 @@ extension HistoryDbTags on HistoryDb {
         whereArgs: [key, id],
       );
       final posts = await _tagPostKeys(txn, id);
+      affected.addAll(posts);
       if (matches.isEmpty) {
         await txn.update(
           'tags',
@@ -327,20 +339,22 @@ extension HistoryDbTags on HistoryDb {
       }
       return true;
     });
-    if (changed) notifyChanged('rename history tag');
+    if (changed) _tagsChanged('rename history tag', affected);
   }
 
   Future<void> deleteHistoryTag(int id) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final affected = <String>{};
     final removed = await _writeTransaction((txn) async {
       final posts = await _tagPostKeys(txn, id);
+      affected.addAll(posts);
       final deleted = await _deleteTagRows(txn, id);
       for (final post in posts) {
         await _touchPostTags(txn, post, now);
       }
       return deleted;
     });
-    if (removed > 0) notifyChanged('delete history tag');
+    if (removed > 0) _tagsChanged('delete history tag', affected);
   }
 }
 
@@ -404,4 +418,117 @@ Future<List<String>> _tagPostKeys(Transaction txn, int id) async => [
 Future<int> _deleteTagRows(Transaction txn, int id) async {
   await txn.delete('post_tags', where: 'tag_id = ?', whereArgs: [id]);
   return txn.delete('tags', where: 'id = ?', whereArgs: [id]);
+}
+
+/// Only validated schema-2 snapshots can enter a restore transaction.
+class RestoreTags {
+  const RestoreTags._(this.names, this.version);
+  final Map<String, String> names;
+  final int version;
+
+  static RestoreTags? parse(Map<String, dynamic> post) {
+    if (post['schema'] != 2) return null;
+    final raw = post['tags'];
+    final version = post['tagsUpdatedAt'];
+    try {
+      if (raw is! List ||
+          version is! int ||
+          version < 0 ||
+          version >= 0x7fffffffffffffff ||
+          (version == 0 && raw.isNotEmpty)) {
+        throw const FormatException();
+      }
+      final names = <String, String>{};
+      for (final item in raw) {
+        if (item is! String) throw const FormatException();
+        final name = normalizeHistoryTagName(item);
+        names.putIfAbsent(historyTagKey(name), () => name);
+        if (names.length > historyTagLimit) throw const FormatException();
+      }
+      return RestoreTags._(Map.unmodifiable(names), version);
+    } on Exception {
+      DevLog.write('DRIVE', 'tags_invalid count=1');
+    } on ArgumentError {
+      DevLog.write('DRIVE', 'tags_invalid count=1');
+    }
+    return null;
+  }
+}
+
+// Only replace associations after the actual retained rows are known. Compare
+// against the versions read inside this transaction, never the preview.
+Future<Set<String>> _restoreTags(
+  Transaction txn,
+  Map<String, int> versions,
+  Map<String, RestoreTags> cloud,
+) async {
+  final changed = <String>{};
+  if (cloud.isEmpty) return changed;
+  final existing = {
+    for (final row in await txn.rawQuery(
+      'SELECT $_historyPostKeySql AS k FROM history_records',
+    ))
+      row['k'] as String,
+  };
+  final accepted =
+      cloud.entries
+          .where(
+            (e) =>
+                existing.contains(e.key) &&
+                e.value.version > (versions[e.key] ?? 0),
+          )
+          .toList()
+        ..sort((a, b) => b.value.version.compareTo(a.value.version));
+  final renamed = <int, int>{};
+  for (final entry in accepted) {
+    final post = entry.key;
+    final version = entry.value.version;
+    await txn.delete('post_tags', where: 'post_key = ?', whereArgs: [post]);
+    for (final name in entry.value.names.entries) {
+      final rows = await txn.query(
+        'tags',
+        where: 'normalized_name = ?',
+        whereArgs: [name.key],
+      );
+      final int id;
+      if (rows.isEmpty) {
+        id = await txn.insert('tags', {
+          'name': name.value,
+          'normalized_name': name.key,
+          'created_at': version,
+          'updated_at': version,
+        });
+      } else {
+        final row = rows.single;
+        id = row['id'] as int;
+        if (version > (row['updated_at'] as int)) {
+          if (row['name'] != name.value) renamed[id] = version;
+          await txn.update(
+            'tags',
+            {'name': name.value, 'updated_at': version},
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+        }
+      }
+      await txn.insert('post_tags', {'post_key': post, 'tag_id': id});
+    }
+    await txn.update(
+      'history_records',
+      {'tags_updated_at': version},
+      where: '$_historyPostKeySql = ?',
+      whereArgs: [post],
+    );
+    changed.add(post);
+  }
+  for (final rename in renamed.entries) {
+    for (final post in await _tagPostKeys(txn, rename.key)) {
+      if (changed.contains(post) && cloud[post]?.version == rename.value) {
+        continue;
+      }
+      await _touchPostTags(txn, post, rename.value);
+      changed.add(post);
+    }
+  }
+  return changed;
 }

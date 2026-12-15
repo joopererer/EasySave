@@ -32,6 +32,16 @@ class DriveHistoryCatalog(
      */
     private val sidecarResolver: ((mainMediaId: String, savedAt: Long) -> LocalMediaFacts?)? = null,
 ) {
+    // A single read-only SELECT observes the row and its links in one SQLite
+    // snapshot. An absent row differs from an unavailable/pre-migration DB.
+    internal fun tags(key: String): PostTags? = sourceFactory().use { source ->
+        source.readTags(key)
+    }
+
+    internal fun versions(): Map<String, Long> = sourceFactory().use { source ->
+        source.versions()
+    }
+
     /**
      * One lookup for a Drive asset. [facts] is null when nothing matched;
      * [postKnown] stays true when the post itself is in the catalog, so the
@@ -137,6 +147,10 @@ data class HistoryCatalogRecordWithDeleted(
  * against an in-memory source; production reads the sqflite file read-only.
  */
 interface HistoryCatalogSource : AutoCloseable {
+    // Missing tag support must never be treated as an empty/deleted post.
+    fun readTags(key: String): PostTags? = error("Tag catalog unavailable")
+    fun versions(): Map<String, Long> = error("Tag catalog unavailable")
+
     /** Every non-deleted record stored for [postId] (any platform). */
     fun recordsFor(postId: String): List<HistoryCatalogRecord>
 
@@ -152,6 +166,33 @@ class SqliteHistoryCatalogSource(
     context: Context,
     private val db: SQLiteDatabase? = openReadOnly(context),
 ) : HistoryCatalogSource {
+
+    private val tagKey = "(lower(trim(platform)) || ':' || post_id)"
+
+    override fun readTags(key: String): PostTags? {
+        val database = checkNotNull(db)
+        return database.rawQuery(
+            """SELECT h.version,t.name,p.tag_id FROM
+              (SELECT max(coalesce(tags_updated_at,0)) AS version FROM history_records
+               WHERE $tagKey=? GROUP BY $tagKey) h
+              LEFT JOIN post_tags p ON p.post_key=? LEFT JOIN tags t ON p.tag_id=t.id
+              ORDER BY t.normalized_name""", arrayOf(key, key),
+        ).use { rows ->
+            if (!rows.moveToFirst()) return null
+            val version = rows.getLong(0)
+            val names = mutableListOf<String>()
+            do {
+                if (!rows.isNull(2)) names.add(checkNotNull(rows.getString(1)))
+            } while (rows.moveToNext())
+            PostTags(names, version)
+        }
+    }
+
+    override fun versions(): Map<String, Long> = buildMap {
+        checkNotNull(db).rawQuery("SELECT $tagKey,max(coalesce(tags_updated_at,0)) FROM history_records GROUP BY $tagKey", null).use { rows ->
+            while (rows.moveToNext()) put(rows.getString(0), rows.getLong(1))
+        }
+    }
 
     override fun recordsFor(postId: String): List<HistoryCatalogRecord> {
         val database = db ?: return emptyList()

@@ -12,7 +12,7 @@ import '../core/models.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
-import 'drive_upload_service.dart' show DriveUploadJobStatus;
+import 'drive_upload_service.dart' show DriveUploadJobStatus, DriveUploadService;
 import 'gallery_locator_service.dart';
 import 'history_text_normalization.dart';
 import 'media_header_service.dart';
@@ -1493,6 +1493,7 @@ class HistoryDb {
       isShadowInstance: dbPath != null && dbPath != _defaultKey,
     );
     if (dbPath == null) {
+      unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
       DevLog.write(
         'HIST',
         'instance opened #${identityHashCode(historyDb)} path=$path',
@@ -2626,12 +2627,30 @@ class HistoryDb {
   /// Replaces all records in a shadow restore database inside one transaction.
   ///
   /// P2-2a guard: refuses to run on the default production database.
-  Future<void> replaceAllForShadow(List<HistoryRecord> records) async {
+  Future<void> replaceAllForShadow(List<HistoryRecord> records, {
+    HistoryDb? source,
+    Map<String, RestoreTags> cloudTags = const {},
+  }) async {
     if (!isShadowInstance || identical(this, _readyInstances[_defaultKey])) {
       throw StateError('Refusing shadow restore write on default HistoryDb');
     }
+    final seed = await source?._db.transaction((txn) async => (
+      versions: await _historyTagVersions(txn),
+      tags: await txn.query('tags'),
+      links: await txn.query('post_tags'),
+    ));
     await _writeTransaction<void>((txn) async {
-      final tagVersions = await _historyTagVersions(txn);
+      final tagVersions = seed?.versions ?? await _historyTagVersions(txn);
+      if (seed != null) {
+        await txn.delete('post_tags');
+        await txn.delete('tags');
+        for (final row in seed.tags) {
+          await txn.insert('tags', row);
+        }
+        for (final row in seed.links) {
+          await txn.insert('post_tags', row);
+        }
+      }
       await txn.delete('history_records');
       for (final record in records) {
         final map = record.toMap()
@@ -2645,6 +2664,7 @@ class HistoryDb {
         );
       }
       await _deleteOrphanPostTags(txn);
+      await _restoreTags(txn, tagVersions, cloudTags);
     });
   }
 
@@ -2654,8 +2674,10 @@ class HistoryDb {
   Future<void> applyRestoreTransactionally(
     List<HistoryRecord> records, {
     required Future<void> Function(List<HistoryRecord> written) verifyInTxn,
+    Map<String, RestoreTags> cloudTags = const {},
   }) async {
     late List<HistoryRecord> committed;
+    late Set<String> changed;
     await _writeTransaction<void>((txn) async {
       final tagVersions = await _historyTagVersions(txn);
       await txn.delete('history_records');
@@ -2677,6 +2699,7 @@ class HistoryDb {
         );
       }
       await _deleteOrphanPostTags(txn);
+      changed = await _restoreTags(txn, tagVersions, cloudTags);
       final rows = await txn.query(
         'history_records',
         orderBy: 'created_at DESC, id DESC',
@@ -2688,7 +2711,7 @@ class HistoryDb {
     for (final r in committed) {
       _remember(r);
     }
-    notifyChanged('drive restore');
+    _tagsChanged('drive restore', changed);
   }
 
   /// P2-2b "找回": unhides a soft-deleted post and restores any `deleted`

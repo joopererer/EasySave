@@ -568,18 +568,26 @@ class DriveUploadService {
     }
   }
 
-  /// Creates or updates `posts/<platform>_<postId>.json` on Drive (dedup by postKey).
-  static Future<String?> upsertPost({
-    required String platform,
-    required String postId,
-    required String json,
-  }) async {
-    final res = await _channel.invokeMapMethod<Object?, Object?>('upsertPost', {
-      'platform': platform,
-      'postId': postId,
-      'json': json,
-    });
-    return res?['driveFileId'] as String?;
+  static Future<void> notifyPostTagsChanged(Iterable<String> keys) async {
+    if (keys.isEmpty) return;
+    try {
+      await _channel.invokeMethod<Object?>('notifyPostTagsChanged', keys.toSet().toList());
+    } catch (_) {
+      // Local commit is authoritative. Startup and reconciliation repair missed notifications.
+    }
+  }
+
+  static Future<Map<String, int>> tagSyncStatus({bool reconcile = false}) async {
+    try {
+      final result = await _channel.invokeMapMethod<String, int>(
+        reconcile ? 'reconcilePostTags' : 'postTagSyncStatus',
+      );
+      return result ?? const {'unavailable': 1};
+    } on MissingPluginException {
+      return const {'offline': 1};
+    } catch (_) {
+      return const {'unavailable': 1};
+    }
   }
 
   /// build 110: the ONE way to (re)write a post's JSON. The native scheduler

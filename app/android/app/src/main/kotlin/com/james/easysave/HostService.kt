@@ -315,6 +315,7 @@ class HostService : Service() {
             NativeChannels.registerShared(
                 applicationContext, e.dartExecutor.binaryMessenger, background = true
             )
+            com.james.easysave.drive.DriveUploadChannels.register(applicationContext, e.dartExecutor.binaryMessenger)
             SafStorageBridge.register(applicationContext, e.dartExecutor.binaryMessenger)
             MediaStoreBridge.register(applicationContext, e.dartExecutor.binaryMessenger)
             NativeLog.i(TAG, "native channels registered (new engine)")

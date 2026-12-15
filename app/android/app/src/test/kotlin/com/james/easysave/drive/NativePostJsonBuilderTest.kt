@@ -127,7 +127,9 @@ class NativePostJsonBuilderTest {
 
         val json = JSONObject(builder.build("xhs", "p1")!!)
 
-        assertEquals(1, json.getInt("schema"))
+        assertEquals(2, json.getInt("schema"))
+        assertEquals(0, json.getJSONArray("tags").length())
+        assertEquals(0L, json.getLong("tagsUpdatedAt"))
         assertEquals("xhs", json.getString("platform"))
         assertEquals("p1", json.getString("postId"))
         assertEquals("https://www.xiaohongshu.com/explore/p1", json.getString("sourceUrl"))

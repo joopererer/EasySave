@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
+import '../services/drive_upload_service.dart';
 
 import '../models/history_selection_model.dart';
 import '../services/history_db.dart';
@@ -144,6 +148,8 @@ class _TagManagementPageState extends State<TagManagementPage> {
         return ListView(
           padding: const EdgeInsets.all(12),
           children: [
+            _TagSyncCard(key: ObjectKey(catalog)),
+            const SizedBox(height: 12),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: Text(
@@ -338,4 +344,153 @@ class _TagManagementPageState extends State<TagManagementPage> {
     ),
     child: Text(label),
   );
+}
+
+class _TagSyncCard extends StatefulWidget {
+  const _TagSyncCard({super.key});
+
+  @override
+  State<_TagSyncCard> createState() => _TagSyncCardState();
+}
+
+class _TagSyncCardState extends State<_TagSyncCard> {
+  Map<String, int>? _status;
+  Timer? _timer;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh({bool retry = false}) async {
+    if (_busy) return;
+    _timer?.cancel();
+    _busy = true;
+    final result = await DriveUploadService.tagSyncStatus(reconcile: retry);
+    if (!mounted) return;
+    _busy = false;
+    setState(() => _status = result);
+    if ((result['active'] ?? 0) + (result['pending'] ?? 0) > 0) {
+      _timer = Timer(const Duration(seconds: 3), _refresh);
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final pending = _status?['pending'] ?? 0;
+    final active = _status?['active'] ?? 0;
+    final waiting = _status?['waiting'] ?? 0;
+    final failed = _status?['failed'] ?? 0;
+    final error = failed > 0 || _status?['unavailable'] == 1;
+    final local =
+        _status?['offline'] == 1 ||
+        (_status?['disabled'] == 1 && pending + active + waiting + failed == 0);
+    final busy = active + pending > 0;
+    final synced = _status != null && !local && !error && !busy && waiting == 0;
+    final action = error
+        ? HistorySelectionActionKind.delete
+        : synced
+        ? HistorySelectionActionKind.recoverDeleted
+        : HistorySelectionActionKind.backup;
+    final color = AppTokens.selectionActionColor(context, action);
+    final title = switch (true) {
+      _ when _status == null => '正在检查标签同步状态',
+      _ when local => '标签保存在本机',
+      _ when failed > 0 => '$failed 个帖子的标签同步失败',
+      _ when error => '无法读取标签同步状态',
+      _ when active > 0 => '正在同步 $active 个帖子…',
+      _ when pending > 0 => '$pending 个帖子的标签待同步',
+      _ when waiting > 0 => '$waiting 个帖子等待备份',
+      _ => '标签已全部同步到 Google Drive',
+    };
+    final details = [
+      if (pending > 0 && (active > 0 || error)) '$pending 个帖子待同步',
+      if (waiting > 0) '等待该帖备份',
+      if (local)
+        '连接 Drive 并开启自动备份后同步'
+      else if (_status?['disabled'] == 1 && busy)
+        '连接 Drive 并开启自动备份后同步'
+      else if (synced)
+        '换机或恢复时，标签会跟着帖子一起回来'
+      else if (active > 0)
+        '走上传队列，遵守「仅 Wi-Fi」设置'
+      else if (waiting == 0 && !error)
+        '只更新帖子信息，不会重新上传图片',
+    ];
+    return Container(
+      key: const ValueKey('tag_sync_status'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        color: Color.alphaBlend(
+          color.withValues(alpha: .10),
+          Theme.of(context).cardColor,
+        ),
+      ),
+      child: Row(
+        spacing: 12,
+        children: [
+          Icon(Icons.cloud_outlined, size: 22, color: color),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 2,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: color,
+                  ),
+                ),
+                if (details.isNotEmpty)
+                  Text(
+                    details.join(' · '),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (error ||
+              (pending > 0 && active == 0 && _status?['disabled'] != 1))
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: AppTokens.selectionActionColor(
+                  context,
+                  HistorySelectionActionKind.backup,
+                ),
+                foregroundColor: Theme.of(context).brightness == Brightness.dark
+                    ? colors.surface
+                    : colors.onPrimary,
+                minimumSize: const Size(0, 34),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(17),
+                ),
+                textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              onPressed: () => _refresh(retry: true),
+              child: Text(error ? '重试' : '立即同步'),
+            ),
+        ],
+      ),
+    );
+  }
 }
