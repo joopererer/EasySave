@@ -172,7 +172,7 @@ class HistoryRebuildService {
       if (sidecar.status == 'error') {
         failed = true;
         needsFixedDirectoryAccess |= sidecar.requiresAccess;
-        DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} '
+        DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} '
           'stage=${sidecar.stage} exception=${sidecar.errorClass}');
       }
 
@@ -184,7 +184,7 @@ class HistoryRebuildService {
         }
       } catch (e) {
         failed = true;
-        DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} stage=header-read exception=${e.runtimeType}');
+        DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} stage=header-read exception=${e.runtimeType}');
       }
 
       // Merge raw XMP so embedded user fields without prov:assetId survive.
@@ -194,11 +194,11 @@ class HistoryRebuildService {
         provenance = mergeProvenanceXml(MetadataService.readXmpXmlFromBytes(bytes), sidecar.xml);
       } catch (e) {
         failed = true;
-        DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} stage=xmp-parse exception=${e.runtimeType}');
+        DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} stage=xmp-parse exception=${e.runtimeType}');
       }
       if (failed) readFailures++;
       final grouped = provenance?.platform?.isNotEmpty == true && provenance?.sourceId?.isNotEmpty == true;
-      DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} '
+      DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} '
           'stage=rebuild-read sidecarFound=${sidecar.found} result=${failed ? "error" : sidecar.status} grouped=$grouped');
       if (provenance != null &&
           grouped) {
@@ -642,7 +642,7 @@ class _FileDiag {
   void log() {
     DevLog.write(
       HistoryRebuildService._logTag,
-      'file=$filename mime=$mime sourceId=${sourceId ?? "-"} '
+      'file=${DevLog.shortHash(filename)} mime=$mime sourceId=${sourceId ?? "-"} '
       'itemIndex=${itemIndex ?? "-"} pairId=${pairId ?? "-"} '
       'group=$groupKey pairing=$pairing reason=$reason',
     );

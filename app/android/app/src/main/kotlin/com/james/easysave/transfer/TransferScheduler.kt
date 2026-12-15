@@ -1,10 +1,14 @@
 package com.james.easysave.transfer
 
+import android.os.Looper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -157,7 +161,10 @@ class TransferScheduler(
         const val MAX_RERESOLVE_ATTEMPTS = 2
     }
 
-    val clock: TransferClock = clock ?: CoroutineTransferClock(scope)
+    // Own only this scheduler's work. The caller may share its scope with other services.
+    private val lifetime = SupervisorJob(scope.coroutineContext[Job])
+    private val workScope = CoroutineScope(scope.coroutineContext + lifetime)
+    val clock: TransferClock = clock ?: CoroutineTransferClock(workScope)
 
     private val defaultActorExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Xfer-Actor-Thread").apply { isDaemon = true }
@@ -201,14 +208,12 @@ class TransferScheduler(
     val activeProcessors = AtomicInteger(0)
     var maxObservedConcurrency = 0
 
-    private var actorJob: Job? = null
-
     init {
         startActor()
     }
 
     private fun startActor() {
-        actorJob = scope.launch(actorDispatcher) {
+        workScope.launch(actorDispatcher) {
             for (event in channel) {
                 val current = activeProcessors.incrementAndGet()
                 if (current > maxObservedConcurrency) {
@@ -750,7 +755,7 @@ class TransferScheduler(
             provenance = params?.provenance,
         )
 
-        scope.launch(Dispatchers.IO) {
+        workScope.launch(Dispatchers.IO) {
             val outcome = finalizer.execute(job, meta, partFile)
             send(SchedulerEvent.FinalizeResultEvent(job.jobId, outcome))
         }
@@ -824,7 +829,7 @@ class TransferScheduler(
             PairFinalizeItem(job, meta, partFile)
         }
 
-        scope.launch(Dispatchers.IO) {
+        workScope.launch(Dispatchers.IO) {
             val outcome = finalizer.executePair(items)
             send(SchedulerEvent.PairFinalizeResultEvent(pairId, pairJobs.map { it.jobId }, outcome))
         }
@@ -981,13 +986,14 @@ class TransferScheduler(
     }
 
     fun dispatchNext() {
+        if (!lifetime.isActive) return
         if (!restoreCanUseNetwork()) updateRestoreNetwork()
         var runningImages = jobs.values.count { it.state == JobState.RUNNING && it.category == JobCategory.IMAGE && runningWorkers.containsKey(it.jobId) }
         var runningLarge = jobs.values.count { it.state == JobState.RUNNING && it.category == JobCategory.LARGE_FILE && runningWorkers.containsKey(it.jobId) }
 
         // 分发图片类（并发上限 3）
         for ((jobId, job) in jobs) {
-            if (runningImages >= MAX_CONCURRENT_IMAGES) break
+            if (!lifetime.isActive || runningImages >= MAX_CONCURRENT_IMAGES) break
             if (job.state == JobState.QUEUED && job.category == JobCategory.IMAGE) {
                 if (JobState.validateAndLog(jobId, JobState.QUEUED, JobState.RUNNING, "dispatch", job.retryCount)) {
                     job.state = JobState.RUNNING
@@ -1002,7 +1008,7 @@ class TransferScheduler(
 
         // 分发大文件类（并发上限 1）
         for ((jobId, job) in jobs) {
-            if (runningLarge >= MAX_CONCURRENT_LARGE_FILES) break
+            if (!lifetime.isActive || runningLarge >= MAX_CONCURRENT_LARGE_FILES) break
             if (job.state == JobState.QUEUED && job.category == JobCategory.LARGE_FILE) {
                 if (JobState.validateAndLog(jobId, JobState.QUEUED, JobState.RUNNING, "dispatch", job.retryCount)) {
                     job.state = JobState.RUNNING
@@ -1054,7 +1060,7 @@ class TransferScheduler(
     private fun launchWorker(job: TransferJob) {
         val worker = workerFactory(job)
         // 保证 Worker 运行在 Dispatchers.IO，不占用主线程与 actor 线程
-        val workerJob = scope.launch(Dispatchers.IO) {
+        val workerJob = workScope.launch(Dispatchers.IO) {
             try {
                 val result = worker.execute(job) { bytesRead, totalBytes ->
                     if (isActive) {
@@ -1141,12 +1147,32 @@ class TransferScheduler(
         send(SchedulerEvent.ServiceTimeout(reason))
     }
 
-    fun shutdown() {
-        actorJob?.cancel()
-        channel.close()
-        for ((_, worker) in runningWorkers) {
-            worker.cancel()
+    // Independent of the cancelled work scope. All callers share one deadline.
+    private val cleanup by lazy {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                if (withTimeoutOrNull(4_000L) { lifetime.join() } == null) {
+                    TransferLog.w("event=shutdown_timeout reason=work_pending")
+                }
+            } finally {
+                releaseResources()
+            }
         }
+    }
+
+    /** Main-thread callers initiate teardown only. Store owners should shut
+     * down on a background thread before releasing their database handle. */
+    fun shutdown() {
+        channel.cancel()
+        lifetime.cancel()
+        val completion = cleanup
+        if (Thread.currentThread() !== Looper.getMainLooper().thread) {
+            val finished = runBlocking { withTimeoutOrNull(5_000L) { completion.join() } }
+            if (finished == null) TransferLog.w("event=shutdown_timeout reason=cleanup_pending")
+        }
+    }
+
+    private fun releaseResources() {
         runningWorkers.clear()
         for ((_, timer) in pendingTimers) {
             timer.cancel()

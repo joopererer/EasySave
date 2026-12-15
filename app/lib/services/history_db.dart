@@ -1496,7 +1496,7 @@ class HistoryDb {
       unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
       DevLog.write(
         'HIST',
-        'instance opened #${identityHashCode(historyDb)} path=$path',
+        'instance opened #${identityHashCode(historyDb)}',
       ); // i18n:ignore 日志
     }
     return historyDb;
@@ -1962,7 +1962,7 @@ class HistoryDb {
     );
     notifyChangedCoalesced(
       '${platform.trim().toLowerCase()}:${postId.trim()}',
-      reason: 'recordDriveRestore post=$postId',
+      reason: 'recordDriveRestore post=${DevLog.shortHash(postId)}',
     );
     return true;
   }

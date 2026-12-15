@@ -734,7 +734,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     } catch (e) {
       DevLog.write(
         'HistoryRebuild',
-        'file=<directory> path=$c2paRelativePath stage=directory-authorization exception=${e.runtimeType}',
+        'stage=directory-authorization exception=${e.runtimeType}',
       );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

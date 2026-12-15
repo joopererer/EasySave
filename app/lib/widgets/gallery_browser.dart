@@ -615,7 +615,7 @@ void _logViewerNotLocal({
   unawaited(
     DevLog.write(
       'HIST',
-      'viewer_not_local post=$postId index=$index reason=$reason '
+      'viewer_not_local post=${DevLog.shortHash(postId)} index=$index reason=$reason '
           'by=$by has_media_id=${hasMediaId ? 'y' : 'n'} '
           'uri_scheme=$uriScheme type=$type type_source=$typeSource '
           'row_ver=$rowVer',
@@ -638,13 +638,13 @@ void logOpenNoViewable(HistoryRecord record) {
   unawaited(
     DevLog.write(
       'HIST',
-      'open_no_viewable post=${record.postId} files=${record.files.length}',
+      'open_no_viewable post=${DevLog.shortHash(record.postId)} files=${record.files.length}',
     ),
   );
   for (var i = 0; i < record.files.length; i++) {
     final f = record.files[i];
     final hasMediaId = f.mediaId?.isNotEmpty == true;
-    final relDir = GalleryLocatorService.topRelDir(f.relativePath);
+    final relDir = GalleryLocatorService.diagnosticDirectory(f.relativePath);
     final isHidden = GalleryLocatorService.isHiddenPath(f.relativePath);
     final presentReason = locator.lastIsPresentFalseReason(f.mediaId);
     final String reason;
@@ -669,7 +669,7 @@ void logOpenNoViewable(HistoryRecord record) {
     unawaited(
       DevLog.write(
         'HIST',
-        'open_file_filtered post=${record.postId} index=$i reason=$reason '
+        'open_file_filtered post=${DevLog.shortHash(record.postId)} index=$i reason=$reason '
             'has_media_id=${hasMediaId ? 'y' : 'n'} rel_dir=$relDir '
             'is_hidden=${isHidden ? 'y' : 'n'}',
       ),
@@ -724,7 +724,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
           unawaited(
             DevLog.write(
               'HIST',
-              'viewer_locate post=${record.postId} by=cache result=ok',
+              'viewer_locate post=${DevLog.shortHash(record.postId)} by=cache result=ok',
             ),
           );
           return asset;
@@ -736,7 +736,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             unawaited(
               DevLog.write(
                 'HIST',
-                'viewer_locate post=${record.postId} by=mediaId result=ok',
+                'viewer_locate post=${DevLog.shortHash(record.postId)} by=mediaId result=ok',
               ),
             );
             return asset;
@@ -755,7 +755,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         unawaited(
           DevLog.write(
             'HIST',
-            'viewer_locate post=${record.postId} by=scan result=${asset != null ? 'ok' : 'fail'}',
+            'viewer_locate post=${DevLog.shortHash(record.postId)} by=scan result=${asset != null ? 'ok' : 'fail'}',
           ),
         );
         return asset;

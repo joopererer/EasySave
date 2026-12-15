@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -236,11 +237,12 @@ void main() {
       expect(result.items.first.missing, isFalse);
       expect(result.items.first.asset?.id, mediaId);
 
-      final logs = DevLog.recentLines(100).join('\n');
-      expect(
-        logs,
-        contains('[HIST] viewer_locate post=$postId by=mediaId result=ok'),
-      );
+      final logs = DevLog.recentLines(100)
+          .where((line) => line.contains('[HIST] viewer_locate '))
+          .join('\n');
+      final hash = sha256.convert(utf8.encode(postId)).toString().substring(0, 8);
+      expect(logs, contains('[HIST] viewer_locate post=$hash by=mediaId result=ok'));
+      expect(logs, isNot(contains(postId)));
     }
 
     test('event trigger: background initiates, main settles & locates immediately',

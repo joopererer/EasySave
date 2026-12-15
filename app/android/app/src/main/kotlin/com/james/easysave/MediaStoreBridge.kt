@@ -176,6 +176,20 @@ class MediaStoreBridge(private val context: Context) {
         }
 
         /** Top-level directory summary (at most 2 segments, e.g. `Movies/EasySave`). */
+        fun diagnosticDirectory(path: String?, trashed: Boolean): String {
+            if (trashed) return "system_trash"
+            if (path.isNullOrBlank()) return "unknown"
+            if (isHiddenPath(path)) return "hidden"
+            val parts = path.replace('\\', '/').lowercase().split('/').filter { it.isNotBlank() }
+            return when {
+                parts.windowed(2).any { (root, album) ->
+                    root in setOf("pictures", "movies", "download", "dcim") && album == "easysave"
+                } -> "app_folder"
+                "download" in parts -> "download"
+                else -> "other"
+            }
+        }
+
         fun topRelDir(relativePath: String?): String {
             if (relativePath.isNullOrBlank()) return "unknown"
             val parts = relativePath.replace('\\', '/')
@@ -686,7 +700,7 @@ class MediaStoreBridge(private val context: Context) {
                 val idHash = shortIdHash(idStr)
                 val isRow = if (rowMediaId != null && rowMediaId == idStr) "y" else "n"
                 val owner = classifyOwner(ownerPkg, context.packageName)
-                val relDir = topRelDir(relOrData)
+                val relDir = diagnosticDirectory(relOrData, isTrashed != 0)
                 val isHidden = if (isHiddenPath(relOrData)) 1 else 0
 
                 NativeLog.i(

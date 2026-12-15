@@ -129,6 +129,24 @@ class GalleryLocatorService extends ChangeNotifier {
         .any((seg) => seg.isNotEmpty && seg.startsWith('.'));
   }
 
+  static String diagnosticDirectory(
+    String? path, {
+    bool trashed = false,
+    bool hidden = false,
+  }) {
+    if (trashed) return 'system_trash';
+    if (hidden || isHiddenPath(path)) return 'hidden';
+    if (path == null || path.trim().isEmpty) return 'unknown';
+    final parts = path.replaceAll('\\', '/').toLowerCase().split('/')
+        .where((part) => part.trim().isNotEmpty).toList();
+    for (var i = 1; i < parts.length; i++) {
+      if (parts[i] == 'easysave' && _allowedPublishRoots.contains(parts[i - 1])) {
+        return 'app_folder';
+      }
+    }
+    return parts.contains('download') ? 'download' : 'other';
+  }
+
   static String topRelDir(String? relativePath) {
     if (relativePath == null || relativePath.trim().isEmpty) return 'unknown';
     final parts = relativePath
@@ -217,6 +235,15 @@ class GalleryLocatorService extends ChangeNotifier {
       final out = <Map<String, dynamic>>[];
       for (final item in raw) {
         final m = item.map((k, v) => MapEntry(k.toString(), v));
+        // A previous native build may still return raw directory segments.
+        final dir = m['rel_dir']?.toString();
+        if (!const {'system_trash', 'hidden', 'app_folder', 'download', 'other', 'unknown'}.contains(dir)) {
+          m['rel_dir'] = diagnosticDirectory(
+            dir,
+            trashed: m['is_trashed'] == 1,
+            hidden: m['is_hidden'] == 1,
+          );
+        }
         out.add(m);
         unawaited(
           DevLog.write(

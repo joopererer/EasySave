@@ -12,7 +12,10 @@
 // Use [DevLog.exportToExternal] to copy the (already redacted) log out of the
 // private directory for a bug report.
 
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -29,6 +32,9 @@ enum DevLogLevel {
 }
 
 abstract final class DevLog {
+  static String shortHash(String value) =>
+      sha256.convert(utf8.encode(value)).toString().substring(0, 8);
+
   static const _channel = MethodChannel('easysave/dev_log');
   static Future<void> _tail = Future<void>.value();
 

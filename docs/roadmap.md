@@ -496,6 +496,8 @@ Cookie 只在内存中传递，不写入日志、诊断信息或备份。
 
 ## 技术债（v1.15 收尾汇总）
 
+- [ ] **Android 单元测试数据库 CloseGuard 警告（172-1a）**。核对 `DriveUploadChannels.maybeAutoEnqueueFromAck`、`clearPostsLocalDeleted` 与 `DriveUploadStore` 的连接归属，以及 `TransferChannelContractTest` 初始化的共享调度器、独立 `TransferStore` 和 `TransferFinalizerTest` 的数据库收尾。警告出现在 `DriveCatalogSyncTest`、`DriveThumbnailEncodingTest`、`TransferFinalizerTest`、`TransferSchedulerTest` 的 XML 中，垃圾回收时所在的测试可能与打开连接的测试不同。按分配堆栈逐项排查，复跑全量测试确认。
+
 - [ ] **缩略图加载与相册重操作解耦、排队与解码超时分离**（build 146 记录）
   - **诊断结论**：已保存页的缩略图解码（AssetEntityImageProvider）、单条资产查询（getAssetByIdAsync）、相册刷新（
 efresh-media / preloadMediaIds）、相册扫描（
