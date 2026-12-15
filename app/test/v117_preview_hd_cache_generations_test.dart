@@ -152,9 +152,15 @@ void main() {
       try {
         await atValidation.future;
         final latest = (await _store(writer(), _twoPixels))!;
+        final before = await prior.file.stat();
         final damaged = Uint8List.fromList(_onePixel)..[44] ^= 0x10;
         await prior.file.writeAsBytes(damaged, flush: true);
-        await prior.file.setLastModified(now.add(const Duration(seconds: 1)));
+        await prior.file.setLastModified(
+          before.modified.add(const Duration(seconds: 2)),
+        );
+        final after = await prior.file.stat();
+        expect(after.size, before.size);
+        expect(after.modified, isNot(before.modified));
         expect(await latest.file.readAsBytes(), orderedEquals(_twoPixels));
       } finally {
         proceed.complete();
