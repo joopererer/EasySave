@@ -1235,7 +1235,14 @@ class DriveRestoreCatalogService {
       }
     }
 
+    final tagSummary = await RestoreTagSummary.prepare(
+      snapshots: tagSnapshots,
+      records: persistedShadow,
+      localKeys: realKeys,
+      readLocal: () async => (await HistoryDb.instance()).readTagCatalog(),
+    );
     return RestorePlan(
+      tagSummary: tagSummary,
       cloudTags: tagSnapshots,
       mergedRecords: persistedShadow,
       realRecords: realRecords,
@@ -1462,11 +1469,83 @@ class DriveRestoreCatalogService {
       'ms=$elapsedMs';
 }
 
+typedef RestoreTagCounts = ({int tagged, int different, int cleared});
+
+/// Preview only. Snapshot timestamps still determine writes in HistoryDb.
+class RestoreTagSummary {
+  const RestoreTagSummary({
+    this.visible = (tagged: 0, different: 0, cleared: 0),
+    this.all = (tagged: 0, different: 0, cleared: 0),
+  });
+
+  final RestoreTagCounts visible;
+  final RestoreTagCounts all;
+
+  static Future<RestoreTagSummary> prepare({
+    required Map<String, RestoreTags> snapshots,
+    required List<HistoryRecord> records,
+    required Set<String> localKeys,
+    required Future<HistoryTagCatalog> Function() readLocal,
+  }) async {
+    if (snapshots.isEmpty) return const RestoreTagSummary();
+    final visibleKeys = <String>{};
+    final allKeys = <String>{};
+    for (final record in records) {
+      final key = '${DryRunCloudPost.normalizePlatform(record.platform)}:${record.postId.trim()}';
+      if ((snapshots[key]?.version ?? 0) <= 0) continue;
+      allKeys.add(key);
+      if (!record.isDeleted) visibleKeys.add(key);
+    }
+
+    final shared = allKeys.intersection(localKeys);
+    HistoryTagCatalog? catalog;
+    if (shared.isNotEmpty) {
+      try {
+        catalog = await readLocal();
+      } catch (_) {
+        await DevLog.write(
+          'DRIVE',
+          'restore_tag_summary reason=local_tags_unavailable count=${shared.length}',
+        );
+      }
+    }
+
+    final tagged = <String>{};
+    final different = <String>{};
+    final cleared = <String>{};
+    for (final key in allKeys) {
+      // RestoreTags.parse and HistoryTag.normalizedName use the same historyTagKey.
+      final cloud = snapshots[key]!.names.keys.toSet();
+      if (cloud.isNotEmpty) tagged.add(key);
+      if (catalog == null || !shared.contains(key)) continue;
+      final local = {
+        for (final tag in catalog.byPost[key] ?? const <HistoryTag>[])
+          tag.normalizedName,
+      };
+      if (cloud.isEmpty) {
+        if (local.isNotEmpty) cleared.add(key);
+      } else if (!setEquals(cloud, local)) {
+        different.add(key);
+      }
+    }
+    return RestoreTagSummary(
+      visible: (
+        tagged: tagged.intersection(visibleKeys).length,
+        different: different.intersection(visibleKeys).length,
+        cleared: cleared.intersection(visibleKeys).length,
+      ),
+      all: (tagged: tagged.length, different: different.length, cleared: cleared.length),
+    );
+  }
+}
+
 /// Prepared P2-2b restore plan derived from the shadow DB & diff report.
 class RestorePlan {
+  final RestoreTagSummary tagSummary;
   final Map<String, RestoreTags> cloudTags;
 
   const RestorePlan({
+    this.tagSummary = const RestoreTagSummary(),
     this.cloudTags = const {},
     required this.mergedRecords,
     required this.realRecords,
