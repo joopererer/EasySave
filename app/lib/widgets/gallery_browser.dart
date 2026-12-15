@@ -5082,7 +5082,7 @@ Widget viewerFullStill({
   if (hdEntry != null) {
     return _HdOverlayImage(
       lowRes: lowRes,
-      hdFile: hdEntry.file,
+      entry: hdEntry,
       fit: fit,
       onHdFrame: () {
         onFrame?.call();
@@ -5096,13 +5096,13 @@ Widget viewerFullStill({
 class _HdOverlayImage extends StatefulWidget {
   const _HdOverlayImage({
     required this.lowRes,
-    required this.hdFile,
+    required this.entry,
     required this.fit,
     this.onHdFrame,
   });
 
   final Widget lowRes;
-  final File hdFile;
+  final PreviewHdEntry entry;
   final BoxFit fit;
   final VoidCallback? onHdFrame;
 
@@ -5116,13 +5116,14 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
   @override
   void didUpdateWidget(covariant _HdOverlayImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.hdFile.path != widget.hdFile.path) {
+    if (oldWidget.entry.file.path != widget.entry.file.path) {
       _hdReady = false;
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final entry = widget.entry;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -5132,7 +5133,7 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOut,
           child: Image.file(
-            widget.hdFile,
+            entry.file,
             fit: widget.fit,
             gaplessPlayback: true,
             frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
@@ -5150,7 +5151,10 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
               }
               return child;
             },
-            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            errorBuilder: (_, _, _) {
+              unawaited(PreviewHdCache.instance.discardUndecodable(entry));
+              return const SizedBox.shrink();
+            },
           ),
         ),
       ],
@@ -5201,13 +5205,16 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
   int _attempt = 0;
 
   Widget _managedFull(StagedPhotoSignals signals) {
-    Widget retry() {
+    Widget retry([Future<void>? pending]) {
       _trace.failed();
       signals.onFailure();
       return Center(
         child: TextButton.icon(
           key: const ValueKey('preview_hd_retry'),
-          onPressed: () {
+          onPressed: () async {
+            final failed = widget.hdEntry;
+            if (pending != null) await pending;
+            if (!mounted || !identical(failed, widget.hdEntry)) return;
             setState(() => _attempt++);
             widget.onRetryHd!();
           },
@@ -5236,7 +5243,8 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
         }
         return child;
       },
-      errorBuilder: (_, _, _) => retry(),
+      errorBuilder: (_, _, _) =>
+          retry(PreviewHdCache.instance.discardUndecodable(entry)),
     );
   }
 

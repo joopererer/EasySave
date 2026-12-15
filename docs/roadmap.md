@@ -154,6 +154,8 @@
       - [ ] `history_retry_recovery_test.dart` 的 `HistoryPage retry starts a fresh database read after timed-out open`（v1.17 build 165 门禁发现）。固定等待窗口不足，数据库在断言之后才重开成功，当时未显示空历史提示。
       - [ ] `p04a_transfer_pipeline_test.dart` 的 `candidate fallback re-enqueues next candidate on failure until exhausted`（v1.17 build 165 门禁发现）。固定等待窗口不足，第二个候选在断言后才入队，断言时只观察到 1 次入队，预期为 2 次。
       - [ ] perf / screenshots 测试改为由环境变量控制是否运行，去掉 `dart_test.yaml` 的 `exclude_tags`，避免显式运行时需要临时移动配置文件。
+- [ ] **技术债（PreviewHdCache 后台完整性巡检）**：同长度损坏可能保留相同文件时间指纹。解码失败时已强制复验对应代。后续评估按上次验证时间分批校验 SHA-256，限制每轮文件数和读取字节数，避免影响前台命中和耗电。
+
 - [ ] **技术债（`PreviewPoster` 封面请求失败与 build 164 `CdnImage`）**
       - build 147 的小红书与 Instagram CDN 出现 `REQUEST_FAILED HttpException`，候选原因包括 HTTP 状态、请求头（Referer/UA）、签名 URL 过期和并发限流。见 [v1.16 释放空间研究](tasks/v1.16-free-space-research.md)。
       - build 164 的 `StateError` 栈顶为 `CdnImage._fetchBytes → CdnImage._loadAsync → MultiFrameImageStreamCompleter._handleCodecReady`。`_fetchBytes` 在没有获准图片候选、或所有候选加载失败时抛出 `StateError('all image urls failed')`。单个候选失败记录为 `REQUEST_FAILED`，策略拒绝抛出 `MediaPolicyException`，解码失败走 `DECODE_FAILED`。栈摘要无法确认底层触发条件，当前没有请求取消、重复完成或流关闭的证据。

@@ -404,11 +404,13 @@ class _PreviewHdDisk {
   Future<bool> _validate(
     _CacheGeneration generation,
     _GenerationMeta meta,
-    FileStat stat,
-  ) async {
+    FileStat stat, {
+    bool force = false,
+  }) async {
     // At publication the digest and dimensions were read from this exact
     // flushed file. Rehash only if its filesystem fingerprint has changed.
-    if (stat.modified.microsecondsSinceEpoch == meta.payloadModified &&
+    if (!force &&
+        stat.modified.microsecondsSinceEpoch == meta.payloadModified &&
         stat.changed.microsecondsSinceEpoch == meta.payloadChanged) {
       return true;
     }
@@ -419,7 +421,7 @@ class _PreviewHdDisk {
       changed: stat.changed,
       digest: meta.sha256Hex,
     );
-    if (_validated.remove(path) == stamp) {
+    if (!force && _validated.remove(path) == stamp) {
       _validated[path] = stamp;
       return true;
     }
@@ -659,16 +661,51 @@ class _PreviewHdDisk {
 
   Future<void> discardUndecodable(PreviewHdEntry entry) async {
     if (!_cacheKeyPattern.hasMatch(entry.key)) return;
-    final root = await _root();
-    final dir = Directory('${root.path}/${entry.key}');
-    await _withCacheLock(root, () async {
-      for (final generation in await _generations(dir)) {
-        if (generation.payload.path == entry.file.path) {
-          await _retire(generation);
+    var check = 'missing';
+    var retired = false;
+    try {
+      final root = await _root();
+      final dir = Directory('${root.path}/${entry.key}');
+      final candidates = await _generations(dir);
+      final generation = candidates
+          .where((g) => g.payload.path == entry.file.path)
+          .firstOrNull;
+      if (generation == null || await generation.retired.exists()) return;
+
+      // Hash outside the capacity lock. A decoder error overrides both the
+      // published fingerprint and any validation memo for this immutable file.
+      try {
+        final meta = await _GenerationMeta.read(generation);
+        final stat = await generation.payload.stat();
+        final valid =
+            meta != null &&
+            stat.type == FileSystemEntityType.file &&
+            stat.size == meta.bytes &&
+            await _validate(generation, meta, stat, force: true);
+        check = valid ? 'valid' : 'invalid';
+      } on FileSystemException {
+        check = 'io_error';
+      }
+      // Valid bytes can still be unsupported by the platform decoder. Never
+      // substitute the latest generation for the one the decoder observed.
+      await _withCacheLock(root, () async {
+        if (!await generation.manifest.exists() ||
+            await generation.retired.exists()) {
           return;
         }
-      }
-    });
+        await _retire(generation);
+        retired = true;
+      });
+    } on FileSystemException {
+      check = 'io_error';
+    } finally {
+      unawaited(
+        DevLog.write(
+          'PREVIEW',
+          'hd_decode_failed key=${PreviewHdCache.shortHash(entry.key)} check=$check retired=$retired',
+        ),
+      );
+    }
   }
 
   Future<void> _retire(_CacheGeneration generation) async {

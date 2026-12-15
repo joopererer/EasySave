@@ -171,9 +171,15 @@ void main() {
     final reader = writer();
     final entry = (await _store(reader, _onePixel))!;
     expect((await _lookup(reader)).entry, isNotNull);
+    final before = await entry.file.stat();
     final damaged = Uint8List.fromList(_onePixel)..[44] ^= 0x10;
     await entry.file.writeAsBytes(damaged, flush: true);
-    await entry.file.setLastModified(now.add(const Duration(seconds: 1)));
+    await entry.file.setLastModified(
+      before.modified.add(const Duration(seconds: 2)),
+    );
+    final after = await entry.file.stat();
+    expect(after.size, before.size);
+    expect(after.modified, isNot(before.modified));
     expect((await _lookup(reader)).missReason, 'validate_failed');
   });
 

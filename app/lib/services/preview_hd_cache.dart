@@ -230,10 +230,11 @@ class PreviewHdCache {
     candidateUrl: candidateUrl,
   );
 
-  /// A native decoder rejected this exact published file. A concurrent
-  /// publication for the same key must survive the failure.
+  /// Verify a rejected payload even on a fingerprint hit. Repeated error
+  /// builds for the same entry must not rehash it or race an immediate retry.
+  final _decodeFailures = Expando<Future<void>>();
   Future<void> discardUndecodable(PreviewHdEntry entry) =>
-      _disk.discardUndecodable(entry);
+      _decodeFailures[entry] ??= _disk.discardUndecodable(entry);
 
   /// Stores an immutable image generation and atomically publishes its manifest.
   Future<PreviewHdEntry?> store({
