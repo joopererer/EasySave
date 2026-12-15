@@ -49,11 +49,17 @@ void main() {
     ('synced', <String, int>{}, '标签已全部同步到 Google Drive', 0xff2ec4b6),
     ('pending', {'pending': 2}, '2 个帖子的标签待同步', 0xff5aa9f0),
     ('active', {'active': 1}, '正在同步 1 个帖子…', 0xff5aa9f0),
+    ('waiting', {'waiting': 3}, '3 个帖子的标签等待备份', 0xff5aa9f0),
+    ('wifi', {'pending': 2}, '2 个帖子的标签待同步', 0xff5aa9f0),
+    ('disabled', {'pending': 2, 'disabled': 1}, '2 个帖子的标签待同步', 0xff5aa9f0),
     ('failed', {'failed': 2, 'waiting': 1}, '2 个帖子的标签同步失败', 0xffea3b48),
   ]) {
     testWidgets('sync status $mode', (tester) async {
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
+        if (mode == 'wifi' && call.method == 'reconcilePostTags') {
+          return {...counts, 'waitingWifi': 1};
+        }
         expect(call.method, 'postTagSyncStatus');
         return counts;
       });
@@ -74,6 +80,7 @@ void main() {
         }
         return history;
       });
+      HistoryDb.setInstanceForTesting(db!);
       final theme = buildDarkTheme();
       const frame = ValueKey('tag-sync');
       await tester.pumpWidget(
@@ -88,9 +95,15 @@ void main() {
             ).copyWith(textScaler: TextScaler.noScaling),
             child: RepaintBoundary(key: frame, child: child),
           ),
-          home: TagManagementPage(database: db!),
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => TagManagementPage.open(context),
+              child: const Text('打开标签管理'),
+            ),
+          ),
         ),
       );
+      await tester.tap(find.text('打开标签管理'));
       await pumpUntilUi(
         tester,
         description: title,
@@ -98,6 +111,23 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.widget<Text>(find.text(title)).style?.color, Color(color));
+      expect(find.byType(BackButton), findsOneWidget);
+      if (mode == 'waiting') {
+        expect(find.text('备份时标签会一起上传'), findsOneWidget);
+        expect(find.textContaining('另有'), findsNothing);
+        expect(find.text('重试'), findsNothing);
+        expect(find.text('立即同步'), findsNothing);
+      } else if (mode == 'wifi') {
+        await tester.tap(find.text('立即同步'));
+        await tester.pumpAndSettle();
+        expect(find.text('连上 Wi-Fi 后会自动同步'), findsOneWidget);
+        expect(find.text('立即同步'), findsNothing);
+      } else if (mode == 'failed') {
+        expect(find.text('另有 1 个帖子还没备份，备份时一起上传'), findsOneWidget);
+      } else if (mode == 'disabled') {
+        expect(find.text('立即同步'), findsNothing);
+        expect(find.text('连接 Drive 并开启自动备份后同步'), findsOneWidget);
+      }
       final boundary = tester.renderObject<RenderRepaintBoundary>(
         find.byKey(frame),
       );

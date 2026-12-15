@@ -284,7 +284,20 @@ void main() {
       ready: () => find.text('重试').evaluate().isNotEmpty,
     );
     expect(find.text('2 个帖子的标签同步失败'), findsOneWidget);
-    expect(find.text('等待该帖备份'), findsOneWidget);
+    expect(find.text('可能是网络或 Google Drive 暂时不可用，点重试再试一次'), findsOneWidget);
+    expect(find.text('另有 1 个帖子还没备份，备份时一起上传'), findsOneWidget);
+    final failureLines = [
+      tester.widget<Text>(find.textContaining('标签同步失败')).data!,
+      tester.widget<Text>(find.textContaining('点重试再试一次')).data!,
+    ];
+    expect(failureLines, everyElement(isNot(contains('备份'))));
+    final waiting = tester.element(find.textContaining('还没备份'));
+    expect(
+      DefaultTextStyle.of(
+        waiting,
+      ).style.merge((waiting.widget as Text).style).color,
+      isNot(const Color(0xFFEA3B48)),
+    );
     await tester.tap(find.text('重试'));
     await tester.pumpAndSettle();
     expect(calls.last.method, 'reconcilePostTags');

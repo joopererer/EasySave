@@ -409,22 +409,31 @@ class _TagSyncCardState extends State<_TagSyncCard> {
       _ when error => '无法读取标签同步状态',
       _ when active > 0 => '正在同步 $active 个帖子…',
       _ when pending > 0 => '$pending 个帖子的标签待同步',
-      _ when waiting > 0 => '$waiting 个帖子等待备份',
+      _ when waiting > 0 => '$waiting 个帖子的标签等待备份',
       _ => '标签已全部同步到 Google Drive',
     };
+    final disabled = _status?['disabled'] == 1;
+    final waitingWifi = _status?['waitingWifi'] == 1;
     final details = [
+      if (failed > 0) '可能是网络或 Google Drive 暂时不可用，点重试再试一次',
       if (pending > 0 && (active > 0 || error)) '$pending 个帖子待同步',
-      if (waiting > 0) '等待该帖备份',
-      if (local)
+      if (local || (disabled && (busy || failed > 0)))
         '连接 Drive 并开启自动备份后同步'
-      else if (_status?['disabled'] == 1 && busy)
-        '连接 Drive 并开启自动备份后同步'
+      else if (waitingWifi)
+        '连上 Wi-Fi 后会自动同步'
       else if (synced)
         '换机或恢复时，标签会跟着帖子一起回来'
       else if (active > 0)
         '走上传队列，遵守「仅 Wi-Fi」设置'
-      else if (waiting == 0 && !error)
+      else if (pending > 0 && !error)
         '只更新帖子信息，不会重新上传图片',
+      if (waiting > 0)
+        if (failed > 0)
+          '另有 $waiting 个帖子还没备份，备份时一起上传'
+        else if (busy)
+          '$waiting 个帖子的标签等待备份，备份时标签会一起上传'
+        else
+          '备份时标签会一起上传',
     ];
     return Container(
       key: const ValueKey('tag_sync_status'),
@@ -453,9 +462,9 @@ class _TagSyncCardState extends State<_TagSyncCard> {
                     color: color,
                   ),
                 ),
-                if (details.isNotEmpty)
+                for (final detail in details)
                   Text(
-                    details.join(' · '),
+                    detail,
                     style: TextStyle(
                       fontSize: 12,
                       color: colors.onSurfaceVariant,
@@ -464,8 +473,8 @@ class _TagSyncCardState extends State<_TagSyncCard> {
               ],
             ),
           ),
-          if (error ||
-              (pending > 0 && active == 0 && _status?['disabled'] != 1))
+          if (!disabled &&
+              (error || (!waitingWifi && pending > 0 && active == 0)))
             FilledButton(
               style: FilledButton.styleFrom(
                 backgroundColor: AppTokens.selectionActionColor(

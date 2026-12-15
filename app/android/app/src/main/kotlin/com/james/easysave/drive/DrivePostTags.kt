@@ -62,7 +62,12 @@ class DrivePostTags(
             }
         }
         if (enqueue) DriveLog.d("[DRIVE] tags_reconcile compared=${local.size} queued=$queued")
-        return mapOf("pending" to pending, "waiting" to waiting, "active" to active,
+        // The actor publishes the same network policy it uses to admit workers.
+        // Include newly queued posts even before their WAITING_WIFI event.
+        val network = scheduler.notificationSummary()
+        val waitingWifi = allowed && pending > 0 && network.wifiOnly && !network.unmetered
+        return mapOf("waitingWifi" to if (waitingWifi) 1 else 0,
+            "pending" to pending, "waiting" to waiting, "active" to active,
             "failed" to failed, "queued" to queued, "disabled" to if (allowed) 0 else 1)
     }
 }
