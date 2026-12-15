@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 
-import 'package:crypto/crypto.dart';
 
 import '../core/dev_log.dart';
 import 'download_manager.dart';
@@ -395,10 +393,7 @@ class FreeSpaceService {
     _journalRecoveryInFlight = null;
   }
 
-  static String shortHash(String value) {
-    final digest = sha256.convert(utf8.encode(value)).toString();
-    return digest.substring(0, 12);
-  }
+  static String shortHash(String value) => DevLog.shortHash(value);
 
   /// Shared by the UI estimate, candidate scan and final release preflight.
   /// The media hashes are checked online immediately before deletion.

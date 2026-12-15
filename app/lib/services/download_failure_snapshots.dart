@@ -43,6 +43,7 @@ abstract final class DownloadFailureSnapshots {
   /// Snapshots kept on disk; the oldest is removed beyond this.
   static const int maxFiles = 10;
 
+  static const _privacyHeader = '# 已脱敏：帖子使用短哈希，链接仅保留域名';
   static const String _dirName = 'failure_snapshots';
 
   /// Directory override for tests.
@@ -86,13 +87,13 @@ abstract final class DownloadFailureSnapshots {
       final lines = DevLog.linesInRange(from, end + postLines);
       final buffer = StringBuffer()
         ..writeln('# EasySave 下载失败日志快照')
-        ..writeln('# batch=$batchId platform=$platform post=$postId')
+        ..writeln('# batch=$batchId platform=$platform post=${DevLog.shortHash(postId)}')
         ..writeln('# failed=$failed total=$total '
             'lines=${lines.length} range=${from < 0 ? 0 : from}-${end + postLines}')
-        ..writeln('# 已脱敏：不含 cookie、账号、完整 URL 或 query')
+        ..writeln(_privacyHeader)
         ..writeln('# ----');
       for (final line in lines) {
-        buffer.writeln(DevLog.scrub(line));
+        buffer.writeln(DevLog.scrub(line, preserveDigests: true));
       }
       // The post-end window is best effort: nothing waits for later lines.
       if (lines.length < postLines && startLine == null) {
@@ -150,8 +151,12 @@ abstract final class DownloadFailureSnapshots {
   /// Redacted content of one snapshot (empty when it cannot be read).
   static Future<String> load(String path) async {
     try {
-      final text = await File(path).readAsString();
-      return '${DevLog.scrub(text)}\n';
+      final lines = await File(path).readAsLines();
+      // A raw legacy post ID can itself be eight hex digits. Only trust
+      // pre-hashed fields in snapshots captured with the new header.
+      final hashed = lines.take(5).contains(_privacyHeader);
+      final safe = lines.map((line) => DevLog.scrub(line, preserveDigests: hashed));
+      return '${safe.join('\n')}\n';
     } catch (_) {
       return '';
     }
@@ -168,6 +173,9 @@ abstract final class DownloadFailureSnapshots {
       if (external == null) return null;
       if (!await external.exists()) await external.create(recursive: true);
       final target = File('${external.path}/${source.uri.pathSegments.last}');
+      if (await target.exists() && await FileSystemEntity.identical(path, target.path)) {
+        return null;
+      }
       await target.writeAsString(await load(path), flush: true);
       return target.path;
     } catch (_) {

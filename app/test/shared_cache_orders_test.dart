@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/core/models.dart';
 import 'package:easysave/core/media_request.dart';
 import 'package:easysave/services/parse_service.dart';
@@ -164,7 +165,9 @@ void main() {
       );
       expect(label, matches(r'^[a-f0-9]{16}$'));
       expect(label, isNot(contains('PRIVATE_VALUE')));
-      expect(safeCacheLabel('xhs:abc123:0:thumb'), 'xhs:abc123:0:thumb');
+      const raw = 'xhs:abc123:0:thumb';
+      expect(safeCacheLabel(raw), DevLog.shortHash(raw));
+      expect(safeCacheLabel(raw), isNot(contains('abc123')));
     },
   );
   test(

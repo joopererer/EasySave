@@ -123,7 +123,7 @@ Future<ItemDeletionOutcome> deleteHistoryItem(
     final failedFiles = album != null ? album.remaining : 0;
     DevLog.write(
       'HIST',
-      'viewer-delete post=${record.postId} selectedItems=1 files=${rows.length} live=$liveCount deletedFiles=$deletedFiles failedFiles=$failedFiles',
+      'viewer-delete post=${DevLog.shortHash(record.postId)} selectedItems=1 files=${rows.length} live=$liveCount deletedFiles=$deletedFiles failedFiles=$failedFiles',
     );
 
     return ItemDeletionOutcome(
@@ -220,7 +220,7 @@ Future<BatchItemDeletionOutcome> deleteHistoryItems(
     final failedFiles = album != null ? album.remaining : 0;
     DevLog.write(
       'HIST',
-      'viewer-delete post=${record.postId} selectedItems=${itemIndices.length} files=${allRows.length} live=$liveCount deletedFiles=$deletedFiles failedFiles=$failedFiles',
+      'viewer-delete post=${DevLog.shortHash(record.postId)} selectedItems=${itemIndices.length} files=${allRows.length} live=$liveCount deletedFiles=$deletedFiles failedFiles=$failedFiles',
     );
 
     return BatchItemDeletionOutcome(

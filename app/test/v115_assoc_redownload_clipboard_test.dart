@@ -335,8 +335,8 @@ void main() {
       expect(adoptRes.action, 'adopt');
       expect(
         DevLog.recentLines(200).any(
-          (l) => l.contains(
-            'redownload_blocked post=${unsettledPost.id} '
+          (l) => !l.contains(unsettledPost.id) && l.contains(
+            'redownload_blocked post=${DevLog.shortHash(unsettledPost.id)} '
             'by_batch=${unsettledBatch.batchId} action=adopt',
           ),
         ),
@@ -411,8 +411,8 @@ void main() {
       expect(find.text('该帖子正在处理中'), findsOneWidget);
       expect(
         DevLog.recentLines(200).any(
-          (l) => l.contains(
-            'redownload_blocked post=${activePost.id} '
+          (l) => !l.contains(activePost.id) && l.contains(
+            'redownload_blocked post=${DevLog.shortHash(activePost.id)} '
             'by_batch=${activeBatch.batchId} action=prompt',
           ),
         ),

@@ -927,7 +927,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
   final viewerLive = items.any((it) => it.type == 'live');
   DevLog.write(
     'LiveBadge',
-    'post=${record.postId} card=${cardLive ? "yes" : "no"} viewer=${viewerLive ? "yes" : "no"}',
+    'post=${DevLog.shortHash(record.postId)} card=${cardLive ? "yes" : "no"} viewer=${viewerLive ? "yes" : "no"}',
   );
   return (items: items, initial: initial);
 }

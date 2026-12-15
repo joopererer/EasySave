@@ -734,7 +734,7 @@ class TransferScheduler(
                 val readyList = allInPair.filter { it.state == JobState.FINISHING }
                     .sortedWith(compareBy({ it.category != JobCategory.IMAGE }, { it.createdAt }, { it.jobId }))
                 if (readyList.size >= expectedPairSize(pairJobs.first())) {
-                    TransferLog.i("pairId=$pairId recovered in FINISHING state -> resume pair finalizer")
+                    TransferLog.i("pairId=${readyList.first().postId?.let { DriveLog.shortHash(it) } ?: "-"} recovered in FINISHING state -> resume pair finalizer")
                     launchPairFinalizer(pairId, readyList)
                 }
             }

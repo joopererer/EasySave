@@ -420,7 +420,7 @@ class ThumbnailDiagnostics extends ChangeNotifier {
       elapsed,
       log:
           'event=local_decode_failed '
-          'kind=${_kindOf(request.key)} reason=$reason key=${request.key}',
+          'kind=${_kindOf(request.key)} reason=$reason key=${DevLog.shortHash(request.key)}',
     );
     _afterChange();
   }
@@ -458,7 +458,7 @@ class ThumbnailDiagnostics extends ChangeNotifier {
           'event=local_decode_failed '
           'kind=${_kindOf(request.key)} '
           'reason=${queued ? 'queue_timeout' : 'system_timeout'} '
-          'key=${request.key} '
+          'key=${DevLog.shortHash(request.key)} '
           'timeout_ms=${timeout?.inMilliseconds ?? 0} '
           'older_unresolved=$older '
           'concurrent_at_issue=${request.concurrentAtIssue} '

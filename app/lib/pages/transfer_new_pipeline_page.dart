@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../metadata/site_provenance.dart';
 import '../services/download_manager.dart';
@@ -299,7 +300,7 @@ class _TransferNewPipelinePageState extends State<TransferNewPipelinePage> {
         enqueueFns.add(() async {
           if (mounted) {
             setState(() {
-              _logs.add('[XFER] 入队 jobId=$jobId pairId=${pairId ?? "-"} candidate=$candidateLabel format_pref=${formatPref.logToken} category=$category mime=$mime');
+              _logs.add('[XFER] 入队 jobId=$jobId pairId=${pairId == null ? "-" : DevLog.shortHash(pairId)} candidate=$candidateLabel format_pref=${formatPref.logToken} category=$category mime=$mime');
             });
           }
           await _client.enqueue(

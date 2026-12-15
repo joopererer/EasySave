@@ -47,7 +47,7 @@ class ShareToChooseActivity : Activity() {
 
         val text = intent?.getStringExtra(Intent.EXTRA_TEXT)
             ?: intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-        NativeLog.i(TAG, "share_choose text=${LogSanitizer.summarize(text)}")
+        NativeLog.i(TAG, "share_choose ${LogSanitizer.summarize(text, this)}")
 
         if (ExternalHandlers.handle(this, text)) {
             // External URLs never enter the parser/select flow.

@@ -71,6 +71,11 @@ Future<ParsedPost> parsePostUrl(String url) async =>
     (await parsePostOutcome(url)).data;
 
 /// Only a validated host and a fixed path category may be logged.
+String _diagnosticToken(String value) =>
+    RegExp(r'^[A-Za-z0-9_.-]{1,180}$').hasMatch(value)
+        ? value
+        : safeCacheLabel(value);
+
 String _hostPathOf(String url) {
   final uri = Uri.tryParse(url);
   if (uri == null || uri.host.isEmpty) return '-';
@@ -91,7 +96,7 @@ void _logParseCheck(
   final parts = [
     'check=$check',
     'site=${site.id}',
-    'post=${postId ?? '-'}',
+    'post=${postId == null ? '-' : DevLog.shortHash(postId)}',
     if (expected.isNotEmpty) 'expected=$expected',
     if (actual.isNotEmpty) 'actual=$actual',
   ];
@@ -122,7 +127,7 @@ Future<String> chooseFinalParseUrl(
     entry: entry,
     coordinator: coordinator,
   );
-  unawaited(DevLog.write('ParseWebView', 'event=domain source=${safeCacheLabel(entry)} '
+  unawaited(DevLog.write('ParseWebView', 'event=domain source=${_diagnosticToken(entry)} '
       'site=xhs selected=${Uri.parse(selected).host} result=${selected == url ? 'original' : 'alternate'} switches=${coordinator?.switchCount ?? 0}'));
   return selected;
 }
@@ -385,7 +390,7 @@ class CachedPostParser {
     var postId = site.sourceId(Uri.parse(url)) ?? '-';
     Future<void> log(String event) => DevLog.write(
       'ParseCache',
-      'event=$event entry=${safeCacheLabel(entry)} post=${safeCacheLabel(postId)}',
+      'event=$event entry=${_diagnosticToken(entry)} post=${DevLog.shortHash(postId)}',
     );
     if (!forceRefresh) {
       var response = await lookup(key);
@@ -523,7 +528,7 @@ void clearParsedCacheForSite(String platform, {required String reason}) {
     cachedPostParser.invalidateSite(platform).then<void>(
       (_) => DevLog.write(
         'ParseCache',
-        'event=cleared site=${safeCacheLabel(platform)} reason=$reason',
+        'event=cleared site=${_diagnosticToken(platform)} reason=$reason',
       ),
     ),
   );
@@ -612,8 +617,8 @@ Future<ParseOutcome> _parsePostOutcomeUncached(
           'ID_DIFFERS_LINK',
           site,
           postId: result.data.id,
-          expected: linkId,
-          actual: result.data.id,
+          expected: DevLog.shortHash(linkId),
+          actual: DevLog.shortHash(result.data.id),
         );
       }
       if (site.shortLink(Uri.parse(url)) != null) {
@@ -1064,7 +1069,7 @@ Future<ParseOutcome> _dropCoverOnlyAnswer(
         DevLog.write(
           'ParseCache',
           'event=degraded site=${hooks.site.id} '
-              'post=${safeCacheLabel(outcome.data.id)} reason=og_cover_only',
+              'post=${DevLog.shortHash(outcome.data.id)} reason=og_cover_only',
         ),
       );
       return ParseOutcome(

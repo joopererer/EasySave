@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/dev_log.dart';
@@ -472,23 +471,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
     assert(() {
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_key post=${_shortHash(record.postId)} history=$canonical match=n',
+        '[DRIVE] badge_key post=${DevLog.shortHash(record.postId)} history=${DevLog.shortHash(canonical)} match=n',
         level: DevLogLevel.warn,
       );
       return true;
     }());
     return null;
-  }
-
-  static String _shortHash(String value) {
-    // Privacy-safe short hash for logs. Must match Kotlin DriveLog.shortHash
-    // (first 4 bytes of SHA-256, hex) so a badge_event line can be matched with
-    // the native [DRIVE] lines for the same asset.
-    final digest = sha256.convert(utf8.encode(value));
-    return digest.bytes
-        .take(4)
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join();
   }
 
   /// Splits a media asset id `{platform}:{postId}#{itemIndex}:{role}` back into
@@ -528,7 +516,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final now = DateTime.now().millisecondsSinceEpoch;
     DevLog.write(
       'DRIVE',
-      '[DRIVE] badge_card post=${_shortHash(postKeyValue)} state=${state.name} rebuild_ms=$now',
+      '[DRIVE] badge_card post=${DevLog.shortHash(postKeyValue)} state=${state.name} rebuild_ms=$now',
     );
   }
 
@@ -542,8 +530,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
     unawaited(
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_trace post=${_shortHash(postKeyValue)} '
-            'asset=${_shortHash(assetId)} step=$step '
+        '[DRIVE] badge_trace post=${DevLog.shortHash(postKeyValue)} '
+            'asset=${DevLog.shortHash(assetId)} step=$step '
             'state=${state.name} changed=${changed ? 'y' : 'n'}',
       ),
     );
@@ -568,7 +556,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     unawaited(
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_rebuild post=${_shortHash(key)} state=${state.name} rebuild_ms=$now',
+        '[DRIVE] badge_rebuild post=${DevLog.shortHash(key)} state=${state.name} rebuild_ms=$now',
       ),
     );
   }
@@ -999,7 +987,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
       unawaited(
         DevLog.write(
           'DRIVE',
-          '[DRIVE] badge_event asset=${_shortHash(event.assetId)} '
+          '[DRIVE] badge_event asset=${DevLog.shortHash(event.assetId)} '
               'state=${event.state.name} native_ms=${event.nativeMs} '
               'dart_recv_ms=${event.receivedAtMs}',
         ),

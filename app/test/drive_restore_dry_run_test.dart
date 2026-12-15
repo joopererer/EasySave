@@ -696,7 +696,8 @@ void main() {
       allOf(
         contains('[DRIVE] restore_dryrun_orphan '),
         contains('platform=xhs'),
-        contains('postId=p2'),
+        contains('postId=${DevLog.shortHash('p2')}'),
+        isNot(contains('p2')),
         contains('reason=no_post'),
       ),
     );
@@ -705,7 +706,8 @@ void main() {
       allOf(
         contains('[DRIVE] restore_dryrun_orphan '),
         contains('platform=xhs'),
-        contains('postId=p1'),
+        contains('postId=${DevLog.shortHash('p1')}'),
+        isNot(contains('p1')),
         contains('reason=no_item'),
       ),
     );

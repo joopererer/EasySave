@@ -514,10 +514,14 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     String? reason,
     String? key,
   }) {
-    final scrubbedKey = (key == null || key.isEmpty) ? 'none' : DevLog.scrub(key);
+    final raw = key ?? '';
+    final platform = raw.startsWith('batch:')
+        ? 'batch'
+        : SiteRegistry.current.match(raw)?.id ?? 'unknown';
+    final scrubbedKey = raw.isEmpty ? 'none' : DevLog.shortHash(raw);
     final msg = showPrompt
-        ? '[CLIP] show reason=prompt key=$scrubbedKey'
-        : '[CLIP] skip reason=${reason ?? 'unknown'} key=$scrubbedKey';
+        ? '[CLIP] show reason=prompt platform=$platform key=$scrubbedKey'
+        : '[CLIP] skip reason=${reason ?? 'unknown'} platform=$platform key=$scrubbedKey';
     unawaited(DevLog.write('CLIP', msg)); // i18n:ignore 日志
   }
 

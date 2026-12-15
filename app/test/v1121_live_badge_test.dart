@@ -3,7 +3,7 @@
 // Verifies:
 // 1. Cards (WaterfallPostCard, AllMediaCard) display LIVE badge for records from backup restore or scan
 // 2. Both card and viewer use unified pairSavedMedia logic
-// 3. Opening viewer logs [LiveBadge] post=<postId> card=yes viewer=yes
+// 3. Opening viewer logs [LiveBadge] post=<shortHash> card=yes viewer=yes
 // 4. LiveBadgeRepairService heals missing pairId / itemsJson, logs live_badge_repair posts=<n> pairs=<n>, and runs only once.
 
 import 'dart:convert';
@@ -161,7 +161,7 @@ void main() {
   });
 
   group('Item B: Viewer opens with diagnostic log [LiveBadge]', () {
-    test('savedBrowserItems emits [LiveBadge] post=<postId> card=<yes|no> viewer=<yes|no>', () async {
+    test('savedBrowserItems emits [LiveBadge] post=<shortHash> card=<yes|no> viewer=<yes|no>', () async {
       final record = HistoryRecord(
         platform: 'xhs',
         postId: 'post_diag_1',
@@ -204,7 +204,8 @@ void main() {
         (l) => l.contains('[LiveBadge]'),
         orElse: () => '',
       );
-      expect(badgeLog, contains('post=post_diag_1 card=yes viewer=yes'));
+      expect(badgeLog, contains('post=${DevLog.shortHash(record.postId)} card=yes viewer=yes'));
+      expect(badgeLog, isNot(contains(record.postId)));
       expect(badgeLog.contains('http'), isFalse); // No URLs or paths logged
     });
   });

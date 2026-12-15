@@ -453,7 +453,7 @@ Future<void> _cleanResidualFileRows(Database db) async {
     );
     DevLog.write(
       'HIST',
-      'file rows cleaned source=migration post=${row['post_id']} '
+      'file rows cleaned source=migration post=${DevLog.shortHash(row['post_id'].toString())} '
           'deleted=1 from=${files.length} kept=0',
     );
   }
@@ -1104,7 +1104,7 @@ class HistoryDb {
   static void logRefreshTrigger(String postId, String cause) {
     DevLog.write(
       'HIST',
-      'refresh_trigger post=$postId cause=$cause seq=${++_refreshSeq}',
+      'refresh_trigger post=${DevLog.shortHash(postId)} cause=$cause seq=${++_refreshSeq}',
     );
   }
 
@@ -1142,7 +1142,7 @@ class HistoryDb {
     final typeChanged = oldType != newType;
     DevLog.write(
       'HIST',
-      'row_replaced post=$postId source=$source '
+      'row_replaced post=${DevLog.shortHash(postId)} source=$source '
           'old_has_media_id=${oldHas ? 'y' : 'n'} '
           'new_has_media_id=${newHas ? 'y' : 'n'} '
           'media_id_changed=${mediaIdChanged ? 'y' : 'n'} '
@@ -1431,7 +1431,7 @@ class HistoryDb {
             );
             DevLog.write(
               'HIST',
-              'file rows written source=migration post=$postId count=${inferred.length}',
+              'file rows written source=migration post=${DevLog.shortHash(postId)} count=${inferred.length}',
             );
           }
         }
@@ -1555,7 +1555,7 @@ class HistoryDb {
     validateHistoryFiles(record.files);
     DevLog.write(
       'HIST', // i18n:ignore 日志
-      'history write post=${record.postId} files=${record.files.length} '
+      'history write post=${DevLog.shortHash(record.postId)} files=${record.files.length} '
           'restoreDeleted=$restoreDeleted',
     );
     final isRecovery = source == 'download-recovery';
@@ -1833,11 +1833,11 @@ class HistoryDb {
       }
       DevLog.write(
         'HIST',
-        'file rows written source=$source post=${record.postId} '
+        'file rows written source=$source post=${DevLog.shortHash(record.postId)} '
             'count=$writtenCount kept=$mergedKept dropped=$mergedDropped',
       );
       logRefreshTrigger(record.postId, 'notify-upsert');
-      notifyChanged('upsert post=${record.postId}');
+      notifyChanged('upsert post=${DevLog.shortHash(record.postId)}');
     }
   }
 
@@ -2027,7 +2027,7 @@ class HistoryDb {
         final postId = '${records.first['post_id']}';
         DevLog.write(
           'HIST',
-          'file rows written source=$source post=$postId count=${normalized.length}',
+          'file rows written source=$source post=${DevLog.shortHash(postId)} count=${normalized.length}',
         );
         logRefreshTrigger(
           postId,
@@ -2203,10 +2203,10 @@ class HistoryDb {
         }
         DevLog.write(
           'HIST',
-          'file rows written source=gallery-scan post=${result.postId} count=${result.files.length} kept=${result.kept} removed=${result.removed} skippedUserDeleted=${result.skippedUserDeleted}',
+          'file rows written source=gallery-scan post=${DevLog.shortHash(result.postId)} count=${result.files.length} kept=${result.kept} removed=${result.removed} skippedUserDeleted=${result.skippedUserDeleted}',
         );
         logRefreshTrigger(result.postId, 'gallery-scan');
-        notifyChanged('gallery scan post=${result.postId}');
+        notifyChanged('gallery scan post=${DevLog.shortHash(result.postId)}');
       }
       return result.files;
     });
@@ -2262,7 +2262,7 @@ class HistoryDb {
             .join(';');
         DevLog.write(
           'HIST',
-          'file rows before repair post=${record.postId} count=${files.length} rows=[$details]',
+          'file rows before repair post=${DevLog.shortHash(record.postId)} count=${files.length} rows=[$details]',
         );
         final updated = await txn.update(
           'history_records',
@@ -2300,19 +2300,19 @@ class HistoryDb {
         }
         DevLog.write(
           'HIST',
-          'file rows repaired post=${record.postId} kept=${result.record.files.length} deleted=${result.deleted} updated=${result.updated} committed=1 verified=1',
+          'file rows repaired post=${DevLog.shortHash(record.postId)} kept=${result.record.files.length} deleted=${result.deleted} updated=${result.updated} committed=1 verified=1',
         );
         DevLog.write(
           'HIST',
-          'file rows written source=repair post=${record.postId} count=${result.record.files.length}',
+          'file rows written source=repair post=${DevLog.shortHash(record.postId)} count=${result.record.files.length}',
         );
-        notifyChanged('file repair post=${record.postId}');
+        notifyChanged('file repair post=${DevLog.shortHash(record.postId)}');
       }
       return result.record;
     } catch (error) {
       DevLog.write(
         'HIST',
-        'file repair failed post=${record.postId} committed=0 exception=${error.runtimeType}',
+        'file repair failed post=${DevLog.shortHash(record.postId)} committed=0 exception=${error.runtimeType}',
         level: DevLogLevel.error,
       );
       rethrow;
@@ -2826,7 +2826,7 @@ class HistoryDb {
     });
     if (updated != null) {
       _remember(updated!);
-      notifyChanged('unhide restored post=${updated!.postId}');
+      notifyChanged('unhide restored post=${DevLog.shortHash(updated!.postId)}');
       return true;
     }
     return false;
@@ -2990,7 +2990,7 @@ class HistoryDb {
     });
     if (updated != null) {
       _remember(updated!);
-      notifyChanged('mark freed post=${updated!.postId}');
+      notifyChanged('mark freed post=${DevLog.shortHash(updated!.postId)}');
     }
     return updated;
   }
@@ -3040,7 +3040,7 @@ class HistoryDb {
     });
     if (updated != null) {
       _remember(updated!);
-      notifyChanged('recover freed post=${updated!.postId}');
+      notifyChanged('recover freed post=${DevLog.shortHash(updated!.postId)}');
     }
     return updated;
   }
@@ -3219,7 +3219,7 @@ class HistoryDb {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
     });
-    notifyChanged('reinsert ($reason) post=${record.postId} id=$id');
+    notifyChanged('reinsert ($reason) post=${DevLog.shortHash(record.postId)} id=$id');
   }
 
   /// Repairs existing new-pipeline history file rows that have a [mediaId]

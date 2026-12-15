@@ -79,7 +79,8 @@ void main() {
       expect(content, isNot(contains('line 199')));
       // Up to the terminal handling.
       expect(content, contains('line 599'));
-      expect(content, contains('# batch=main-1 platform=xhs post=post-1'));
+      expect(content, contains('# batch=main-1 platform=xhs post=${DevLog.shortHash('post-1')}'));
+      expect(content, isNot(contains('post-1')));
       expect(content, contains('failed=1 total=3'));
     });
 
@@ -129,7 +130,8 @@ void main() {
       expect(content, isNot(contains('abc123')));
       expect(content, isNot(contains('SECRET')));
       expect(content, isNot(contains('xsec_token')));
-      expect(content, contains('www.xiaohongshu.com/api/feed'));
+      expect(content, contains('www.xiaohongshu.com'));
+      expect(content, isNot(contains('/api/feed')));
       expect(content, contains('<redacted>'));
     });
 

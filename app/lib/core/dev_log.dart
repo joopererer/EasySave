@@ -3,7 +3,7 @@
 // Privacy rules (enforced here, not at the call sites):
 //   * no cookie / authorization / token / account values — sensitive
 //     key=value pairs are replaced with "<redacted>";
-//   * URLs are reduced to host + path, so query parameters (xsec_token,
+//   * URLs are reduced to the host, so query parameters (xsec_token,
 //     share_id, ...) never reach the file;
 //   * the file lives in the app's **private** directory (not the external one),
 //     is capped at 1 MB and rotates to a single backup file;
@@ -32,6 +32,8 @@ enum DevLogLevel {
 }
 
 abstract final class DevLog {
+  /// Same contract as Android LogSanitizer: exact UTF-8 bytes, no case
+  /// folding or trimming. IDs can be case-sensitive.
   static String shortHash(String value) =>
       sha256.convert(utf8.encode(value)).toString().substring(0, 8);
 
@@ -102,8 +104,8 @@ abstract final class DevLog {
     }
   }
 
-  /// Any http(s) URL inside a message.
-  static final RegExp _urlPattern = RegExp(r'''https?://[^\s"'<>]+''');
+  /// Any HTTP(S) URL inside a message.
+  static final RegExp _urlPattern = RegExp(r'''https?://[^\s"'<>]+''', caseSensitive: false);
 
   static final int _startTimeMs = DateTime.now().millisecondsSinceEpoch;
   static int get elapsedMs => DateTime.now().millisecondsSinceEpoch - _startTimeMs;
@@ -119,7 +121,7 @@ abstract final class DevLog {
   }) async {
     if (level == DevLogLevel.debug && kReleaseMode) return;
     final cleanTag = scrub(tag);
-    var cleanMessage = scrub(message);
+    var cleanMessage = scrub(message, preserveDigests: true);
     if (cleanTag == 'V16DL' && !cleanMessage.startsWith('t=')) {
       cleanMessage = 't=$elapsedMs $cleanMessage';
     }
@@ -156,7 +158,7 @@ abstract final class DevLog {
       final source = File('${dir.path}/$fileName');
       if (!await source.exists()) return null;
       final target = File('${external.path}/$fileName');
-      await source.copy(target.path);
+      await target.writeAsString(scrub(await source.readAsString(), preserveDigests: true));
       return target.path;
     } catch (_) {
       return null;
@@ -228,12 +230,47 @@ abstract final class DevLog {
     }
   }
 
+  // Older log files stored bare hosts followed by the full path.
+  static final _legacyUrl = RegExp(
+    r'''(?<![\w./@-])((?:[a-z0-9-]+\.)+[a-z]{2,63})(?::\d+)?[/?#][^\s"'<>]*''',
+    caseSensitive: false,
+  );
+  static final _identifier = RegExp(
+    r'\b(post|postId|post_id|postKey|pairId|pair_id|sourceId|topPreview|assetId)=([^\s,;)]+)',
+    caseSensitive: false,
+  );
+  static final _digest = RegExp(r'^[a-f0-9]{8}$');
+  static final _oldKey = RegExp(r'\b(key|first)=([^\s,;)]+)');
+  static final _author = RegExp(
+    r'''\b(?:author(?:_?name)?|creator)\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*?)(?=\s+[\w.-]+=|[,;]|\r?$)''',
+    caseSensitive: false,
+    multiLine: true,
+  );
+
   /// Remove sensitive data from a message:
   ///   * Cookie / Set-Cookie headers: entire value replaced with `<redacted>`
   ///   * `authorization: ...`, `xsec_token=...` -> `<redacted>`
-  ///   * `https://host/path?a=b` -> `host/path`
-  static String scrub(String message) {
-    var out = message;
+  ///   * URLs retain just their host.
+  static String scrub(String message, {bool preserveDigests = false}) {
+    // Strip URLs before token filtering so query values cannot leave fragments.
+    var out = message.replaceAllMapped(_urlPattern, (m) => _host(m[0]!));
+    out = out.replaceAllMapped(_legacyUrl, (m) => m[1]!);
+    out = out.replaceAll(_author, 'author=<redacted>');
+    out = out.replaceAllMapped(_identifier, (m) {
+      final value = m[2]!;
+      if (value == '-' || value == 'null' || (preserveDigests && _digest.hasMatch(value))) {
+        return m[0]!;
+      }
+      return '${m[1]}=${shortHash(value)}';
+    });
+    if (out.contains('[ThumbLoad]') || out.contains('[ThumbCache]') ||
+        out.contains('[CLIP]') || out.contains('[V16CLIP]') ||
+        out.contains('[V15SHARECHOOSE]') || out.contains('[PreviewImage]')) {
+      out = out.replaceAllMapped(_oldKey, (m) {
+        final value = m[2]!;
+        return preserveDigests && _digest.hasMatch(value) ? m[0]! : '${m[1]}=${shortHash(value)}';
+      });
+    }
     // 1. Cookie / Set-Cookie headers: redact everything after the colon.
     //    These headers can contain multiple key=value pairs separated by
     //    semicolons, so we must redact the entire line to prevent leaking
@@ -260,18 +297,14 @@ abstract final class DevLog {
       RegExp(r'''\b(Bearer|Basic)\s+[A-Za-z0-9._\-]+''', caseSensitive: false),
       (m) => _redacted,
     );
-    // 4. URLs -> host + path (no query, no fragment)
-    out = out.replaceAllMapped(_urlPattern, (m) => _hostPath(m.group(0)!));
     return out;
   }
 
-  /// `https://host/path?query#frag` -> `host/path`
-  static String _hostPath(String url) {
+  static String _host(String url) {
     try {
       final uri = Uri.parse(url);
       if (uri.host.isEmpty) return '<url>';
-      final path = uri.path.isEmpty ? '' : uri.path;
-      return '${uri.host}$path';
+      return uri.host;
     } catch (_) {
       return '<url>';
     }

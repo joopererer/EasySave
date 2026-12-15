@@ -360,7 +360,7 @@ object DriveUploadChannels {
                     driveStore.upsertJob(refreshed)
                     schedulerOverride?.jobs?.set(candidate.assetId, refreshed)
                 }
-                DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${candidate.assetId}")
+                DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${DriveLog.shortHash(candidate.assetId)}")
                 return
             }
             driveJobs.add(candidate)

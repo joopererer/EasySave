@@ -58,6 +58,10 @@ object SupportedLinks {
         }
     }
 
+    internal fun platformForLog(url: String, context: Context): String =
+        runCatching { readView(context)?.let { siteId(url, it.view) } }
+            .getOrNull()?.takeIf { it.matches(Regex("[a-z0-9_-]{1,32}")) } ?: "unknown"
+
     internal fun siteId(url: String, view: JSONObject): String? {
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.userInfo != null) return null

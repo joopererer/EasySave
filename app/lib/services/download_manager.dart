@@ -1487,7 +1487,7 @@ Future<void> writeBatchHistory(
 
   DevLog.write(
     DownloadManager.logTag,
-    'history write post=${batch.postId} recovered=$recovered '
+    'history write post=${DevLog.shortHash(batch.postId)} recovered=$recovered '
     'restoreDeleted=${!recovered} files=${files.length}',
   );
   final record = HistoryRecord(
@@ -2908,14 +2908,14 @@ class DownloadManager extends ChangeNotifier {
         unawaited(
           DevLog.write(
             'V16DL',
-            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=adopt',
+            'redownload_blocked post=${DevLog.shortHash(normPostId)} by_batch=${b.batchId} action=adopt',
           ),
         );
       } else {
         unawaited(
           DevLog.write(
             'V16DL',
-            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=prompt',
+            'redownload_blocked post=${DevLog.shortHash(normPostId)} by_batch=${b.batchId} action=prompt',
           ),
         );
         return (proceed: false, blockerBatchId: b.batchId, action: 'prompt');
@@ -3042,7 +3042,7 @@ class DownloadManager extends ChangeNotifier {
           unawaited(
             DevLog.write(
               'V16DL',
-              'redownload_blocked post=${batch.postId} '
+              'redownload_blocked post=${DevLog.shortHash(batch.postId)} '
                   'by_batch=${resolved.blockerBatchId ?? "claim"} action=prompt',
             ),
           );
@@ -3091,7 +3091,7 @@ class DownloadManager extends ChangeNotifier {
     // the lines around it (v1.11 batch 1).
     _batchLogStarts[batchId] = DevLog.totalLines;
     await _setBatchOwner(batchId, DownloadManager.owner, reason: 'start');
-    _log('batch start id=$batchId source=${batch.source} post=${batch.postId}');
+    _log('batch start id=$batchId source=${batch.source} post=${DevLog.shortHash(batch.postId)}');
     if (_batchLogStarts.length > 64) {
       _batchLogStarts.remove(_batchLogStarts.keys.first);
     }
@@ -5343,7 +5343,7 @@ class DownloadManager extends ChangeNotifier {
         }
         if (existing != null) {
           _log(
-            'gallery import skipped, already saved: ${existing.title ?? job.filename}',
+            'gallery import skipped, already saved: ${DevLog.shortHash(existing.title ?? job.filename)}',
           );
           job.mediaId = existing.id;
           job.savedTitle = existing.title;
@@ -5434,7 +5434,7 @@ class DownloadManager extends ChangeNotifier {
           final saved = outcome.saved;
           job.importThread = saved.thread ?? 'bg';
           _log(
-            'gallery import done: ${saved.title ?? job.filename} mime=${content?.mime ?? '-'} -> ${saved.mediaId}',
+            'gallery import done: ${DevLog.shortHash(saved.title ?? job.filename)} mime=${content?.mime ?? '-'} -> ${saved.mediaId}',
           );
           job.mediaId = saved.mediaId;
           job.savedTitle = saved.title;
@@ -5458,7 +5458,7 @@ class DownloadManager extends ChangeNotifier {
       );
     } on TimeoutException {
       _log(
-        'gallery import timed out: planned=${job.filename} bytes=${sourceBytes ?? -1}',
+        'gallery import timed out: planned=${DevLog.shortHash(job.filename)} bytes=${sourceBytes ?? -1}',
       );
       job.error = '保存超时，请重试';
       job.state = JobState.failed;
@@ -5617,7 +5617,7 @@ class DownloadManager extends ChangeNotifier {
     // Check setting
     final settings = await AppSettings.load();
     if (!settings.saveProvenanceInImages) {
-      _log('provenance skipped (setting disabled): ${job.filename}');
+      _log('provenance skipped (setting disabled): ${DevLog.shortHash(job.filename)}');
       return null;
     }
     // A HEIC / AVIF / GIF still is a real photo and is saved as it arrived.
@@ -5661,9 +5661,9 @@ class DownloadManager extends ChangeNotifier {
     job.provenanceCapturedBy = provenance.capturedBy;
     if (sidecar) {
       job.metadataNotice = c2paSavedNotice;
-      _log('provenance sidecar prepared: ${job.filename}');
+      _log('provenance sidecar prepared: ${DevLog.shortHash(job.filename)}');
     } else {
-      _log('provenance embedded and verified: ${job.filename}');
+      _log('provenance embedded and verified: ${DevLog.shortHash(job.filename)}');
     }
     return provenance.assetId;
   }
@@ -6385,7 +6385,7 @@ class DownloadManager extends ChangeNotifier {
             DevLog.write(
               'HistoryDb',
               'event=write_recovered '
-                  'stage=$stage post=${batch.postId} attempt=$attempt',
+                  'stage=$stage post=${DevLog.shortHash(batch.postId)} attempt=$attempt',
             ),
           );
         }
@@ -6398,7 +6398,7 @@ class DownloadManager extends ChangeNotifier {
           DevLog.write(
             'HistoryDb',
             'event=write_retry stage=$stage '
-                'post=${batch.postId} attempt=$attempt reason=$reason',
+                'post=${DevLog.shortHash(batch.postId)} attempt=$attempt reason=$reason',
           ),
         );
         if (attempt > delays.length) {
@@ -6406,7 +6406,7 @@ class DownloadManager extends ChangeNotifier {
             DevLog.write(
               'HistoryDb',
               'event=write_failed stage=$stage '
-                  'post=${batch.postId} reason=$reason',
+                  'post=${DevLog.shortHash(batch.postId)} reason=$reason',
             ),
           );
           return false;
@@ -6867,7 +6867,7 @@ class DownloadManager extends ChangeNotifier {
       if (local != null) removed.add(local);
       _log(
         'drop superseded failure batch $id '
-        '(post=${batch.postId} retried by ${batch.batchId})',
+        '(post=${DevLog.shortHash(batch.postId)} retried by ${batch.batchId})',
       );
     }
     if (removed.isNotEmpty) {
@@ -8744,7 +8744,7 @@ class DownloadManager extends ChangeNotifier {
             );
           } else {
             _log(
-              'new pipeline associated existing album file: ${existing.title ?? job.filename}',
+              'new pipeline associated existing album file: ${DevLog.shortHash(existing.title ?? job.filename)}',
             );
             job
               ..mediaId = existing.id
@@ -8850,7 +8850,7 @@ class DownloadManager extends ChangeNotifier {
         'V16DL',
         'candidate_seq=${index + 1}/${job.urls.length} role=${roleOf(job)} '
             'label=$candidateLabel format_pref=${batch.formatPref.logToken} '
-            'transfer_job=$transferJobId pair_id=${provenancePairId ?? "-"}',
+            'transfer_job=$transferJobId pair_id=${provenancePairId == null ? "-" : DevLog.shortHash(batch.postId)}',
       ),
     );
 

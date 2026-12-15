@@ -354,14 +354,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
   int _queuePos = 0;
   int _waitMs = 0;
 
-  static String _shortHash(String input) {
-    var hash = 0x811c9dc5;
-    for (var i = 0; i < input.length; i++) {
-      hash ^= input.codeUnitAt(i);
-      hash = (hash * 0x01000193) & 0xffffffff;
-    }
-    return hash.toRadixString(16).padLeft(8, '0');
-  }
+
 
   /// The list that hosts this card, watched so entering or leaving the
   /// visible area is reported for real (build 139). Null outside any list.
@@ -565,7 +558,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
                 ? 'VerifiedAssetImage->LocalThumbQueue(high)'
                 : 'VerifiedAssetImage->LocalThumbQueue(normal)');
       ThumbnailDiagnostics.instance.logFirstScreenItem(
-        keyHash: _shortHash(_thumbKey),
+        keyHash: DevLog.shortHash(_thumbKey),
         size: '${widget.thumbnailSize.width}x${widget.thumbnailSize.height}',
         memHit: _memHitAtStart,
         diskHit: false,
@@ -577,7 +570,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     }
     if (_retryCount > 0 && _imageInfo == null) {
       unawaited(
-        DevLog.write('ThumbLoad', 'event=late_retry key=$_thumbKey result=ok'),
+        DevLog.write('ThumbLoad', 'event=late_retry key=${DevLog.shortHash(_thumbKey)} result=ok'),
       );
       setState(() {
         _imageInfo = info;
@@ -594,7 +587,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       unawaited(
         DevLog.write(
           'ThumbLoad',
-          'event=late_ok key=$_thumbKey late_ms=$lateMs',
+          'event=late_ok key=${DevLog.shortHash(_thumbKey)} late_ms=$lateMs',
         ),
       );
       _retryTimer?.cancel();
@@ -629,7 +622,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
       unawaited(
         DevLog.write(
           'ThumbLoad',
-          'event=late_retry key=$_thumbKey result=fail',
+          'event=late_retry key=${DevLog.shortHash(_thumbKey)} result=fail',
         ),
       );
     }

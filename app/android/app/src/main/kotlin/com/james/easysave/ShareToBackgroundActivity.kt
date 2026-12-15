@@ -37,8 +37,8 @@ class ShareToBackgroundActivity : Activity() {
         val text = intent?.getStringExtra(Intent.EXTRA_TEXT)
             ?: intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         // Never log the shared text itself (it can contain a link with
-        // tokens) — only its length and the host of the first URL.
-        NativeLog.i(TAG, "share text=${LogSanitizer.summarize(text)}")
+        // tokens) — only a platform code and a short digest.
+        NativeLog.i(TAG, "share ${LogSanitizer.summarize(text, this)}")
 
         // Reject unsupported hosts before starting the background engine.
         // Dart handles canonicalization and resolves platform short links.

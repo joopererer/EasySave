@@ -440,7 +440,7 @@ class _PreviewPageState extends State<PreviewPage> {
 
     DevLog.write(
       'V16DL', // i18n:ignore 日志
-      'save plan post=${_post.id} selected=${_order.length} '
+      'save plan post=${DevLog.shortHash(_post.id)} selected=${_order.length} '
           'associate=${toAssociate.length} download=${toDownload.length}',
     );
 

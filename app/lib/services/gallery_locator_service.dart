@@ -1630,7 +1630,7 @@ class GalleryLocatorService extends ChangeNotifier {
     final store = db ?? await HistoryDb.instance();
     DevLog.write(
       'V16DL', // i18n:ignore 日志
-      'history write post=${post.id} source=associate-existing '
+      'history write post=${DevLog.shortHash(post.id)} source=associate-existing '
       'restoreDeleted=$restoreDeleted files=${files.length}',
     );
     await store.upsert(

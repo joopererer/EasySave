@@ -72,7 +72,7 @@ class _GenerationMeta {
   final String? candidateHash;
 
   String get previewFields =>
-      'platform=${platform ?? '-'} postId=${postId ?? '-'} '
+      'platform=${platform ?? '-'} postId=${postId == null ? '-' : DevLog.shortHash(postId!)} '
       'itemIndex=${itemIndex ?? -1} cand=${candidateHash ?? '-'}';
 
   PreviewHdEntry entry(_CacheGeneration generation) => PreviewHdEntry(
@@ -293,7 +293,7 @@ class _PreviewHdDisk {
   }) async {
     final candidate = PreviewHdCache.shortUrlHash(candidateUrl);
     final saveFields =
-        'platform=$platform postId=$postId itemIndex=$itemIndex cand=$candidate';
+        'platform=$platform postId=${DevLog.shortHash(postId)} itemIndex=$itemIndex cand=$candidate';
     final identity = _HdIdentity.of(platform, candidateUrl);
     final key = identity.key(platform, postId, itemIndex);
     final miss = PreviewHdLookupResult(
