@@ -1356,7 +1356,11 @@ class SelectPanelView(
 
     private fun acceptStillThumbnail(bitmap: Bitmap, generation: Int) {
         if (!previewCurrent(generation) || stillState == StillState.READY) return
-        if (!previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) return
+        if (!previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) {
+            // With unknown source dimensions the first thumbnail fixes the frame until HD.
+            if (cells[previewIndex].originalSize == null) return
+            stillFrame = null
+        }
         displayStill(bitmap)
     }
 
@@ -1401,8 +1405,7 @@ class SelectPanelView(
                         onHdDecodeFailed(index, path)
                         failStill()
                     } else {
-                        if (cells[index].originalSize == null &&
-                            !previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) {
+                        if (!previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) {
                             stillFrame = null
                         }
                         stillState = StillState.READY

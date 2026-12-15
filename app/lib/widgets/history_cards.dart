@@ -1641,6 +1641,7 @@ class ListPostRow extends StatelessWidget {
         ),
         if (useCaption && caption.isNotEmpty)
           HistorySearchSummary(
+            platform: record.platform,
             caption: caption,
             matches: matches,
             style: summaryStyle,

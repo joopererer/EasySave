@@ -73,6 +73,34 @@ final _instagramTopic = RegExp(
   caseSensitive: false,
 );
 
+/// Strip only the XHS topic suffix for display. Search offsets remain in the
+/// original caption, so translate both ends of each hit into display offsets.
+({String text, int Function(int) offset}) historyCaptionDisplay(
+  String platform,
+  String caption,
+) {
+  if (SiteRegistry.current.canonicalId(platform.trim().toLowerCase()) !=
+      'xhs') {
+    return (text: caption, offset: (i) => i);
+  }
+  final removed = <({int start, int end})>[];
+  final text = caption.replaceAllMapped(_xhsTopic, (match) {
+    final keep = 1 + match.group(1)!.length;
+    removed.add((start: match.start + keep, end: match.end));
+    return match[0]!.substring(0, keep);
+  });
+  int offset(int raw) {
+    var visible = raw;
+    for (final span in removed) {
+      if (span.start >= raw) break;
+      visible -= raw.clamp(span.start, span.end) - span.start;
+    }
+    return visible;
+  }
+
+  return (text: text, offset: offset);
+}
+
 List<String> historyCaptionTopics(String platform, String? caption) =>
     _historyCaptionTopicLocations(
       platform,

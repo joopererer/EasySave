@@ -224,16 +224,25 @@ abstract class SelectPanelStillPreviewAssertions(private val share: Boolean) {
         assertSame(hd, bitmap)
     }
 
-    @Test fun rejectsSquareMemoryAndAsyncCropsAndHasFailureWithoutAnyPlaceholder() {
+    @Test fun squareMemoryAndAsyncThumbnailsFillWidthUntilHdArrives() {
         mount()
-        show(thumb = scene(150,150))
-        assertNull(bitmap)
-        decoded(scene(150,150))
-        assertNull(bitmap)
+        val memory = scene(150,150)
+        show(thumb = memory)
+        val available = (image.parent as View).width
+        assertEquals(1170, available)
+        assertSame(memory, bitmap)
+        assertEquals(available, image.width)
+        assertEquals(available, image.height)
+        val async = scene(180,180)
+        decoded(async)
+        assertSame(async, bitmap)
+        assertEquals(available, image.width)
+        assertEquals(available, image.height)
+        assertEquals(ImageView.ScaleType.FIT_CENTER, image.scaleType)
         assertEquals(View.VISIBLE,spinner.visibility)
         bridge.reply(0,null)
         looper.idle()
-        assertNull(bitmap)
+        assertSame(async, bitmap)
         assertEquals("加载失败，点击重试",failure.text.toString())
         assertEquals(1,bridge.replies.size)
         failure.performClick()
@@ -241,6 +250,7 @@ abstract class SelectPanelStillPreviewAssertions(private val share: Boolean) {
         bridge.reply(1,fixture(scene(300,400)))
         finishDecode()
         assertEquals(300,bitmap!!.width)
+        assertEquals(available, image.width)
         assertEquals(1560,image.height)
     }
 

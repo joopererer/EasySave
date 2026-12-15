@@ -207,7 +207,10 @@ class _TagManagementPageState extends State<TagManagementPage> {
                                       ),
                                       _action(
                                         '删除',
-                                        colors.error,
+                                        AppTokens.selectionActionColor(
+                                          context,
+                                          HistorySelectionActionKind.delete,
+                                        ),
                                         _busy ? null : () => _delete(tag),
                                       ),
                                     ],

@@ -270,26 +270,63 @@ class HistorySearchMatches extends StatelessWidget {
 }
 
 const _excerptEllipsis = '…';
+final _summarySeparator = RegExp(r'[\s\p{P}]', unicode: true);
+
+int _summaryStart(String caption, List<int> boundaries, int first) {
+  final target = first - 12;
+  if (target <= 0) return 0;
+  // Start with the clause containing the first hit. If there is no break
+  // nearby, retain the usual 12-grapheme context instead of cutting a topic.
+  for (var i = first; i > 0 && i >= target - 12; i--) {
+    final at = boundaries[i];
+    if (_insideTopicSuffix(caption, at)) continue;
+    final previous = caption.substring(boundaries[i - 1], at);
+    // The opening # of the matched topic belongs to the hit itself.
+    if ((i < first - 1 && caption.startsWith('#', at)) ||
+        (previous == '#'
+            ? _insideTopicSuffix(caption, at - 1)
+            : _summarySeparator.hasMatch(previous))) {
+      return i;
+    }
+  }
+  return target;
+}
+
+bool _insideTopicSuffix(String text, int offset) {
+  const suffix = '[话题]#';
+  for (var i = 0; i < suffix.length && i <= offset; i++) {
+    if (text.startsWith(suffix, offset - i)) return true;
+  }
+  return false;
+}
 
 class HistorySearchSummary extends StatelessWidget {
   const HistorySearchSummary({
     super.key,
+    this.platform = '',
     required this.caption,
     required this.matches,
     required this.style,
   });
 
+  final String platform;
   final String caption;
   final List<HistoryFieldMatch> matches;
   final TextStyle style;
 
   @override
   Widget build(BuildContext context) {
-    final hits = [
-      for (final match in matches)
-        if (match.captionOffset case final int offset)
-          (start: offset + match.start, end: offset + match.end),
-    ]..sort((a, b) => a.start.compareTo(b.start));
+    final display = historyCaptionDisplay(platform, this.caption);
+    final caption = display.text;
+    final hits = <({int start, int end})>[];
+    for (final match in matches) {
+      final base = match.captionOffset;
+      if (base == null) continue;
+      final start = display.offset(base + match.start);
+      final end = display.offset(base + match.end);
+      if (end > start) hits.add((start: start, end: end));
+    }
+    hits.sort((a, b) => a.start.compareTo(b.start));
     if (hits.isEmpty) {
       return historySearchText(
         context,
@@ -328,14 +365,14 @@ class HistorySearchSummary extends StatelessWidget {
             ),
         ];
         final firstIndex = boundaryAtOrBefore(aligned.first.start);
-        var index = (firstIndex - 12).clamp(0, firstIndex);
+        var index = _summaryStart(caption, boundaries, firstIndex);
         final painter = TextPainter(
           textDirection: Directionality.of(context),
           textScaler: MediaQuery.textScalerOf(context),
           maxLines: 1,
         );
         try {
-          // Keep the first highlighted span on screen even when the 12
+          // Keep the first highlighted span on screen even when the aligned
           // preceding graphemes include newlines or especially wide glyphs.
           while (index < firstIndex) {
             final start = boundaries[index];
@@ -345,7 +382,10 @@ class HistorySearchSummary extends StatelessWidget {
               style: DefaultTextStyle.of(context).style.merge(style),
             );
             painter.layout(maxWidth: constraints.maxWidth);
-            if (!painter.didExceedMaxLines) break;
+            if (!painter.didExceedMaxLines &&
+                !_insideTopicSuffix(caption, start)) {
+              break;
+            }
             index++;
           }
         } finally {

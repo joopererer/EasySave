@@ -302,24 +302,36 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
                 ),
               ),
               const SizedBox(height: 14),
-              Text.rich(
-                TextSpan(
-                  children: [
-                    const TextSpan(text: '实心 '),
-                    WidgetSpan(
-                      alignment: PlaceholderAlignment.baseline,
-                      baseline: TextBaseline.alphabetic,
-                      child: Icon(Icons.check, size: 12, color: textSecondary),
-                    ),
-                    const TextSpan(
-                      text: ' = 全部都有　紫框 2/3 = 部分有（不动则保持）　虚线 = 都没有',
-                    ),
-                  ],
-                ),
+              DefaultTextStyle.merge(
                 style: TextStyle(
                   fontSize: 12,
                   height: 1.6,
                   color: textSecondary,
+                ),
+                child: Wrap(
+                  spacing: 12,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text('实心 '),
+                          Icon(Icons.check, size: 12, color: textSecondary),
+                          const Text(' = 全部都有'),
+                        ],
+                      ),
+                    ),
+                    const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('紫框 2/3 = 部分有（不动则保持）'),
+                    ),
+                    const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('虚线 = 都没有'),
+                    ),
+                  ],
                 ),
               ),
               if (overLimit.isNotEmpty) ...[
