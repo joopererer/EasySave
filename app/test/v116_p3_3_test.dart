@@ -538,11 +538,11 @@ void main() {
       // Verify exact phrasing for each key category.
       expect(
         freeSpaceSkipReasonLabel(FreeSpaceSkipReason.cloudTrashed),
-        '云端备份已被删除，已保留本机文件，并已重新开始备份',
+        '云端备份已移入回收站，已保留本机文件',
       );
       expect(
         freeSpaceSkipReasonLabel(FreeSpaceSkipReason.cloudNotFound),
-        '云端备份已被删除，已保留本机文件，并已重新开始备份',
+        '暂时无法找到云端备份，已保留本机文件',
       );
       expect(
         freeSpaceSkipReasonLabel(FreeSpaceSkipReason.notBackedUp),

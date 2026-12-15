@@ -172,6 +172,7 @@ class FreeSpaceResult {
     this.completedBatches = 0,
     this.skipReasons = const {},
     this.fileOutcomes = const [],
+    this.requeuedAssetIds = const {},
   });
 
   final bool unsupportedPlatform;
@@ -186,6 +187,7 @@ class FreeSpaceResult {
   final int completedBatches;
   final Map<String, int> skipReasons;
   final List<FreeSpaceFileOutcome> fileOutcomes;
+  final Set<String> requeuedAssetIds;
 
   FreeSpaceSummary get summary => FreeSpaceSummary(fileOutcomes);
 }
@@ -398,6 +400,54 @@ class FreeSpaceService {
     return digest.substring(0, 12);
   }
 
+  /// Shared by the UI estimate, candidate scan and final release preflight.
+  /// The media hashes are checked online immediately before deletion.
+  static Map<String, String> recoveryBlockers(
+    HistoryRecord record,
+    int index,
+    DriveUploadJobStatus? Function(String) jobFor,
+    bool Function(String) restoring,
+  ) {
+    final files = record.files.where((f) => f.itemIndex == index).toList();
+    final kind = DriveBackupCoordinator.restoreKind(record, index);
+    final prefix = '${record.postKey}#$index';
+    final issues = <String, String>{};
+    final ids = <String>{};
+    void check(String asset, {HistoryFile? file}) {
+      final job = jobFor(asset);
+      final id = job?.driveFileId?.trim() ?? '';
+      if (restoring(asset) || (job != null && _isUploadActive(job.state))) {
+        issues[asset] = FreeSpaceSkipReason.transferInProgress;
+      } else if (job == null || job.state != DriveBackupState.done ||
+          id.isEmpty || !ids.add(id) ||
+          (job.fileName.trim().isEmpty && (file?.filename.trim().isEmpty ?? true))) {
+        issues[asset] = FreeSpaceSkipReason.notBackedUp;
+      } else if (kind == RestoreKind.live &&
+          job.expectedSize <= 0 && (file?.size ?? 0) <= 0) {
+        issues[asset] = FreeSpaceSkipReason.livePairIncomplete;
+      }
+    }
+
+    if (kind == RestoreKind.ambiguous ||
+        (kind == RestoreKind.live && files.any((f) =>
+            isDeletedHistoryFile(f) || isCloudOnlyHistoryFile(f)))) {
+      return {
+        for (final file in files)
+          DriveBackupCoordinator.assetIdForFile(record, file):
+              FreeSpaceSkipReason.livePairIncomplete,
+      };
+    }
+    for (final file in files) {
+      check(DriveBackupCoordinator.assetIdForFile(record, file), file: file);
+    }
+    final xmp = '$prefix:xmp';
+    if (jobFor(xmp) != null ||
+        (kind == RestoreKind.live && files.any(DriveBackupCoordinator.expectsSidecar))) {
+      check(xmp);
+    }
+    return issues;
+  }
+
   /// Synchronous local-only eligibility check for UI entry points and the
   /// confirmation dialog. Enforces Live-photo group atomicity without touching
   /// the network or MediaStore.
@@ -433,20 +483,10 @@ class FreeSpaceService {
           .toList();
       if (nonCloudOnly.isEmpty) continue;
 
-      final xmpAssetId = '${record.platform}:${record.postId}#$itemIndex:xmp';
-      final xmpJob = coord.jobForAssetId(xmpAssetId);
-      if (xmpJob != null) {
-        final xmpActive =
-            _isUploadActive(xmpJob.state) ||
-            coord.isRestoringAsset(xmpAssetId) ||
-            coord.isRestoreWaitingWifi(xmpAssetId) ||
-            coord.isRestoreWaitingNetwork(xmpAssetId);
-        final xmpDriveId = xmpJob.driveFileId?.trim() ?? '';
-        if (xmpActive ||
-            xmpJob.state != DriveBackupState.done ||
-            xmpDriveId.isEmpty) {
-          continue;
-        }
+      if (recoveryBlockers(record, itemIndex, coord.jobForAssetId,
+          (id) => coord.isRestoringAsset(id) || coord.isRestoreWaitingWifi(id) ||
+              coord.isRestoreWaitingNetwork(id)).isNotEmpty) {
+        continue;
       }
 
       var groupOk = true;
@@ -850,7 +890,7 @@ class FreeSpaceService {
           skipReason: reason,
         ),
       );
-      final sourceRole = role ?? DriveBackupCoordinator.roleForFile(file);
+      final sourceRole = role ?? DriveBackupCoordinator.roleForFile(file, record);
       final group = shortHash('${record.postKey}#${file.itemIndex}');
       DevLog.write('FREE', 'verify_skip run=$run post=${shortHash(record.postKey)} '
           'group=$group asset=${shortHash(assetId)} role=$sourceRole stage=$stage reason=$reason');
@@ -880,22 +920,12 @@ class FreeSpaceService {
         final groupKey = '${record.postKey}#$itemIndex';
         if (isLiveGroup) liveGroups.add(groupKey);
 
+        final blockers = recoveryBlockers(
+          record, itemIndex, (id) => mediaJobsByAssetId[id], restoringFn,
+        );
         final xmpAssetId = '$groupKey:xmp';
-        final xmpJob = mediaJobsByAssetId[xmpAssetId];
-        String? xmpIssue;
-        String? xmpDriveId;
-        if (xmpJob != null) {
-          final xmpActive =
-              _isUploadActive(xmpJob.state) || restoringFn(xmpAssetId);
-          xmpDriveId = xmpJob.driveFileId?.trim();
-          if (xmpActive ||
-              xmpJob.state != DriveBackupState.done ||
-              xmpDriveId == null ||
-              xmpDriveId.isEmpty) {
-            xmpIssue = xmpActive ? FreeSpaceSkipReason.transferInProgress
-                : FreeSpaceSkipReason.notBackedUp;
-          }
-        }
+        final xmpIssue = blockers[xmpAssetId];
+        final xmpDriveId = mediaJobsByAssetId[xmpAssetId]?.driveFileId?.trim();
 
         final groupReasons = <String, String>{};
         final groupCandidates = <_CandidateFile>[];
@@ -922,23 +952,19 @@ class FreeSpaceService {
             continue;
           }
           final job = mediaJobsByAssetId[assetId];
-          final uploading = job != null && _isUploadActive(job.state);
-          final restoring = restoringFn(assetId);
           final downloading = await activeDlFn(
             record.platform,
             record.postId,
             f.itemIndex,
             f.isImage,
           );
-          if (uploading || restoring || downloading) {
+          if (downloading) {
             groupReasons[fileKey] = FreeSpaceSkipReason.transferInProgress;
             continue;
           }
           final driveId = job?.driveFileId?.trim() ?? '';
-          if (job == null ||
-              job.state != DriveBackupState.done ||
-              driveId.isEmpty) {
-            groupReasons[fileKey] = FreeSpaceSkipReason.notBackedUp;
+          if (blockers.containsKey(assetId)) {
+            groupReasons[fileKey] = blockers[assetId]!;
             continue;
           }
           groupCandidates.add(
@@ -980,6 +1006,7 @@ class FreeSpaceService {
       }
     }
 
+    final requeuedAssetIds = <String>{};
     final totalInitialCandidates = skippedFiles() + candidates.length;
     FreeSpaceResult finishVerification({bool cancelled = false}) {
       if (cancelled) markRemaining();
@@ -988,6 +1015,7 @@ class FreeSpaceService {
         totalCandidates: totalInitialCandidates,
         skippedCount: skippedFiles(),
         skipReasons: skipCounts,
+        requeuedAssetIds: requeuedAssetIds,
         fileOutcomes: outcomes,
       );
     }
@@ -1068,7 +1096,7 @@ class FreeSpaceService {
         failedCandidates[c] = FreeSpaceSkipReason.cloudError;
         continue;
       }
-      if (!meta.ok) {
+      if (!meta.ok || meta.trashed) {
         final reason = switch (meta.status) {
           'cloud_not_found' => FreeSpaceSkipReason.cloudNotFound,
           'cloud_trashed' => FreeSpaceSkipReason.cloudTrashed,
@@ -1083,7 +1111,13 @@ class FreeSpaceService {
       }
       if (c.xmpDriveFileId != null) {
         final xmpMeta = metaByDriveId[c.xmpDriveFileId!];
-        if (xmpMeta == null || !xmpMeta.ok) {
+        final xmpJob = mediaJobsByAssetId['${c.groupKey}:xmp'];
+        final expectedMd5 = xmpJob?.md5?.trim().toLowerCase();
+        if (xmpMeta == null || !xmpMeta.ok || xmpMeta.trashed ||
+            (xmpMeta.size ?? 0) <= 0 || (xmpMeta.md5Checksum?.isEmpty ?? true) ||
+            xmpMeta.size != xmpJob?.expectedSize ||
+            (expectedMd5 != null && expectedMd5.isNotEmpty &&
+                expectedMd5 != xmpMeta.md5Checksum?.trim().toLowerCase())) {
           final reason = xmpMeta?.status == 'cloud_not_found'
               ? FreeSpaceSkipReason.cloudNotFound
               : xmpMeta?.status == 'cloud_trashed'
@@ -1116,6 +1150,11 @@ class FreeSpaceService {
       }
       if (!md5Res.ok || (md5Res.md5?.trim().isEmpty ?? true)) {
         failedCandidates[c] = FreeSpaceSkipReason.md5Unavailable;
+        continue;
+      }
+      if (c.isLiveGroup && c.file.isImage && c.xmpDriveFileId == null &&
+          md5Res.sidecarRequired != false) {
+        failedCandidates[c] = FreeSpaceSkipReason.livePairIncomplete;
         continue;
       }
       final localSize = md5Res.size ?? c.file.size ?? 0;
@@ -1151,6 +1190,9 @@ class FreeSpaceService {
         handoffActions = const <String, String>{};
       }
       for (final entry in handoffActions.entries) {
+        if (entry.value == 'requeued' && cloudMissingAssets.contains(entry.key)) {
+          requeuedAssetIds.add(entry.key);
+        }
         DevLog.write(
           'FREE',
           'cloud_missing_handoff asset=${shortHash(entry.key)} action=${entry.value}',
@@ -1466,6 +1508,7 @@ class FreeSpaceService {
       totalBatches: totalBatches,
       completedBatches: completedBatches,
       skipReasons: skipCounts,
+      requeuedAssetIds: requeuedAssetIds,
       fileOutcomes: outcomes,
     );
   }
@@ -1571,19 +1614,9 @@ class FreeSpaceService {
 
         final isLiveGroup =
             groupFiles.length > 1 || groupFiles.any((f) => f.pairId != null);
-        final groupKey = '${record.platform}:${record.postId}#$itemIndex';
-
-        final xmpAssetId = '$groupKey:xmp';
-        final xmpJob = mediaJobsByAssetId[xmpAssetId];
-        if (xmpJob != null) {
-          final xmpActive =
-              _isUploadActive(xmpJob.state) || restoringFn(xmpAssetId);
-          final xmpDriveId = xmpJob.driveFileId?.trim() ?? '';
-          if (xmpActive ||
-              xmpJob.state != DriveBackupState.done ||
-              xmpDriveId.isEmpty) {
-            continue;
-          }
+        if (recoveryBlockers(record, itemIndex, (id) => mediaJobsByAssetId[id],
+            restoringFn).isNotEmpty) {
+          continue;
         }
 
         final eligibleFiles = <HistoryFile>[];
@@ -1602,19 +1635,9 @@ class FreeSpaceService {
           }
           final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
           final job = mediaJobsByAssetId[assetId];
-          final uploading = job != null && _isUploadActive(job.state);
-          final restoring = restoringFn(assetId);
           final dlKey =
               '${record.platform}:${record.postId}#${f.itemIndex}:${f.isImage}';
-          if (uploading || restoring || activeDownloadKeys.contains(dlKey)) {
-            break;
-          }
-          final driveId = job?.driveFileId?.trim() ?? '';
-          if (job == null ||
-              job.state != DriveBackupState.done ||
-              driveId.isEmpty) {
-            break;
-          }
+          if (job == null || activeDownloadKeys.contains(dlKey)) break;
           eligibleFiles.add(f);
           final fBytes = f.size ?? job.expectedSize;
           if (fBytes > 0) groupBytes += fBytes;

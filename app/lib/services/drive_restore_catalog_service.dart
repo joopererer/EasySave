@@ -490,6 +490,10 @@ class DriveRestoreCatalogService {
         }
       }
 
+      final liveIndices = {
+        for (final file in cp.files)
+          if (file.role == 'live_video') file.itemIndex,
+      };
       final fileMap = <String, HistoryFile>{};
       final metaByIndex =
           <
@@ -501,6 +505,10 @@ class DriveRestoreCatalogService {
         if (pf.role == 'xmp') continue;
         final fKey = '${pf.itemIndex}_${pf.isImage}';
         final lf = localFileByKey[fKey];
+        final pairId = liveIndices.contains(pf.itemIndex)
+            ? (lf?.pairId ?? localFileByKey['${pf.itemIndex}_${!pf.isImage}']?.pairId ??
+                '${cp.postId}#${pf.itemIndex}')
+            : lf?.pairId;
         final cm =
             mediaByDriveId[pf.driveFileId] ?? mediaByAssetId[pf.assetId];
         final resolvedDriveId = cm?.fileId.isNotEmpty == true
@@ -542,9 +550,7 @@ class DriveRestoreCatalogService {
             assetId: lf?.assetId ?? (pf.assetId.isNotEmpty ? pf.assetId : null),
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? (lf?.pairId ?? '${cp.postId}#${pf.itemIndex}')
-                : lf?.pairId,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.deleted,
@@ -572,9 +578,7 @@ class DriveRestoreCatalogService {
             assetId: lf?.assetId ?? (pf.assetId.isNotEmpty ? pf.assetId : null),
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? (lf?.pairId ?? '${cp.postId}#${pf.itemIndex}')
-                : lf?.pairId,
+            pairId: pairId,
             size: matchedGallery.size > 0 ? matchedGallery.size : resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.found,
@@ -593,9 +597,7 @@ class DriveRestoreCatalogService {
             assetId: pf.assetId.isNotEmpty ? pf.assetId : null,
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? '${cp.postId}#${pf.itemIndex}'
-                : null,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.deleted,
@@ -611,9 +613,7 @@ class DriveRestoreCatalogService {
             assetId: pf.assetId.isNotEmpty ? pf.assetId : lf?.assetId,
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? (lf?.pairId ?? '${cp.postId}#${pf.itemIndex}')
-                : lf?.pairId,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.cloudOnly,
@@ -630,7 +630,7 @@ class DriveRestoreCatalogService {
             assetId: lf?.assetId ?? (pf.assetId.isNotEmpty ? pf.assetId : null),
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: lf?.pairId,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.notFound,
@@ -822,7 +822,7 @@ class DriveRestoreCatalogService {
       for (final fEntry in shadowFiles.entries) {
         final sf = fEntry.value;
         final rf = realFiles[fEntry.key];
-        final role = DriveBackupCoordinator.roleForFile(sf);
+        final role = DriveBackupCoordinator.roleForFile(sf, sr);
         if (rf == null) {
           addedCount++;
           pushDetail(
@@ -891,7 +891,7 @@ class DriveRestoreCatalogService {
               postId: rr.postId,
               platform: rr.platform,
               itemIndex: rf.itemIndex,
-              role: DriveBackupCoordinator.roleForFile(rf),
+              role: DriveBackupCoordinator.roleForFile(rf, rr),
               realState: rf.status.name,
               shadowState: 'absent',
               diffFields: const ['file'],
@@ -1207,7 +1207,7 @@ class DriveRestoreCatalogService {
           deletedFilesInActivePostsCount++;
         }
         if (driveId != null) {
-          final role = DriveBackupCoordinator.roleForFile(f);
+          final role = DriveBackupCoordinator.roleForFile(f, r);
           final canonical = DriveBackupCoordinator.badgeKey(
             r.platform,
             r.postId,

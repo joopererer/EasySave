@@ -893,7 +893,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         ),
         itemIndex: rawIndex,
         isImage: coverFile.isImage,
-        cloudAssetId: cloudId == null
+        cloudAssetId: cloudId == null && !isCloudOnlyHistoryFile(coverFile)
             ? null
             : DriveBackupCoordinator.assetIdForFile(record, coverFile),
         cloudDriveFileId: cloudId,
@@ -1226,6 +1226,13 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       return;
     }
     if (!mounted) return;
+    if (nextStatus == null &&
+        !DriveBackupCoordinator.instance.isRestoringAsset(item.cloudAssetId)) {
+      setState(() {
+        _pendingRecoverItems.remove(item.itemIndex);
+        _sawQueueActiveItems.remove(item.itemIndex);
+      });
+    }
     if (nextStatus != null) {
       setState(() {
         if (nextStatus == FileStatus.found) {
@@ -1319,9 +1326,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
         final waitingWifi = drive.isRestoreWaitingWifi(it.cloudAssetId);
         final waitingNetwork = drive.isRestoreWaitingNetwork(it.cloudAssetId);
         final restoring = _isRecoverInProgress(it, drive, downloading: false);
-        final disabled = missing || restoring;
+        final disabled = restoring;
         final pillLabel = missing
-            ? '☁ 云端文件已删除'
+            ? '☁ 暂时无法访问 · 重试'
             : waitingWifi
             ? '☁ 等待 Wi-Fi'
             : waitingNetwork

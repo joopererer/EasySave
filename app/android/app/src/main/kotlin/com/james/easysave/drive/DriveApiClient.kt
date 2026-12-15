@@ -97,6 +97,7 @@ data class DriveExistingFile(
     val id: String,
     val size: Long,
     val md5Checksum: String?,
+    val name: String? = null,
 )
 
 data class DriveStorageQuota(
@@ -244,7 +245,7 @@ class DriveApiClient(
                 "q",
                 "appProperties has { key='assetId' and value='$escaped' } and trashed=false and $kindQuery",
             )
-            .addQueryParameter("fields", "files(id,size,md5Checksum)")
+            .addQueryParameter("fields", "files(id,size,md5Checksum,name)")
             .addQueryParameter("spaces", "drive")
             .addQueryParameter("pageSize", "1")
             .build()
@@ -266,7 +267,7 @@ class DriveApiClient(
             if (id.isBlank()) return null
             val size = obj.optString("size", "0").toLongOrNull() ?: 0L
             val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
-            return DriveExistingFile(id = id, size = size, md5Checksum = md5)
+            return DriveExistingFile(id = id, size = size, md5Checksum = md5, name = obj.optString("name"))
         }
     }
 

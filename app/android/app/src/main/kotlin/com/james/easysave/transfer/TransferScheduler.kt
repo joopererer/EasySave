@@ -1,6 +1,7 @@
 package com.james.easysave.transfer
 
 import android.os.Looper
+import com.james.easysave.drive.DriveLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -764,7 +765,7 @@ class TransferScheduler(
     private fun expectedPairSize(job: TransferJob): Int {
         val dir = transfersDir ?: return 2
         val source = TransferMeta.read(java.io.File(dir, "${job.jobId}.meta"))?.driveRestore
-        return source?.optInt("groupSize", 3)?.coerceAtLeast(3) ?: 2
+        return source?.optInt("groupSize", 3)?.coerceIn(2, 3) ?: 2
     }
 
     private fun findPairPartners(job: TransferJob): List<TransferJob> {
@@ -1140,6 +1141,13 @@ class TransferScheduler(
     }
 
     private fun emitStateChange(jobId: String, from: JobState, to: JobState, reason: String?, retryCount: Int) {
+        if (jobId.startsWith("drive-restore-") && to.isTerminal) {
+            val payload = transfersDir?.let { TransferMeta.read(java.io.File(it, "$jobId.meta")) }?.driveRestore
+            val asset = payload?.optString("assetId").orEmpty()
+            val role = asset.substringAfterLast(':').takeIf { it in setOf("main", "live_video", "xmp") } ?: "unknown"
+            val req = DriveLog.shortHash(jobId.substringBeforeLast('-'))
+            DriveLog.d("[RESTORE] restore_finish req=$req asset=${DriveLog.shortHash(asset)} role=$role reason=${to.value} count=1")
+        }
         eventListener?.invoke(TransferEvent.StateChanged(jobId, from, to, reason, retryCount))
     }
 

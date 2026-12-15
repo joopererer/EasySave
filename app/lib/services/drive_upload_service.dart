@@ -789,6 +789,7 @@ class DriveFileMetadata {
 class MediaMd5Result {
   const MediaMd5Result({
     required this.ok,
+    this.sidecarRequired,
     this.md5,
     this.size,
     this.reason,
@@ -799,8 +800,11 @@ class MediaMd5Result {
   final int? size;
   final String? reason;
 
+  final bool? sidecarRequired;
+
   factory MediaMd5Result.fromMap(Map<Object?, Object?> map) {
     return MediaMd5Result(
+      sidecarRequired: map['sidecarRequired'] as bool?,
       ok: map['ok'] as bool? ?? false,
       md5: map['md5'] as String?,
       size: (map['size'] as num?)?.toInt(),

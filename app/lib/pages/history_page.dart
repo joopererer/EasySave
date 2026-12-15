@@ -23,6 +23,7 @@ import '../services/creator_sort.dart';
 import '../services/download_manager.dart';
 import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
+import '../services/drive_restore_request.dart';
 import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/free_space_service.dart';
@@ -2301,40 +2302,59 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     List<(HistoryRecord, HistoryFile)> files,
   ) async {
     if (files.isEmpty) return;
-    final pendingAssetIds = <String>[
+    final pendingAssetIds = <String>{
       for (final (record, file) in files)
-        DriveBackupCoordinator.assetIdForFile(record, file),
-    ];
-    DriveBackupCoordinator.instance.markRestorePending(pendingAssetIds);
+        for (final member in record.files)
+          if (member.itemIndex == file.itemIndex)
+            DriveBackupCoordinator.assetIdForFile(record, member),
+    };
+    final coordinator = DriveBackupCoordinator.instance;
+    if (pendingAssetIds.any(coordinator.isRestoringAsset)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(restoreRejectionMessage('already_restoring'))),
+      );
+      return;
+    }
+    coordinator.markRestorePending(pendingAssetIds);
     String message;
     try {
-      final ids = await TransferClient().enqueueDriveRestore([
-        for (final (record, file) in files)
-          {
-            'platform': record.platform,
-            'postId': record.postId,
-            'itemIndex': file.itemIndex,
-            'role': DriveBackupCoordinator.roleForFile(file),
-            'live': file.pairId != null,
-            'filename': file.filename,
-            'savedAt': file.savedAt,
-            'mime':
-                file.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(file),
-          },
-      ]);
+      final ids = await enqueueRestoreGroups(
+        files,
+        enqueue: TransferClient().enqueueDriveRestore,
+        confirmMissingXmp: () async {
+          if (!mounted) return false;
+          return await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('只恢复照片和视频？'),
+                  content: const Text(
+                    '暂时无法获取来源信息文件（XMP）。恢复后仍可在 EasySave 中播放实况，部分来源信息可能缺失。系统相册可能分开显示照片和视频。',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('取消'),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Text('只恢复照片和视频'),
+                    ),
+                  ],
+                ),
+              ) ?? false;
+        },
+      );
+      if (ids == null) {
+        DriveBackupCoordinator.instance.clearRestorePending(pendingAssetIds);
+        return;
+      }
       if (ids.isEmpty) {
         DriveBackupCoordinator.instance.clearRestorePending(pendingAssetIds);
       }
       message = ids.isEmpty ? '没有可恢复的文件' : '已加入从云端恢复队列';
     } on PlatformException catch (error) {
       DriveBackupCoordinator.instance.clearRestorePending(pendingAssetIds);
-      message = switch (error.code) {
-        'storage_full' => '存储空间不足，恢复未开始',
-        'cloud_missing' => '云端文件已删除',
-        'needs_auth' => '请重新连接 Google Drive',
-        'missing_metadata' => '恢复所需的云端文件信息不完整',
-        _ => '无法开始从云端恢复',
-      };
+      message = restoreRejectionMessage(error.code);
     } catch (_) {
       message = '无法开始从云端恢复';
     }
@@ -4463,8 +4483,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               localPresent: true,
             ) ||
             local;
-      } else if (DriveBackupCoordinator.instance.cloudFileId(record, file) !=
-              null &&
+      } else if ((isCloudOnlyHistoryFile(file) ||
+              DriveBackupCoordinator.instance.cloudFileId(record, file) != null) &&
           !DriveBackupCoordinator.instance.isRestoringAsset(
             DriveBackupCoordinator.assetIdForFile(record, file),
           )) {

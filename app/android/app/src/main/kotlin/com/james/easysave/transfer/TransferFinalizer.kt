@@ -430,7 +430,10 @@ class TransferFinalizer(
                 restoreSources.size != items.size ||
                     restoreSources.values.any { it.groupSize != items.size } ||
                     restoreSources.values.map { it.assetId.substringBeforeLast(':') to it.accountKey }.distinct().size != 1 ||
-                    restoreSources.values.map { it.role }.toSet() != setOf("main", "live_video", "xmp")
+                    restoreSources.values.map { it.fileId }.distinct().size != items.size ||
+                    restoreSources.values.map { it.role }.sorted() !in listOf(
+                        listOf("live_video", "main"), listOf("live_video", "main", "xmp"),
+                    )
                 )) return PairFinalizeOutcome.Failed("invalid_restore_group")
 
         val relativePath = ExportNames.albumPath("EasySave")

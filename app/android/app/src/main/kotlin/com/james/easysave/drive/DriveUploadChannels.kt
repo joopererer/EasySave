@@ -1131,7 +1131,7 @@ object DriveUploadChannels {
                                 totalBytes += n
                             }
                             val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes)
+                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes, "sidecarRequired" to info.sidecarRequired)
                         } ?: mapOf("ok" to false, "reason" to "open_failed")
                     } catch (_: Throwable) {
                         mapOf("ok" to false, "reason" to "read_failed")

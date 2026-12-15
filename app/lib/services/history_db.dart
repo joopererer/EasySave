@@ -1929,7 +1929,19 @@ class HistoryDb {
       );
       if (index < 0) return null;
       final original = files[index];
-      files[index] = original.copyWith(
+      final kind = DriveBackupCoordinator.restoreKind(record, original.itemIndex);
+      if (kind == RestoreKind.ambiguous) return null;
+      if (kind == RestoreKind.live) {
+        final pair = files.where((f) => f.itemIndex == original.itemIndex);
+        final id = pair.map((f) => f.pairId).whereType<String>()
+            .where((id) => id.isNotEmpty).firstOrNull ?? '$postId#${original.itemIndex}';
+        for (var i = 0; i < files.length; i++) {
+          if (files[i].itemIndex == original.itemIndex) {
+            files[i] = files[i].copyWith(pairId: id);
+          }
+        }
+      }
+      files[index] = files[index].copyWith(
         status: FileStatus.found,
         driveFileId: driveFileId,
         filename: filename,
@@ -3067,7 +3079,7 @@ class HistoryDb {
           final backup = matches.single;
           if (backup.platform != record.platform ||
               backup.postId != record.postId ||
-              backup.role != DriveBackupCoordinator.roleForFile(file) ||
+              backup.role != DriveBackupCoordinator.roleForFile(file, record) ||
               backup.itemIndex == file.itemIndex) {
             continue;
           }

@@ -8,11 +8,11 @@ import '../services/free_space_service.dart';
 import '../services/history_db.dart';
 
 /// User-facing explanation for each [FreeSpaceSkipReason].
-String freeSpaceSkipReasonLabel(String reason) {
+String freeSpaceSkipReasonLabel(String reason, {bool requeued = false}) {
+  final suffix = requeued ? '并重新备份' : '';
   return switch (reason) {
-    FreeSpaceSkipReason.cloudTrashed ||
-    FreeSpaceSkipReason.cloudNotFound =>
-      '云端备份已被删除，已保留本机文件，并已重新开始备份',
+    FreeSpaceSkipReason.cloudTrashed => '云端备份已移入回收站，已保留本机文件$suffix',
+    FreeSpaceSkipReason.cloudNotFound => '暂时无法找到云端备份，已保留本机文件$suffix',
     FreeSpaceSkipReason.notBackedUp => '尚未备份到 Google Drive',
     FreeSpaceSkipReason.sizeMismatch ||
     FreeSpaceSkipReason.md5Mismatch =>
@@ -429,6 +429,7 @@ class FreeSpaceResultSheet extends StatelessWidget {
                         for (final outcome in skipped)
                           _SkippedOutcomeTile(
                             outcome: outcome,
+                            requeued: result.requeuedAssetIds.contains(outcome.assetId),
                             file:
                                 fileLookup['${outcome.recordId}:${outcome.fileKey}'],
                             thumbBuilder: skippedThumbBuilder,
@@ -454,17 +455,22 @@ class FreeSpaceResultSheet extends StatelessWidget {
 class _SkippedOutcomeTile extends StatelessWidget {
   const _SkippedOutcomeTile({
     required this.outcome,
+    required this.requeued,
     required this.file,
     this.thumbBuilder,
   });
 
   final FreeSpaceFileOutcome outcome;
+  final bool requeued;
   final HistoryFile? file;
   final Widget Function(HistoryFile? file)? thumbBuilder;
 
   @override
   Widget build(BuildContext context) {
-    final reasonText = freeSpaceSkipReasonLabel(outcome.skipReason ?? '');
+    final reasonText = freeSpaceSkipReasonLabel(
+      outcome.skipReason ?? '',
+      requeued: requeued,
+    );
     final filename = file?.filename;
     return ListTile(
       contentPadding: EdgeInsets.zero,

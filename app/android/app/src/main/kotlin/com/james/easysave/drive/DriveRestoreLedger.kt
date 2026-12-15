@@ -16,8 +16,18 @@ internal class DriveRestoreLedger(private val store: DriveUploadStore) {
         if (file.assetId != source.assetId || file.driveFileId != source.fileId ||
             assetId != source.assetId || file.mediaId.isBlank()) return null
         val existing = store.getJob(source.assetId)
-        if (existing != null && (existing.kind != DriveUploadJob.KIND_MEDIA ||
-                existing.driveFileId != source.fileId || existing.state != DriveJobState.DONE)) return null
+        if (existing != null) {
+            if (existing.kind != DriveUploadJob.KIND_MEDIA || existing.role != source.role) return null
+            val unchanged = existing.state == DriveJobState.DONE && existing.driveFileId == source.fileId
+            if (!unchanged) {
+                // A missing binding may only be repaired from the exact refreshed
+                // catalog entry, after the verified media was actually published.
+                if (existing.state != DriveJobState.CLOUD_MISSING) return null
+                val remote = store.getRemoteMediaCache(source.fileId) ?: return null
+                if (remote.trashed || remote.assetId != assetId || remote.size != source.size ||
+                    !remote.md5.equals(source.md5, ignoreCase = true)) return null
+            }
+        }
 
         val updated = (existing ?: DriveUploadJob(
             assetId = assetId,
@@ -35,7 +45,11 @@ internal class DriveRestoreLedger(private val store: DriveUploadStore) {
             driveFileId = source.fileId,
             queueHidden = true,
             md5 = source.md5,
-        )).copy(mediaId = file.mediaId, updatedAt = System.currentTimeMillis())
+        )).copy(
+            mediaId = file.mediaId, updatedAt = System.currentTimeMillis(),
+            state = DriveJobState.DONE, driveFileId = source.fileId, reason = null,
+            expectedSize = source.size, uploadedBytes = source.size, md5 = source.md5,
+        )
         store.upsertJob(updated)
         return updated
     }

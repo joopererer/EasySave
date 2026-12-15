@@ -39,6 +39,7 @@ data class PresentMediaInfo(
     val size: Long,
     val mimeType: String,
     val displayName: String,
+    val sidecarRequired: Boolean? = null,
 )
 
 class MediaStoreBridge(private val context: Context) {
@@ -116,6 +117,9 @@ class MediaStoreBridge(private val context: Context) {
                     size = size,
                     mimeType = mimeType,
                     displayName = displayName,
+                    sidecarRequired = relPath?.takeIf { it.isNotBlank() }?.let {
+                        it.trim('/').equals(C2paStoragePolicy.RELATIVE_PATH.trim('/'), ignoreCase = true)
+                    },
                 )
             } catch (_: Exception) {
                 null
