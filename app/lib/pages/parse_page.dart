@@ -1506,6 +1506,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
               postItem,
               index: i,
               cachePostId: record.postId,
+              fromSavedPost: true,
               status: FileStatus.unknown,
             ),
           );

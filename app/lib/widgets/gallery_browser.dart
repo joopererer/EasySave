@@ -134,6 +134,7 @@ class GalleryBrowserItem {
     this.isGif = false,
     this.asset,
     this.liveVideoAsset,
+    this.fromSavedPost = false,
     this.status = FileStatus.found,
     this.missing = false,
     this.filename,
@@ -163,6 +164,7 @@ class GalleryBrowserItem {
     String? cachePostId,
     AssetEntity? asset,
     AssetEntity? liveVideoAsset,
+    bool fromSavedPost = false,
     FileStatus status = FileStatus.found,
     bool missing = false,
     String? filename,
@@ -182,6 +184,7 @@ class GalleryBrowserItem {
     cacheItemIndex: item.cacheItemIndex ?? index,
     asset: asset,
     liveVideoAsset: liveVideoAsset,
+    fromSavedPost: fromSavedPost,
     status: status,
     missing: missing,
     filename: filename ?? item.localFilename,
@@ -205,6 +208,14 @@ class GalleryBrowserItem {
   final bool isGif;
   final AssetEntity? asset;
   final AssetEntity? liveVideoAsset;
+  final bool fromSavedPost;
+
+  bool get localPlaybackOnly =>
+      fromSavedPost || status == FileStatus.cloudOnly ||
+      cloudAssetId != null || cloudDriveFileId != null;
+
+  bool get hasMotion => type == 'video' || type == 'live' || isGif;
+
   final FileStatus status;
 
   /// The album answered and this item is not on the device any more ("不在本机").
@@ -703,6 +714,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             post.items[i],
             index: i,
             cachePostId: record.postId,
+            fromSavedPost: true,
           ),
       ];
       return (items: items, initial: 0);
@@ -854,6 +866,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     items.add(
       GalleryBrowserItem(
         index: zeroBased,
+        fromSavedPost: true,
         cachePostId: record.postId,
         mediaId: coverFile.mediaId,
         type: itemType,
@@ -1252,6 +1265,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             isGif: item.isGif,
             asset: item.asset,
             liveVideoAsset: item.liveVideoAsset,
+            fromSavedPost: item.fromSavedPost,
             status: nextStatus!,
             missing: false,
             filename: item.filename,
@@ -1546,6 +1560,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   Future<void> _loadRemoteFileSize(String key, GalleryBrowserItem item) async {
+    if (item.localPlaybackOnly && item.hasMotion) return;
     if (item.index != _currentItem?.index) return;
     if (_remoteSizeRequested.contains(item.index)) return;
     _remoteSizeRequested.add(item.index);
@@ -3691,6 +3706,11 @@ class _ThumbnailImage extends StatelessWidget {
   }
 }
 
+@visibleForTesting
+var galleryNetworkPreview = networkPreviewController;
+
+const _downloadToPlay = '下载到本机后可播放';
+
 class _BrowserItemView extends StatefulWidget {
   const _BrowserItemView({
     super.key,
@@ -3829,7 +3849,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
     if (widget.item.status == FileStatus.found ||
         widget.item.url.startsWith('http')) {
-      if (widget.item.isGif || widget.item.type == 'video') {
+      if ((widget.item.isGif || widget.item.type == 'video') &&
+          (!widget.item.localPlaybackOnly || widget.item.asset != null)) {
         _initVideo();
       }
     }
@@ -3897,6 +3918,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   /// local pair comes from the album and needs no preparation.
   bool _needsRemoteLiveClip(GalleryBrowserItem item) =>
       item.type == 'live' &&
+      !item.localPlaybackOnly &&
       item.liveVideoAsset == null &&
       (item.videoUrl?.startsWith('http') ?? false);
 
@@ -3981,7 +4003,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       }
     }
     final videoUrl = item.videoUrl;
-    if (videoUrl == null || videoUrl.isEmpty) {
+    if (item.localPlaybackOnly || videoUrl == null || videoUrl.isEmpty) {
       throw const FileSystemException('LIVE_CLIP_MISSING');
     }
     final controller = await _createPlayerController(videoUrl);
@@ -4038,29 +4060,22 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       VideoPlayerController controller;
       // A still can never be played as a video. The row's asset must be a
       // movie: when an older file of the same album sequence answered the
-      // lookup (an `…_1.jpg` cover next to the new `…_1.mp4`), fall through to
-      // the motion clip or the network instead of handing the still to the
-      // decoder, which is what produced "播放失败".
+      // lookup, never hand it to the decoder. Only new post previews
+      // may fetch a platform video when the local movie is unavailable.
       final playableAsset =
           it.asset != null &&
               (it.type == 'image' || it.asset!.type == AssetType.video)
           ? it.asset
           : null;
-      if (playableAsset != null) {
-        final f = await playableAsset.file;
-        if (f != null && await f.exists()) {
-          controller = VideoPlayerController.file(f);
-        } else {
-          final targetUrl = it.videoUrl ?? it.url;
-          controller = await networkPreviewController(
-            targetUrl,
-            widget.platform,
-            item: it.toMediaItem(),
-          );
-        }
+      final file = await playableAsset?.file;
+      if (file != null && await file.exists()) {
+        controller = VideoPlayerController.file(file);
       } else {
+        if (it.localPlaybackOnly) {
+          throw const FileSystemException('LOCAL_VIDEO_MISSING');
+        }
         final targetUrl = it.videoUrl ?? it.url;
-        controller = await networkPreviewController(
+        controller = await galleryNetworkPreview(
           targetUrl,
           widget.platform,
           item: it.toMediaItem(),
@@ -4094,7 +4109,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       unawaited(
         DevLog.write(
           'HIST',
-          'viewer_play_fail post=${it.cachePostId ?? '-'} '
+          'viewer_play_fail post=${DevLog.shortHash(it.cachePostId ?? '-')} '
               'mediaId=${hasMediaId ? 'present' : 'absent'} '
               'uri=${hasUri ? 'present' : 'absent'} '
               'reason=${playbackFailureType(e)}',
@@ -4139,7 +4154,13 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         ),
       );
       if (mounted) {
-        setState(() => _error = previewFailureMessage(e, widget.platform));
+        setState(() {
+          if (it.localPlaybackOnly && e is FileSystemException) {
+            _isNotFound = true;
+          } else {
+            _error = previewFailureMessage(e, widget.platform);
+          }
+        });
       }
     }
   }
@@ -4151,7 +4172,10 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   /// yet, the LIVE badge shows a spinner and playback starts the moment the clip
   /// arrives — still while the finger is down; releasing cancels.
   Future<void> _startLiveMotion() async {
-    if (_isLiveHolding) return;
+    if (_isLiveHolding ||
+        (widget.item.localPlaybackOnly && widget.item.liveVideoAsset == null)) {
+      return;
+    }
     _livePreloadTimer?.cancel();
     _livePreloadTimer = null;
     final prepared = _liveClip;
@@ -4168,6 +4192,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       return;
     }
     if (clip == null) {
+      if (widget.item.localPlaybackOnly) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text(_downloadToPlay)),
+        );
+      }
       setState(() {
         _isLiveHolding = false;
         _liveLoading = false;
@@ -4191,7 +4220,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   Future<VideoPlayerController> _createPlayerController(String target) async {
     if (target.startsWith('http://') || target.startsWith('https://')) {
-      return await networkPreviewController(
+      return await galleryNetworkPreview(
         target,
         widget.platform,
         item: widget.item.toMediaItem(),
@@ -4472,7 +4501,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     }
 
     // 1. Missing file: "不在本机" placeholder + [重新下载这张]
-    if (it.missing || _isNotFound || it.status == FileStatus.notFound) {
+    final needsDownload = it.localPlaybackOnly && it.hasMotion &&
+        (it.asset == null || _isNotFound || it.missing);
+    if (needsDownload || it.missing || _isNotFound || it.status == FileStatus.notFound) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -4499,9 +4530,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
-              '相册中未找到此文件',
-              style: TextStyle(color: Colors.white54, fontSize: 13),
+            Text(
+              needsDownload ? _downloadToPlay : '相册中未找到此文件',
+              style: const TextStyle(color: Colors.white54, fontSize: 13),
             ),
             if (widget.onRedownload != null) ...[
               const SizedBox(height: 20),
@@ -4871,9 +4902,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                     color: Colors.black54,
                     borderRadius: BorderRadius.circular(16),
                   ),
-                  child: const Text(
-                    '长按播放实况',
-                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  child: Text(
+                    it.localPlaybackOnly && it.liveVideoAsset == null
+                        ? _downloadToPlay
+                        : '长按播放实况',
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
                 ),
               ),
@@ -5579,15 +5612,27 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
 
     return GestureDetector(
       onTap: widget.onToggleSelect,
-      child: InteractiveViewer(
-        transformationController: _transform,
-        minScale: 1.0,
-        maxScale: 4.0,
-        panEnabled: true,
-        scaleEnabled: true,
-        onInteractionStart: (_) => widget.onInteractionStarted?.call(),
-        onInteractionEnd: _handleInteractionEnd,
-        child: mediaContent,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          InteractiveViewer(
+            transformationController: _transform,
+            minScale: 1.0,
+            maxScale: 4.0,
+            onInteractionStart: (_) => widget.onInteractionStarted?.call(),
+            onInteractionEnd: _handleInteractionEnd,
+            child: mediaContent,
+          ),
+          if (it.hasMotion)
+            const Positioned(
+              bottom: 110,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(child: _CloudPillButton(label: _downloadToPlay, onTap: null)),
+              ),
+            ),
+        ],
       ),
     );
   }
