@@ -1137,7 +1137,11 @@ class TransferScheduler(
             restoreWaitingWifi = active.any { isRestore(it) && it.state == JobState.WAITING_NETWORK } &&
                 restoreWifiOnly() && networkChecker.isDefaultNetworkValidated() && !networkChecker.isDefaultNetworkUnmetered(),
         )
-        jobsSnapshot = all.map { it.copy() }
+        publishJobSnapshot()
+    }
+
+    private fun publishJobSnapshot() {
+        jobsSnapshot = jobs.values.map { it.copy() }
     }
 
     private fun emitStateChange(jobId: String, from: JobState, to: JobState, reason: String?, retryCount: Int) {
@@ -1148,6 +1152,9 @@ class TransferScheduler(
             val req = DriveLog.shortHash(jobId.substringBeforeLast('-'))
             DriveLog.d("[RESTORE] restore_finish req=$req asset=${DriveLog.shortHash(asset)} role=$role reason=${to.value} count=1")
         }
+        // The overlay can read jobsSnapshot synchronously. A terminal event may
+        // be the last one, so publish before notifying, without deferring enqueue.
+        if (to.isTerminal) publishJobSnapshot()
         eventListener?.invoke(TransferEvent.StateChanged(jobId, from, to, reason, retryCount))
     }
 
