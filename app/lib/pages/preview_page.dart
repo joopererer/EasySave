@@ -14,11 +14,13 @@ import '../services/download_manager.dart';
 import '../services/download_claims.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
+import '../services/drive_backup_state.dart' show DriveBackupCoordinator;
 import '../services/host_bridge.dart';
 import '../services/media_request_policy.dart';
 import '../services/preview_route_observer.dart';
 import '../theme/app_theme.dart';
 import '../widgets/download_sheet.dart';
+import '../widgets/download_tags.dart';
 import '../widgets/gallery_browser.dart';
 import '../widgets/shared.dart';
 import '../widgets/verified_asset_image.dart';
@@ -259,6 +261,7 @@ class _PreviewPageState extends State<PreviewPage> {
   @override
   void initState() {
     super.initState();
+    unawaited(_loadTags());
     DownloadManager.instance.addListener(_refreshBatch);
     _batchPoll = Timer.periodic(
       const Duration(seconds: 2),
@@ -387,6 +390,43 @@ class _PreviewPageState extends State<PreviewPage> {
     }
   }
 
+  HistoryTagCatalog _tags = const HistoryTagCatalog();
+  List<Object> _choices = [];
+  String get _tagKey => DriveBackupCoordinator.postKey(_post.platform, _post.id);
+
+  Future<void> _loadTags() async {
+    try {
+      final catalog = await (await HistoryDb.instance()).downloadTagCatalog(_tagKey);
+      if (mounted) setState(() => _tags = catalog);
+    } catch (_) {
+      // Tag suggestions must not block saving media.
+    }
+  }
+
+  Future<bool> _tagLocal(String token, DownloadTagDraft draft) async {
+    try {
+      final skipped = await (await HistoryDb.instance()).appendDownloadTags(_tagKey, token, draft);
+      if (mounted) {
+        setState(() => _choices = []);
+        unawaited(_loadTags());
+        if (skipped > 0) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(downloadTagLimitMessage(skipped))),
+          );
+        }
+      }
+      return true;
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: const Text('标签未添加'),
+          action: SnackBarAction(label: '重试添加', onPressed: () => _tagLocal(token, draft)),
+        ));
+      }
+      return false;
+    }
+  }
+
   bool _saving = false;
   Future<void> _save() async {
     if (_order.isEmpty || _saving) return;
@@ -433,7 +473,15 @@ class _PreviewPageState extends State<PreviewPage> {
       _post, includeDeleted: widget.preferMissing,
     );
     unawaited(DevLog.write('V16DL', 'event=prepare stage=local-match ms=${watch.elapsedMilliseconds}'));
+    final draft = DownloadTagDraft.fromChoices(_choices);
     final downloaded = matches.keys.toSet();
+    if (draft.order.isNotEmpty && _order.any((i) =>
+        downloaded.contains(i) && _post.items[i].type == 'live')) {
+      final motions = await locator.matchPostItems(_post,
+          liveVideoOnly: true, includeDeleted: widget.preferMissing);
+      downloaded.removeWhere((i) => _post.items[i].type == 'live' &&
+          (matches[i]?.type != AssetType.image || motions[i]?.type != AssetType.video));
+    }
     final toAssociate = _order.where(downloaded.contains).toList();
     final toDownload = _order.where((i) => !downloaded.contains(i)).toList();
     if (!mounted) return;
@@ -458,6 +506,10 @@ class _PreviewPageState extends State<PreviewPage> {
     }
     if (!mounted) return;
 
+    final localTags = associated > 0 && draft.order.isNotEmpty;
+    final tagsOk = !localTags || await _tagLocal(
+      'local-${DateTime.now().microsecondsSinceEpoch}', draft);
+    if (!mounted) return;
     // Everything was already local: just link the records and go back.
     if (toDownload.isEmpty) {
       widget.onSaved?.call();
@@ -466,11 +518,12 @@ class _PreviewPageState extends State<PreviewPage> {
       ).showSnackBar(SnackBar(content: Text('已将 $associated 项本地内容关联到历史记录')));
       // Notify history page to refresh
       HostBridge.historyRevision.value = HostBridge.historyRevision.value + 1;
-      Navigator.of(context).pop(true);
+      if (tagsOk) Navigator.of(context).pop(true);
       return;
     }
 
-    final batch = await DownloadSheet.show(context, _post, toDownload);
+    final batch = await DownloadSheet.show(context, _post, toDownload,
+        tags: localTags ? DownloadTagDraft.empty : draft);
     if (!mounted || batch == null) return;
     // User chose "后台下载": the batch keeps running, stay on the preview.
     if (!batch.isTerminal) return;
@@ -771,13 +824,11 @@ class _PreviewPageState extends State<PreviewPage> {
               },
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-            child: GradientButton(
-              height: 48,
-              label: _saving ? '处理中…' : '保存到相册（${_order.length}）',
-              onPressed: _selected && !_saving ? _save : null,
-            ),
+          DownloadConfirmation(
+            catalog: _tags, postKey: _tagKey, choices: _choices,
+            onChanged: (v) => setState(() => _choices = v),
+            count: _order.length, saving: _saving,
+            onSave: _selected && !_saving ? _save : null,
           ),
         ],
       ),

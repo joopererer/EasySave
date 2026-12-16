@@ -459,9 +459,20 @@ class HostService : Service() {
                         val args = call.arguments as? Map<*, *>
                         val items = args?.get("items") as? List<Any?> ?: emptyList()
                         val stickyPreview = args?.get("stickyPreview") as? Boolean ?: false
-                        showSelectPanel(items, stickyPreview, args?.get("postUrl") as? String,
-                            args?.get("postTitle") as? String, args?.get("aiLabel") as? Map<*, *>)
+                        val postUrl = args?.get("postUrl") as? String
+                        val title = args?.get("postTitle") as? String
+                        val label = args?.get("aiLabel") as? Map<*, *>
+                        val recent = args?.get("recentTags") as? List<*>
+                        if (recent.isNullOrEmpty()) {
+                            showSelectPanel(items, stickyPreview, postUrl, title, label)
+                        } else {
+                            showSelectPanel(items, stickyPreview, postUrl, title, label, recent)
+                        }
                         result.success(null)
+                    }
+                    "retrySelectPanel" -> {
+                        panelView?.allowSelectionRetry()
+                        result.success(panelView != null)
                     }
                     "unmountSelectPanel" -> {
                         unmountSelectPanel()
@@ -493,8 +504,14 @@ class HostService : Service() {
     /// (ShareToChooseActivity), the panel is mounted to that Activity's window
     /// — no SYSTEM_ALERT_WINDOW required. Otherwise it falls back to a
     /// TYPE_APPLICATION_OVERLAY window (bubble path).
+    // Keep the five-argument signature for callers without recent tags and
+    // preview tests using reflection. Both paths use the same window setup.
     private fun showSelectPanel(items: List<Any?>, stickyPreview: Boolean = false, postUrl: String? = null,
-        postTitle: String? = null, aiLabel: Map<*, *>? = null) {
+        postTitle: String? = null, aiLabel: Map<*, *>? = null) =
+        showSelectPanel(items, stickyPreview, postUrl, postTitle, aiLabel, emptyList<Any>())
+
+    private fun showSelectPanel(items: List<Any?>, stickyPreview: Boolean, postUrl: String?,
+        postTitle: String?, aiLabel: Map<*, *>?, recentTags: List<*>) {
         handler.post {
             removePanelViewOnly()
             try {
@@ -547,8 +564,10 @@ class HostService : Service() {
                             }
                         }
                     }) { picked ->
-                    unmountSelectPanel()
-                    val payload: Any? = picked?.let { mapOf("indices" to it.map { i -> i as Any }) }
+                    val ids = panelView?.selectedTagIds.orEmpty()
+                    // Keep the draft and Activity alive until Dart accepts the batch.
+                    if (picked == null || ids.isEmpty()) unmountSelectPanel()
+                    val payload = picked?.let { mapOf("indices" to it, "tagIds" to ids) }
                     channel?.invokeMethod("selectResult", payload)
                 }
                 if (act != null) {
@@ -586,6 +605,7 @@ class HostService : Service() {
                 }
                 panelView = panel
                 panel.setPostMetadata(postTitle, aiLabel)
+                panel.setRecentTags(recentTags)
                 panel.setItems(items)
             } catch (e: Exception) {
                 NativeLog.e(TAG, "showSelectPanel failed: $e")

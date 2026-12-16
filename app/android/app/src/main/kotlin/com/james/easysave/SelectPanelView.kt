@@ -258,6 +258,102 @@ class SelectPanelView(
 
     private lateinit var countLabel: TextView
     private lateinit var allBtn: TextView
+    private val pickedTags = linkedSetOf<Long>()
+    val selectedTagIds: List<Long> get() = pickedTags.toList()
+
+    fun allowSelectionRetry() {
+        finished = false
+        downloadBtn.isEnabled = true
+    }
+
+    private fun tagCheckmark(): android.graphics.drawable.Drawable {
+        val path = Path().apply {
+            moveTo(1.5f, 6.5f)
+            lineTo(5f, 10f)
+            lineTo(11.5f, 3f)
+        }
+        return android.graphics.drawable.ShapeDrawable(
+            android.graphics.drawable.shapes.PathShape(path, 13f, 13f)
+        ).apply {
+            paint.apply {
+                isAntiAlias = true
+                color = 0xFF1C1430.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = 1.6f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            setBounds(0, 0, dp(13), dp(13))
+        }
+    }
+
+    fun setRecentTags(tags: List<*>) {
+        val sheet = downloadBtn.parent as LinearLayout
+        val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        val density = resources.displayMetrics.density
+        val seen = mutableSetOf<Long>()
+        for (raw in tags.take(8)) {
+            val item = raw as? Map<*, *> ?: continue
+            val id = (item["id"] as? Number)?.toLong() ?: continue
+            val name = item["name"] as? String ?: continue
+            if (id <= 0 || name.isBlank() || !seen.add(id)) continue
+            val linked = item["linked"] == true
+            val chip = TextView(context).apply {
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setPadding(dp(11), 0, dp(11), 0)
+                setSingleLine()
+                fun refresh() {
+                    val checked = linked || id in pickedTags
+                    isSelected = checked
+                    text = name
+                    compoundDrawablePadding = dp(6)
+                    setCompoundDrawablesRelative(if (checked) tagCheckmark() else null, null, null, null)
+                    contentDescription = if (linked) "$name，已添加" else name
+                    setTextColor(if (checked) 0xFF1C1430.toInt() else 0xFFCBC4C0.toInt())
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(15).toFloat()
+                        val stroke = (1.5f * density + 0.5f).toInt()
+                        if (checked) {
+                            setColor(0xFFA98BF5.toInt())
+                            setStroke(stroke, 0xFFA98BF5.toInt())
+                        } else {
+                            setColor(Color.TRANSPARENT)
+                            setStroke(stroke, 0xFF827973.toInt(), 3 * density, 3 * density)
+                        }
+                    }
+                }
+                refresh()
+                if (!linked) setOnClickListener {
+                    if (finished) return@setOnClickListener
+                    if (!pickedTags.add(id)) pickedTags.remove(id)
+                    refresh()
+                }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                if (row.childCount > 0) marginStart = dp(8)
+            })
+        }
+        if (row.childCount == 0) return
+        val strip = android.widget.HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            contentDescription = "最近使用的标签"
+            addView(row)
+        }
+        val tagBar = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply {
+                text = "添加标签"
+                textSize = 13f
+                setTextColor(0xFFA8A29F.toInt())
+                setPaddingRelative(0, 0, dp(8), 0)
+            })
+            addView(strip, LinearLayout.LayoutParams(0, dp(30), 1f))
+        }
+        sheet.addView(tagBar, sheet.indexOfChild(downloadBtn),
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(30)).apply { topMargin = dp(8) })
+    }
+
     private lateinit var downloadBtn: TextView
     private lateinit var grid: GridLayout
     private lateinit var savedBanner: TextView
@@ -1829,6 +1925,7 @@ class SelectPanelView(
     private fun finish(result: List<Int>?) {
         if (finished) return
         finished = true
+        downloadBtn.isEnabled = false
         hidePreview()
         main.post { onResult(result) }
     }

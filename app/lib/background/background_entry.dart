@@ -22,6 +22,7 @@ import '../services/download_claims.dart';
 import '../services/clipboard_guard.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
+import '../services/drive_backup_state.dart' show DriveBackupCoordinator;
 import '../services/links.dart';
 import '../services/network_status.dart';
 import '../services/parse_service.dart';
@@ -102,7 +103,13 @@ List<Map<String, Object?>> Function(ParsedPost post)?
     backgroundSelectPanelItemsForTesting;
 
 /// Pending "选择下载" panel: completed by the native panel's result callback.
-Completer<List<int>?>? _selectCompleter;
+typedef _Selection = ({List<int> indices, List<int> tagIds});
+Completer<_Selection?>? _selectCompleter;
+
+DownloadTagDraft nativeDownloadTags(List<int> ids, Iterable<int> offered) {
+  final allowed = offered.take(8).toSet();
+  return DownloadTagDraft.fromChoices(ids.where(allowed.contains).toSet());
+}
 ParsedPost? _activeSelectPost;
 final Map<int, PreviewHdCancelToken> _bubbleHdTokens = {};
 final _bubblePublished = <int, PreviewHdEntry>{};
@@ -138,7 +145,12 @@ void backgroundEntry() {
           t.cancel();
         }
         _bubbleHdTokens.clear();
-        if (c != null && !c.isCompleted) c.complete(picked);
+        if (c != null && !c.isCompleted) {
+          c.complete(picked == null ? null : (
+            indices: picked,
+            tagIds: (args['tagIds'] as List? ?? const []).whereType<int>().toList(),
+          ));
+        }
         break;
       case 'previewHdDecodeFailed':
         final args = call.arguments as Map? ?? const {};
@@ -320,6 +332,7 @@ Future<DownloadBatch> _startBatch(
   ParsedPost post,
   List<int> indices,
   AppSettings settings, {
+  required DownloadTagDraft tags,
   void Function(DownloadBatch)? onBatchReady,
 }) {
   final injected = backgroundStartBatchForTesting;
@@ -333,6 +346,7 @@ Future<DownloadBatch> _startBatch(
     album: settings.albumName,
     nameFor: (label, seq, ext) =>
         settings.fileName(postId: post.id, seq: seq, author: author),
+    tags: tags,
     requestGalleryAccess: false,
     onBatchReady: onBatchReady,
   );
@@ -365,6 +379,7 @@ Future<void> _beginBatch(
   String url,
   bool toasts, {
   required bool selected,
+  DownloadTagDraft tags = DownloadTagDraft.empty,
 }) async {
   final watch = Stopwatch()..start();
   DownloadBatch? queued;
@@ -372,7 +387,11 @@ Future<void> _beginBatch(
     post,
     indices,
     settings,
+    tags: tags,
     onBatchReady: (batch) {
+      if (tags.order.isNotEmpty) {
+        unawaited(_invoke(channel, 'unmountSelectPanel'));
+      }
       queued = batch;
       unawaited(recordBatchAliasUrl(batch.batchId, url));
       unawaited(
@@ -609,7 +628,7 @@ Future<void> _handleSubmit(
           await _notify(channel, '该帖子没有可保存的内容');
           break;
         }
-        final completer = Completer<List<int>?>();
+        var completer = Completer<_Selection?>();
         _selectCompleter = completer;
         List<Map<String, Object?>> panelItems;
         final testPanelItems = backgroundSelectPanelItemsForTesting;
@@ -753,7 +772,21 @@ Future<void> _handleSubmit(
         } // else (real panel items construction)
         _bubblePublished.clear();
         _activeSelectPost = post;
+        final recent = <Map<String,Object>>[];
+        if (testPanelItems == null) {
+          try {
+            final key = DriveBackupCoordinator.postKey(post.platform, post.id);
+            final catalog = await (await HistoryDb.instance()).downloadTagCatalog(key, recentOnly:true);
+            final linked = {for (final t in catalog.byPost[key] ?? <HistoryTag>[]) t.id};
+            for (final tag in catalog.tags) {
+              recent.add({'id':tag.id,'name':tag.name,'linked':linked.contains(tag.id)});
+            }
+          } catch (_) {
+            await _log(channel, 'SELECT reason=tag_read_failed');
+          }
+        }
         await _invoke(channel, 'showSelectPanel', {
+          if (recent.isNotEmpty) 'recentTags':recent,
           'stickyPreview': settings.bubblePreviewSticky,
           'postUrl': url,
           'postTitle': post.title,
@@ -765,28 +798,43 @@ Future<void> _handleSubmit(
           const Duration(seconds: 20),
           (_) => _invoke(channel, 'keepAlive'),
         );
-        final selected = await completer.future;
-        picker.cancel();
-        _selectCompleter = null;
-        await _invoke(channel, 'unmountSelectPanel');
-        if (selected == null || selected.isEmpty) {
-          await _log(channel, 'SELECT cancelled');
-          await _tile(channel, false, null);
-          await _bubble(channel, false, 0, 0, null, false);
-          await _invoke(channel, 'idle');
-          break;
+        try {
+          while (true) {
+            final selection = await completer.future;
+            _selectCompleter = null;
+            final tags = nativeDownloadTags(selection?.tagIds ?? [],
+                recent.where((e)=>e['linked']!=true).map((e)=>e['id'] as int));
+            if (tags.order.isEmpty || selection == null || selection.indices.isEmpty) {
+              await _invoke(channel, 'unmountSelectPanel');
+            }
+            if (selection == null || selection.indices.isEmpty) {
+              await _log(channel, 'SELECT cancelled');
+              await _tile(channel, false, null);
+              await _bubble(channel, false, 0, 0, null, false);
+              await _invoke(channel, 'idle');
+              break;
+            }
+            try {
+              await _beginBatch(channel,post,selection.indices,settings,started,url,toasts,
+                selected:true,tags:tags);
+              anyStarted = true;
+              break;
+            } catch (error) {
+              if (tags.order.isEmpty) rethrow;
+              completer = Completer<_Selection?>();
+              _selectCompleter = completer;
+              _activeSelectPost = post;
+              final retry = await channel.invokeMethod<bool>('retrySelectPanel')
+                  .timeout(backgroundNativeTimeout);
+              if (retry != true) rethrow;
+              await _toast(channel, error is AlreadyDownloading ? '已在下载中' : '加入下载队列失败，请重试');
+            }
+          }
+        } finally {
+          picker.cancel();
+          _selectCompleter = null;
+          _activeSelectPost = null;
         }
-        await _beginBatch(
-          channel,
-          post,
-          selected,
-          settings,
-          started,
-          url,
-          toasts,
-          selected: true,
-        );
-        anyStarted = true;
         break;
       }
       if (post.items.isEmpty) {
@@ -953,6 +1001,19 @@ Future<void> _awaitBatchAndNotify(
     }
     // Give _afterTerminal() (gallery link + history write) time to run.
     await Future<void>.delayed(const Duration(milliseconds: 1000));
+    if (batch.pendingTags.order.isNotEmpty) {
+      final deadline = Stopwatch()..start();
+      while (deadline.elapsed < backgroundStepTimeout) {
+        final latest = await DownloadManager.instance.reloadBatchSnapshot(batch.batchId);
+        if (latest == null) break;
+        batch = latest;
+        if (batch.historyWritten || batch.pendingTags.order.isEmpty) break;
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+    }
+    if (toasts && batch.tagNotice != null) {
+      await _toast(channel, batch.tagNotice!);
+    }
     final ok = batch.itemDone;
     failed = batch.itemFailed;
     final secs = DateTime.now().difference(started).inSeconds;

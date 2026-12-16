@@ -14,6 +14,7 @@ import '../services/download_status_display.dart';
 import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/shared.dart';
+import '../widgets/download_tags.dart';
 
 /// Media items of a batch, decoded from its stored `itemsJson`; used to show
 /// a real preview next to each file instead of only its file name.
@@ -484,6 +485,7 @@ class _BatchCard extends StatelessWidget {
                       : AppTokens.textSecondary,
                 ),
               ),
+              DownloadTagNotice(batch),
               const SizedBox(height: 6),
               LinearProgressIndicator(
                 value: paused || batch.progress > 0 ? batch.progress : null,

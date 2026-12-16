@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../services/history_db.dart';
 import '../services/history_text_normalization.dart';
 import '../theme/app_theme.dart';
+import 'tag_capsule.dart';
 
 class TagBatchSheet extends StatefulWidget {
   const TagBatchSheet({
@@ -412,13 +413,6 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
         : mixed
         ? '部分有，$count/$_total'
         : '都没有';
-    final purple = AppTokens.tagColor(context, AppTokens.tagPurple);
-    final colors = Theme.of(context).colorScheme;
-    final fg = all
-        ? AppTokens.tagColor(context, AppTokens.tagOnSolid)
-        : mixed
-        ? AppTokens.tagColor(context, AppTokens.tagLightPurple)
-        : colors.onSurfaceVariant;
     final toggle = _saving ? null : () => setState(() => _edit(tag.id, !all));
     return Semantics(
       key: ValueKey('tag_batch_${tag.id}'),
@@ -427,81 +421,8 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
       mixed: mixed,
       onTap: toggle,
       excludeSemantics: true,
-      child: InkWell(
-        onTap: toggle,
-        borderRadius: BorderRadius.circular(15),
-        child: CustomPaint(
-          foregroundPainter: count == 0
-              ? _DashedTagBorder(colors.outline)
-              : null,
-          child: Container(
-            height: 30,
-            padding: const EdgeInsets.symmetric(horizontal: 11),
-            decoration: BoxDecoration(
-              color: all
-                  ? purple
-                  : mixed
-                  ? purple.withValues(alpha: .12)
-                  : null,
-              borderRadius: BorderRadius.circular(15),
-              border: count == 0 ? null : Border.all(color: purple, width: 1.5),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 6,
-              children: [
-                if (all || mixed)
-                  Icon(all ? Icons.check : Icons.remove, size: 13, color: fg),
-                Flexible(
-                  child: Text(
-                    tag.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 13, color: fg),
-                  ),
-                ),
-                if (mixed)
-                  Text(
-                    '$count/$_total',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: fg.withValues(alpha: .85),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
+      child: TagCapsule(name: tag.name, all: all, mixed: mixed, count: count,
+          total: _total, toggle: toggle),
     );
   }
-}
-
-class _DashedTagBorder extends CustomPainter {
-  const _DashedTagBorder(this.color);
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final path = Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          (Offset.zero & size).deflate(1),
-          const Radius.circular(15),
-        ),
-      );
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5;
-    final metric = path.computeMetrics().single;
-    for (var start = 0.0; start < metric.length; start += 6) {
-      canvas.drawPath(metric.extractPath(start, start + 3), paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_DashedTagBorder oldDelegate) =>
-      oldDelegate.color != color;
 }

@@ -880,6 +880,62 @@ class DownloadBatch {
   String source;
   final List<DownloadJob> jobs;
   bool historyWritten = false;
+  DownloadTagDraft pendingTags = DownloadTagDraft.empty;
+  bool tagWriteFailed = false;
+  int skippedTags = 0;
+  String? get tagNotice => tagWriteFailed ? '标签未添加'
+      : skippedTags > 0 ? downloadTagLimitMessage(skippedTags) : null;
+
+  // A claim can remove one half from jobs. Check both roles explicitly.
+  Set<(int, bool)>? _confirmedFiles;
+
+  bool get hasCompleteSavedItem {
+    final liveIndices = <int>{};
+    if (itemsJson != null) {
+      try {
+        final items = jsonDecode(itemsJson!);
+        if (items is List) {
+          for (final (index, item) in items.indexed) {
+            if (item is Map && item['type'] == 'live') liveIndices.add(index + 1);
+          }
+        }
+      } on FormatException {
+        // Old snapshots still carry per-job role flags.
+      }
+    }
+    final stills = <int>{};
+    final videos = <int>{};
+    for (final job in jobs) {
+      if (!job.saved || job.state != JobState.done ||
+          (usesNewTransferPipeline && (job.mediaId?.trim().isEmpty ?? true))) {
+        continue;
+      }
+      if (_confirmedFiles?.contains((job.itemIndex, job.isImage)) == false) continue;
+      if (!job.isLivePhoto && !liveIndices.contains(job.itemIndex)) return true;
+      (job.isImage ? stills : videos).add(job.itemIndex);
+    }
+    return stills.intersection(videos).isNotEmpty;
+  }
+
+  Future<void> settleTags({HistoryDb? database}) async {
+    if (pendingTags.order.isEmpty || !historyWritten) return;
+    if (cancelledByDeletion || jobs.every((j) => j.state == JobState.canceled)) {
+      pendingTags = DownloadTagDraft.empty;
+      return;
+    }
+    if (!hasCompleteSavedItem) return;
+    try {
+      final db = database ?? await HistoryDb.instance();
+      skippedTags = await db.appendDownloadTags(
+        DriveBackupCoordinator.postKey(platform, postId), batchId, pendingTags,
+      );
+      pendingTags = DownloadTagDraft.empty;
+      tagWriteFailed = false;
+    } catch (_) {
+      tagWriteFailed = true;
+      unawaited(DevLog.write('V16DL', 'event=download_tags reason=write_failed'));
+    }
+  }
 
   /// Engine that finished an adopted foreign batch.
   ///
@@ -1093,6 +1149,9 @@ class DownloadBatch {
     'updatedAt': updatedAt,
     'jobs': [for (final j in jobs) j.toJson()],
     'historyWritten': historyWritten,
+    if (pendingTags.order.isNotEmpty) 'pendingTags': pendingTags.toJson(),
+    if (tagWriteFailed) 'tagWriteFailed': true,
+    if (skippedTags > 0) 'skippedTags': skippedTags,
     'startedAt': startedAt,
     'cancelledByDeletion': cancelledByDeletion,
     'settledBy': settledBy,
@@ -1144,6 +1203,9 @@ class DownloadBatch {
         jpegFallbackPlanned: map['jpegFallback'] as bool? ?? false,
         pipeline: resolvedPipeline,
       )
+      ..pendingTags = DownloadTagDraft.fromJson(map['pendingTags'] as Map?)
+      ..tagWriteFailed = map['tagWriteFailed'] == true
+      ..skippedTags = map['skippedTags'] as int? ?? 0
       ..historyWritten = map['historyWritten'] as bool? ?? false
       ..cancelledByDeletion = map['cancelledByDeletion'] as bool? ?? false
       ..settledBy = map['settledBy'] as String?
@@ -1342,6 +1404,7 @@ Future<void> writeBatchHistory(
   required bool recovered,
 }) async {
   if (batch.cancelledByDeletion) return;
+  batch._confirmedFiles = {};
   final thumb = _thumbnailFor(batch);
   final files = <HistoryFile>[];
   for (final job in batch.jobs) {
@@ -1515,6 +1578,9 @@ Future<void> writeBatchHistory(
     downloadStartedAt: batch.startedAt,
     source: recovered ? 'download-recovery' : 'download',
   );
+  if (batch.pendingTags.order.isNotEmpty) {
+    batch._confirmedFiles = files.map((f) => (f.itemIndex, f.isImage)).toSet();
+  }
 }
 
 /// Automatically enqueues [record] to Google Drive when auto-backup is enabled
@@ -2932,6 +2998,7 @@ class DownloadManager extends ChangeNotifier {
     List<int> selected, {
     required String album,
     required String Function(String label, int seq, String ext) nameFor,
+    DownloadTagDraft tags = DownloadTagDraft.empty,
     bool requestGalleryAccess = true,
     void Function(DownloadBatch)? onBatchReady,
   }) async {
@@ -3084,6 +3151,7 @@ class DownloadManager extends ChangeNotifier {
     if (batch.usesNewTransferPipeline) {
       _enqueuingTransferJobs.addAll(batch.jobs.map((j) => j.key));
     }
+    batch.pendingTags = tags;
     _batches[batchId] = batch;
     notifyListeners();
     onBatchReady?.call(batch);
@@ -3492,6 +3560,7 @@ class DownloadManager extends ChangeNotifier {
     }
     if (batch.cancelledByDeletion ||
         await DownloadClaims.isCancelled(batch.batchId)) {
+      batch.pendingTags = DownloadTagDraft.empty;
       batch.cancelledByDeletion = true;
       job.state = JobState.canceled;
       return;
@@ -6696,6 +6765,11 @@ class DownloadManager extends ChangeNotifier {
         _scheduleHistoryRetry(batch);
         return;
       }
+      if (batch.pendingTags.order.isNotEmpty) {
+        await batch.settleTags();
+        await _persist(batch);
+        notifyListeners();
+      }
       if (batch.usesNewTransferPipeline) {
         final ackFiles = <Map<String, Object?>>[];
         for (final j in batch.jobs) {
@@ -6876,6 +6950,20 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> retryTags(DownloadBatch batch) async {
+    if (!batch.tagWriteFailed || !batch.isTerminal) return;
+    await batch.settleTags();
+    await _persist(batch);
+    notifyListeners();
+  }
+
+  void _reopenSettlement(DownloadBatch batch) {
+    _settledBatchIds.remove(batch.batchId);
+    batch.historyWritten = false;
+    batch.settledBy = null;
+    batch.settledAt = null;
+  }
+
   /// Manual per-row retry: re-parse the post first so 403/expired CDN links
   /// are refreshed; fall back to the stored URLs when parsing fails.
   Future<void> retryJob(DownloadBatch batch, DownloadJob job) async {
@@ -6906,9 +6994,7 @@ class DownloadManager extends ChangeNotifier {
       job.reresolveAttempts = 0;
       job.error = null;
       job.errorCode = null;
-      batch.historyWritten = false;
-      batch.settledBy = null;
-      batch.settledAt = null;
+      _reopenSettlement(batch);
       final tId = job.transferJobId;
       if (tId != null &&
           !needsReenqueue &&
@@ -6959,8 +7045,7 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
     // The batch becomes active again: let its terminal handler write the
     // history record once more when it finishes.
-    batch.historyWritten = false;
-    batch.settledAt = null;
+    _reopenSettlement(batch);
     // Idempotent retry: an earlier attempt may have completed the album copy
     // and failed afterwards (timeout, history write). Link it, do not fetch.
     try {
@@ -7188,6 +7273,7 @@ class DownloadManager extends ChangeNotifier {
           batch.isTerminal) {
         continue;
       }
+      batch.pendingTags = DownloadTagDraft.empty;
       batch.cancelledByDeletion = true;
       batch.historyWritten = true;
       for (final job in batch.jobs.where((job) => !job.isTerminal)) {
@@ -7230,7 +7316,8 @@ class DownloadManager extends ChangeNotifier {
       if (SiteRegistry.current.sameSite(batch.platform, platform) &&
           batch.postId == postId &&
           !batch.isTerminal) {
-        batch.cancelledByDeletion = true;
+        batch.pendingTags = DownloadTagDraft.empty;
+      batch.cancelledByDeletion = true;
       }
     }
   }
@@ -7481,8 +7568,7 @@ class DownloadManager extends ChangeNotifier {
             job.reresolveAttempts = 0;
             job.error = null;
             job.errorCode = null;
-            batch.historyWritten = false;
-            batch.settledAt = null;
+            _reopenSettlement(batch);
             await _transferClient.retry(job.transferJobId!);
           }
           continue;
@@ -9780,6 +9866,10 @@ class DownloadManager extends ChangeNotifier {
             transferTrigger: 'startup_pending',
           );
         } else if (batch.historyWritten) {
+          if (!batch.tagWriteFailed && batch.pendingTags.order.isNotEmpty) {
+            await batch.settleTags();
+            await _persist(batch);
+          }
           for (final s in entry.value) {
             final job = batch.jobs.cast<DownloadJob?>().firstWhere(
               (j) => j?.transferJobId == s.jobId,

@@ -127,7 +127,133 @@ class HistoryTagCatalog {
   final Set<String> activePostKeys;
 }
 
+/// Positive IDs reference existing tags. Negative entries reference draft
+/// names by -(index + 1), preserving taps across both kinds.
+class DownloadTagDraft {
+  const DownloadTagDraft._(this.order, this.newTagNames);
+  static const empty = DownloadTagDraft._([], []);
+  final List<int> order;
+  final List<String> newTagNames;
+  List<int> get tagIds => order.where((id) => id > 0).toList();
+
+  factory DownloadTagDraft.fromChoices(Iterable<Object> choices) {
+    final names = <String>[];
+    final order = <int>[];
+    for (final choice in choices) {
+      if (choice is int && choice > 0) {
+        order.add(choice);
+      } else if (choice is String) {
+        names.add(normalizeHistoryTagName(choice));
+        order.add(-names.length);
+      }
+    }
+    return DownloadTagDraft._(
+      List.unmodifiable(order),
+      List.unmodifiable(names),
+    );
+  }
+
+  Map<String, Object> toJson() => {'order': order, 'newTagNames': newTagNames};
+  factory DownloadTagDraft.fromJson(Map? json) {
+    if (json == null) return empty;
+    final names = (json['newTagNames'] as List).cast<String>();
+    return DownloadTagDraft.fromChoices([
+      for (final id in (json['order'] as List).cast<int>())
+        if (id > 0) id else if (id < 0 && -id <= names.length) names[-id - 1],
+    ]);
+  }
+}
+
+String downloadTagLimitMessage(int n) => '$n 个标签未添加（每个帖子最多 20 个）';
+
 extension HistoryDbTags on HistoryDb {
+  Future<HistoryTagCatalog> downloadTagCatalog(
+    String key, {
+    bool recentOnly = false,
+  }) async => _db.transaction((txn) async {
+    final tags = (await txn.query(
+      'tags',
+      where: recentOnly
+          ? 'last_used_at IS NOT NULL AND last_used_at > 0'
+          : null,
+      orderBy: 'last_used_at DESC, id DESC',
+      limit: recentOnly ? 8 : null,
+    )).map(HistoryTag._fromRow).toList();
+    final ids = (await txn.query(
+      'post_tags',
+      columns: ['tag_id'],
+      where: 'post_key = ?',
+      whereArgs: [key],
+    )).map((r) => r['tag_id']).toSet();
+    return HistoryTagCatalog(
+      tags: tags,
+      byPost: {key: tags.where((t) => ids.contains(t.id)).toList()},
+    );
+  });
+
+  /// Commit the receipt with the links. A replay after a crash must not
+  /// restore a tag the user has since removed.
+  Future<int> appendDownloadTags(
+    String postKey,
+    String batchId,
+    DownloadTagDraft draft,
+  ) async {
+    if (draft.order.isEmpty) return 0;
+    var changed = false;
+    final skipped = await _writeTransaction((txn) async {
+      await txn.execute(
+        'CREATE TABLE IF NOT EXISTS download_tag_receipts('
+        'batch_id TEXT PRIMARY KEY, skipped INTEGER NOT NULL)',
+      );
+      final receipt = await txn.query(
+        'download_tag_receipts',
+        where: 'batch_id = ?',
+        whereArgs: [batchId],
+      );
+      if (receipt.isNotEmpty) return receipt.single['skipped'] as int;
+      final previous = await _readPostTagIds(txn, postKey);
+      final next = {...previous};
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final seen = <String>{};
+      var overflow = 0;
+      for (final ref in draft.order) {
+        final name = ref < 0 ? draft.newTagNames[-ref - 1] : null;
+        final rows = await txn.query(
+          'tags',
+          where: name == null ? 'id = ?' : 'normalized_name = ?',
+          whereArgs: [name == null ? ref : historyTagKey(name)],
+        );
+        if (rows.isEmpty && name == null) continue;
+        final id = rows.isEmpty ? null : rows.single['id'] as int;
+        final key = rows.isEmpty
+            ? historyTagKey(name!)
+            : rows.single['normalized_name'] as String;
+        if (!seen.add(key) || next.contains(id)) continue;
+        if (next.length >= historyTagLimit) {
+          overflow++;
+          continue;
+        }
+        next.add(
+          id ??
+              await txn.insert('tags', {
+                'name': name,
+                'normalized_name': key,
+                'created_at': now,
+                'updated_at': now,
+              }),
+        );
+      }
+      changed = await _writePostTagIds(txn, postKey, previous, next, now);
+      await txn.insert('download_tag_receipts', {
+        'batch_id': batchId,
+        'skipped': overflow,
+      });
+      return overflow;
+    });
+    if (changed) _tagsChanged('append download tags', [postKey]);
+    return skipped;
+  }
+
   void _tagsChanged(String reason, Iterable<String> keys) {
     notifyChanged(reason);
     if (!isShadowInstance ||
