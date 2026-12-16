@@ -417,6 +417,7 @@ class _PreviewPageState extends State<PreviewPage> {
       }
       return true;
     } catch (_) {
+      logDownloadTags(DownloadTagReason.failed, skipped: draft.order.length);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: const Text('标签未添加'),

@@ -565,6 +565,7 @@ class HostService : Service() {
                         }
                     }) { picked ->
                     val ids = panelView?.selectedTagIds.orEmpty()
+                    if (picked != null) NativeLog.i(TAG, "SELECT submit selected_tags=${ids.size}")
                     // Keep the draft and Activity alive until Dart accepts the batch.
                     if (picked == null || ids.isEmpty()) unmountSelectPanel()
                     val payload = picked?.let { mapOf("indices" to it, "tagIds" to ids) }

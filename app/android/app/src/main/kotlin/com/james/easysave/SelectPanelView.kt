@@ -341,6 +341,9 @@ class SelectPanelView(
             addView(row)
         }
         val tagBar = LinearLayout(context).apply {
+            // Consume taps missed by the chips before they reach the dismiss backdrop.
+            isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             gravity = Gravity.CENTER_VERTICAL
             addView(TextView(context).apply {
                 text = "添加标签"

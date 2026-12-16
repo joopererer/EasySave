@@ -918,12 +918,20 @@ class DownloadBatch {
   }
 
   Future<void> settleTags({HistoryDb? database}) async {
-    if (pendingTags.order.isEmpty || !historyWritten) return;
+    if (!historyWritten) return;
+    if (pendingTags.order.isEmpty) {
+      logDownloadTags(DownloadTagReason.none);
+      return;
+    }
     if (cancelledByDeletion || jobs.every((j) => j.state == JobState.canceled)) {
+      logDownloadTags(DownloadTagReason.canceled, skipped: pendingTags.order.length);
       pendingTags = DownloadTagDraft.empty;
       return;
     }
-    if (!hasCompleteSavedItem) return;
+    if (!hasCompleteSavedItem) {
+      logDownloadTags(DownloadTagReason.incomplete, skipped: pendingTags.order.length);
+      return;
+    }
     try {
       final db = database ?? await HistoryDb.instance();
       skippedTags = await db.appendDownloadTags(
@@ -933,7 +941,7 @@ class DownloadBatch {
       tagWriteFailed = false;
     } catch (_) {
       tagWriteFailed = true;
-      unawaited(DevLog.write('V16DL', 'event=download_tags reason=write_failed'));
+      logDownloadTags(DownloadTagReason.failed, skipped: pendingTags.order.length);
     }
   }
 
@@ -6765,8 +6773,9 @@ class DownloadManager extends ChangeNotifier {
         _scheduleHistoryRetry(batch);
         return;
       }
-      if (batch.pendingTags.order.isNotEmpty) {
-        await batch.settleTags();
+      final hadTags = batch.pendingTags.order.isNotEmpty;
+      await batch.settleTags();
+      if (hadTags) {
         await _persist(batch);
         notifyListeners();
       }

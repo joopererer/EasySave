@@ -166,6 +166,32 @@ class DownloadTagDraft {
 
 String downloadTagLimitMessage(int n) => '$n 个标签未添加（每个帖子最多 20 个）';
 
+enum DownloadTagReason {
+  none,
+  applied,
+  unchanged,
+  deleted,
+  limit,
+  replay,
+  failed,
+  canceled,
+  incomplete,
+}
+
+void logDownloadTags(
+  DownloadTagReason reason, {
+  int applied = 0,
+  int unchanged = 0,
+  int skipped = 0,
+}) {
+  unawaited(
+    DevLog.write(
+      'V16DL',
+      'download_tags applied=$applied unchanged=$unchanged skipped=$skipped reason=${reason.name}',
+    ),
+  );
+}
+
 extension HistoryDbTags on HistoryDb {
   Future<HistoryTagCatalog> downloadTagCatalog(
     String key, {
@@ -198,7 +224,14 @@ extension HistoryDbTags on HistoryDb {
     String batchId,
     DownloadTagDraft draft,
   ) async {
-    if (draft.order.isEmpty) return 0;
+    if (draft.order.isEmpty) {
+      logDownloadTags(DownloadTagReason.none);
+      return 0;
+    }
+    var applied = 0;
+    var unchanged = 0;
+    var deleted = 0;
+    var replay = false;
     var changed = false;
     final skipped = await _writeTransaction((txn) async {
       await txn.execute(
@@ -210,7 +243,10 @@ extension HistoryDbTags on HistoryDb {
         where: 'batch_id = ?',
         whereArgs: [batchId],
       );
-      if (receipt.isNotEmpty) return receipt.single['skipped'] as int;
+      if (receipt.isNotEmpty) {
+        replay = true;
+        return receipt.single['skipped'] as int;
+      }
       final previous = await _readPostTagIds(txn, postKey);
       final next = {...previous};
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -223,12 +259,19 @@ extension HistoryDbTags on HistoryDb {
           where: name == null ? 'id = ?' : 'normalized_name = ?',
           whereArgs: [name == null ? ref : historyTagKey(name)],
         );
-        if (rows.isEmpty && name == null) continue;
+        if (rows.isEmpty && name == null) {
+          deleted++;
+          continue;
+        }
         final id = rows.isEmpty ? null : rows.single['id'] as int;
         final key = rows.isEmpty
             ? historyTagKey(name!)
             : rows.single['normalized_name'] as String;
-        if (!seen.add(key) || next.contains(id)) continue;
+        if (!seen.add(key)) continue;
+        if (previous.contains(id)) {
+          unchanged++;
+          continue;
+        }
         if (next.length >= historyTagLimit) {
           overflow++;
           continue;
@@ -243,6 +286,7 @@ extension HistoryDbTags on HistoryDb {
               }),
         );
       }
+      applied = next.length - previous.length;
       changed = await _writePostTagIds(txn, postKey, previous, next, now);
       await txn.insert('download_tag_receipts', {
         'batch_id': batchId,
@@ -250,6 +294,20 @@ extension HistoryDbTags on HistoryDb {
       });
       return overflow;
     });
+    logDownloadTags(
+      replay
+          ? DownloadTagReason.replay
+          : skipped > 0
+          ? DownloadTagReason.limit
+          : deleted > 0
+          ? DownloadTagReason.deleted
+          : applied > 0
+          ? DownloadTagReason.applied
+          : DownloadTagReason.unchanged,
+      applied: applied,
+      unchanged: unchanged,
+      skipped: replay ? draft.order.length : skipped + deleted,
+    );
     if (changed) _tagsChanged('append download tags', [postKey]);
     return skipped;
   }
