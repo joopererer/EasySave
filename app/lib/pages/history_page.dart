@@ -55,6 +55,7 @@ import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/free_space_sheet.dart';
 import '../widgets/gallery_browser.dart';
+import '../widgets/redownload_confirmation.dart';
 import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
@@ -228,7 +229,7 @@ HistorySelectionModel _buildSelectionModelFromFlags({
   ];
   final redownloadIndices = [
     for (var i = 0; i < total; i++)
-      if (!recoverable[i]) i,
+      if (!recoverable[i] || i >= cloudOnly.length || !cloudOnly[i]) i,
   ];
   final recoverDeletedIndices = [
     for (var i = 0; i < total; i++)
@@ -3697,6 +3698,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     ];
   }
 
+  bool _hasLocalCopy(_SelectionTarget target) {
+    final locator = GalleryLocatorService.instance;
+    return target.files.any((file) {
+      if (isSavedHistoryFile(file)) return true;
+      if (isCloudOnlyHistoryFile(file)) return false;
+      if (!locator.hasAccess) return file.mediaId?.isNotEmpty == true;
+      return locator.getAssetById(file.mediaId) != null ||
+          locator.locateAsset(file, target.record.postId) != null;
+    });
+  }
+
   bool _canShareTarget(_SelectionTarget target) =>
       target.files.any((f) => isSavedHistoryFile(f));
 
@@ -3737,7 +3749,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       ).fileCount;
       if (freeableCount > 0) freeSpaceIndices.add(i);
       if (hasCloudOnly) downloadIndices.add(i);
-      if (!recoverable) redownloadIndices.add(i);
+      if (!recoverable || _hasLocalCopy(target)) redownloadIndices.add(i);
       if (target.record.isDeleted && recoverable) {
         recoverDeletedIndices.add(i);
       }
@@ -3871,14 +3883,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           );
         }
       case HistorySelectionActionKind.redownload:
-        if (totalPosts != null && totalPosts > records.length) {
+        final partial = totalPosts != null && totalPosts > records.length
+            ? buildPartialMoreActionConfirmMessage(
+                kind: HistorySelectionActionKind.redownload,
+                applicableCount: records.length,
+                totalSelectedCount: totalPosts,
+              )
+            : null;
+        if (targets.any(_hasLocalCopy)) {
+          final ok = await confirmLocalRedownload(context, detail: partial);
+          if (!ok || !mounted) return;
+        } else if (partial != null) {
           final ok = await _confirmPartialSelectionAction(
             title: '重下所选帖子',
-            message: buildPartialMoreActionConfirmMessage(
-              kind: HistorySelectionActionKind.redownload,
-              applicableCount: records.length,
-              totalSelectedCount: totalPosts,
-            ),
+            message: partial,
             confirmLabel: '重下',
           );
           if (!ok || !mounted) return;

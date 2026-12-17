@@ -208,8 +208,8 @@ void main() {
         showDeleted: false,
       );
       final redownload = more.firstWhere((a) => a.kind == HistorySelectionActionKind.redownload);
-      expect(redownload.badgeCount, 1);
-      expect(redownload.targetIndices, [1]);
+      expect(redownload.badgeCount, isNull);
+      expect(redownload.targetIndices, [0, 1, 2]);
     });
 
     test('the media grid offers share for recoverable items but no post actions', () {
@@ -265,10 +265,10 @@ void main() {
       expect(find.text('2'), findsNWidgets(2));
       await tester.tap(find.byKey(const Key('selection_more_btn')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('重下 (1)'));
+      await tester.tap(find.text('重下'));
       await tester.pumpAndSettle();
       expect(tapped?.kind, HistorySelectionActionKind.redownload);
-      expect(tapped?.targetIndices, [1]);
+      expect(tapped?.targetIndices, [0, 1, 2]);
       expect(tester.takeException(), isNull);
     });
 
@@ -355,7 +355,7 @@ void main() {
     expect(find.text('1'), findsNWidgets(2));
     await tester.tap(find.byKey(const Key('selection_more_btn')));
     await tester.pumpAndSettle();
-    expect(find.text('重下 (1)'), findsOneWidget);
+    expect(find.text('重下'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

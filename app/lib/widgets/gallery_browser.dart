@@ -32,6 +32,7 @@ import '../services/preview_video.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/perf_trace.dart';
 import '../theme/app_theme.dart';
+import 'redownload_confirmation.dart';
 import 'shared.dart';
 import 'decoded_image_keeper.dart';
 import 'staged_photo.dart';
@@ -2378,11 +2379,21 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   /// preview that re-parses the post; without one, the post is parsed again
   /// with everything selected, exactly like the old 「重新解析」.
   Future<void> _redownloadFromBar() async {
-    if (_selectionMode) {
-      await _redownload(Set<int>.of(_selected));
-      return;
+    if (_busy) return;
+    final selected = _selectionMode ? Set<int>.of(_selected) : null;
+    if (_targets.any((item) =>
+        !item.missing &&
+        (item.asset != null || item.status == FileStatus.found))) {
+      final ok = await confirmLocalRedownload(context);
+      if (!ok || !mounted) return;
     }
-    widget.onReparse?.call();
+    if (selected != null) {
+      await _redownload(selected);
+    } else if (widget.onReparse != null) {
+      widget.onReparse!();
+    } else if (_currentItem != null) {
+      await _redownload({_currentItem!.index});
+    }
   }
 
   /// Share what the bar acts on: the page in view, or every selected item that

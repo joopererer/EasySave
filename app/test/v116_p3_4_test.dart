@@ -237,9 +237,9 @@ void main() {
         );
         expect(more.map((a) => a.label), ['下载到本机', '重下', '找回']);
         expect(more.map((a) => a.enabled), [true, true, true]);
-        expect(more.map((a) => a.badgeCount), [1, 1, 1]);
+        expect(more.map((a) => a.badgeCount), [1, 2, 1]);
         expect(more[0].targetIndices, [0]);
-        expect(more[1].targetIndices, [1]);
+        expect(more[1].targetIndices, [1, 2]);
         expect(more[2].targetIndices, [2]);
 
         final noDeletedToggle = historySelectionMoreActions(
@@ -248,7 +248,7 @@ void main() {
           showDeleted: false,
         );
         expect(noDeletedToggle.map((a) => a.label), ['下载到本机', '重下']);
-        expect(noDeletedToggle.map((a) => a.enabled), [false, false]);
+        expect(noDeletedToggle.map((a) => a.enabled), [false, true]);
 
         expect(
           buildPartialMoreActionConfirmMessage(

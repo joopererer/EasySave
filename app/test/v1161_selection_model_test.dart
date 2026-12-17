@@ -134,7 +134,7 @@ void main() {
         backupIndices: const [0],
         freeSpaceIndices: const [],
         downloadIndices: const [1],
-        redownloadIndices: const [1],
+        redownloadIndices: const [0, 1, 2],
         recoverDeletedIndices: const [2],
       );
 
