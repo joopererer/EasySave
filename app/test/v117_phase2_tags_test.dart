@@ -278,14 +278,13 @@ void main() {
       final input = find.byKey(const ValueKey('tag_batch_input'));
       await tester.enterText(input, ' Ｆull　');
       await tester.pump();
-      expect(find.textContaining('新建「'), findsNothing);
+      expect(find.widgetWithText(FilledButton, '完成'), findsOneWidget);
       await tester.enterText(input, '＃bad');
       await tester.pump();
       expect(find.textContaining('名称须为'), findsOneWidget);
       await tester.enterText(input, ' Ｎew　 Ｔag ');
       await tester.pump();
-      await tester.tap(find.text('新建「New Tag」'));
-      await tester.pump();
+      expect(find.widgetWithText(FilledButton, '新建'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await _settle(tester);
       final cancelled = await tester.runAsync(db.readTagCatalog);
@@ -293,6 +292,7 @@ void main() {
         cancelled!.tags.map((tag) => tag.name),
         isNot(contains('New Tag')),
       );
+      expect(cancelled.tags, hasLength(4));
       expect(
         cancelled.byPost[posts.first.postKey]!.map((tag) => tag.id),
         unorderedEquals([mixed.id, full.id, untouched.id]),
@@ -305,9 +305,7 @@ void main() {
       await tester.tap(_tag(empty));
       await tester.enterText(input, 'New Tag');
       await tester.pump();
-      await tester.tap(find.text('新建「New Tag」'));
-      await tester.pump();
-      await tester.tap(find.text('完成'));
+      await tester.tap(find.widgetWithText(FilledButton, '新建'));
       await _settle(tester);
       expect(find.text('已更新 2 个帖子的标签'), findsOneWidget);
       final saved = (await tester.runAsync(db.readTagCatalog))!;
@@ -343,14 +341,12 @@ void main() {
         'Excess',
       );
       await tester.pump();
-      await tester.tap(find.text('新建「Excess」'));
-      await tester.pump();
       expect(find.text('以下帖子将超过 20 个标签'), findsOneWidget);
       expect(find.text('帖子 A'), findsOneWidget);
       expect(find.text('帖子 B'), findsOneWidget);
       expect(
         tester
-            .widget<FilledButton>(find.widgetWithText(FilledButton, '完成'))
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '新建'))
             .onPressed,
         isNull,
       );

@@ -369,9 +369,8 @@ void main() {
         await tester.pumpAndSettle();
         await tester.enterText(find.byType(TextFormField), '放弃草稿');
         await tester.pumpAndSettle();
-        await tester.tap(find.text('新建'));
-        await tester.pumpAndSettle();
-        await tester.tapAt(const Offset(10, 10));
+        expect(find.text('新建'), findsOneWidget);
+        await tester.tap(find.text('取消'));
         await tester.pumpAndSettle();
         expect(choices, empty ? [] : [1, 3]);
         await tester.tap(find.textContaining(empty ? '新建标签' : '全部标签'));
@@ -379,11 +378,10 @@ void main() {
         expect(find.text('放弃草稿'), findsNothing);
         await tester.enterText(find.byType(TextFormField), '周末');
         await tester.pumpAndSettle();
+        expect(choices, empty ? [] : [1, 3]);
         await tester.tap(find.text('新建'));
         await tester.pumpAndSettle();
-        expect(choices, empty ? [] : [1, 3]);
-        await tester.tap(find.text('完成'));
-        await tester.pumpAndSettle();
+        expect(find.byType(TextFormField), findsNothing);
         expect(choices.last, '周末');
       },
     );

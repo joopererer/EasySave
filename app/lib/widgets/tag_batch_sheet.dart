@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/history_db.dart';
 import '../services/history_text_normalization.dart';
-import '../theme/app_theme.dart';
+import 'tag_input.dart';
 import 'tag_capsule.dart';
 
 class TagBatchSheet extends StatefulWidget {
@@ -61,7 +61,6 @@ class TagBatchSheet extends StatefulWidget {
 
 class _TagBatchSheetState extends State<TagBatchSheet> {
   final _input = TextEditingController();
-  final _drafts = <HistoryTag>[];
   final _edits = <int, bool>{};
   var _saving = false;
   String? _saveError;
@@ -84,15 +83,17 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
     null => _initial.values.where((tags) => tags.contains(id)).length,
   };
 
-  Set<String> _overLimit() => {
+  Set<String> _overLimit(Map<int, bool> edits, bool creating) => {
     ..._transactionLimit,
     for (final entry in _initial.entries)
-      if (_projectedCount(entry.value) > historyTagLimit) entry.key,
+      if (_projectedCount(entry.value, edits) + (creating ? 1 : 0) >
+          historyTagLimit)
+        entry.key,
   };
 
-  int _projectedCount(Set<int> current) {
+  int _projectedCount(Set<int> current, Map<int, bool> edits) {
     var count = current.length;
-    for (final entry in _edits.entries) {
+    for (final entry in edits.entries) {
       final hadTag = current.contains(entry.key);
       if (entry.value && !hadTag) count++;
       if (!entry.value && hadTag) count--;
@@ -106,21 +107,8 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
     _transactionLimit = const {};
   }
 
-  void _createDraft(String name) {
-    final tag = HistoryTag(
-      id: -_drafts.length - 1,
-      name: name,
-      normalizedName: historyTagKey(name),
-    );
-    setState(() {
-      _drafts.add(tag);
-      _edit(tag.id, true);
-      _input.clear();
-    });
-  }
-
-  Future<void> _save() async {
-    if (_saving || _overLimit().isNotEmpty) return;
+  Future<void> _save(Map<int, bool> edits, String? newName) async {
+    if (_saving) return;
     setState(() {
       _saving = true;
       _saveError = null;
@@ -129,17 +117,14 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
       final count = await widget.database.applyHistoryTagEdits(
         _initial.keys.toSet(),
         addIds: {
-          for (final edit in _edits.entries)
+          for (final edit in edits.entries)
             if (edit.key > 0 && edit.value) edit.key,
         },
         removeIds: {
-          for (final edit in _edits.entries)
+          for (final edit in edits.entries)
             if (edit.key > 0 && !edit.value) edit.key,
         },
-        newNames: [
-          for (final tag in _drafts)
-            if (_edits[tag.id] == true) tag.name,
-        ],
+        newNames: [if (newName != null) newName],
       );
       if (mounted) Navigator.of(context).pop(count);
     } on HistoryTagLimitException catch (error) {
@@ -161,24 +146,25 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
   Widget build(BuildContext context) {
     final input = _input.text;
     final query = historyTagKey(input);
-    final tags = [...widget.catalog.tags, ..._drafts];
-    final exists = tags.any((tag) => tag.normalizedName == query);
+    final tags = widget.catalog.tags;
+    final match = tags.where((tag) => tag.normalizedName == query).firstOrNull;
     String? newName;
     String? nameError;
-    if (query.isNotEmpty && !exists) {
+    if (query.isNotEmpty && match == null) {
       try {
         newName = normalizeHistoryTagName(input);
       } on ArgumentError {
         nameError = '名称须为 1–20 个字，且不能包含 # 或 @';
       }
     }
-    final overLimit = _overLimit();
-    final purple = AppTokens.tagColor(context, AppTokens.tagPurple);
-    final tagOnSolid = AppTokens.tagColor(context, AppTokens.tagOnSolid);
+    final edits = {..._edits, if (match != null) match.id: true};
+    final overLimit = _overLimit(edits, newName != null);
+    final submit = _saving || nameError != null || overLimit.isNotEmpty
+        ? null
+        : () => _save(edits, newName);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final textSecondary = colors.onSurfaceVariant;
-    final newTag = newName;
     return PopScope(
       canPop: !_saving,
       child: Padding(
@@ -223,64 +209,18 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
                 ],
               ),
               const SizedBox(height: 14),
-              Container(
-                height: 42,
-                padding: const EdgeInsets.only(left: 12, right: 6),
-                decoration: BoxDecoration(
-                  color: colors.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                  spacing: 8,
-                  children: [
-                    Icon(Icons.label_outline, size: 16, color: textSecondary),
-                    Expanded(
-                      child: TextField(
-                        key: const ValueKey('tag_batch_input'),
-                        controller: _input,
-                        enabled: !_saving,
-                        style: const TextStyle(fontSize: 14),
-                        textAlignVertical: TextAlignVertical.center,
-                        onChanged: (_) => setState(() {}),
-                        onSubmitted: (_) {
-                          if (newTag != null) _createDraft(newTag);
-                        },
-                        decoration: const InputDecoration(
-                          hintText: '搜索或新建标签',
-                          border: InputBorder.none,
-                          isDense: true,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                    ),
-                    if (newTag != null)
-                      Flexible(
-                        child: TextButton(
-                          onPressed: _saving
-                              ? null
-                              : () => _createDraft(newTag),
-                          style: TextButton.styleFrom(
-                            backgroundColor: purple,
-                            foregroundColor: tagOnSolid,
-                            minimumSize: const Size(0, 32),
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            textStyle: theme.textTheme.labelLarge?.copyWith(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          child: Text(
-                            '新建「$newTag」',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                  ],
+              TagInput(
+                field: TextField(
+                  key: const ValueKey('tag_batch_input'),
+                  controller: _input,
+                  enabled: !_saving,
+                  style: const TextStyle(fontSize: 14),
+                  textAlignVertical: TextAlignVertical.center,
+                  onChanged: (_) => setState(() {
+                    _transactionLimit = const {};
+                  }),
+                  onSubmitted: (_) => submit?.call(),
+                  decoration: TagInput.decoration,
                 ),
               ),
               if (nameError != null)
@@ -391,8 +331,8 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
                         ),
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      onPressed: _saving || overLimit.isNotEmpty ? null : _save,
-                      child: const Text('完成'),
+                      onPressed: submit,
+                      child: Text(newName == null ? '完成' : '新建'),
                     ),
                   ),
                 ],
@@ -421,8 +361,14 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
       mixed: mixed,
       onTap: toggle,
       excludeSemantics: true,
-      child: TagCapsule(name: tag.name, all: all, mixed: mixed, count: count,
-          total: _total, toggle: toggle),
+      child: TagCapsule(
+        name: tag.name,
+        all: all,
+        mixed: mixed,
+        count: count,
+        total: _total,
+        toggle: toggle,
+      ),
     );
   }
 }

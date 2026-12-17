@@ -6,6 +6,7 @@ import '../services/history_text_normalization.dart';
 import '../theme/app_theme.dart';
 import 'shared.dart';
 import 'tag_capsule.dart';
+import 'tag_input.dart';
 
 class DownloadConfirmation extends StatelessWidget {
   const DownloadConfirmation({
@@ -87,11 +88,20 @@ class DownloadConfirmation extends StatelessWidget {
             }
             final name = valid;
             final query = historyTagKey(input);
-            final create =
-                name != null &&
-                !options.values.any(
-                  (v) => historyTagKey(v) == historyTagKey(name),
-                );
+            final match = options.entries
+                .where((e) => historyTagKey(e.value) == query)
+                .firstOrNull;
+            final create = name != null && match == null;
+            final invalid = query.isNotEmpty && name == null;
+            void submit() {
+              if (invalid) return;
+              final id = match?.key ?? name;
+              if (id != null && !existing.contains(id) && !draft.contains(id)) {
+                draft.add(id);
+              }
+              Navigator.pop(context, draft);
+            }
+
             return Padding(
               padding: EdgeInsets.fromLTRB(
                 16,
@@ -118,28 +128,22 @@ class DownloadConfirmation extends StatelessWidget {
                     '下载时添加标签',
                     style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
                   ),
-                  TextFormField(
-                    key: ValueKey(options.length),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: '搜索或新建标签',
-                      prefixIcon: const Icon(Icons.label_outline, size: 16),
-                      errorText: input.isNotEmpty && name == null
-                          ? '请输入 1–20 个字符，不含 # 和 @'
-                          : null,
-                      suffixIcon: create
-                          ? TextButton(
-                              onPressed: () => refresh(() {
-                                options[name] = name;
-                                draft.add(name);
-                                input = '';
-                              }),
-                              child: const Text('新建'),
-                            )
-                          : null,
+                  TagInput(
+                    field: TextFormField(
+                      style: const TextStyle(fontSize: 14),
+                      textAlignVertical: TextAlignVertical.center,
+                      onFieldSubmitted: (_) => submit(),
+                      decoration: TagInput.decoration,
+                      onChanged: (v) => refresh(() => input = v),
                     ),
-                    onChanged: (v) => refresh(() => input = v),
                   ),
+                  if (invalid)
+                    Text(
+                      '请输入 1–20 个字符，不含 # 和 @',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
                   Flexible(
                     child: SingleChildScrollView(
                       child: Wrap(
@@ -164,9 +168,22 @@ class DownloadConfirmation extends StatelessWidget {
                     ),
                   ),
                   const Text('下载成功后添加，已有标签会保留', style: TextStyle(fontSize: 12)),
-                  FilledButton(
-                    onPressed: () => Navigator.pop(context, draft),
-                    child: const Text('完成'),
+                  Row(
+                    spacing: 10,
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('取消'),
+                        ),
+                      ),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: invalid ? null : submit,
+                          child: Text(create ? '新建' : '完成'),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
