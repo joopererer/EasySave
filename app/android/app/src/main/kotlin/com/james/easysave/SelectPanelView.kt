@@ -352,6 +352,23 @@ class SelectPanelView(
                 setPaddingRelative(0, 0, dp(8), 0)
             })
             addView(strip, LinearLayout.LayoutParams(0, dp(30), 1f))
+            addView(TextView(context).apply {
+                text = "＋"
+                textSize = 17f
+                gravity = Gravity.CENTER
+                contentDescription = "新建标签"
+                setTextColor(0xFFA98BF5.toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(15).toFloat()
+                    setColor(Color.TRANSPARENT)
+                    setStroke((1.5f * density + 0.5f).toInt(), 0xFFA98BF5.toInt(),
+                        3 * density, 3 * density)
+                }
+                setOnClickListener {
+                    android.widget.Toast.makeText(context, "新标签请在 EasySave 内创建",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }, LinearLayout.LayoutParams(dp(42), dp(30)).apply { marginStart = dp(8) })
         }
         sheet.addView(tagBar, sheet.indexOfChild(downloadBtn),
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(30)).apply { topMargin = dp(8) })
