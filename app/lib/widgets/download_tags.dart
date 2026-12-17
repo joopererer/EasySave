@@ -69,7 +69,10 @@ class DownloadConfirmation extends StatelessWidget {
 
     Future<void> expand() async {
       final draft = [...choices];
-      final options = {...names};
+      final selected = {...existing, ...draft};
+      final options = {
+        for (final id in _selectedFirst(names.keys, selected)) id: names[id]!,
+      };
       var input = '';
       final result = await showModalBottomSheet<List<Object>>(
         context: context,
@@ -173,6 +176,11 @@ class DownloadConfirmation extends StatelessWidget {
                     children: [
                       Expanded(
                         child: OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Theme.of(
+                              context,
+                            ).colorScheme.onSurface,
+                          ),
                           onPressed: () => Navigator.pop(context),
                           child: const Text('取消'),
                         ),
@@ -232,15 +240,11 @@ class DownloadConfirmation extends StatelessWidget {
           if (recent.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 14),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  spacing: 8,
-                  children: [
-                    for (final id in recent)
-                      if (names.containsKey(id)) chip(id, choices, onChanged),
-                  ],
-                ),
+              child: _RecentStrip(
+                key: ValueKey(postKey),
+                ids: recent.where(names.containsKey).toList(),
+                selected: {...existing, ...choices},
+                chip: (id) => chip(id, choices, onChanged),
               ),
             ),
           GradientButton(
@@ -279,6 +283,92 @@ class DownloadTagNotice extends StatelessWidget {
             child: const Text('重试添加'),
           ),
       ],
+    );
+  }
+}
+
+List<Object> _selectedFirst(Iterable<Object> ids, Set<Object> selected) => [
+  ...ids.where(selected.contains),
+  ...ids.where((id) => !selected.contains(id)),
+];
+
+class _RecentStrip extends StatefulWidget {
+  const _RecentStrip({
+    super.key,
+    required this.ids,
+    required this.selected,
+    required this.chip,
+  });
+  final List<Object> ids;
+  final Set<Object> selected;
+  final Widget Function(Object) chip;
+  @override
+  State<_RecentStrip> createState() => _RecentStripState();
+}
+
+class _RecentStripState extends State<_RecentStrip> {
+  late final order = _selectedFirst(widget.ids, widget.selected);
+  bool left = false, right = false;
+  @override
+  void didUpdateWidget(_RecentStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Keep existing targets stationary when a selection changes.
+    order.removeWhere((id) => !widget.ids.contains(id));
+    order.addAll(widget.ids.where((id) => !order.contains(id)));
+  }
+
+  bool _update(ScrollMetrics metrics) {
+    final before = metrics.extentBefore > 0, after = metrics.extentAfter > 0;
+    if (left != before || right != after) {
+      setState(() {
+        left = before;
+        right = after;
+      });
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context).colorScheme.surface;
+    Widget hint(bool start) => Positioned(
+      left: start ? 0 : null,
+      right: start ? null : 0,
+      top: 0,
+      bottom: 0,
+      child: IgnorePointer(
+        child: Container(
+          width: 30,
+          alignment: start ? Alignment.centerLeft : Alignment.centerRight,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: start ? Alignment.centerLeft : Alignment.centerRight,
+              end: start ? Alignment.centerRight : Alignment.centerLeft,
+              colors: [color, color.withValues(alpha: 0)],
+            ),
+          ),
+          child: Icon(
+            start ? Icons.chevron_left : Icons.chevron_right,
+            size: 18,
+          ),
+        ),
+      ),
+    );
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (n) => _update(n.metrics),
+      child: NotificationListener<ScrollUpdateNotification>(
+        onNotification: (n) => _update(n.metrics),
+        child: Stack(
+          children: [
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(spacing: 8, children: order.map(widget.chip).toList()),
+            ),
+            if (left) hint(true),
+            if (right) hint(false),
+          ],
+        ),
+      ),
     );
   }
 }

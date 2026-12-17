@@ -606,7 +606,7 @@ class HostService : Service() {
                 }
                 panelView = panel
                 panel.setPostMetadata(postTitle, aiLabel)
-                panel.setRecentTags(recentTags)
+                panel.setRecentTags(orderedRecentTags(recentTags))
                 panel.setItems(items)
             } catch (e: Exception) {
                 NativeLog.e(TAG, "showSelectPanel failed: $e")

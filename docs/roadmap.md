@@ -147,6 +147,8 @@
       避免用户尝试登录。
 - [ ] **技术债（173-2）** Flutter 测试遗留临时目录和 SQLite 文件（一轮全量约数百 MB，曾累计 4,894 个目录），Robolectric 运行时每次重复解压（每份约 145 MB）。发布后统一修复：测试在 tearDown 中清理自己的临时目录；Robolectric 使用固定缓存目录，避免重复解压。
 
+- [ ] **技术债（174-4）** `SiteLinksCorpusTest` 依赖预先构建的 debug APK，清理构建输出后会失败。发布后改为使用测试夹具，不再依赖构建产物。
+
 - [ ] **技术债（173-3）** 启动时缩略图批量 `queue_timeout`（每次约 80 个），v1.17 发布后处理。
 
 - [ ] **技术债（173-3）** 对时间敏感的测试偶发失败，涉及 `p04c_transfer_and_parse_test.dart:635`（写死 20ms 等待）和 `build30_storage_full_download_test.dart` 的 tearDownAll（文件占用）。发布后统一改为等待条件满足，去掉固定等待时间。

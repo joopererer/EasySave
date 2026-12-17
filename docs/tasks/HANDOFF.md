@@ -93,6 +93,7 @@
 - Windows 文件偶发被占用：`flutter test` / `gradlew` / 删除目录可能失败，
   重试或等进程退出；**不要强行结束不是你启动的进程**。
 - 测试启动慢是常态（`flutter test` 约 2–6 分钟，`gradlew` 约 1–3 分钟）。
+- Gradle 门禁前，如果 `app/build/app/outputs/flutter-apk/app-debug.apk` 不存在，先构建 debug APK（`SiteLinksCorpusTest` 依赖它）。
 
 ### 3.1 显式运行 v1.17 性能与截图测试
 

@@ -335,7 +335,7 @@ class SelectPanelView(
             })
         }
         if (row.childCount == 0) return
-        val strip = android.widget.HorizontalScrollView(context).apply {
+        val strip = TagScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             contentDescription = "最近使用的标签"
             addView(row)
@@ -1971,4 +1971,40 @@ internal fun videoFitScale(
         scaleX = scale * videoWidth / viewWidth,
         scaleY = scale * videoHeight / viewHeight,
     )
+}
+
+internal fun orderedRecentTags(tags: List<*>) =
+    tags.take(8).sortedByDescending { (it as? Map<*, *>)?.get("linked") == true }
+
+internal class TagScrollView(context: android.content.Context) : android.widget.HorizontalScrollView(context) {
+    private val unit = resources.displayMetrics.density
+    private val fade = Paint().apply {
+        shader = android.graphics.LinearGradient(0f, 0f, 30 * unit, 0f,
+            0xFF1C1B1A.toInt(), 0x001C1B1A, android.graphics.Shader.TileMode.CLAMP)
+    }
+    private val arrow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * unit
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val chevron = Path().apply {
+        moveTo(10 * unit, -4 * unit)
+        lineTo(6 * unit, 0f)
+        lineTo(10 * unit, 4 * unit)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        for (direction in -1..1 step 2) {
+            if (!canScrollHorizontally(direction)) continue
+            canvas.save()
+            canvas.translate(scrollX.toFloat() + if (direction > 0) width else 0, 0f)
+            if (direction > 0) canvas.scale(-1f, 1f)
+            canvas.drawRect(0f, 0f, 30 * unit, height.toFloat(), fade)
+            canvas.translate(0f, height / 2f)
+            canvas.drawPath(chevron, arrow)
+            canvas.restore()
+        }
+    }
 }
