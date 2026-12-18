@@ -1069,41 +1069,46 @@ class SelectPanelView(
             } else {
                 shimmer.visibility = View.GONE
             }
-            if (cells[i].thumbRequest.requiresAppPreview) {
-                box.addView(TextView(context).apply {
-                    text = "请在 App 内预览"
-                    setTextColor(Color.WHITE)
-                    textSize = 12f
+            val needsHint = cells[i].thumbRequest.requiresAppPreview
+            val badge = showThumbs && !needsHint
+            val number = TextView(context).apply {
+                text = "${i + 1}"
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                if (badge) {
+                    textSize = 11f
                     gravity = Gravity.CENTER
-                }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            }
-
-            // Item number (1-based), matching what the post shows. Large when
-            // thumbnails are off, small badge when they are on.
-            box.addView(
-                TextView(context).apply {
-                    text = "${i + 1}"
-                    setTextColor(Color.WHITE)
-                    typeface = Typeface.DEFAULT_BOLD
-                    if (showThumbs) {
-                        textSize = 11f
-                        gravity = Gravity.CENTER
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(4).toFloat()
-                            setColor(0x99000000.toInt())
-                        }
-                    } else {
-                        textSize = 26f
-                        gravity = Gravity.CENTER
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(4).toFloat()
+                        setColor(0x99000000.toInt())
                     }
-                },
-                if (showThumbs) {
+                } else {
+                    textSize = 26f
+                    gravity = Gravity.CENTER
+                }
+            }
+            if (needsHint) {
+                val stack = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    addView(number)
+                    addView(TextView(context).apply {
+                        text = "请在 App 内预览"
+                        setTextColor(Color.WHITE)
+                        textSize = 12f
+                        gravity = Gravity.CENTER
+                        setPadding(dp(3), dp(2), dp(3), 0)
+                    })
+                }
+                box.addView(stack, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            } else {
+                box.addView(number, if (badge) {
                     LayoutParams(dp(26), dp(18), Gravity.BOTTOM or Gravity.END)
                         .apply { setMargins(0, 0, dp(6), dp(6)) }
                 } else {
                     LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-                }
-            )
+                })
+            }
 
             if (cells[i].live) {
                 box.addView(TextView(context).apply {
