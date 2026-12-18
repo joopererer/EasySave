@@ -9,6 +9,10 @@
 - 内置 parser：**1.4.17**（manifestVersion 14）。
 - versionCode 规则：正式 App 的下一个 versionCode 须 ≥ 163。
 
+## v1.18
+
+- [ ] 原生选择面板内直接新建标签：分享入口（Activity 窗口）和悬浮球入口（悬浮窗，需要处理焦点和输入法）分别评估。
+
 ## v1.16（已完成）
 
 - [x] 释放手机空间核心引擎：`history_db` 升级至 v10（新增 `free_space_journal` 与 `freed_at`）、实时 Drive 校验 + 流式 MD5 比对 + Live 图整组原子性、200 URI 分批系统删除、发现云端缺失立即重新入队、以及对账/自动备份防误判基建。

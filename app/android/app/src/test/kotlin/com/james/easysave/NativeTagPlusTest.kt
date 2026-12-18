@@ -6,7 +6,6 @@ import android.graphics.Canvas
 import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.TextView
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,7 +20,7 @@ import java.io.File
 @Config(sdk = [34], qualifiers = "zh-rCN-w390dp-h844dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeTagPlusTest {
-    @Test fun plusShowsHelpAndPreservesOpenSelection() {
+    @Test fun recentTagsHideCreationEntryAndPreserveSelection() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
         var finished = false
@@ -42,12 +41,11 @@ class NativeTagPlusTest {
             val strip = bar.getChildAt(1) as HorizontalScrollView
             val row = strip.getChildAt(0) as LinearLayout
             row.getChildAt(0).performClick()
-            val plus = bar.getChildAt(2) as TextView
-            assertEquals("＋", plus.text.toString())
-            plus.performClick()
-            ShadowLooper.shadowMainLooper().idle()
-            assertEquals("新标签请在 EasySave 内创建",
-                org.robolectric.shadows.ShadowToast.getTextOfLatestToast())
+            assertEquals(2, bar.childCount)
+            assertEquals(5, row.childCount)
+            val matches = arrayListOf<View>()
+            panel.findViewsWithText(matches, "＋", View.FIND_VIEWS_WITH_TEXT)
+            assertTrue(matches.isEmpty())
             assertFalse(finished)
             assertEquals(listOf(1L), panel.selectedTagIds)
             row.getChildAt(1).performClick()
@@ -60,7 +58,7 @@ class NativeTagPlusTest {
             System.getenv("EASYSAVE_TAG_SCREENSHOTS")?.let { output ->
                 val image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 panel.draw(Canvas(image))
-                File(output, "174-native-plus.png").outputStream().use {
+                File(output, "175-native-tags.png").outputStream().use {
                     assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it))
                 }
                 image.recycle()
