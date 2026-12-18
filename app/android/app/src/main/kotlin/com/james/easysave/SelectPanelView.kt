@@ -1989,14 +1989,16 @@ internal class TagScrollView(context: android.content.Context) : android.widget.
         shader = android.graphics.LinearGradient(0f, 0f, 30 * unit, 0f,
             PANEL_BACKGROUND, Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
     }
-    private val disc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = PANEL_BACKGROUND
-    }
     private val arrow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * unit
         strokeCap = Paint.Cap.ROUND
+    }
+    private val outline = Paint(arrow).apply {
+        color = Color.BLACK
+        strokeWidth = arrow.strokeWidth + 2 * unit
+        strokeJoin = Paint.Join.ROUND
     }
     private val chevron = Path().apply {
         moveTo(10 * unit, -4 * unit)
@@ -2013,7 +2015,7 @@ internal class TagScrollView(context: android.content.Context) : android.widget.
             if (direction > 0) canvas.scale(-1f, 1f)
             canvas.drawRect(0f, 0f, 30 * unit, height.toFloat(), fade)
             canvas.translate(4 * unit, height / 2f)
-            canvas.drawCircle(8 * unit, 0f, 12 * unit, disc)
+            canvas.drawPath(chevron, outline)
             canvas.drawPath(chevron, arrow)
             canvas.restore()
         }

@@ -332,6 +332,34 @@ class _RecentStripState extends State<_RecentStrip> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final color = theme.scaffoldBackgroundColor;
+    final dark = theme.brightness == Brightness.dark;
+    Widget outlined(IconData icon) => SizedBox.square(
+      dimension: 24,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          ExcludeSemantics(
+            child: RichText(
+              text: TextSpan(
+                text: String.fromCharCode(icon.codePoint),
+                style: TextStyle(
+                  fontFamily: icon.fontFamily,
+                  fontSize: 18,
+                  height: 1,
+                  foreground: Paint()
+                    ..color = dark ? Colors.black : Colors.white
+                    ..style = PaintingStyle.stroke
+                    ..strokeJoin = StrokeJoin.round
+                    // The filled glyph covers the inner half of the stroke.
+                    ..strokeWidth = 2,
+                ),
+              ),
+            ),
+          ),
+          Icon(icon, color: dark ? Colors.white : Colors.black, size: 18),
+        ],
+      ),
+    );
     Widget hint(bool start) => Positioned(
       left: start ? 0 : null,
       right: start ? null : 0,
@@ -348,16 +376,7 @@ class _RecentStripState extends State<_RecentStrip> {
               colors: [color, color.withValues(alpha: 0)],
             ),
           ),
-          child: Container(
-            width: 24,
-            height: 24,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-            child: Icon(
-              start ? Icons.chevron_left : Icons.chevron_right,
-              color: theme.colorScheme.onSurface,
-              size: 18,
-            ),
-          ),
+          child: outlined(start ? Icons.chevron_left : Icons.chevron_right),
         ),
       ),
     );

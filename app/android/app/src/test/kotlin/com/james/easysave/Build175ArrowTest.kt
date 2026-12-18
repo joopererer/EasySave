@@ -48,16 +48,25 @@ class Build175ArrowTest {
             strip.scrollTo((row.width - strip.width) / 2, 0)
             assertTrue(strip.canScrollHorizontally(-1))
             assertTrue(strip.canScrollHorizontally(1))
-            capturePanel(panel, "175-native-$mode")
+            capturePanel(panel, "177-native-$mode")
+            // A transparent row isolates the fade and arrow from the chip colors.
+            row.visibility = android.view.View.INVISIBLE
             val bitmap = android.graphics.Bitmap.createBitmap(strip.width, strip.height,
                 android.graphics.Bitmap.Config.ARGB_8888)
             try {
                 strip.draw(android.graphics.Canvas(bitmap).apply { translate(-strip.scrollX.toFloat(), 0f) })
                 val density = strip.resources.displayMetrics.density
-                val x = (12 * density).toInt()
-                val y = strip.height / 2 - (8 * density).toInt()
-                assertEquals(0xFF1C1B1A.toInt(), bitmap.getPixel(x, y))
-                assertEquals(0xFF1C1B1A.toInt(), bitmap.getPixel(strip.width - x, y))
+                val y = strip.height / 2
+                for (right in listOf(false, true)) {
+                    fun pixel(dp: Float, dy: Float = 0f): Int {
+                        val x = (dp * density).toInt()
+                        return bitmap.getPixel(if (right) strip.width - 1 - x else x,
+                            y + (dy * density).toInt())
+                    }
+                    assertTrue(android.graphics.Color.alpha(pixel(12f, -8f)) in 1..254)
+                    assertEquals(android.graphics.Color.WHITE, pixel(12f, 2f))
+                    assertEquals(android.graphics.Color.BLACK, pixel(12f, 4f))
+                }
             } finally {
                 bitmap.recycle()
             }

@@ -11,7 +11,7 @@ import 'build174_tag_input_test.dart' show setupFrame, frame, output;
 void main() {
   for (final dark in [false, true]) {
     final mode = dark ? 'dark' : 'light';
-    testWidgets('opaque arrow discs match $mode panel', (tester) async {
+    testWidgets('outlined arrows without discs on $mode panel', (tester) async {
       final light = await setupFrame(tester);
       final base = buildDarkTheme();
       final theme = !dark
@@ -83,12 +83,27 @@ void main() {
                 (w.decoration as BoxDecoration).shape == BoxShape.circle,
           ),
         );
-        expect(tester.getSize(disc), const Size.square(24));
-        expect(
-          (tester.widget<Container>(disc).decoration as BoxDecoration).color,
-          theme.scaffoldBackgroundColor,
+        expect(disc, findsNothing);
+        final box = find
+            .ancestor(of: arrow, matching: find.byType(SizedBox))
+            .first;
+        expect(tester.getSize(box), const Size.square(24));
+        final stroke = find.descendant(
+          of: box,
+          matching: find.byWidgetPredicate(
+            (w) => w is RichText && w.text.style?.foreground != null,
+          ),
         );
-        expect(tester.widget<Icon>(arrow).color, theme.colorScheme.onSurface);
+        final glyph = tester.widget<RichText>(stroke).text;
+        expect(glyph.toPlainText(), String.fromCharCode(icon.codePoint));
+        final paint = glyph.style!.foreground!;
+        expect(paint.style, PaintingStyle.stroke);
+        expect(paint.strokeWidth, 2);
+        expect(paint.color, dark ? Colors.black : Colors.white);
+        expect(
+          tester.widget<Icon>(arrow).color,
+          dark ? Colors.white : Colors.black,
+        );
       }
       if (output != null) {
         final boundary = tester.renderObject<RenderRepaintBoundary>(
@@ -101,7 +116,7 @@ void main() {
               format: ui.ImageByteFormat.png,
             );
             await File(
-              '$output/175-app-$mode.png',
+              '$output/177-app-$mode.png',
             ).writeAsBytes(bytes!.buffer.asUint8List());
           } finally {
             image.dispose();
