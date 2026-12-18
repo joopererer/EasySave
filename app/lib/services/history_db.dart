@@ -1271,16 +1271,87 @@ class HistoryDb {
     }
   }
 
-  static void resetInstanceForTesting() {
-    for (final db in _readyInstances.values) {
-      for (final timer in db._coalescedNotifyTimers.values) {
+  static Future<void>? _closingForTesting;
+  static Future<HistoryDb>? _injectedOpening;
+
+  /// Old tearDown callbacks don't all await reset. A subsequent open waits
+  /// for the old handles, but never for a simulated hung open.
+  @visibleForTesting
+  static Future<void> resetInstanceForTesting() {
+    final previous = _closingForTesting;
+    if (previous != null) return previous;
+    if (_instances.isEmpty) return Future<void>.value();
+    final cached = Map.of(_instances);
+    final injected = _injectedOpening;
+    _injectedOpening = null;
+    // A widget's fake clock can stop as soon as its callback returns.
+    return _closingForTesting = Zone.root.run<Future<void>>(
+      () => _closeForTesting(cached, injected)
+          .whenComplete(() => _closingForTesting = null),
+    );
+  }
+
+  static Future<void> _closeForTesting(
+    Map<String, Future<HistoryDb>> cached,
+    Future<HistoryDb>? injected,
+  ) async {
+    final stores = _readyInstances.values.toSet();
+    var failures = 0;
+    for (final entry in cached.entries) {
+      if (_readyInstances.containsKey(entry.key) ||
+          identical(entry.value, injected)) {
+        continue;
+      }
+      try {
+        stores.add(await entry.value.timeout(const Duration(seconds: 2)));
+      } on TimeoutException {
+        // A widget can leave an open parked on its stopped fake clock.
+        // If it completes later, never close a handle reused by a new test.
+        unawaited(
+          entry.value.then<void>((store) async {
+            final handle = store._db;
+            if (handle.isOpen &&
+                !_readyInstances.values.any((db) => identical(db._db, handle))) {
+              await handle.close();
+            }
+          }).catchError((Object _) {
+            debugPrint('[TEST_CLEANUP] type=sqlite count=1');
+          }),
+        );
+      } catch (_) {
+        // A failed open has no connection to close.
+      }
+    }
+    for (final store in stores) {
+      for (final timer in store._coalescedNotifyTimers.values) {
         timer.cancel();
       }
-      db._coalescedNotifyTimers.clear();
-      db._coalescedNotifyReasons.clear();
+      store._coalescedNotifyTimers.clear();
+      store._coalescedNotifyReasons.clear();
     }
-    _instances.clear();
-    _readyInstances.clear();
+    for (final handle in stores.map((store) => store._db).toSet()) {
+      if (!handle.isOpen) continue;
+      try {
+        // Drain queued statements before sqflite marks the handle closed.
+        await handle.rawQuery('SELECT 1').timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // Still attempt close if the queue could not be drained.
+      }
+      try {
+        await handle.close();
+      } catch (_) {
+        failures++;
+      }
+    }
+    for (final entry in cached.entries) {
+      if (identical(_instances[entry.key], entry.value)) {
+        _instances.remove(entry.key);
+        _readyInstances.remove(entry.key);
+      }
+    }
+    if (failures != 0) {
+      debugPrint('[TEST_CLEANUP] type=sqlite count=$failures');
+    }
   }
 
   static void setInstanceForTesting(HistoryDb? db) {
@@ -1295,6 +1366,7 @@ class HistoryDb {
 
   @visibleForTesting
   static void setOpeningForTesting(Future<HistoryDb> opening) {
+    _injectedOpening = opening;
     _instances[_defaultKey] = opening;
     _readyInstances.remove(_defaultKey);
   }
@@ -1322,6 +1394,10 @@ class HistoryDb {
   static const String _defaultKey = '<default>';
 
   static Future<HistoryDb> instance({String? dbPath}) {
+    final closing = _closingForTesting;
+    if (closing != null) {
+      return closing.then((_) => instance(dbPath: dbPath));
+    }
     final key = dbPath ?? _defaultKey;
     final existing = _instances[key];
     if (existing != null) return existing;

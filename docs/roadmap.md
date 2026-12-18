@@ -156,6 +156,9 @@
 - [ ] **技术债（173-3）** 启动时缩略图批量 `queue_timeout`（每次约 80 个），v1.17 发布后处理。
 
 - [ ] **技术债（173-3）** 对时间敏感的测试偶发失败，涉及 `p04c_transfer_and_parse_test.dart:635`（写死 20ms 等待）和 `build30_storage_full_download_test.dart` 的 tearDownAll（文件占用）。发布后统一改为等待条件满足，去掉固定等待时间。
+      - [x] 多个测试文件共用 sqflite FFI 默认数据库，导致 `v116_p3_1_fix_test` 等偶发失败，已通过 `flutter_test_config.dart` 按文件隔离修复。
+
+- [ ] **技术债（测试清理）** 每轮全量测试有一个测试的内存 SQLite 要等 8 秒超时才关闭（`[TEST_CLEANUP] type=sqlite`），找出是哪个测试留下了未完成的操作。
 
 - [ ] **技术债（172-3）** Flutter 全量测试耗时波动大（同一文件两轮相差 4 到 10 倍），`v111_batch3_scroll_position_test` 平均约 100 秒。
 
