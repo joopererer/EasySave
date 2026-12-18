@@ -567,7 +567,7 @@ class SelectPanelView(
                     dp(20).toFloat(), dp(20).toFloat(),
                     dp(20).toFloat(), dp(20).toFloat(), 0f, 0f, 0f, 0f
                 )
-                setColor(0xFF1C1B1A.toInt())
+                setColor(PANEL_BACKGROUND)
             }
         }
         sheet.layoutParams =
@@ -1998,11 +1998,16 @@ internal fun videoFitScale(
 internal fun orderedRecentTags(tags: List<*>) =
     tags.take(8).sortedByDescending { (it as? Map<*, *>)?.get("linked") == true }
 
+private val PANEL_BACKGROUND = 0xFF1C1B1A.toInt()
+
 internal class TagScrollView(context: android.content.Context) : android.widget.HorizontalScrollView(context) {
     private val unit = resources.displayMetrics.density
     private val fade = Paint().apply {
         shader = android.graphics.LinearGradient(0f, 0f, 30 * unit, 0f,
-            0xFF1C1B1A.toInt(), 0x001C1B1A, android.graphics.Shader.TileMode.CLAMP)
+            PANEL_BACKGROUND, Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
+    }
+    private val disc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = PANEL_BACKGROUND
     }
     private val arrow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -2024,7 +2029,8 @@ internal class TagScrollView(context: android.content.Context) : android.widget.
             canvas.translate(scrollX.toFloat() + if (direction > 0) width else 0, 0f)
             if (direction > 0) canvas.scale(-1f, 1f)
             canvas.drawRect(0f, 0f, 30 * unit, height.toFloat(), fade)
-            canvas.translate(0f, height / 2f)
+            canvas.translate(4 * unit, height / 2f)
+            canvas.drawCircle(8 * unit, 0f, 12 * unit, disc)
             canvas.drawPath(chevron, arrow)
             canvas.restore()
         }

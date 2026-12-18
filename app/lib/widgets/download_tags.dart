@@ -330,7 +330,8 @@ class _RecentStripState extends State<_RecentStrip> {
 
   @override
   Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.surface;
+    final theme = Theme.of(context);
+    final color = theme.scaffoldBackgroundColor;
     Widget hint(bool start) => Positioned(
       left: start ? 0 : null,
       right: start ? null : 0,
@@ -347,9 +348,15 @@ class _RecentStripState extends State<_RecentStrip> {
               colors: [color, color.withValues(alpha: 0)],
             ),
           ),
-          child: Icon(
-            start ? Icons.chevron_left : Icons.chevron_right,
-            size: 18,
+          child: Container(
+            width: 24,
+            height: 24,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            child: Icon(
+              start ? Icons.chevron_left : Icons.chevron_right,
+              color: theme.colorScheme.onSurface,
+              size: 18,
+            ),
           ),
         ),
       ),
