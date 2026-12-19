@@ -1,6 +1,8 @@
 package com.james.easysave.playback
 
 import android.app.Activity
+import android.content.Context
+import android.content.SharedPreferences
 import android.net.*
 import android.os.Handler
 import android.os.Looper
@@ -35,10 +37,47 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     @Volatile private var current: Session? = null
     private var backgroundAt: Long? = null
     private val timeout = Runnable { if (backgroundAt != null) stop("timeout") }
+    private val prefs = activity.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "flutter.driveWifiOnly") {
+            pending = null
+            current?.revoke()
+        }
+    }
+
+    internal data class Scope(val id: Long, val asset: String, val file: String, val account: String,
+        val epoch: Long, val network: Network, val cellular: Boolean) {
+        fun validate(session: Long, media: String, remote: String, identity: String?, generation: Long,
+                     active: Network?, accepted: Boolean, cacheOnly: Boolean): String? = when {
+            id != session || asset != media || file != remote -> "binding"
+            epoch != generation || account != identity -> "auth"
+            network != active -> "wifi"
+            cellular && !cacheOnly && !accepted -> "wifi"
+            else -> null
+        }
+    }
+    private var pending: Scope? = null
+    private var cachedOnly = false
+    private val changes = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) = changed(network, true)
+        override fun onAvailable(network: Network) = changed(network, false)
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = changed(network, false)
+        private fun changed(n: Network, lost: Boolean) {
+            main.post {
+                pending?.let {
+                    if ((lost && it.network == n) || it.network != route(it.cellular)) pending = null
+                }
+                current?.let {
+                    if (lost && it.network == n) it.switchNetwork() else it.valid()
+                }
+            }
+        }
+    }
 
     fun background() {
         if (backgroundAt != null) return
         backgroundAt = SystemClock.elapsedRealtime()
+        pending = null
         current?.pause("background")
         main.postDelayed(timeout, 300_000L)
     }
@@ -50,19 +89,56 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         if (SystemClock.elapsedRealtime() - since >= 300_000L) stop("timeout")
     }
 
-    private fun wifi(): Network? {
+    private fun route(cellular: Boolean): Network? {
         val n = cm.activeNetwork ?: return null
         val caps = cm.getNetworkCapabilities(n) ?: return null
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return null
+        val mobile = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         return n.takeIf {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            if (cellular) mobile && !wifi
+            else wifi && !mobile && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         }
     }
 
+    private fun probe(call: MethodCall, result: MethodChannel.Result) {
+        pending = null
+        cachedOnly = false
+        val cellular = route(false) == null
+        val network = route(cellular) ?: return result.success(false)
+        val id = call.argument<Number>("session")?.toLong() ?: return result.success(false)
+        val account = auth.thumbnailAccountKey() ?: return result.error("auth", null, null)
+        val scope = Scope(id, call.argument<String>("asset").orEmpty(), call.argument<String>("file").orEmpty(),
+            account, auth.playbackEpoch.get(), network, cellular)
+        pending = scope
+        if (!cellular) return result.success(true)
+        if (call.argument<Boolean>("forceConfirm") == true) return result.success("cellular")
+        worker.execute {
+            val complete = runCatching {
+                val size = DriveUploadStore(activity).use { store ->
+                    store.getRemoteMediaCache(scope.file)?.size ?: store.getJob(scope.asset)?.expectedSize
+                }
+                PlaybackCache.get(activity).session(account, scope.file).complete(size?.takeIf { it > 0 })
+            }.getOrDefault(false)
+            main.post {
+                if (pending !== scope || network != route(true)) result.success(false)
+                else {
+                    cachedOnly = complete
+                    result.success(if (complete) "cached" else "cellular")
+                }
+            }
+        }
+    }
+
+    private fun confirmation(file: String, accepted: Boolean) {
+        val result = if (accepted) "accept" else "cancel"
+        DriveLog.d("[PLAYBACK] file=${DriveLog.shortHash(file)} event=cellular_confirm result=$result")
+    }
+
     init {
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        cm.registerDefaultNetworkCallback(changes)
         events.setStreamHandler(this)
         methods.setMethodCallHandler { call, result ->
             val id = call.argument<Number>("session")?.toLong()
@@ -81,18 +157,30 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     }
                     return@setMethodCallHandler
                 }
-                "wifi" -> return@setMethodCallHandler result.success(wifi() != null)
+                "wifi" -> return@setMethodCallHandler probe(call, result)
                 "create" -> {
                     if (backgroundAt != null) return@setMethodCallHandler result.error("background", null, null)
                     stop("replace")
-                    val network = wifi() ?: return@setMethodCallHandler result.error("wifi", null, null)
+                    val scope = pending
+                    pending = null
                     val asset = call.argument<String>("asset").orEmpty()
                     val file = call.argument<String>("file").orEmpty()
                     if (id == null || !asset.matches(Regex(".+:.+#[0-9]+:main")) ||
                         !file.matches(Regex("[a-zA-Z0-9_-]+")))
                         return@setMethodCallHandler result.error("binding", null, null)
+                    if (scope == null)
+                        return@setMethodCallHandler result.error("wifi", null, null)
+                    val blocked = scope.validate(id, asset, file, auth.thumbnailAccountKey(),
+                        auth.playbackEpoch.get(), route(scope.cellular), call.argument<Boolean>("accepted") == true,
+                        cachedOnly)
+                    if (blocked != null) return@setMethodCallHandler result.error(blocked, null, null)
+                    if (scope.cellular && !cachedOnly) {
+                        confirmation(file, true)
+                    }
                     try {
-                        val session = Session(id, asset, file, network)
+                        val session = Session(scope, cachedOnly,
+                            call.argument<Number>("position")?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                            call.argument<Boolean>("muted") == true)
                         current = session
                         session.start()
                         return@setMethodCallHandler result.success(session.surface.id())
@@ -101,8 +189,17 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                         return@setMethodCallHandler result.error("player", null, null)
                     }
                 }
-                "release" -> if (active != null) stop(if (call.argument<String>("reason") == "timeout") "timeout" else "page")
-                "pause" -> active?.pause(if (call.argument<String>("reason") == "background") "background" else "user")
+                "release" -> {
+                    if (pending?.id == id) {
+                        pending?.takeIf { it.cellular && !cachedOnly }?.let { confirmation(it.file, false) }
+                        pending = null
+                    }
+                    if (active != null) stop(if (call.argument<String>("reason") == "timeout") "timeout" else "page")
+                }
+                "pause" -> {
+                    if (call.argument<String>("reason") == "background") background()
+                    else active?.pause("user")
+                }
                 "play" -> if (backgroundAt == null) active?.resume()
                 "seek" -> call.argument<Number>("position")?.let { active?.seek(it.toLong()) }
                 "mute" -> active?.player?.volume = if (call.argument<Boolean>("muted") == true) 0f else 1f
@@ -125,6 +222,9 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     }
 
     fun dispose() {
+        pending = null
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        runCatching { cm.unregisterNetworkCallback(changes) }
         main.removeCallbacks(timeout)
         stop("engine")
         worker.shutdownNow()
@@ -134,10 +234,17 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     }
 
     private inner class Session(
-        val id: Long, val asset: String, val file: String, val network: Network,
+        val scope: Scope, val cacheOnly: Boolean, val initialPosition: Long, val muted: Boolean,
     ) : Player.Listener, Runnable {
-        private val epoch = auth.playbackEpoch.get()
-        private val account = auth.thumbnailAccountKey()
+        val id = scope.id
+        val network = scope.network
+        private val file = scope.file
+        private val asset = scope.asset
+        private val account = scope.account
+        private val epoch = scope.epoch
+        private var expired = false
+        private var switching = false
+        private var continueAfterSwitch = false
         private val started = SystemClock.elapsedRealtime()
         private val tag = "[PLAYBACK] file=${DriveLog.shortHash(file)}"
         private var buffers = 0
@@ -148,6 +255,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         private var pendingSeek: Long? = null
 
         fun pause(reason: String) {
+            if (reason != "network") continueAfterSwitch = false
+            if (scope.cellular && (reason == "background" || reason == "ended")) expired = true
             if (paused || current !== this) return
             paused = true
             stream?.pause()
@@ -157,6 +266,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         }
 
         fun resume() {
+            if (expired) return restart()
             if (!valid()) return
             paused = false
             pendingSeek?.let { player.seekTo(it) }
@@ -168,6 +278,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         }
 
         fun seek(position: Long) {
+            if (expired) return
             if (!valid() || !player.isCurrentMediaItemSeekable || player.duration <= 0) return
             val target = position.coerceIn(0L, player.duration)
             DriveLog.d("$tag event=seek reason=user positionMs=$target")
@@ -180,36 +291,58 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
         val surface = engine.renderer.createSurfaceProducer()
         val player = ExoPlayer.Builder(activity).build()
-        private val listener = object : ConnectivityManager.NetworkCallback() {
-            override fun onLost(n: Network) {
-                if (n == network) main.post { fail("wifi") }
+        fun revoke() {
+            if (!scope.cellular) return
+            expired = true
+            pause("settings")
+        }
+
+        private fun restart(forceConfirm: Boolean = false) {
+            if (current !== this || backgroundAt != null) return
+            if (epoch != auth.playbackEpoch.get() || account != auth.thumbnailAccountKey())
+                return fail("auth")
+            val position = pendingSeek ?: player.currentPosition.coerceAtLeast(initialPosition.takeIf { !first } ?: 0L)
+            sink?.success(mapOf("session" to id, "restart" to true, "position" to position,
+                "muted" to (player.volume == 0f), "forceConfirm" to forceConfirm))
+            stop("network")
+        }
+
+        fun switchNetwork() {
+            if (current !== this || switching) return
+            switching = true
+            expired = true
+            continueAfterSwitch = !paused
+            pause("network")
+            stream?.cancel()
+            // Android may report loss before the replacement is validated.
+            fun waitForRoute(left: Int) {
+                if (current !== this) return
+                if (route(true) != null || route(false) != null) {
+                    if (continueAfterSwitch && backgroundAt == null) restart()
+                } else if (left > 0) main.postDelayed({ waitForRoute(left - 1) }, 100)
+                else fail("wifi")
             }
-            override fun onAvailable(n: Network) {
-                if (n != network) main.post { fail("wifi") }
-            }
-            override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
-                main.post { valid() }
-            }
+            waitForRoute(30)
         }
 
         private fun guard() {
             if (current !== this) throw PlaybackFailure("cancelled")
-            if (network != wifi()) throw PlaybackFailure("wifi")
-            if (epoch != auth.playbackEpoch.get() || account == null || account != auth.thumbnailAccountKey() ||
+            if (network != route(scope.cellular)) throw PlaybackFailure("wifi")
+            if (epoch != auth.playbackEpoch.get() || account != auth.thumbnailAccountKey() ||
                 !auth.hasDriveScopeCached() || auth.needsReauth()) throw PlaybackFailure("auth")
         }
 
         fun valid(): Boolean = try {
             guard()
-            true
+            !switching
         } catch (e: PlaybackFailure) {
-            fail(e.reason)
+            if (e.reason == "wifi") switchNetwork() else fail(e.reason)
             false
         }
 
         fun start() {
             DriveLog.d("$tag event=start")
-            cm.registerDefaultNetworkCallback(listener)
+            if (muted) player.volume = 0f
             surface.setSize(1, 1)
             surface.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                 override fun onSurfaceAvailable() {
@@ -235,12 +368,13 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                                 override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo) =
                                     C.TIME_UNSET
                             })
-                        player.setMediaSource(factory.createMediaSource(MediaItem.fromUri("playback:///clip.mp4")))
+                        player.setMediaSource(factory.createMediaSource(MediaItem.fromUri("playback:///clip.mp4")),
+                            initialPosition)
                         player.prepare()
                         if (!paused) player.play()
                     }
                 } catch (e: Exception) {
-                    main.post { fail((e as? PlaybackFailure)?.reason ?: "binding") }
+                    main.post { if (valid()) fail((e as? PlaybackFailure)?.reason ?: "binding") }
                 }
             }
         }
@@ -257,7 +391,11 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     }
                 })
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-                .addNetworkInterceptor { chain -> guard(); chain.proceed(chain.request()) }
+                .addNetworkInterceptor { chain ->
+                    guard()
+                    if (cacheOnly && chain.request().header("Range") != null) throw PlaybackFailure("confirm")
+                    chain.proceed(chain.request())
+                }
                 .build()
             return DriveUploadStore(activity).use { store ->
                 val remote = store.getRemoteMediaCache(file)
@@ -272,7 +410,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     (remote?.md5 ?: done?.md5)?.takeIf { it.isNotBlank() },
                     onChanged = { main.post { fail("changed") } },
                     onMetadata = { size -> DriveLog.d("$tag event=file sizeBytes=$size") },
-                    cache = PlaybackCache.get(activity).session(account ?: throw PlaybackFailure("auth"), file),
+                    cache = PlaybackCache.get(activity).session(account, file),
+                    cacheOnly = cacheOnly,
                     onCache = { state, bytes -> DriveLog.d("$tag event=cache $state bytes=$bytes") })
             }
         }
@@ -304,6 +443,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             // A socket failure can beat the network callback on Wi-Fi loss.
             if (!valid()) return
             val cause = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<PlaybackFailure>().firstOrNull()
+            if (cause?.reason == "confirm") return restart(forceConfirm = true)
             fail(cause?.reason ?: "decoder", cause?.status ?: 0)
         }
 
@@ -314,6 +454,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         override fun onRenderedFirstFrame() {
             if (!first && valid()) {
                 first = true
+                if (cacheOnly) DriveLog.d("$tag event=cellular_cached_play")
                 val bitrate = player.videoFormat?.bitrate ?: -1
                 if (bitrate > 0) DriveLog.d("$tag event=format bitrate=$bitrate")
                 DriveLog.d("$tag event=first_frame elapsedMs=${SystemClock.elapsedRealtime() - started}")
@@ -342,7 +483,6 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         fun release(reason: String) {
             main.removeCallbacks(this)
             stream?.cancel()
-            runCatching { cm.unregisterNetworkCallback(listener) }
             player.removeListener(this)
             player.pause()
             player.clearVideoSurface()

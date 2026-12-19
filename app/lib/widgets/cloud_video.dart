@@ -39,8 +39,36 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   String? _error;
   bool _background = false;
   bool _paused = false;
+  DialogRoute<bool>? _confirmation;
+  int _resumePosition = 0;
+  bool _resumeMuted = false;
   Timer? _timeout;
   final _elapsed = Stopwatch();
+
+  Future<bool> _confirmCellular() async {
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final dialog = DialogRoute<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('使用移动数据播放？'),
+        content: const Text('播放和拖动进度会消耗流量'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('仅本次播放'),
+          ),
+        ],
+      ),
+    );
+    _confirmation = dialog;
+    final accepted = await navigator.push(dialog);
+    if (_confirmation == dialog) _confirmation = null;
+    return accepted == true;
+  }
 
   void _showWifiHint() {
     final messenger = ScaffoldMessenger.of(context);
@@ -98,6 +126,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     } else if (!_background &&
         (state == AppLifecycleState.hidden || state == AppLifecycleState.paused)) {
       _background = true;
+      if (_confirmation != null) {
+        unawaited(_finish());
+        return;
+      }
       _pause('background');
       if (_session != null) {
         _elapsed.start();
@@ -125,6 +157,11 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     if (id == null) return;
     if (CloudVideo._active == this) CloudVideo._active = null;
     _session = null;
+    final dialog = _confirmation;
+    _confirmation = null;
+    if (dialog != null && dialog.isActive) {
+      dialog.navigator?.removeRoute(dialog);
+    }
     _texture = null;
     _timeout?.cancel();
     _paused = false;
@@ -140,7 +177,15 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _start() async {
+  Future<void> _restart(Map<dynamic, dynamic> event) async {
+    _resumePosition = event['position'] as int? ?? 0;
+    _resumeMuted = event['muted'] == true;
+    await _finish();
+    if (!mounted || _background || CloudVideo._active != null) return;
+    await _start(forceConfirm: event['forceConfirm'] == true);
+  }
+
+  Future<void> _start({bool forceConfirm = false}) async {
     final id = ++_sequence;
     unawaited(CloudVideo.stop());
     CloudVideo._active = this;
@@ -149,13 +194,28 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _session = id;
     });
     try {
-      final wifi = await _methods.invokeMethod<bool>('wifi');
+      final scope = {
+        'session': id,
+        'asset': widget.asset,
+        'file': widget.file,
+      };
+      final network = await _methods.invokeMethod<Object>('wifi', {
+        ...scope,
+        'forceConfirm': forceConfirm,
+      });
       if (_session != id) return;
       if (_background || _paused) {
         await _finish(reason: 'uncreated');
         return;
       }
-      if (wifi != true) {
+      if (network == 'cellular') {
+        final accepted = await _confirmCellular();
+        if (_session != id) return;
+        if (!accepted || _background || _paused) {
+          await _finish(reason: 'cancel');
+          return;
+        }
+      } else if (network != true && network != 'cached') {
         _session = null;
         CloudVideo._active = null;
         setState(() {});
@@ -165,7 +225,9 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _subscription = _events.listen(
         (event) {
           if (_session != id || event is! Map || event['session'] != id) return;
-          if (event['error'] != null || event['released'] == true) {
+          if (event['restart'] == true) {
+            unawaited(_restart(event));
+          } else if (event['error'] != null || event['released'] == true) {
             unawaited(_finish(error: event['error'] as String?));
           } else {
             setState(() => _state = event);
@@ -176,9 +238,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         },
       );
       final texture = await _methods.invokeMethod<int>('create', {
-        'session': id,
-        'asset': widget.asset,
-        'file': widget.file,
+        ...scope,
+        'accepted': network == 'cellular',
+        'position': _resumePosition,
+        'muted': _resumeMuted,
       });
       if (_session != id) {
         await _methods.invokeMethod<void>('release', {
@@ -187,6 +250,8 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         });
         return;
       }
+      _resumePosition = 0;
+      _resumeMuted = false;
       setState(() => _texture = texture);
     } on PlatformException catch (e) {
       if (_session == id) await _finish(error: e.code);
@@ -195,6 +260,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
 
   String get _message => switch (_error) {
     'auth' => '请重新连接 Google Drive',
+    'retry' => '授权已刷新，请重新播放',
     'binding' => '暂时找不到云端备份，请刷新后重试',
     'changed' => '云端文件已更新，请重新播放',
     'missing' => '暂时无法访问云端文件',
