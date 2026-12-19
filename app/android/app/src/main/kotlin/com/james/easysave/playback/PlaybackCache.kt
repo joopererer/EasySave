@@ -51,7 +51,8 @@ internal class PlaybackCache(
             val p = f.name.split('.')
             val start = p.getOrNull(2)?.toLongOrNull()
             val n = f.length()
-            if (p.size != 4 || start == null || start < 0 || n !in 1L..BLOCK.toLong() ||
+            if ((p.size != 4 && !(p.size == 5 && p[3] == "end")) ||
+                start == null || start < 0 || n !in 1L..BLOCK.toLong() ||
                 start > Long.MAX_VALUE - n || !f.isFile) {
                 if (!f.delete()) throw IOException()
                 continue
@@ -118,9 +119,36 @@ internal class PlaybackCache(
 
     fun session(account: String, file: String) = Session(hash("$account:$file"), generation)
 
+    private fun verified(span: Span): ByteArray? {
+        val data = try {
+            if (span.file.length() != span.end - span.start) return null
+            span.file.readBytes()
+        } catch (_: IOException) { return null }
+        val prefix = span.file.name.substringBeforeLast('.')
+        return data.takeIf { span.file.name == "$prefix.${hash(prefix, data)}" }
+    }
+
     inner class Session(private val owner: String, private val epoch: Long) {
         private var key = ""
         private var size = 0L
+
+        // Local preflight must not fetch Drive metadata or touch the LRU.
+        // Older spans without an authenticated end marker require a known size.
+        fun complete(knownSize: Long?): Boolean = synchronized(this@PlaybackCache) {
+            load()
+            if (disabled || epoch != generation) return@synchronized false
+            val parts = spans.filter { it.key.startsWith("$owner.") }.sortedBy { it.start }
+            val last = parts.lastOrNull() ?: return@synchronized false
+            if (knownSize != null && knownSize != last.end) return@synchronized false
+            if (knownSize == null && !last.file.name.contains(".end.")) return@synchronized false
+            var cursor = 0L
+            for (part in parts) {
+                if (part.key != last.key || part.start != cursor || verified(part) == null)
+                    return@synchronized false
+                cursor = part.end
+            }
+            true
+        }
 
         fun bind(rev: Revision) = synchronized(this@PlaybackCache) {
             if (epoch != generation || disabled) return@synchronized
@@ -146,11 +174,8 @@ internal class PlaybackCache(
                     gap = minOf(gap, s.start - offset)
                     continue
                 }
-                val prefix = "$key.${s.start}"
-                val data = try {
-                    if (s.file.length() == s.end - s.start) s.file.readBytes() else null
-                } catch (_: IOException) { null }
-                if (data == null || s.file.name != "$prefix.${hash(prefix, data)}") {
+                val data = verified(s)
+                if (data == null) {
                     remove(s)
                     continue
                 }
@@ -169,7 +194,7 @@ internal class PlaybackCache(
                 }) return@synchronized
             if (!root.isDirectory && !root.mkdirs()) throw IOException()
             trim(bytes.size)
-            val prefix = "$key.$offset"
+            val prefix = "$key.$offset" + if (offset + bytes.size == size) ".end" else ""
             val target = File(root, "$prefix.${hash(prefix, bytes)}")
             val tmp = File.createTempFile("span", ".tmp", root)
             try {

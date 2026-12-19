@@ -33,6 +33,7 @@ internal class DriveStream(
     private val onMetadata: (Long) -> Unit = {},
     private val cache: PlaybackCache.Session? = null,
     private val onCache: (String, Long) -> Unit = { _, _ -> },
+    private val cacheOnly: Boolean = false,
 ) {
     private val api = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
         .newBuilder().addPathSegment(file).build()
@@ -40,7 +41,8 @@ internal class DriveStream(
         "id,appProperties,trashed,capabilities(canDownload),size,mimeType,version,headRevisionId,md5Checksum").build()
     private val media = api.newBuilder().addQueryParameter("alt", "media").build()
     private val cancelled = AtomicBoolean()
-    private var revision: Revision? = null
+    @Volatile private var revision: Revision? = null
+    private val metadataRequested = AtomicBoolean()
     private val authorization = Job()
 
     init {
@@ -88,6 +90,7 @@ internal class DriveStream(
         private var verifiedEpoch = -1L
         private var disk = cache
         private var cached: ByteArray? = null
+        private var prefetched = false
         private var cursor = 0
         private var rangeLeft = 0L
         private var staged: ByteArray? = null
@@ -115,6 +118,7 @@ internal class DriveStream(
 
         private fun finish() {
             cached = null
+            prefetched = false
             staged = null
             filled = 0
             rangeLeft = 0
@@ -180,6 +184,8 @@ internal class DriveStream(
         }
 
         private fun <T> request(start: HttpUrl, range: String?, consume: (Response) -> T): T {
+            if (cacheOnly && (range != null || !metadataRequested.compareAndSet(false, true)))
+                throw PlaybackFailure("confirm")
             var url = start
             var refreshed = false
             var bearer = token()
@@ -213,6 +219,13 @@ internal class DriveStream(
                 try {
                     check()
                     checkAccess()
+                    if (cacheOnly && r.code == 401) {
+                        // Refresh for the next explicit attempt, without a second
+                        // Drive request under the metadata-only exception.
+                        token(bearer)
+                        throw PlaybackFailure("retry", 401)
+                    }
+                    if (cacheOnly && r.isRedirect) throw PlaybackFailure("redirect", r.code)
                     when (r.code) {
                         301, 302, 303, 307, 308 -> {
                             val location = r.header("Location") ?: throw PlaybackFailure("redirect", r.code)
@@ -256,7 +269,16 @@ internal class DriveStream(
 
         fun open(): Revision = whilePlaying { verify() }
 
-        private fun verify(): Revision = request(metadata, null) { r ->
+        private fun verify(): Revision {
+            if (cacheOnly) revision?.let {
+                checkAccess()
+                verifiedEpoch = epoch
+                return it
+            }
+            return fetchRevision()
+        }
+
+        private fun fetchRevision(): Revision = request(metadata, null) { r ->
             if (r.code != 200) throw PlaybackFailure("http", r.code)
             val json = JSONObject(r.peekBody(65536).string())
             if (json.optBoolean("trashed")) throw PlaybackFailure("trashed")
@@ -300,17 +322,29 @@ internal class DriveStream(
                     }
                     rangeLeft = slice?.length ?: remaining
                     cached = slice?.bytes
+                    prefetched = false
                     cursor = 0
                     if (cached == null) {
+                        if (cacheOnly) throw PlaybackFailure("confirm")
                         missed = true
                         if (rangeLeft == remaining) reportCache()
                     }
+                }
+                // MP4 extractors can stop at the last sample, before EOF. Finish
+                // the short tail on the loader thread while the call is live.
+                if (disk != null && cached == null && rangeLeft < PlaybackCache.BLOCK &&
+                    offset + rangeLeft == revision?.size) {
+                    val tail = readTail(offset)
+                    cached = tail
+                    prefetched = true
+                    cursor = 0
+                    rangeLeft = tail.size.toLong()
                 }
                 val count = minOf(length.toLong(), rangeLeft).toInt()
                 cached?.let {
                     it.copyInto(buffer, start, cursor, cursor + count)
                     cursor += count
-                    hits += count
+                    if (!prefetched) hits += count
                     if (count.toLong() == remaining) reportCache()
                     rangeLeft -= count
                     if (rangeLeft == 0L) cached = null
@@ -328,6 +362,27 @@ internal class DriveStream(
                 if (rangeLeft == 0L) finish()
                 n
             }
+
+        private fun readTail(offset: Long): ByteArray {
+            val r = response ?: openRange(offset, rangeLeft)
+            val source = r.body.source()
+            val data = ByteArray(rangeLeft.toInt())
+            var used = 0
+            while (used < data.size) {
+                check()
+                if (epoch != generation) throw IOException()
+                val n = source.read(data, used, data.size - used)
+                if (n <= 0) throw PlaybackFailure("range", 206)
+                r.request.tag(AtomicLong::class.java)?.addAndGet(n.toLong())
+                used += n
+            }
+            if (!source.exhausted()) throw PlaybackFailure("range", 206)
+            check()
+            checkAccess()
+            stage(data, 0, used, offset)
+            finish()
+            return data
+        }
 
         // Keep the HTTP response open across disk blocks. A short read,
         // pause or cancellation discards only the unfinished block.
