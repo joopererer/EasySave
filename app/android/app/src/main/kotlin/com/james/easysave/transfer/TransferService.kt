@@ -70,7 +70,7 @@ class TransferService : Service() {
         fun getSnapshotJobs(context: Context): List<TransferJob> {
             sharedScheduler?.let { return it.jobsSnapshot }
             return try {
-                TransferStore(context.applicationContext).getAllJobs()
+                TransferStore(context.applicationContext).use { it.getAllJobs() }
             } catch (_: Throwable) {
                 emptyList()
             }

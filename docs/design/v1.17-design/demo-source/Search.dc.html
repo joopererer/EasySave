@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>已保存 · 搜索</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; background: #1C1716; color: #EDE6E3; font-family: 'PingFang SC','Noto Sans SC','Microsoft YaHei',system-ui,sans-serif; display: flex; flex-direction: column; overflow: hidden; border-radius: 32px">
+
+<div style="flex-shrink: 0; padding: 10px 12px 8px; background: #241E1C; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; align-items: center; gap: 6px">
+<button aria-label="返回" style="width: 40px; height: 40px; border: 0; background: none; color: #EDE6E3; display: flex; align-items: center; justify-content: center; cursor: pointer"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></button>
+<label style="flex: 1; height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-radius: 21px; background: #352E2B">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#A39894" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="M16 16l4.5 4.5"></path></svg>
+<input aria-label="搜索已保存的帖子" value="{{q}}" onInput="{{onQ}}" placeholder="标题、正文、作者、标签、话题、文件名" style="flex: 1; min-width: 0; border: 0; outline: none; background: none; color: #EDE6E3; font-size: 14px; font-family: inherit">
+<sc-if value="{{hasQ}}" hint-placeholder-val="{{true}}"><button onClick="{{clearQ}}" aria-label="清空" style="width: 28px; height: 28px; border: 0; border-radius: 14px; background: #4A423F; color: #EDE6E3; display: flex; align-items: center; justify-content: center; cursor: pointer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></sc-if>
+</label>
+</div>
+
+<div style="display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px">
+<sc-for list="{{scopes}}" as="c" hint-placeholder-count="6">
+<button onClick="{{c.pick}}" aria-pressed="{{c.pressed}}" style="flex-shrink: 0; height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid {{c.border}}; background: {{c.bg}}; color: {{c.fg}}; font-size: 12.5px; font-family: inherit; cursor: pointer">{{c.l}}</button>
+</sc-for>
+</div>
+
+<div style="display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 10px; border-radius: 12px; background: rgba(169,139,245,0.09)">
+<span style="flex-shrink: 0; display: flex; align-items: center; gap: 4px; font-size: 12px; color: #C7B6F7; padding-right: 2px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12V4h8l10 10-8 8z"></path><circle cx="7.5" cy="8.5" r="1.3"></circle></svg>标签</span>
+<div style="flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none">
+<sc-for list="{{tagChips}}" as="t" hint-placeholder-count="5">
+<button onClick="{{t.pick}}" aria-pressed="{{t.pressed}}" style="flex-shrink: 0; height: 26px; padding: 0 9px; border-radius: 13px; border: 1px solid {{t.border}}; background: {{t.bg}}; color: {{t.fg}}; font-size: 12px; font-family: inherit; cursor: pointer">{{t.name}} <span style="opacity: 0.7">{{t.count}}</span></button>
+</sc-for>
+</div>
+<button style="flex-shrink: 0; height: 26px; padding: 0 4px 0 8px; border: 0; background: none; color: #C7B6F7; font-size: 12px; font-family: inherit; cursor: pointer">管理</button>
+</div>
+</div>
+
+<div style="flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 10px 14px 6px">
+<span style="font-size: 13px; color: #A39894">{{countText}}</span>
+<div style="display: flex; padding: 3px; border-radius: 16px; background: #2B2523">
+<button onClick="{{viewPost}}" aria-pressed="{{postPressed}}" style="height: 28px; padding: 0 12px; border: 0; border-radius: 14px; background: {{postBg}}; color: {{postFg}}; font-size: 12px; font-family: inherit; cursor: pointer">帖子</button>
+<button onClick="{{viewMedia}}" aria-pressed="{{mediaPressed}}" style="height: 28px; padding: 0 12px; border: 0; border-radius: 14px; background: {{mediaBg}}; color: {{mediaFg}}; font-size: 12px; font-family: inherit; cursor: pointer">图片 / 视频</button>
+</div>
+</div>
+
+<div style="flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 16px">
+<sc-if value="{{empty}}" hint-placeholder-val="{{false}}">
+<div style="padding: 60px 20px; text-align: center; color: #A39894; font-size: 14px; line-height: 1.6">没有找到匹配的帖子<br>试试换个关键词，或切换到「全部」范围</div>
+</sc-if>
+
+<sc-if value="{{isPost}}" hint-placeholder-val="{{true}}">
+<div style="display: flex; flex-direction: column; gap: 8px">
+<sc-for list="{{results}}" as="r" hint-placeholder-count="4">
+<div style="display: flex; gap: 12px; padding: 12px; border-radius: 14px; background: #2B2523">
+<div style="width: 64px; height: 64px; flex-shrink: 0; border-radius: 10px; background: {{r.tint}}; display: flex; align-items: flex-end; justify-content: flex-end; padding: 4px; box-sizing: border-box"><span style="font-size: 10px; padding: 1px 6px; border-radius: 6px; background: rgba(0,0,0,0.55); color: #F2ECE9">{{r.nFiles}}</span></div>
+<div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px">
+<div style="font-size: 15px; font-weight: 600; line-height: 1.35"><sc-for list="{{r.titleSegs}}" as="s"><span style="background: {{s.bg}}; color: {{s.fg}}; border-radius: 3px">{{s.t}}</span></sc-for></div>
+<div style="font-size: 12px; color: #A39894"><sc-for list="{{r.authorSegs}}" as="s"><span style="background: {{s.bg}}; color: {{s.fg}}; border-radius: 3px">{{s.t}}</span></sc-for> · {{r.platform}}</div>
+<div style="font-size: 13px; color: #CFC6C2; line-height: 1.45"><sc-for list="{{r.snipSegs}}" as="s"><span style="background: {{s.bg}}; color: {{s.fg}}; border-radius: 3px">{{s.t}}</span></sc-for></div>
+<div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px">
+<sc-for list="{{r.tagList}}" as="g"><span style="font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 8px; border: 1px solid #5B4B86; color: #C7B6F7">{{g}}</span></sc-for>
+<sc-for list="{{r.badges}}" as="b"><span style="display: inline-flex; align-items: center; gap: 2px; height: 18px; padding: 0 6px 0 5px; border-radius: 9px; background: rgba(245,184,65,0.14); border: 1px solid rgba(245,184,65,0.45); color: #F5D38A; font-size: 10.5px; box-sizing: border-box"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>{{b}}</span></sc-for>
+</div>
+</div>
+</div>
+</sc-for>
+</div>
+</sc-if>
+
+<sc-if value="{{isMedia}}" hint-placeholder-val="{{false}}">
+<div style="display: flex; flex-direction: column; gap: 14px">
+<sc-for list="{{results}}" as="r" hint-placeholder-count="3">
+<div style="display: flex; flex-direction: column; gap: 6px">
+<div style="display: flex; align-items: center; gap: 8px; font-size: 13px"><span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0">{{r.title}}</span><span style="flex-shrink: 0; display: flex; gap: 4px"><sc-for list="{{r.badges}}" as="b"><span style="display: inline-flex; align-items: center; gap: 2px; height: 18px; padding: 0 6px 0 5px; border-radius: 9px; background: rgba(245,184,65,0.14); border: 1px solid rgba(245,184,65,0.45); color: #F5D38A; font-size: 10.5px; box-sizing: border-box"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>{{b}}</span></sc-for></span></div>
+<div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px">
+<sc-for list="{{r.files}}" as="f" hint-placeholder-count="3">
+<div style="aspect-ratio: 1 / 1; border-radius: 8px; background: {{r.tint}}; border: 2px solid {{f.ring}}; box-sizing: border-box; display: flex; align-items: flex-end; padding: 4px"><span style="font-size: 9px; color: #F2ECE9; background: rgba(0,0,0,0.5); padding: 1px 4px; border-radius: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%">{{f.n}}</span></div>
+</sc-for>
+</div>
+</div>
+</sc-for>
+</div>
+</sc-if>
+</div>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { q: '咖啡', scope: 'all', tag: null, view: 'post' };
+  }
+  posts() {
+    return [
+      { id: 'a1f3', title: '巴黎左岸咖啡馆合集', author: '小鹿在巴黎', platform: '小红书', desc: '整理了 8 家适合工作的店，附营业时间和插座位置', topics: ['巴黎咖啡', '巴黎探店'], tags: ['想去的店'], n: 6, tint: '#5E4B40' },
+      { id: 'b72c', title: '冬季通勤穿搭 | 大衣怎么配', author: 'Momo穿搭日记', platform: '小红书', desc: '灰色大衣配白色针织，一周不重样', topics: ['冬季穿搭', '大衣'], tags: ['穿搭参考'], n: 4, tint: '#3F4B5E' },
+      { id: 'c9e0', title: 'Sunset at Étretat', author: '@lea.travels', platform: 'Instagram', desc: 'Golden hour on the cliffs of Normandy', topics: ['etretat', 'normandie'], tags: ['旅行灵感'], n: 3, tint: '#4B405E' },
+      { id: 'd415', title: '5 分钟早餐：牛油果吐司', author: '厨房小白', platform: '小红书', desc: '牛油果加溏心蛋，配一杯冰美式咖啡刚好', topics: ['早餐', '快手菜'], tags: ['菜谱'], n: 2, tint: '#405E4B' },
+      { id: 'e08b', title: '猫咪的一天', author: '@mochi_cat', platform: 'TikTok', desc: '睡觉、吃饭、拆家', topics: ['猫咪'], tags: [], n: 1, tint: '#4A4A4A' },
+      { id: 'f6d2', title: '蒙马特高地拍照机位', author: '小鹿在巴黎', platform: '小红书', desc: '避开人群的 6 个机位，日落时最好看', topics: ['巴黎拍照', '蒙马特'], tags: ['旅行灵感'], n: 5, tint: '#5E4047' },
+      { id: 'g3a9', title: 'Minimal desk setup', author: '@desk.daily', platform: 'Instagram', desc: 'Walnut desk, warm light, a small coffee corner', topics: ['desksetup'], tags: ['家居'], n: 2, tint: '#5E5640' },
+      { id: 'h5c1', title: '手冲入门：器具清单', author: '咖啡研究所', platform: '小红书', desc: '滤杯、手冲壶、磨豆机怎么选，预算 500 以内', topics: ['手冲咖啡'], tags: ['想买的'], n: 3, tint: '#40585E' }
+    ];
+  }
+  seg(t, hit) {
+    return { t, bg: hit ? 'rgba(245,184,65,0.32)' : 'transparent', fg: hit ? '#FFE7B0' : 'inherit' };
+  }
+  segs(text, q) {
+    if (!q) return [this.seg(text, false)];
+    const lo = text.toLowerCase();
+    const out = [];
+    let i = 0;
+    while (i <= text.length) {
+      const j = lo.indexOf(q, i);
+      if (j < 0) { if (i < text.length) out.push(this.seg(text.slice(i), false)); break; }
+      if (j > i) out.push(this.seg(text.slice(i, j), false));
+      out.push(this.seg(text.slice(j, j + q.length), true));
+      i = j + q.length;
+    }
+    return out.length ? out : [this.seg(text, false)];
+  }
+  renderVals() {
+    const s = this.state;
+    const q = s.q.trim().toLowerCase();
+    const scopeFields = {
+      all: ['title', 'desc', 'author', 'tag', 'topic', 'file'],
+      text: ['title', 'desc'], author: ['author'], tag: ['tag'], topic: ['topic'], file: ['file']
+    };
+    const allowed = scopeFields[s.scope];
+    const labelOf = { title: '标题', desc: '正文', author: '作者', tag: '标签', topic: '话题', file: '文件名' };
+    const score = { tag: 5, title: 4, author: 3, topic: 2, desc: 1, file: 1 };
+    const all = this.posts();
+    const results = [];
+    all.forEach((p) => {
+      if (s.tag && !p.tags.includes(s.tag)) return;
+      const files = [];
+      for (let k = 1; k <= p.n; k++) files.push((p.platform === 'Instagram' ? 'ig_' : p.platform === 'TikTok' ? 'tt_' : 'xhs_') + p.id + '_' + k + (k === p.n && p.n > 3 ? '.mp4' : '.jpg'));
+      const hits = [];
+      if (q) {
+        const add = (field, text, show) => { if (allowed.includes(field) && text.toLowerCase().includes(q)) hits.push({ field, text, show }); };
+        add('title', p.title, p.title);
+        add('desc', p.desc, p.desc);
+        add('author', p.author, p.author);
+        p.tags.forEach((t) => add('tag', t, t));
+        p.topics.forEach((t) => add('topic', t, '#' + t));
+        files.forEach((f) => add('file', f, f));
+        if (!hits.length) return;
+      }
+      const fields = [];
+      hits.slice().sort((a, b) => score[b.field] - score[a.field]).forEach((h) => { if (!fields.includes(h.field)) fields.push(h.field); });
+      const best = fields.length ? Math.max(...fields.map((f) => score[f])) : 0;
+      const snipHit = hits.filter((h) => h.field !== 'title' && h.field !== 'author').sort((a, b) => score[b.field] - score[a.field])[0];
+      let snipSegs;
+      if (snipHit) {
+        const prefix = { desc: '', tag: '标签：', topic: '话题：', file: '文件：' }[snipHit.field];
+        const shown = snipHit.field === 'topic' ? '#' + snipHit.text : snipHit.text;
+        const qq = q;
+        snipSegs = (prefix ? [this.seg(prefix, false)] : []).concat(this.segs(shown, qq));
+      } else {
+        snipSegs = [this.seg(p.desc, false)];
+      }
+      const fileHits = hits.filter((h) => h.field === 'file').map((h) => h.text);
+      results.push({
+        best,
+        title: p.title, platform: p.platform, tint: p.tint, nFiles: p.n + ' 项',
+        titleSegs: this.segs(p.title, fields.includes('title') ? q : ''),
+        authorSegs: this.segs(p.author, fields.includes('author') ? q : ''),
+        snipSegs,
+        tagList: p.tags,
+        badges: fields.map((f) => labelOf[f]),
+        badgeLine: fields.length ? '命中 · ' + fields.map((f) => labelOf[f]).join(' / ') : '',
+        files: files.map((f) => ({ n: f, ring: fileHits.includes(f) ? '#F5B841' : 'transparent' }))
+      });
+    });
+    results.sort((a, b) => b.best - a.best);
+    const mediaCount = results.reduce((n, r) => n + r.files.length, 0);
+    const tagCount = {};
+    all.forEach((p) => p.tags.forEach((t) => { tagCount[t] = (tagCount[t] || 0) + 1; }));
+    const tagChips = Object.keys(tagCount).map((name) => {
+      const on = s.tag === name;
+      return { name, count: tagCount[name], pressed: on ? 'true' : 'false',
+        bg: on ? '#A98BF5' : 'transparent', fg: on ? '#1C1430' : '#C7B6F7', border: on ? '#A98BF5' : '#5B4B86',
+        pick: () => this.setState({ tag: on ? null : name }) };
+    });
+    const scopes = [['all', '全部'], ['text', '标题/正文'], ['author', '作者'], ['tag', '标签'], ['topic', '#话题'], ['file', '文件名']].map(([k, l]) => {
+      const on = s.scope === k;
+      return { l, pressed: on ? 'true' : 'false', bg: on ? '#4A423F' : 'transparent', fg: on ? '#F5ECE6' : '#A39894', border: on ? '#4A423F' : '#3A3330',
+        pick: () => this.setState({ scope: k }) };
+    });
+    const isPost = s.view === 'post';
+    return {
+      q: s.q, hasQ: s.q.length > 0,
+      onQ: (e) => this.setState({ q: e.target.value }),
+      clearQ: () => this.setState({ q: '' }),
+      scopes, tagChips, results,
+      empty: results.length === 0,
+      countText: isPost ? '找到 ' + results.length + ' 个帖子' : results.length + ' 个帖子 · ' + mediaCount + ' 个图片 / 视频',
+      isPost: isPost && results.length > 0, isMedia: !isPost && results.length > 0,
+      postPressed: isPost ? 'true' : 'false', mediaPressed: isPost ? 'false' : 'true',
+      postBg: isPost ? '#4A423F' : 'transparent', postFg: isPost ? '#EDE6E3' : '#A39894',
+      mediaBg: isPost ? 'transparent' : '#4A423F', mediaFg: isPost ? '#A39894' : '#EDE6E3',
+      viewPost: () => this.setState({ view: 'post' }),
+      viewMedia: () => this.setState({ view: 'media' })
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -880,6 +880,70 @@ class DownloadBatch {
   String source;
   final List<DownloadJob> jobs;
   bool historyWritten = false;
+  DownloadTagDraft pendingTags = DownloadTagDraft.empty;
+  bool tagWriteFailed = false;
+  int skippedTags = 0;
+  String? get tagNotice => tagWriteFailed ? '标签未添加'
+      : skippedTags > 0 ? downloadTagLimitMessage(skippedTags) : null;
+
+  // A claim can remove one half from jobs. Check both roles explicitly.
+  Set<(int, bool)>? _confirmedFiles;
+
+  bool get hasCompleteSavedItem {
+    final liveIndices = <int>{};
+    if (itemsJson != null) {
+      try {
+        final items = jsonDecode(itemsJson!);
+        if (items is List) {
+          for (final (index, item) in items.indexed) {
+            if (item is Map && item['type'] == 'live') liveIndices.add(index + 1);
+          }
+        }
+      } on FormatException {
+        // Old snapshots still carry per-job role flags.
+      }
+    }
+    final stills = <int>{};
+    final videos = <int>{};
+    for (final job in jobs) {
+      if (!job.saved || job.state != JobState.done ||
+          (usesNewTransferPipeline && (job.mediaId?.trim().isEmpty ?? true))) {
+        continue;
+      }
+      if (_confirmedFiles?.contains((job.itemIndex, job.isImage)) == false) continue;
+      if (!job.isLivePhoto && !liveIndices.contains(job.itemIndex)) return true;
+      (job.isImage ? stills : videos).add(job.itemIndex);
+    }
+    return stills.intersection(videos).isNotEmpty;
+  }
+
+  Future<void> settleTags({HistoryDb? database}) async {
+    if (!historyWritten) return;
+    if (pendingTags.order.isEmpty) {
+      logDownloadTags(DownloadTagReason.none);
+      return;
+    }
+    if (cancelledByDeletion || jobs.every((j) => j.state == JobState.canceled)) {
+      logDownloadTags(DownloadTagReason.canceled, skipped: pendingTags.order.length);
+      pendingTags = DownloadTagDraft.empty;
+      return;
+    }
+    if (!hasCompleteSavedItem) {
+      logDownloadTags(DownloadTagReason.incomplete, skipped: pendingTags.order.length);
+      return;
+    }
+    try {
+      final db = database ?? await HistoryDb.instance();
+      skippedTags = await db.appendDownloadTags(
+        DriveBackupCoordinator.postKey(platform, postId), batchId, pendingTags,
+      );
+      pendingTags = DownloadTagDraft.empty;
+      tagWriteFailed = false;
+    } catch (_) {
+      tagWriteFailed = true;
+      logDownloadTags(DownloadTagReason.failed, skipped: pendingTags.order.length);
+    }
+  }
 
   /// Engine that finished an adopted foreign batch.
   ///
@@ -1093,6 +1157,9 @@ class DownloadBatch {
     'updatedAt': updatedAt,
     'jobs': [for (final j in jobs) j.toJson()],
     'historyWritten': historyWritten,
+    if (pendingTags.order.isNotEmpty) 'pendingTags': pendingTags.toJson(),
+    if (tagWriteFailed) 'tagWriteFailed': true,
+    if (skippedTags > 0) 'skippedTags': skippedTags,
     'startedAt': startedAt,
     'cancelledByDeletion': cancelledByDeletion,
     'settledBy': settledBy,
@@ -1144,6 +1211,9 @@ class DownloadBatch {
         jpegFallbackPlanned: map['jpegFallback'] as bool? ?? false,
         pipeline: resolvedPipeline,
       )
+      ..pendingTags = DownloadTagDraft.fromJson(map['pendingTags'] as Map?)
+      ..tagWriteFailed = map['tagWriteFailed'] == true
+      ..skippedTags = map['skippedTags'] as int? ?? 0
       ..historyWritten = map['historyWritten'] as bool? ?? false
       ..cancelledByDeletion = map['cancelledByDeletion'] as bool? ?? false
       ..settledBy = map['settledBy'] as String?
@@ -1342,6 +1412,7 @@ Future<void> writeBatchHistory(
   required bool recovered,
 }) async {
   if (batch.cancelledByDeletion) return;
+  batch._confirmedFiles = {};
   final thumb = _thumbnailFor(batch);
   final files = <HistoryFile>[];
   for (final job in batch.jobs) {
@@ -1487,7 +1558,7 @@ Future<void> writeBatchHistory(
 
   DevLog.write(
     DownloadManager.logTag,
-    'history write post=${batch.postId} recovered=$recovered '
+    'history write post=${DevLog.shortHash(batch.postId)} recovered=$recovered '
     'restoreDeleted=${!recovered} files=${files.length}',
   );
   final record = HistoryRecord(
@@ -1515,6 +1586,9 @@ Future<void> writeBatchHistory(
     downloadStartedAt: batch.startedAt,
     source: recovered ? 'download-recovery' : 'download',
   );
+  if (batch.pendingTags.order.isNotEmpty) {
+    batch._confirmedFiles = files.map((f) => (f.itemIndex, f.isImage)).toSet();
+  }
 }
 
 /// Automatically enqueues [record] to Google Drive when auto-backup is enabled
@@ -2908,14 +2982,14 @@ class DownloadManager extends ChangeNotifier {
         unawaited(
           DevLog.write(
             'V16DL',
-            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=adopt',
+            'redownload_blocked post=${DevLog.shortHash(normPostId)} by_batch=${b.batchId} action=adopt',
           ),
         );
       } else {
         unawaited(
           DevLog.write(
             'V16DL',
-            'redownload_blocked post=$normPostId by_batch=${b.batchId} action=prompt',
+            'redownload_blocked post=${DevLog.shortHash(normPostId)} by_batch=${b.batchId} action=prompt',
           ),
         );
         return (proceed: false, blockerBatchId: b.batchId, action: 'prompt');
@@ -2932,6 +3006,7 @@ class DownloadManager extends ChangeNotifier {
     List<int> selected, {
     required String album,
     required String Function(String label, int seq, String ext) nameFor,
+    DownloadTagDraft tags = DownloadTagDraft.empty,
     bool requestGalleryAccess = true,
     void Function(DownloadBatch)? onBatchReady,
   }) async {
@@ -3042,7 +3117,7 @@ class DownloadManager extends ChangeNotifier {
           unawaited(
             DevLog.write(
               'V16DL',
-              'redownload_blocked post=${batch.postId} '
+              'redownload_blocked post=${DevLog.shortHash(batch.postId)} '
                   'by_batch=${resolved.blockerBatchId ?? "claim"} action=prompt',
             ),
           );
@@ -3084,6 +3159,7 @@ class DownloadManager extends ChangeNotifier {
     if (batch.usesNewTransferPipeline) {
       _enqueuingTransferJobs.addAll(batch.jobs.map((j) => j.key));
     }
+    batch.pendingTags = tags;
     _batches[batchId] = batch;
     notifyListeners();
     onBatchReady?.call(batch);
@@ -3091,7 +3167,7 @@ class DownloadManager extends ChangeNotifier {
     // the lines around it (v1.11 batch 1).
     _batchLogStarts[batchId] = DevLog.totalLines;
     await _setBatchOwner(batchId, DownloadManager.owner, reason: 'start');
-    _log('batch start id=$batchId source=${batch.source} post=${batch.postId}');
+    _log('batch start id=$batchId source=${batch.source} post=${DevLog.shortHash(batch.postId)}');
     if (_batchLogStarts.length > 64) {
       _batchLogStarts.remove(_batchLogStarts.keys.first);
     }
@@ -3492,6 +3568,7 @@ class DownloadManager extends ChangeNotifier {
     }
     if (batch.cancelledByDeletion ||
         await DownloadClaims.isCancelled(batch.batchId)) {
+      batch.pendingTags = DownloadTagDraft.empty;
       batch.cancelledByDeletion = true;
       job.state = JobState.canceled;
       return;
@@ -5343,7 +5420,7 @@ class DownloadManager extends ChangeNotifier {
         }
         if (existing != null) {
           _log(
-            'gallery import skipped, already saved: ${existing.title ?? job.filename}',
+            'gallery import skipped, already saved: ${DevLog.shortHash(existing.title ?? job.filename)}',
           );
           job.mediaId = existing.id;
           job.savedTitle = existing.title;
@@ -5434,7 +5511,7 @@ class DownloadManager extends ChangeNotifier {
           final saved = outcome.saved;
           job.importThread = saved.thread ?? 'bg';
           _log(
-            'gallery import done: ${saved.title ?? job.filename} mime=${content?.mime ?? '-'} -> ${saved.mediaId}',
+            'gallery import done: ${DevLog.shortHash(saved.title ?? job.filename)} mime=${content?.mime ?? '-'} -> ${saved.mediaId}',
           );
           job.mediaId = saved.mediaId;
           job.savedTitle = saved.title;
@@ -5458,7 +5535,7 @@ class DownloadManager extends ChangeNotifier {
       );
     } on TimeoutException {
       _log(
-        'gallery import timed out: planned=${job.filename} bytes=${sourceBytes ?? -1}',
+        'gallery import timed out: planned=${DevLog.shortHash(job.filename)} bytes=${sourceBytes ?? -1}',
       );
       job.error = '保存超时，请重试';
       job.state = JobState.failed;
@@ -5617,7 +5694,7 @@ class DownloadManager extends ChangeNotifier {
     // Check setting
     final settings = await AppSettings.load();
     if (!settings.saveProvenanceInImages) {
-      _log('provenance skipped (setting disabled): ${job.filename}');
+      _log('provenance skipped (setting disabled): ${DevLog.shortHash(job.filename)}');
       return null;
     }
     // A HEIC / AVIF / GIF still is a real photo and is saved as it arrived.
@@ -5661,9 +5738,9 @@ class DownloadManager extends ChangeNotifier {
     job.provenanceCapturedBy = provenance.capturedBy;
     if (sidecar) {
       job.metadataNotice = c2paSavedNotice;
-      _log('provenance sidecar prepared: ${job.filename}');
+      _log('provenance sidecar prepared: ${DevLog.shortHash(job.filename)}');
     } else {
-      _log('provenance embedded and verified: ${job.filename}');
+      _log('provenance embedded and verified: ${DevLog.shortHash(job.filename)}');
     }
     return provenance.assetId;
   }
@@ -6385,7 +6462,7 @@ class DownloadManager extends ChangeNotifier {
             DevLog.write(
               'HistoryDb',
               'event=write_recovered '
-                  'stage=$stage post=${batch.postId} attempt=$attempt',
+                  'stage=$stage post=${DevLog.shortHash(batch.postId)} attempt=$attempt',
             ),
           );
         }
@@ -6398,7 +6475,7 @@ class DownloadManager extends ChangeNotifier {
           DevLog.write(
             'HistoryDb',
             'event=write_retry stage=$stage '
-                'post=${batch.postId} attempt=$attempt reason=$reason',
+                'post=${DevLog.shortHash(batch.postId)} attempt=$attempt reason=$reason',
           ),
         );
         if (attempt > delays.length) {
@@ -6406,7 +6483,7 @@ class DownloadManager extends ChangeNotifier {
             DevLog.write(
               'HistoryDb',
               'event=write_failed stage=$stage '
-                  'post=${batch.postId} reason=$reason',
+                  'post=${DevLog.shortHash(batch.postId)} reason=$reason',
             ),
           );
           return false;
@@ -6696,6 +6773,12 @@ class DownloadManager extends ChangeNotifier {
         _scheduleHistoryRetry(batch);
         return;
       }
+      final hadTags = batch.pendingTags.order.isNotEmpty;
+      await batch.settleTags();
+      if (hadTags) {
+        await _persist(batch);
+        notifyListeners();
+      }
       if (batch.usesNewTransferPipeline) {
         final ackFiles = <Map<String, Object?>>[];
         for (final j in batch.jobs) {
@@ -6867,13 +6950,27 @@ class DownloadManager extends ChangeNotifier {
       if (local != null) removed.add(local);
       _log(
         'drop superseded failure batch $id '
-        '(post=${batch.postId} retried by ${batch.batchId})',
+        '(post=${DevLog.shortHash(batch.postId)} retried by ${batch.batchId})',
       );
     }
     if (removed.isNotEmpty) {
       await cancelNotifications(removed);
     }
     notifyListeners();
+  }
+
+  Future<void> retryTags(DownloadBatch batch) async {
+    if (!batch.tagWriteFailed || !batch.isTerminal) return;
+    await batch.settleTags();
+    await _persist(batch);
+    notifyListeners();
+  }
+
+  void _reopenSettlement(DownloadBatch batch) {
+    _settledBatchIds.remove(batch.batchId);
+    batch.historyWritten = false;
+    batch.settledBy = null;
+    batch.settledAt = null;
   }
 
   /// Manual per-row retry: re-parse the post first so 403/expired CDN links
@@ -6906,9 +7003,7 @@ class DownloadManager extends ChangeNotifier {
       job.reresolveAttempts = 0;
       job.error = null;
       job.errorCode = null;
-      batch.historyWritten = false;
-      batch.settledBy = null;
-      batch.settledAt = null;
+      _reopenSettlement(batch);
       final tId = job.transferJobId;
       if (tId != null &&
           !needsReenqueue &&
@@ -6959,8 +7054,7 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
     // The batch becomes active again: let its terminal handler write the
     // history record once more when it finishes.
-    batch.historyWritten = false;
-    batch.settledAt = null;
+    _reopenSettlement(batch);
     // Idempotent retry: an earlier attempt may have completed the album copy
     // and failed afterwards (timeout, history write). Link it, do not fetch.
     try {
@@ -7188,6 +7282,7 @@ class DownloadManager extends ChangeNotifier {
           batch.isTerminal) {
         continue;
       }
+      batch.pendingTags = DownloadTagDraft.empty;
       batch.cancelledByDeletion = true;
       batch.historyWritten = true;
       for (final job in batch.jobs.where((job) => !job.isTerminal)) {
@@ -7230,7 +7325,8 @@ class DownloadManager extends ChangeNotifier {
       if (SiteRegistry.current.sameSite(batch.platform, platform) &&
           batch.postId == postId &&
           !batch.isTerminal) {
-        batch.cancelledByDeletion = true;
+        batch.pendingTags = DownloadTagDraft.empty;
+      batch.cancelledByDeletion = true;
       }
     }
   }
@@ -7481,8 +7577,7 @@ class DownloadManager extends ChangeNotifier {
             job.reresolveAttempts = 0;
             job.error = null;
             job.errorCode = null;
-            batch.historyWritten = false;
-            batch.settledAt = null;
+            _reopenSettlement(batch);
             await _transferClient.retry(job.transferJobId!);
           }
           continue;
@@ -8744,7 +8839,7 @@ class DownloadManager extends ChangeNotifier {
             );
           } else {
             _log(
-              'new pipeline associated existing album file: ${existing.title ?? job.filename}',
+              'new pipeline associated existing album file: ${DevLog.shortHash(existing.title ?? job.filename)}',
             );
             job
               ..mediaId = existing.id
@@ -8850,7 +8945,7 @@ class DownloadManager extends ChangeNotifier {
         'V16DL',
         'candidate_seq=${index + 1}/${job.urls.length} role=${roleOf(job)} '
             'label=$candidateLabel format_pref=${batch.formatPref.logToken} '
-            'transfer_job=$transferJobId pair_id=${provenancePairId ?? "-"}',
+            'transfer_job=$transferJobId pair_id=${provenancePairId == null ? "-" : DevLog.shortHash(batch.postId)}',
       ),
     );
 
@@ -9780,6 +9875,10 @@ class DownloadManager extends ChangeNotifier {
             transferTrigger: 'startup_pending',
           );
         } else if (batch.historyWritten) {
+          if (!batch.tagWriteFailed && batch.pendingTags.order.isNotEmpty) {
+            await batch.settleTags();
+            await _persist(batch);
+          }
           for (final s in entry.value) {
             final job = batch.jobs.cast<DownloadJob?>().firstWhere(
               (j) => j?.transferJobId == s.jobId,

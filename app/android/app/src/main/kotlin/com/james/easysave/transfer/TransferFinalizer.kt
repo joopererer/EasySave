@@ -300,7 +300,7 @@ class TransferFinalizer(
                     readbackOk = pkg.getField(XmpFields.ASSET_ID) == record.assetId
                 }
                 if (!readbackOk) {
-                    TransferLog.e("job=${TransferLog.shortId(jobId)} sidecar readback failed for assetId=${record.assetId}")
+                    TransferLog.e("job=${TransferLog.shortId(jobId)} sidecar readback failed for assetId=${com.james.easysave.LogSanitizer.shortHash(record.assetId.orEmpty())}")
                     return FinalizeOutcome.Failed("readback_mismatch")
                 }
             } catch (t: Throwable) {
@@ -315,7 +315,7 @@ class TransferFinalizer(
                     readbackBytes = seekable.bytesRead
                 }
                 if (!readbackOk) {
-                    TransferLog.e("job=${TransferLog.shortId(jobId)} readback verification failed for assetId=${record.assetId}")
+                    TransferLog.e("job=${TransferLog.shortId(jobId)} readback verification failed for assetId=${com.james.easysave.LogSanitizer.shortHash(record.assetId.orEmpty())}")
                     return FinalizeOutcome.Failed("readback_mismatch")
                 }
             } catch (t: Throwable) {
@@ -430,7 +430,10 @@ class TransferFinalizer(
                 restoreSources.size != items.size ||
                     restoreSources.values.any { it.groupSize != items.size } ||
                     restoreSources.values.map { it.assetId.substringBeforeLast(':') to it.accountKey }.distinct().size != 1 ||
-                    restoreSources.values.map { it.role }.toSet() != setOf("main", "live_video", "xmp")
+                    restoreSources.values.map { it.fileId }.distinct().size != items.size ||
+                    restoreSources.values.map { it.role }.sorted() !in listOf(
+                        listOf("live_video", "main"), listOf("live_video", "main", "xmp"),
+                    )
                 )) return PairFinalizeOutcome.Failed("invalid_restore_group")
 
         val relativePath = ExportNames.albumPath("EasySave")
@@ -746,7 +749,7 @@ class TransferFinalizer(
                 try { File(transfersDir, "${job.jobId}.meta").delete() } catch (_: Throwable) {}
             }
             val md5Prefix = outcome.publishedMedia.md5.take(8)
-            TransferLog.i("[XFER] finish_timing pairId=${job.pairId} job=${TransferLog.shortId(job.jobId)} verify_ms=${outcome.verifyMs} provenance_ms=0 import_ms=${outcome.importMs} readback_ms=${outcome.readbackMs} bytes_read=${outcome.bytesRead} bytes_written=${outcome.bytesWritten} readback_bytes=${outcome.readbackBytes} md5=$md5Prefix provenance=${outcome.provenanceStatus} thread=bg")
+            TransferLog.i("[XFER] finish_timing pairId=${job.postId?.let { com.james.easysave.LogSanitizer.shortHash(it) } ?: "-"} job=${TransferLog.shortId(job.jobId)} verify_ms=${outcome.verifyMs} provenance_ms=0 import_ms=${outcome.importMs} readback_ms=${outcome.readbackMs} bytes_read=${outcome.bytesRead} bytes_written=${outcome.bytesWritten} readback_bytes=${outcome.readbackBytes} md5=$md5Prefix provenance=${outcome.provenanceStatus} thread=bg")
         }
 
         return PairFinalizeOutcome.Success(outcomes)

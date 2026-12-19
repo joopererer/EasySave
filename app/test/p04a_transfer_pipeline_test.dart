@@ -12,10 +12,43 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/parse_service.dart';
 import 'package:easysave/services/transfer_client.dart';
 
+Future<void> observeJobState(
+  DownloadManager manager,
+  DownloadJob job,
+  JobState expected,
+  void Function() sendEvent,
+) async {
+  final reached = Completer<void>();
+  void listener() {
+    if (job.state == expected && !reached.isCompleted) reached.complete();
+  }
+
+  manager.addListener(listener);
+  addTearDown(() => manager.removeListener(listener));
+  try {
+    sendEvent();
+    await reached.future;
+  } finally {
+    manager.removeListener(listener);
+  }
+}
+
 class FakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
   final List<Map<String, dynamic>> enqueued = [];
+  Completer<void>? _nextEnqueue;
+
+  Future<void> expectNextEnqueue() {
+    if (_nextEnqueue != null) {
+      throw StateError('Already waiting for an enqueue');
+    }
+    final next = _nextEnqueue = Completer<void>();
+    addTearDown(() {
+      if (identical(_nextEnqueue, next)) _nextEnqueue = null;
+    });
+    return next.future;
+  }
   final List<String> paused = [];
   final List<String> resumed = [];
   final List<String> canceled = [];
@@ -60,6 +93,9 @@ class FakeTransferClient extends TransferClient {
       'policyKey': policyKey,
       'provenance': provenance,
     });
+    final next = _nextEnqueue;
+    _nextEnqueue = null;
+    next?.complete();
     return jobId ?? '';
   }
 
@@ -317,6 +353,7 @@ void main() {
       expect(fakeClient.enqueued.length, 1);
       final firstJobId = fakeClient.enqueued[0]['jobId'] as String;
 
+      final nextEnqueue = fakeClient.expectNextEnqueue();
       // 1st candidate fails with 404 -> triggers fallback to 2nd candidate
       fakeClient.controller.add(TransferStateChangeEvent(
         jobId: firstJobId,
@@ -325,7 +362,7 @@ void main() {
         reason: 'http_404',
         retryCount: 0,
       ));
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await nextEnqueue;
 
       expect(fakeClient.enqueued.length, 2);
       final secondJobId = fakeClient.enqueued[1]['jobId'] as String;
@@ -333,15 +370,16 @@ void main() {
       expect(batch.jobs.single.candidateIndex, 1);
 
       // 2nd candidate succeeds
-      fakeClient.controller.add(TransferCompletedEvent(
-        jobId: secondJobId,
-        mediaId: '9002',
-        md5: 'abc123',
-        title: 'fallback_post_1_1.jpg',
-        fileSize: 512,
-        relativePath: 'Pictures/EasySave/',
-      ));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await observeJobState(dm, batch.jobs.single, JobState.done, () {
+        fakeClient.controller.add(TransferCompletedEvent(
+          jobId: secondJobId,
+          mediaId: '9002',
+          md5: 'abc123',
+          title: 'fallback_post_1_1.jpg',
+          fileSize: 512,
+          relativePath: 'Pictures/EasySave/',
+        ));
+      });
       expect(batch.jobs.single.state, JobState.done);
     });
 

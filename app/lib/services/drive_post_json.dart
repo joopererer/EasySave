@@ -19,7 +19,7 @@ class PostJson {
 
     final files = <Map<String, Object?>>[];
     for (final f in record.savedFiles) {
-      final role = DriveBackupCoordinator.roleForFile(f);
+      final role = DriveBackupCoordinator.roleForFile(f, record);
       final assetId = DriveBackupCoordinator.assetIdForFile(record, f);
       final item = itemsByIndex[f.itemIndex - 1];
       files.add({

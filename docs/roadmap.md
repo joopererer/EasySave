@@ -5,9 +5,25 @@
 
 ## 当前版本
 
-- App：**v1.16.1**（versionCode 162，`history_db` v10 新增 `free_space_journal`）。
+- App：**v1.17.0**（versionCode 178）。
 - 内置 parser：**1.4.17**（manifestVersion 14）。
-- versionCode 规则：正式 App 的下一个 versionCode 须 ≥ 163。
+- versionCode 规则：正式 App 的下一个 versionCode 须 ≥ 179。
+
+## v1.17（已完成）
+
+- [x] 已保存搜索覆盖标题、作者、正文、话题和文件名，命中词高亮，摘要对齐首个正文或话题命中位置。
+- [x] 帖子标签支持批量编辑、标签管理、同步到 Google Drive 和恢复预览统计。下载时可选标签，原生面板也支持选择已有标签。
+- [x] 统一操作配色，修复悬浮球进度收尾显示，重下本机已有内容前先确认。
+- [x] 实况照片按静态图和视频成对恢复，加强释放空间时的整组保护。云端看图不再请求来源平台的视频。
+- [x] 改进高清预览缓存复用与损坏恢复，修复看图页占位图裁切和比例变化。
+- [x] 加强日志脱敏，按测试文件隔离数据库，清理测试临时文件。
+
+## v1.18
+
+- [ ] [在线播放视频与实况](tasks/v1.18-cloud-playback-plan.md)。James 已确定移动网络下逐次确认，磁盘缓存上限为 128 MiB，实况声音行为与本机一致。
+- [ ] 自动释放规则。实现前先调研 Android 删除权限。
+- [ ] 原生选择面板内直接新建标签：分享入口（Activity 窗口）和悬浮球入口（悬浮窗，需要处理焦点和输入法）分别评估。
+- [ ] 其余技术债，包括启动缩略图排队超时、测试稳定性和缓存完整性巡检。
 
 ## v1.16（已完成）
 
@@ -130,6 +146,9 @@
 
 ### 待办
 
+- [ ] F2（实况组角色判断、MD5 补救）待新日志复现后再定，168 起日志已包含帖子前缀、角色与原因。
+- [x] 搜索摘要截断起点对齐：截取起点优先对齐到空格、标点或话题边界，避免从'[话题]#'中间开始（James 在 build 166 发现，build 171 完成）。
+
 - [ ] 选择并添加开源许可证（由项目所有者决定；在此之前不添加 `LICENSE` 文件）。
 - [ ] **XhsDomain 反复切换**：小红书解析时域名在 `xiaohongshu.com` 与 `rednote.com`
       之间来回选择（真机日志 `event=choose … reason=alias_valid` 连续 15–17 次，
@@ -142,9 +161,35 @@
       可能需要登录时提供「去登录」，不要只给「重试」。
 - [ ] **TikTok `REGION_RESTRICTED`** 文案改为说明「该内容在当前地区不可用，登录无法解决」，
       避免用户尝试登录。
+- [x] **技术债（173-2）** 清理 Flutter 测试临时目录、SQLite 文件及 Robolectric 重复解压留下的运行时文件（`561de5b`）。
+
+- [ ] **技术债（174-4）** `SiteLinksCorpusTest` 依赖预先构建的 debug APK，清理构建输出后会失败。发布后改为使用测试夹具，不再依赖构建产物。
+
+- [ ] **技术债（173-3）** 启动时缩略图批量 `queue_timeout`（每次约 80 个），v1.17 发布后处理。
+
+- [ ] **技术债（173-3）** 对时间敏感的测试偶发失败，涉及 `p04c_transfer_and_parse_test.dart:635`（写死 20ms 等待）和 `build30_storage_full_download_test.dart` 的 tearDownAll（文件占用）。发布后统一改为等待条件满足，去掉固定等待时间。
+      - [x] 多个测试文件共用 sqflite FFI 默认数据库，导致 `v116_p3_1_fix_test` 等偶发失败，已通过 `flutter_test_config.dart` 按文件隔离修复。
+
+- [ ] **技术债（测试清理）** 每轮全量测试有一个测试的内存 SQLite 要等 8 秒超时才关闭（`[TEST_CLEANUP] type=sqlite`），找出是哪个测试留下了未完成的操作。
+
+- [ ] **技术债（172-3）** Flutter 全量测试耗时波动大（同一文件两轮相差 4 到 10 倍），`v111_batch3_scroll_position_test` 平均约 100 秒。
+
 - [ ] **技术债（对负载敏感的测试）**：以下测试在高负载下（如 v1.16.0 发布门禁全量 `flutter test` 用时 7m39s）偶发超时，单独运行全部通过，后续需继续排查固定等待或共享状态：
       - [x] `v115_preview_hd_cache_test`（v1.16.1 改为事件/完成信号驱动，移除 3s 墙钟轮询）；
       - [x] `history_platform_alias_test`（已在 5bd54c2 修复）。
+      - [ ] `drive_restore_p2_2b_test.dart` 的 `HistoryPage show-deleted works for both active post with deleted files and soft-deleted post`（v1.17 build 165 门禁发现）。历史记录尚未刷新到界面就执行断言，找不到 `Mixed Post`。
+      - [ ] `history_pending_card_route_test.dart` 的 `waterfall history pending JobState.active card opens its four jobs`（v1.17 build 165 门禁发现）。固定等待窗口内记录刷新未完成，断言时找不到 `Selected pending post`。
+      - [ ] `history_pending_card_route_test.dart` 的 `waterfall history pending JobState.failed card opens its four jobs`（v1.17 build 165 门禁发现）。固定等待窗口内记录刷新未完成，断言时找不到 `Selected pending post`。
+      - [ ] `history_retry_recovery_test.dart` 的 `HistoryPage retry starts a fresh database read after timed-out open`（v1.17 build 165 门禁发现）。固定等待窗口不足，数据库在断言之后才重开成功，当时未显示空历史提示。
+      - [ ] `p04a_transfer_pipeline_test.dart` 的 `candidate fallback re-enqueues next candidate on failure until exhausted`（v1.17 build 165 门禁发现）。固定等待窗口不足，第二个候选在断言后才入队，断言时只观察到 1 次入队，预期为 2 次。
+      - [x] perf / screenshots 测试由环境变量控制，移除 `dart_test.yaml` 的 `exclude_tags`（`16857e7`）。
+- [ ] **技术债（PreviewHdCache 后台完整性巡检）**：同长度损坏可能保留相同文件时间指纹。解码失败时已强制复验对应代。后续评估按上次验证时间分批校验 SHA-256，限制每轮文件数和读取字节数，避免影响前台命中和耗电。
+
+- [ ] **技术债（`PreviewPoster` 封面请求失败与 build 164 `CdnImage`）**
+      - build 147 的小红书与 Instagram CDN 出现 `REQUEST_FAILED HttpException`，候选原因包括 HTTP 状态、请求头（Referer/UA）、签名 URL 过期和并发限流。见 [v1.16 释放空间研究](tasks/v1.16-free-space-research.md)。
+      - build 164 的 `StateError` 栈顶为 `CdnImage._fetchBytes → CdnImage._loadAsync → MultiFrameImageStreamCompleter._handleCodecReady`。`_fetchBytes` 在没有获准图片候选、或所有候选加载失败时抛出 `StateError('all image urls failed')`。单个候选失败记录为 `REQUEST_FAILED`，策略拒绝抛出 `MediaPolicyException`，解码失败走 `DECODE_FAILED`。栈摘要无法确认底层触发条件，当前没有请求取消、重复完成或流关闭的证据。
+      - 两批日志经过同一封面加载链路。用 build 164 同一次加载的 `NO_COVER_DECLARED`、`REQUEST_FAILED`、`ALL_FAILED candidates=N` 和异常消息区分候选为空与候选耗尽，再判断是否与 build 147 同源。
+      - 后续为无候选、候选耗尽和预期取消使用独立错误类型，保留最后一个候选异常和堆栈。用脱敏的候选数、失败阶段、HTTP 状态和耗时关联事件，覆盖无封面、全失败和取消的回归，再排查 CDN 请求原因。
 - [ ] **技术债（`FreedThumbStore` 跨层查库）**：`FreedThumbStore` 目前在原生层直接只读查询
       `easysave_history.db` 判断哪些缩略图仍处于 `cloudOnly` 释放状态；以后可考虑改为由 Dart 层传入。
 
@@ -480,14 +525,19 @@ Cookie 只在内存中传递，不写入日志、诊断信息或备份。
 
 ## 技术债（v1.15 收尾汇总）
 
+- [ ] **Android 单元测试数据库 CloseGuard 警告（172-1a）**。核对 `DriveUploadChannels.maybeAutoEnqueueFromAck`、`clearPostsLocalDeleted` 与 `DriveUploadStore` 的连接归属，以及 `TransferChannelContractTest` 初始化的共享调度器、独立 `TransferStore` 和 `TransferFinalizerTest` 的数据库收尾。警告出现在 `DriveCatalogSyncTest`、`DriveThumbnailEncodingTest`、`TransferFinalizerTest`、`TransferSchedulerTest` 的 XML 中，垃圾回收时所在的测试可能与打开连接的测试不同。按分配堆栈逐项排查，复跑全量测试确认。
+
 - [ ] **缩略图加载与相册重操作解耦、排队与解码超时分离**（build 146 记录）
-  - **诊断结论**：已保存页的缩略图解码（AssetEntityImageProvider）、单条资产查询（getAssetByIdAsync）、相册刷新（
-efresh-media / preloadMediaIds）、相册扫描（
-efresh-scan / scanAlbum）、queryFixedMedia、HistoryRebuildService 与 Saver 均共用 photo_manager 插件的同一个原生线程池。build 145 日志中 ThumbStat 出现长期 ok=0、inflight=83–85 不降且伴随 
-efresh-media-failed ms=5005 / 
-efresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即计入 inflight，而 _armWatchdogTimer() 在 build 143 改为拿到队列槽位进入 _attachProviderStream() 才启动；当原生线程池被重操作阻塞时，队列中等待的 ~80 个请求从未启动超时计时器，导致 inflight 永久挂起。
+  - **诊断结论**：已保存页的缩略图解码（AssetEntityImageProvider）、单条资产查询（getAssetByIdAsync）、相册刷新（refresh-media / preloadMediaIds）、相册扫描（refresh-scan / scanAlbum）、queryFixedMedia、HistoryRebuildService 与 Saver 均共用 photo_manager 插件的同一个原生线程池。build 145 日志中 ThumbStat 出现长期 ok=0、inflight=83–85 不降且伴随 refresh-media-failed ms=5005 / refresh-scan-failed ms=5002，原因是 _startWatchdogAdmitted() 在入队时即计入 inflight，而 _armWatchdogTimer() 在 build 143 改为拿到队列槽位进入 _attachProviderStream() 才启动；当原生线程池被重操作阻塞时，队列中等待的 ~80 个请求从未启动超时计时器，导致 inflight 永久挂起。
   - **ContentResolver.loadThumbnail() 替代方案评估（未实现，供后续立项参考）**：Android 10+ 改用 ContentResolver.loadThumbnail(uri, Size, CancellationSignal)（Android 9 及以下回退 MediaStore.Images/Video.Thumbnails），配合自建支持优先级与取消的线程池及应用私有磁盘缩略图缓存。
     - 涉及改动文件：原生侧 NativeChannels.kt、NativeThumbBitmaps.kt / NativeLocalBitmap.kt、ThumbnailQueues.kt；Dart 侧 VerifiedAssetImage（自定义 ImageProvider 替代 AssetEntityImageProvider）、LocalThumbnailQueue。
     - 三项主要风险：1）快速滑出视口取消 CancellationSignal 与写盘缓存的竞态（必须先写临时文件再原子重命名，防止半截损坏）；2）mediaId 到图片/视频 ContentUri 的映射、视频首帧与 EXIF 旋转一致性，以及部分厂商 ROM 系统媒体服务 IPC 限流（并发度仍需控制在 4–6）；3）与 PreviewHdCache、SharedPreviewCache 叠加后的磁盘总预算与 LRU 淘汰协调。
   - **待办（超时拆分）**：build 146 为防止 inflight 永久卡住，已暂时将 5 秒看门狗改回在 _startWatchdogAdmitted()（进入队列时）启动；后续应将「排队等待超时」与「原生解码超时」拆开计时与上报，避免启动或突发请求排队时误报 queue_timeout。
-- [ ] **ProvenanceEmbedderTest 1.4GB 临时文件开销**：pp/test/provenance_embedder_test.dart 在测试大文件/边界场景时会构造约 1.4GB 的临时文件，占用较高磁盘 I/O 与空间；后续可改为稀疏文件、流式校验或更轻量的边界测试设计。
+- [ ] **ProvenanceEmbedderTest 1.4GB 临时文件开销**：app/test/provenance_embedder_test.dart 在测试大文件/边界场景时会构造约 1.4GB 的临时文件，占用较高磁盘 I/O 与空间；后续可改为稀疏文件、流式校验或更轻量的边界测试设计。
+
+### Instagram 解析器改进
+
+- [ ] Instagram 解析器提供同比例低清预览候选 `previewUrl`，保留列表缩略图，避免大图使用已裁切的封面。
+- [ ] 两项改进一起走 parser 发布流程（manifestVersion +1、parser-v* tag、旧版 App 兼容验证）。
+
+- [ ] **修复 Reel caption 提取**。离线 fixture `spec/fixtures/instagram/ig_reel.html` 第 79 行的 `caption.text` 含正文及 `#かき氷 #fyp`，对应的 `spec/fixtures/instagram/ig_reel.expected.json` 中输出 `caption` 为空。受影响的 Reel 正文未保存到历史库，已保存页无法搜索这段正文及其话题。后续用这组 fixture 验证解析输出与历史搜索。本项排在 v1.17 之外。

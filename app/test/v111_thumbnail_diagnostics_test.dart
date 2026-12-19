@@ -116,7 +116,8 @@ void main() {
       final timeoutLine = lines.firstWhere(
         (line) => line.contains('queue_timeout'),
       );
-      expect(timeoutLine, contains('key=key-123/thumb/400x400'));
+      expect(timeoutLine, contains('key=${DevLog.shortHash('key-123/thumb/400x400')}'));
+      expect(timeoutLine, isNot(contains('key-123/thumb/400x400')));
       expect(timeoutLine, contains('kind=thumb'));
       expect(timeoutLine, contains('waited_ms='));
       expect(timeoutLine, contains('timeout_ms=5000'));
@@ -135,7 +136,8 @@ void main() {
       final line = DevLog.recentLines(50)
           .firstWhere((line) => line.contains('local_decode_failed'));
       expect(line, contains('reason=decode'));
-      expect(line, contains('key=broken/thumb/400x400'));
+      expect(line, contains('key=${DevLog.shortHash('broken/thumb/400x400')}'));
+      expect(line, isNot(contains('broken/thumb/400x400')));
     });
   });
 
@@ -235,7 +237,8 @@ void main() {
 
       final line = DevLog.recentLines(80)
           .firstWhere((line) => line.contains('system_timeout'));
-      expect(line, contains('key=stuck-1/thumb/400x400'));
+      expect(line, contains('key=${DevLog.shortHash('stuck-1/thumb/400x400')}'));
+      expect(line, isNot(contains('stuck-1/thumb/400x400')));
       await tester.pumpAndSettle(const Duration(milliseconds: 1));
     });
   });

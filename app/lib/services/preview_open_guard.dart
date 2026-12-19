@@ -62,8 +62,8 @@ class PreviewOpenDecision {
 
   @override
   String toString() =>
-      'PreviewOpenDecision(entry=$entry, action=${action.name}, postId=$postId, '
-      'topPreview=$currentPreviewPostId, historyId=${cachedRecord?.id})';
+      'PreviewOpenDecision(entry=$entry, action=${action.name}, postId=${postId == null ? '-' : DevLog.shortHash(postId!)}, '
+      'topPreview=${currentPreviewPostId == null ? '-' : DevLog.shortHash(currentPreviewPostId!)}, historyId=${cachedRecord?.id})';
 }
 
 abstract final class PreviewOpenGuard {

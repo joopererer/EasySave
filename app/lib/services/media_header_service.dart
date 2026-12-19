@@ -69,7 +69,7 @@ abstract final class MediaHeaderService {
         {'path': path, 'mimeType': mimeType},
       );
     } catch (e) {
-      DevLog.write(logTag, 'scanFile failed for $path: $e'); // i18n:ignore 日志
+      DevLog.write(logTag, 'scanFile failed reason=${e.runtimeType}'); // i18n:ignore 日志
       return null;
     }
   }

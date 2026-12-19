@@ -3,6 +3,8 @@ package com.james.easysave.transfer
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.james.easysave.drive.DriveApiClient
+import com.james.easysave.drive.DriveAuthManager
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -107,10 +109,36 @@ object TransferChannels {
                 val requests = (call.arguments as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
                 channelScope.launch(Dispatchers.IO) {
                     try {
-                        val ids = DriveRestoreQueue(context, scheduler).enqueue(requests)
+                        val auth = DriveAuthManager.getInstance(context)
+                        val api = DriveApiClient()
+                        val tokens = auth.tokenProvider(context)
+                        val ids = DriveRestoreQueue(context, scheduler).enqueueVerified(requests, refresh = { asset, account ->
+                            if (auth.thumbnailAccountKey() != account) throw DriveRestoreQueue.Rejected("needs_auth")
+                            try {
+                                api.findByAssetId(asset, tokens)
+                            } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException) throw e
+                                val unauthorized = auth.needsReauth() ||
+                                    (e as? com.james.easysave.drive.DriveApiException)?.statusCode == 401
+                                throw DriveRestoreQueue.Rejected(if (unauthorized) "needs_auth" else "remote_unavailable")
+                            }
+                        }) { member ->
+                            if (auth.thumbnailAccountKey() != member.accountKey) throw DriveRestoreQueue.Rejected("needs_auth")
+                            val meta = api.getFileMetadata(member.fileId, tokens)
+                            if (meta.httpCode == 401 || auth.needsReauth()) throw DriveRestoreQueue.Rejected("needs_auth")
+                            when {
+                                meta.trashed -> throw DriveRestoreQueue.Rejected("remote_trashed")
+                                meta.status == "cloud_not_found" && member.role == "live_video" ->
+                                    throw DriveRestoreQueue.Rejected("live_video_missing")
+                                // A transient metadata failure must not discard a reusable media cache.
+                                meta.status == "cloud_error" -> member.role != "xmp"
+                                else -> meta.status == "ok" && meta.size == member.size &&
+                                    meta.md5Checksum.equals(member.md5, ignoreCase = true)
+                            }
+                        }
                         mainHandler.post { result.success(ids) }
                     } catch (rejected: DriveRestoreQueue.Rejected) {
-                        mainHandler.post { result.error(rejected.code, null, null) }
+                        mainHandler.post { result.error(rejected.code, null, rejected.item) }
                     } catch (_: Exception) {
                         mainHandler.post { result.error("restore_enqueue_failed", null, null) }
                     }

@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import com.james.easysave.transfer.TransferEvent
+import com.james.easysave.transfer.TransferJob
 import com.james.easysave.transfer.TransferService
 import android.util.Log
 import android.util.DisplayMetrics
@@ -730,7 +731,10 @@ class OverlayService : Service() {
     }
 
     private fun refreshFromTransferStore() {
-        val jobs = TransferService.getSnapshotJobs(this)
+        renderTransferJobs(TransferService.getSnapshotJobs(this))
+    }
+
+    internal fun renderTransferJobs(jobs: List<TransferJob>) {
         val prevOverall = trackedTransferBatchId?.let { maxOverallByBatch[it] } ?: 0f
         val (snap, nextTracked) = BubbleTransferProgress.compute(
             jobs,
@@ -742,12 +746,17 @@ class OverlayService : Service() {
         } else if (trackedTransferBatchId != null && (snap.state == BubbleState.DONE || snap.state == BubbleState.ERROR || snap.state == BubbleState.IDLE)) {
             maxOverallByBatch.remove(trackedTransferBatchId)
         }
+        val wasNative = transferNativeActive
         trackedTransferBatchId = nextTracked
         transferNativeActive = snap.state == BubbleState.BUSY
 
         val v = bubble ?: return
         if (snap.state == BubbleState.IDLE) {
             lastLoggedTransferStateKey = null
+            // A cancellation can leave no batch. Never clear a newer parse.
+            if (wasNative && v.state == BubbleState.BUSY && v.total > 0) {
+                clearProgress(v)
+            }
             return
         }
 
@@ -818,13 +827,24 @@ class OverlayService : Service() {
         v.invalidate()
     }
 
+    private fun clearProgress(v: BubbleView) {
+        v.done = 0
+        v.total = 0
+        v.overallProgress = 0f
+        v.innerProgress = 0f
+        v.showInnerRing = false
+        v.displayPercent = null
+        v.label = null
+        v.state = BubbleState.IDLE
+        v.invalidate()
+        scheduleIdleHide(2500L)
+    }
+
     private fun resetLater() {
         val v = bubble ?: return
         val r = Runnable {
             if (v.state == BubbleState.DONE || v.state == BubbleState.ERROR) {
-                v.state = BubbleState.IDLE
-                v.invalidate()
-                scheduleIdleHide(2500L)
+                clearProgress(v)
             }
         }
         doneResetRunnable = r

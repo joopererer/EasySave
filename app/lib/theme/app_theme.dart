@@ -10,21 +10,22 @@ abstract final class AppTokens {
   static const gradientStart = Color(0xFFFC494C);
   static const gradientEnd = Color(0xFFFA662E);
   static const _actionColors = {
-    HistorySelectionActionKind.share: (Color(0xFF087F75), Color(0xFF2EC4B6)),
+    HistorySelectionActionKind.share: (textPrimary, darkTextPrimary),
     HistorySelectionActionKind.backup: (Color(0xFF176BA9), Color(0xFF5AA9F0)),
     HistorySelectionActionKind.freeSpace: (
       Color(0xFF976505),
       Color(0xFFF5B841),
     ),
-    HistorySelectionActionKind.download: (textPrimary, Colors.white),
+    HistorySelectionActionKind.download: (Color(0xFF3D7A24), Color(0xFF8BD46E)),
     HistorySelectionActionKind.redownload: (
       Color(0xFFAB3A67),
       Color(0xFFF28CB1),
     ),
     HistorySelectionActionKind.recoverDeleted: (
-      Color(0xFF457D2E),
-      Color(0xFF8BD46E),
+      Color(0xFF1A8A7D),
+      Color(0xFF2EC4B6),
     ),
+    HistorySelectionActionKind.tag: tagPurple,
     HistorySelectionActionKind.delete: (primary, primary),
   };
 
@@ -65,6 +66,24 @@ abstract final class AppTokens {
 
   static const cardRadius = 24.0;
   static const thumbRadius = 16.0;
+
+  // ── Tag palette (v1.17) ──────────────────────────────────────────
+  // Light-theme values first, then dark-theme values.
+  static const tagPurple = (Color(0xFF6B3FCC), Color(0xFFA98BF5));
+  static const tagLightPurple = (
+    Color(0xFF7A55DD),
+    Color(0xFFC7B6F7),
+  ); // "some" state text
+  static const tagStroke = (
+    Color(0xFF4A3D6E),
+    Color(0xFF5B4B86),
+  ); // capsule border
+  static const tagOnSolid = (
+    Color(0xFFF5ECE6),
+    Color(0xFF1C1430),
+  ); // text on solid fill
+  static Color tagColor(BuildContext context, (Color, Color) pair) =>
+      Theme.of(context).brightness == Brightness.dark ? pair.$2 : pair.$1;
 }
 
 ThemeData buildLightTheme() {

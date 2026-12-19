@@ -237,6 +237,15 @@ void main() {
     );
   });
 
+  test('diagnostics classify directories without exposing album names', () {
+    final category = GalleryLocatorService.diagnosticDirectory;
+    expect(category('Pictures/EasySave/'), 'app_folder');
+    expect(category('Download/personal/'), 'download');
+    expect(category('Pictures/personal/'), 'other');
+    expect(category('Pictures/.hidden/'), 'hidden');
+    expect(category(null), 'unknown');
+  });
+
   test('diagnoseMediaDup logs rel_dir and is_hidden for trashed and hidden records', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(mediaChannel, (call) async {
@@ -267,7 +276,8 @@ void main() {
       DevLog.recentLines(10).any(
         (l) =>
             l.contains('media_dup') &&
-            l.contains('rel_dir=MIUI/Gallery') &&
+            l.contains('rel_dir=system_trash') &&
+            !l.contains('MIUI/Gallery') &&
             l.contains('is_hidden=1') &&
             l.contains('is_trashed=1'),
       ),
@@ -400,8 +410,8 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(diagnosed, isTrue);
     final logs = DevLog.recentLines(20);
-    expect(logs.any((l) => l.contains('open_no_viewable post=empty_post_1 files=1')), isTrue);
-    expect(logs.any((l) => l.contains('open_file_filtered post=empty_post_1 index=0 reason=not_allowed_path has_media_id=n rel_dir=MIUI/Gallery is_hidden=y')), isTrue);
+    expect(logs.any((l) => l.contains('open_no_viewable post=${DevLog.shortHash(rec.postId)} files=1')), isTrue);
+    expect(logs.any((l) => l.contains('open_file_filtered post=${DevLog.shortHash(rec.postId)} index=0 reason=not_allowed_path has_media_id=n rel_dir=hidden is_hidden=y')), isTrue);
   });
 
   testWidgets('unavailable files still open viewer with 不在本机 and working 重新下载 button', (tester) async {

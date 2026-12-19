@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // Mine tab: account group, download settings, other.
 
 import 'dart:io';
@@ -13,6 +15,7 @@ import '../services/badge_style.dart';
 import '../services/drive_restore_catalog_service.dart';
 import '../services/drive_restore_dry_run.dart';
 import '../services/drive_upload_service.dart';
+import '../services/history_db.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/shared.dart';
@@ -32,13 +35,20 @@ import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
 import 'cloud_backup_page.dart';
+import 'tag_management_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
 import 'transfer_self_check_page.dart';
 import 'transfer_new_pipeline_page.dart';
 
 class MinePage extends StatefulWidget {
-  const MinePage({super.key, this.xhsSessionProbe = probeXhsSessions});
+  const MinePage({
+    super.key,
+    this.xhsSessionProbe = probeXhsSessions,
+    this.isActive = true,
+  });
+
+  final bool isActive;
 
   final Future<SessionStatus> Function({String entry}) xhsSessionProbe;
 
@@ -90,6 +100,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   final _nicknames = <String, String>{};
   Set<String> _lastExpired = const {};
   bool _pendingBubbleEnable = false;
+  int _tagCount = 0;
   bool _runningRestoreDryRun = false;
   CatalogSyncProgress? _restoreDryRunProgress;
   RestoreDryRunResult? _restoreDryRunResult;
@@ -113,6 +124,14 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     // the close zone sends a native push (no lifecycle transition happens).
     BubbleService.startListening();
     BubbleService.stateTick.addListener(_onBubbleTick);
+  }
+
+  @override
+  void didUpdateWidget(covariant MinePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isActive && !oldWidget.isActive) {
+      unawaited(_loadTagCount());
+    }
   }
 
   @override
@@ -346,6 +365,16 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
       _xhsStatus = xhsStatus;
       _checkingLogin = false;
     });
+
+    if (widget.isActive) await _loadTagCount();
+  }
+
+  Future<void> _loadTagCount() async {
+    try {
+      final db = await HistoryDb.instance();
+      final catalog = await db.readTagCatalog();
+      if (mounted) setState(() => _tagCount = catalog.tags.length);
+    } catch (_) {}
   }
 
   Future<void> _saveSettings() async {
@@ -705,7 +734,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     } catch (e) {
       DevLog.write(
         'HistoryRebuild',
-        'file=<directory> path=$c2paRelativePath stage=directory-authorization exception=${e.runtimeType}',
+        'stage=directory-authorization exception=${e.runtimeType}',
       );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -945,6 +974,19 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                             ),
                     ),
               ],
+            ),
+          ),
+          const _GroupTitle('标签'),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.label_outline),
+              title: const Text('标签管理'),
+              subtitle: Text('$_tagCount 个标签'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                await TagManagementPage.open(context);
+                if (mounted) await _loadTagCount();
+              },
             ),
           ),
           const _GroupTitle('下载设置'),

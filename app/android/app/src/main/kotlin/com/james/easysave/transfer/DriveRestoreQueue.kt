@@ -2,6 +2,7 @@ package com.james.easysave.transfer
 
 import android.content.Context
 import com.james.easysave.drive.DriveApiClient
+import com.james.easysave.drive.DriveExistingFile
 import com.james.easysave.drive.DriveAuthManager
 import com.james.easysave.drive.DriveJobState
 import com.james.easysave.drive.DriveLog
@@ -17,78 +18,166 @@ internal class DriveRestoreQueue(
     private val availableSpace: () -> Long = { context.filesDir.usableSpace },
     private val viewCache: DriveViewCache = DriveViewCache(File(context.cacheDir, "drive_view")),
 ) {
-    class Rejected(val code: String) : Exception(code)
+    class Rejected(val code: String, val item: String? = null) : Exception(code)
 
-    fun enqueue(requests: List<Map<*, *>>): List<String> {
+    // Local planning entry for JVM tests. Production checks live groups before dispatch.
+    fun enqueue(requests: List<Map<*, *>>): List<String> =
+        kotlinx.coroutines.runBlocking { enqueueVerified(requests) { true } }
+
+    suspend fun enqueueVerified(
+        requests: List<Map<*, *>>,
+        refresh: (suspend (String, String) -> DriveExistingFile?)? = null,
+        verifyMember: suspend (DriveRestoreSource) -> Boolean,
+    ): List<String> {
+        val batchId = "drive-restore-${UUID.randomUUID()}"
+        val req = DriveLog.shortHash(batchId)
         val auth = DriveAuthManager.getInstance(context)
         val account = auth.thumbnailAccountKey()
             ?.takeIf { auth.hasDriveScopeCached() && !auth.needsReauth() }
             ?: throw Rejected("needs_auth")
-        val batchId = "drive-restore-${UUID.randomUUID()}"
         val planned = linkedMapOf<String, Pair<TransferJob, DriveRestoreSource>>()
+        val groups = requests.groupBy {
+            Triple(it["platform"] as? String ?: throw Rejected("invalid_asset"),
+                it["postId"] as? String ?: throw Rejected("invalid_asset"),
+                (it["itemIndex"] as? Number)?.toInt() ?: throw Rejected("invalid_asset"))
+        }
         DriveUploadStore(context).use { store ->
-            val catalog = store.getAllRemoteMediaCaches().associateBy { it.assetId }
+            val cached = store.getAllRemoteMediaCaches(includeTrashed = true)
+            val catalog = cached.filterNot { it.trashed }.associateBy { it.assetId }
+            val trashed = cached.filter { it.trashed }.associateBy { it.assetId }
             val posts = store.getAllPostCaches().associateBy { it.postKey }
-            for (request in requests) {
-                val platform = request["platform"] as? String ?: throw Rejected("invalid_asset")
-                val postId = request["postId"] as? String ?: throw Rejected("invalid_asset")
-                val itemIndex = (request["itemIndex"] as? Number)?.toInt() ?: throw Rejected("invalid_asset")
-                val role = request["role"] as? String ?: throw Rejected("invalid_asset")
-                val live = request["live"] == true
-                val group = if (live) listOf("main", "live_video", "xmp") else listOf(role)
-                val original = request["filename"] as? String ?: throw Rejected("missing_metadata")
-                val savedAt = (request["savedAt"] as? Number)?.toLong() ?: throw Rejected("missing_metadata")
+            for ((key, rows) in groups) {
+                val (platform, postId, itemIndex) = key
+                val prefix = "$platform:$postId#$itemIndex"
+                val item = DriveLog.shortHash(prefix)
+                val request = rows.first()
+                DriveLog.d("[RESTORE] restore_request req=$req post=${DriveLog.shortHash(postId)} item=$item count=${rows.size}")
                 val postFiles = posts["$platform:$postId"]
                     ?.let { runCatching { JSONObject(it.jsonContent).optJSONArray("files") }.getOrNull() }
-                for (member in group) {
+                val json = postFiles?.let { files ->
+                    (0 until files.length()).mapNotNull(files::optJSONObject)
+                        .filter { it.optInt("itemIndex") == itemIndex }
+                        .associateBy { it.optString("role", "main") }
+                }.orEmpty()
+                fun known(role: String): Boolean {
+                    val id = "$prefix:$role"
+                    return id in catalog || id in trashed || role in json || store.getJob(id) != null
+                }
+                val inputs = rows.associateBy { it["role"] }
+                val live = rows.any { it["live"] == true } || "live_video" in inputs
+                if (inputs.size != rows.size ||
+                    rows.any { it["role"] != "main" && it["role"] != "live_video" } ||
+                    (!live && (rows.size > 1 || known("live_video")))) {
+                    DriveLog.d("[RESTORE] restore_reject req=$req item=$item reason=pair_ambiguous")
+                    throw Rejected("pair_ambiguous")
+                }
+                val includeXmp = live && (known("xmp") || request["expectXmp"] == true)
+                val roles = if (!live) listOf("main") else if (includeXmp)
+                    listOf("main", "live_video", "xmp") else listOf("main", "live_video")
+                val sources = mutableListOf<Pair<DriveRestoreSource, String?>>()
+                for (member in roles) {
                     val assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, member)
-                    if (assetId in planned) continue
+                    val asset = DriveLog.shortHash(assetId)
+                    val fields = "req=$req item=$item asset=$asset role=$member"
+                    DriveLog.d("[RESTORE] restore_expand $fields count=${roles.size}")
                     val binding = store.getJob(assetId)
-                    val remote = catalog[assetId]
                     val done = binding?.takeIf { it.state == DriveJobState.DONE }
-                    val jsonFile = postFiles?.let { files ->
-                        (0 until files.length()).asSequence().mapNotNull(files::optJSONObject)
-                            .firstOrNull {
-                                it.optInt("itemIndex") == itemIndex && it.optString("role", "main") == member
-                            }
-                    }
+                    val remote = catalog[assetId]
+                    val jsonFile = json[member]
                     val jsonId = jsonFile?.optString("driveFileId")?.takeIf { it.isNotBlank() }
-                    val fileId = remote?.driveFileId ?: done?.driveFileId ?: jsonId
-                        ?: throw Rejected("cloud_missing")
-                    if (binding?.state == DriveJobState.CLOUD_MISSING && binding.driveFileId == fileId) {
-                        throw Rejected("cloud_missing")
+                    suspend fun resolve(fresh: DriveExistingFile?): Pair<DriveRestoreSource, String?> {
+                        val fileId = fresh?.id ?: remote?.driveFileId?.takeIf { it.isNotBlank() }
+                            ?: done?.driveFileId?.takeIf { it.isNotBlank() } ?: jsonId
+                        val origin = when {
+                            fresh != null -> "refresh_hit"
+                            fileId == null -> "binding_missing"
+                            remote?.driveFileId == fileId -> "catalog_hit"
+                            done?.driveFileId == fileId -> "done_hit"
+                            else -> "post_json_hit"
+                        }
+                        DriveLog.d("[RESTORE] restore_resolve $fields reason=$origin count=${if (fileId == null) 0 else 1}")
+                        if (fileId == null) throw Rejected(when {
+                            binding?.state == DriveJobState.CLOUD_MISSING -> "cloud_missing_state"
+                            member == "live_video" -> "live_video_missing"
+                            else -> "binding_missing"
+                        })
+                        if (fresh == null && (trashed[assetId]?.driveFileId == fileId ||
+                            binding?.state == DriveJobState.CLOUD_MISSING)) {
+                            throw Rejected("cloud_missing_state")
+                        }
+                        val matching = done?.takeIf { it.driveFileId == fileId }
+                        val matchingJson = jsonFile?.takeIf { jsonId == fileId }
+                        val md5 = listOf(fresh?.md5Checksum, remote?.takeIf { it.driveFileId == fileId }?.md5, matching?.md5, matchingJson?.optString("md5"))
+                            .filterNotNull().firstOrNull { it.matches(Regex("[0-9a-fA-F]{32}")) }
+                            ?: throw Rejected("missing_md5")
+                        val bytes = listOfNotNull(fresh?.size, remote?.takeIf { it.driveFileId == fileId }?.size, matching?.expectedSize, matchingJson?.optLong("size"))
+                            .firstOrNull { it > 0 } ?: throw Rejected("missing_size")
+                        val input = inputs[member]
+                        val name = listOfNotNull(matching?.fileName, matchingJson?.optString("fileName"),
+                            input?.get("filename") as? String, fresh?.name,
+                            if (member == "xmp") sources.first().first.originalName + ".xmp" else null)
+                            .firstOrNull { it.isNotBlank() && DriveRestoreSource.isSafeRestoreName(it) }
+                            ?: throw Rejected("missing_filename")
+                        val savedAt = (request["savedAt"] as? Number)?.toLong() ?: throw Rejected("missing_metadata")
+                        val mime = matching?.mimeType ?: when (member) {
+                            "xmp" -> "application/rdf+xml"
+                            "live_video" -> "video/mp4"
+                            else -> input?.get("mime") as? String ?: matchingJson?.optString("mime")
+                        }
+                        if (sources.any { it.first.fileId == fileId } ||
+                            live && member == "main" && mime?.startsWith("video/") == true ||
+                            member == "live_video" && mime?.startsWith("image/") == true) {
+                            throw Rejected("pair_ambiguous")
+                        }
+                        val source = DriveRestoreSource(fileId, assetId, account, md5, bytes, name, savedAt, roles.size)
+                        if (live && fresh == null && !verifyMember(source)) throw Rejected("remote_unavailable")
+                        return source to mime
                     }
-                    val matching = done?.takeIf { it.driveFileId == fileId }
-                    val matchingJson = jsonFile?.takeIf { jsonId == fileId }
-                    val md5 = remote?.md5 ?: matching?.md5 ?:
-                        matchingJson?.optString("md5")?.takeIf { it.isNotBlank() } ?: throw Rejected("missing_metadata")
-                    val bytes = remote?.size ?: matching?.expectedSize ?:
-                        matchingJson?.optLong("size", -1)?.takeIf { it >= 0 } ?: throw Rejected("missing_metadata")
-                    val name = matching?.fileName ?: matchingJson?.optString("fileName")?.takeIf { it.isNotBlank() } ?: when (member) {
-                        role -> original
-                        else -> throw Rejected("missing_metadata")
+                    try {
+                        val resolved = try {
+                            resolve(null)
+                        } catch (miss: Rejected) {
+                            if (refresh == null || miss.code in setOf("needs_auth", "pair_ambiguous", "remote_trashed") ||
+                                member == "xmp" && request["allowMissingXmp"] == true) throw miss
+                            // One exact asset lookup per unresolved role, never a full account scan.
+                            DriveLog.d("[RESTORE] restore_resolve $fields reason=${miss.code} count=0")
+                            val fresh = refresh(assetId, account) ?: throw miss
+                            if (auth.thumbnailAccountKey() != account) throw Rejected("needs_auth")
+                            val result = resolve(fresh)
+                            store.upsertRemoteMediaCache(com.james.easysave.drive.DriveCachedRemoteMedia(
+                                fresh.id, assetId, result.first.size, result.first.md5,
+                                platform = platform, postId = postId, itemIndex = itemIndex, role = member,
+                            ))
+                            result
+                        }
+                        sources.add(resolved)
+                    } catch (e: Rejected) {
+                        if (e.code == "needs_auth") throw e
+                        if (member == "xmp" && request["allowMissingXmp"] == true) {
+                            DriveLog.d("[RESTORE] restore_resolve $fields reason=optional_xmp_skipped count=0")
+                            continue
+                        }
+                        DriveLog.d("[RESTORE] restore_reject $fields reason=${e.code}")
+                        if (member == "xmp") throw Rejected("xmp_unavailable", item)
+                        throw e
                     }
-                    val mime = matching?.mimeType ?: when (member) {
-                        "xmp" -> "application/rdf+xml"
-                        "live_video" -> "video/mp4"
-                        else -> request["mime"] as? String
-                    }
-                    val source = DriveRestoreSource(fileId, assetId, account, md5, bytes, name, savedAt, group.size)
+                }
+                if (live && !includeXmp) {
+                    DriveLog.d("[RESTORE] restore_resolve req=$req item=$item role=xmp reason=optional_xmp_skipped count=0")
+                }
+                for ((raw, mime) in sources) {
+                    val source = raw.copy(groupSize = sources.size)
                     val job = TransferJob(
-                        jobId = "$batchId-${planned.size}",
-                        batchId = batchId,
+                        jobId = "$batchId-${planned.size}", batchId = batchId,
                         pairId = if (live) "$batchId:$platform:$postId:$itemIndex" else null,
                         category = if (mime?.startsWith("image/") == true) JobCategory.IMAGE else JobCategory.LARGE_FILE,
-                        platform = platform,
-                        postId = postId,
-                        itemIndex = itemIndex,
-                        mime = mime,
-                        totalBytes = bytes,
+                        platform = platform, postId = postId, itemIndex = itemIndex, mime = mime, totalBytes = source.size,
                     )
-                    planned[assetId] = job to DriveRestoreSource.fromJson(source.toJson())
+                    planned[source.assetId] = job to DriveRestoreSource.fromJson(source.toJson())
                 }
             }
         }
+        if (auth.thumbnailAccountKey() != account || auth.needsReauth()) throw Rejected("needs_auth")
         if (planned.isEmpty()) return emptyList()
         requireSpace(planned.values.map { it.second.size }, availableSpace())
         val dir = File(context.filesDir, "transfers")
@@ -118,6 +207,7 @@ internal class DriveRestoreQueue(
         TransferService.startService(context)
         val jobs = planned.values.map { it.first.copy(batchTotalCount = planned.size) }
         scheduler.send(SchedulerEvent.EnqueueRestore(jobs))
+        DriveLog.d("[RESTORE] restore_enqueue req=$req count=${jobs.size} reuse_count=$viewReuseHit")
         return jobs.map { it.jobId }
     }
 

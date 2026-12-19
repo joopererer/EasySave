@@ -66,7 +66,7 @@ class FixedIconSelectionBar extends StatelessWidget {
           for (final action in actions.take(4))
             _ActionIcon(action, model, onAction),
           _ActionIcon(actions.last, model, onAction),
-          _MoreActions(actions.skip(4).take(2), onAction),
+          _MoreActions(actions.getRange(4, actions.length - 1), onAction),
         ],
       ),
     );
@@ -147,7 +147,6 @@ class PanelSelectionBar extends StatelessWidget {
                     children: [
                       for (final action in actions.skip(row * 4).take(4))
                         _ActionIcon(action, model, onAction, fullLabel: true),
-                      if (row == 1) const SizedBox.shrink(),
                     ],
                   ),
               ],
@@ -169,23 +168,29 @@ class PanelSelectionBar extends StatelessWidget {
                     for (final action in actions)
                       _ActionBadge(
                         action,
-                        child: ListTile(
-                          key: Key('selection_action_${action.kind.name}'),
-                          leading: Icon(
-                            action.icon,
-                            color: AppTokens.selectionActionColor(
-                              context,
-                              action.kind,
+                        child: _TagActionTooltip(
+                          action,
+                          child: ListTile(
+                            key: Key('selection_action_${action.kind.name}'),
+                            leading: Icon(
+                              action.icon,
+                              color: AppTokens.selectionActionColor(
+                                context,
+                                action.kind,
+                              ),
                             ),
+                            title: Text(action.displayLabel),
+                            trailing:
+                                action.kind == HistorySelectionActionKind.tag
+                                ? null
+                                : Padding(
+                                    padding: EdgeInsets.only(
+                                      right: action.badgeCount == null ? 0 : 18,
+                                    ),
+                                    child: Text(action.availabilitySummary),
+                                  ),
+                            onTap: () => onAction(action),
                           ),
-                          title: Text(action.label),
-                          trailing: Padding(
-                            padding: EdgeInsets.only(
-                              right: action.badgeCount == null ? 0 : 18,
-                            ),
-                            child: Text(action.availabilitySummary),
-                          ),
-                          onTap: () => onAction(action),
                         ),
                       ),
                   ],
@@ -258,8 +263,18 @@ class _ActionIcon extends StatelessWidget {
     );
     final count = action.badgeCount;
     final tooltip = count == null
-        ? action.label
+        ? action.displayLabel
         : '${action.label} ($count/${model.totalSelectedCount})';
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final usesNeutralLabel =
+        action.enabled &&
+        (action.kind == HistorySelectionActionKind.delete ||
+            (!dark &&
+                action.kind == HistorySelectionActionKind.recoverDeleted));
+    final labelColor = usesNeutralLabel
+        ? (dark ? AppTokens.darkTextPrimary : AppTokens.textPrimary)
+        : color;
     final icon = Icon(action.icon, color: color, size: 22);
     return _ActionBadge(
       action,
@@ -267,18 +282,22 @@ class _ActionIcon extends StatelessWidget {
         child: IconButton(
           key: Key('selection_action_${action.kind.name}'),
           padding: EdgeInsets.zero,
-          tooltip: fullLabel ? null : tooltip,
+          tooltip: action.kind == HistorySelectionActionKind.tag
+              ? '${action.label}（${action.applicableCount} 个帖子）'
+              : fullLabel
+              ? null
+              : tooltip,
           onPressed: action.enabled ? () => onAction(action) : null,
           icon: _LabeledIcon(
             icon: icon,
             label: fullLabel
-                ? action.label
+                ? action.displayLabel
                 : switch (action.kind) {
                     HistorySelectionActionKind.backup => '上传',
                     HistorySelectionActionKind.download => '本地化',
-                    _ => action.label,
+                    _ => action.displayLabel,
                   },
-            color: color,
+            color: labelColor,
             fontSize: fullLabel ? 12 : 11,
           ),
         ),
@@ -318,16 +337,33 @@ class _LabeledIcon extends StatelessWidget {
   );
 }
 
-class _ActionBadge extends StatelessWidget {
-  const _ActionBadge(this.action, {required this.child});
+class _TagActionTooltip extends StatelessWidget {
+  const _TagActionTooltip(this.action, {required this.child});
 
   final HistorySelectionActionItem action;
   final Widget child;
 
   @override
+  Widget build(BuildContext context) =>
+      action.kind == HistorySelectionActionKind.tag
+      ? Tooltip(
+          message: '${action.label}（${action.applicableCount} 个帖子）',
+          child: child,
+        )
+      : child;
+}
+
+class _ActionBadge extends StatelessWidget {
+  const _ActionBadge(this.action, {required this.child, this.showBadge = true});
+
+  final HistorySelectionActionItem action;
+  final Widget child;
+  final bool showBadge;
+
+  @override
   Widget build(BuildContext context) {
     final count = action.badgeCount;
-    if (count == null) return child;
+    if (!showBadge || count == null) return child;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -357,6 +393,8 @@ class _MoreActions extends StatelessWidget {
   Widget build(BuildContext context) =>
       PopupMenuButton<HistorySelectionActionItem>(
         key: const Key('selection_more_btn'),
+        color: Theme.of(context).colorScheme.surface,
+        surfaceTintColor: Colors.transparent,
         padding: EdgeInsets.zero,
         icon: const _LabeledIcon(
           icon: Icon(Icons.more_vert, size: 22),
@@ -369,24 +407,32 @@ class _MoreActions extends StatelessWidget {
             PopupMenuItem(
               value: action,
               enabled: action.enabled,
-              child: Row(
-                children: [
-                  Icon(
-                    action.icon,
-                    size: 20,
-                    color: AppTokens.selectionActionColor(
-                      context,
-                      action.kind,
-                      enabled: action.enabled,
-                    ),
+              child: _TagActionTooltip(
+                action,
+                child: _ActionBadge(
+                  action,
+                  showBadge: action.kind == HistorySelectionActionKind.tag,
+                  child: Row(
+                    children: [
+                      Icon(
+                        action.icon,
+                        size: 20,
+                        color: AppTokens.selectionActionColor(
+                          context,
+                          action.kind,
+                          enabled: action.enabled,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        action.kind == HistorySelectionActionKind.tag ||
+                                action.badgeCount == null
+                            ? action.displayLabel
+                            : '${action.label} (${action.badgeCount})',
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
-                  Text(
-                    action.badgeCount == null
-                        ? action.label
-                        : '${action.label} (${action.badgeCount})',
-                  ),
-                ],
+                ),
               ),
             ),
         ],

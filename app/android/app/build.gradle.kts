@@ -1,4 +1,5 @@
 import java.io.File
+import java.nio.file.Files
 import java.util.Properties
 
 plugins {
@@ -149,6 +150,35 @@ releaseBuildTasks.configureEach { dependsOn(requireReleaseSigning) }
 
 tasks.matching { it.name.contains("AarMetadata") }.configureEach {
     enabled = false
+}
+
+// A private JVM temp directory also contains native DLLs locked until the
+// Robolectric worker exits. The finalizer runs even on a failed test task.
+tasks.withType<Test>().all {
+    var owned: File? = null
+    val cleanup = project.tasks.register("clean${name.replaceFirstChar { it.uppercase() }}Runtime") {
+        doLast {
+            val directory = owned ?: return@doLast
+            val deleted = runCatching {
+                // Files.walk does not follow links outside the owned temp tree.
+                Files.walk(directory.toPath()).use { paths ->
+                    paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                }
+                true
+            }.getOrDefault(false)
+            if (!deleted) logger.warn("[TEST_CLEANUP] type=robolectric count=1")
+        }
+    }
+    finalizedBy(cleanup)
+    doFirst {
+        val root = File(System.getenv("TEMP") ?: System.getProperty("java.io.tmpdir"))
+        // Robolectric appends the full test name and SQLite appends its own
+        // suffix. Keep this component short on Windows. mkdir claims it atomically.
+        val directory = (0..999).asSequence().map { File(root, "r$it") }
+            .firstOrNull { it.mkdir() } ?: error("Cannot reserve JVM test temp directory")
+        owned = directory
+        systemProperty("java.io.tmpdir", directory.absolutePath)
+    }
 }
 
 flutter {

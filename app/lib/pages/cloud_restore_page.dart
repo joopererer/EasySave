@@ -159,6 +159,12 @@ class _CloudRestorePageState extends State<CloudRestorePage> {
 
   Widget _buildReady(ThemeData theme) {
     final plan = _plan!;
+    final tags = _showDeletedInSummary
+        ? plan.tagSummary.all
+        : plan.tagSummary.visible;
+    final tagNoteStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
     final displayedPostsAdded = _showDeletedInSummary
         ? plan.postsAdded
         : plan.postsAddedVisible;
@@ -192,6 +198,21 @@ class _CloudRestorePageState extends State<CloudRestorePage> {
                 ],
                 const SizedBox(height: 12),
                 _summaryRow('新增帖子', '$displayedPostsAdded'),
+                if (tags.tagged == 0 && tags.cleared > 0)
+                  _summaryRow('云端已清空标签的帖子', '${tags.cleared} 个')
+                else ...[
+                  _summaryRow('带标签的帖子', '${tags.tagged} 个'),
+                  if (tags.different > 0)
+                    Text(
+                      '其中 ${tags.different} 个与本机标签不同',
+                      style: tagNoteStyle,
+                    ),
+                  if (tags.cleared > 0)
+                    Text(
+                      '另有 ${tags.cleared} 个帖子在云端已清空标签',
+                      style: tagNoteStyle,
+                    ),
+                ],
                 _summaryRow('补全文件信息', '${plan.filesMeta}'),
                 _summaryRow(
                   '已删除的帖子',

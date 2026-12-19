@@ -15,6 +15,9 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
+import '../services/history_search.dart';
+import '../services/site_registry.dart';
+import 'history_search_widgets.dart';
 import '../services/frame_timing_log.dart';
 import '../services/live_pairs.dart';
 import '../services/local_thumbnail_tiers.dart';
@@ -1009,6 +1012,7 @@ class WaterfallPostCard extends StatelessWidget {
   const WaterfallPostCard({
     super.key,
     required this.record,
+    this.tagCount = 0,
     required this.onTap,
     this.selectionMode = false,
     this.selected = false,
@@ -1035,6 +1039,7 @@ class WaterfallPostCard extends StatelessWidget {
   });
 
   final HistoryRecord record;
+  final int tagCount;
   final VoidCallback onTap;
   final bool selectionMode;
   final bool selected;
@@ -1125,7 +1130,12 @@ class WaterfallPostCard extends StatelessWidget {
                       right: 0,
                       bottom: downloadProgress != null ? 44 : 0,
                       child: Container(
-                        padding: const EdgeInsets.fromLTRB(10, 22, 10, 10),
+                        padding: EdgeInsets.fromLTRB(
+                          10,
+                          22,
+                          10,
+                          tagCount > 0 ? 22 : 10,
+                        ),
                         decoration: const BoxDecoration(
                           gradient: LinearGradient(
                             begin: Alignment.topCenter,
@@ -1170,8 +1180,16 @@ class WaterfallPostCard extends StatelessWidget {
                       context,
                       cover: cover,
                       itemCount: itemCount,
-                      notOriginal: record.catalogFiles.any((f) => f.notOriginal),
+                      notOriginal: record.catalogFiles.any(
+                        (f) => f.notOriginal,
+                      ),
                     ),
+                    if (tagCount > 0)
+                      Positioned(
+                        left: 4,
+                        bottom: downloadProgress == null ? 4 : 48,
+                        child: _PostTagCount(tagCount),
+                      ),
                     if (downloadProgress != null)
                       Positioned(
                         left: 0,
@@ -1305,6 +1323,9 @@ class ListPostRow extends StatelessWidget {
   const ListPostRow({
     super.key,
     required this.record,
+    this.tagCount = 0,
+    this.searchMatches,
+    this.searchTags = const [],
     required this.onTap,
     required this.onReparse,
     required this.onOpenOriginal,
@@ -1332,6 +1353,9 @@ class ListPostRow extends StatelessWidget {
   });
 
   final HistoryRecord record;
+  final int tagCount;
+  final List<HistoryFieldMatch>? searchMatches;
+  final List<HistoryTag> searchTags;
   final VoidCallback onTap;
   final VoidCallback onReparse;
   final VoidCallback onOpenOriginal;
@@ -1372,26 +1396,35 @@ class ListPostRow extends StatelessWidget {
     );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final badge = listTypeBadge(cover);
+    final matches = searchMatches;
+    final searching = matches != null;
+    final radius = BorderRadius.circular(searching ? 14 : AppTokens.cardRadius);
+    final thumbRadius = BorderRadius.circular(searching ? 10 : 16);
+    final thumbSize = searching ? 64.0 : 76.0;
 
     return Card(
       margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(borderRadius: radius),
       child: InkWell(
-        borderRadius: BorderRadius.circular(AppTokens.cardRadius),
+        borderRadius: radius,
         onTap: selectionMode ? onToggleSelect : onTap,
         onLongPress: onLongPress,
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: Row(
+            crossAxisAlignment: searching
+                ? CrossAxisAlignment.start
+                : CrossAxisAlignment.center,
             children: [
               if (selectionMode) ...[
                 _RowCheckbox(selected: selected),
                 const SizedBox(width: 12),
               ],
               ClipRRect(
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: thumbRadius,
                 child: SizedBox(
-                  width: 76,
-                  height: 76,
+                  width: thumbSize,
+                  height: thumbSize,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -1434,7 +1467,8 @@ class ListPostRow extends StatelessWidget {
                         ),
                       // Cloud-backup badge sits at the bottom-right corner
                       // (build 105 spec).
-                      if (!selectionMode &&
+                      if (!searching &&
+                          !selectionMode &&
                           driveBackupState != null &&
                           DriveBackupBadge.isVisibleState(driveBackupState!))
                         Positioned(
@@ -1448,7 +1482,19 @@ class ListPostRow extends StatelessWidget {
                       // 76dp list thumbnail the corners never meet: top row
                       // (type pill vs count) and bottom row (cloud) are at
                       // least 22dp apart vertically.
-                      if (itemCount > 1)
+                      if (!searching && tagCount > 0)
+                        Positioned(
+                          left: 4,
+                          bottom: 4,
+                          child: _PostTagCount(tagCount),
+                        ),
+                      if (searching && itemCount > 0)
+                        Positioned(
+                          right: 4,
+                          bottom: 4,
+                          child: _TranslucentBadge(label: '$itemCount 项'),
+                        ),
+                      if (!searching && itemCount > 1)
                         Positioned(
                           top: 4,
                           right: 4,
@@ -1460,62 +1506,65 @@ class ListPostRow extends StatelessWidget {
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Wrap(
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            PlatformTag(
-                              platform: record.platform,
-                              savedDisplayName: record.platformDisplayName,
+                child: searching
+                    ? _searchDetails(context, title, matches)
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              Wrap(
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  PlatformTag(
+                                    platform: record.platform,
+                                    savedDisplayName:
+                                        record.platformDisplayName,
+                                  ),
+                                  AiLabelBadge(
+                                    text: record.aiLabel,
+                                    source: record.aiLabelSource,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  record.authorName ?? '',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppTokens.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
                             ),
-                            AiLabelBadge(
-                              text: record.aiLabel,
-                              source: record.aiLabelSource,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            record.authorName ?? '',
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
+                            maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 12,
                               color: AppTokens.textSecondary,
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
+                        ],
                       ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '$itemCount 项 · ${formatSavedAt(record.createdAt)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppTokens.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
               ),
-              if (!selectionMode) ...[
+              if (!selectionMode && !searching) ...[
                 const SizedBox(width: 4),
                 IconButton(
                   visualDensity: VisualDensity.compact,
@@ -1548,6 +1597,103 @@ class ListPostRow extends StatelessWidget {
       ),
     );
   }
+
+  Widget _searchDetails(
+    BuildContext context,
+    String title,
+    List<HistoryFieldMatch> matches,
+  ) {
+    final colors = Theme.of(context).colorScheme;
+    final author = record.authorName ?? '';
+    final platform =
+        record.platformDisplayName ??
+        SiteRegistry.current.byId(record.platform)?.displayName ??
+        record.platform;
+    final filename = matches
+        .where((match) => match.field == HistorySearchField.filename)
+        .firstOrNull;
+    final caption = record.caption ?? '';
+    final hasCaptionHit = matches.any((match) => match.captionOffset != null);
+    final useCaption = hasCaptionHit || filename == null;
+    final summaryStyle = TextStyle(
+      fontSize: 13,
+      height: 1.45,
+      color: colors.onSurfaceVariant,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 4,
+      children: [
+        historySearchText(
+          context,
+          title,
+          matches.where((match) => match.field == HistorySearchField.title),
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          maxLines: 2,
+        ),
+        historySearchText(
+          context,
+          author,
+          matches.where((match) => match.field == HistorySearchField.author),
+          suffix: author.isEmpty ? platform : ' · $platform',
+          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+          maxLines: 1,
+        ),
+        if (useCaption && caption.isNotEmpty)
+          HistorySearchSummary(
+            platform: record.platform,
+            caption: caption,
+            matches: matches,
+            style: summaryStyle,
+          )
+        else if (!useCaption)
+          historySearchText(
+            context,
+            filename.text,
+            matches.where(
+              (match) => match.field == HistorySearchField.filename,
+            ),
+            prefix: '文件：',
+            style: summaryStyle,
+            maxLines: 2,
+          ),
+        if (searchTags.isNotEmpty || matches.isNotEmpty)
+          HistorySearchTags(tags: searchTags, matches: matches),
+      ],
+    );
+  }
+}
+
+class _PostTagCount extends StatelessWidget {
+  const _PostTagCount(this.count);
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: '$count 个标签',
+    excludeSemantics: true,
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: .55),
+        borderRadius: BorderRadius.circular(9),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 2,
+          children: [
+            Icon(Icons.label_outline, size: 10, color: AppTokens.tagPurple.$2),
+            Text(
+              '$count',
+              style: TextStyle(fontSize: 10, color: AppTokens.tagPurple.$2),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 class _RowCheckbox extends StatelessWidget {
@@ -1582,6 +1728,8 @@ class AllMediaCard extends StatelessWidget {
     required this.itemIndex,
     required this.onTap,
     this.selectionMode = false,
+    this.searchLayout = false,
+    this.filenameMatch = false,
     this.selected = false,
     this.onLongPress,
     this.onToggleSelect,
@@ -1594,6 +1742,8 @@ class AllMediaCard extends StatelessWidget {
   final int itemIndex;
   final VoidCallback onTap;
   final bool selectionMode;
+  final bool searchLayout;
+  final bool filenameMatch;
   final bool selected;
   final VoidCallback? onLongPress;
   final VoidCallback? onToggleSelect;
@@ -1605,7 +1755,11 @@ class AllMediaCard extends StatelessWidget {
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
     final item = allMediaItemFor(record, itemIndex);
-    final radius = BorderRadius.circular(16);
+    final radius = BorderRadius.circular(searchLayout ? 8 : 16);
+    final filename = record.files
+        .where((file) => file.itemIndex == itemIndex)
+        .firstOrNull
+        ?.filename;
     final badge = listTypeBadge(item);
 
     return GestureDetector(
@@ -1614,7 +1768,7 @@ class AllMediaCard extends StatelessWidget {
       child: ClipRRect(
         borderRadius: radius,
         child: AspectRatio(
-          aspectRatio: aspectRatioFor(item),
+          aspectRatio: searchLayout ? 1 : aspectRatioFor(item),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -1717,6 +1871,51 @@ class AllMediaCard extends StatelessWidget {
                           color: AppTokens.primary,
                           width: 2.5,
                         ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (searchLayout &&
+                  filename != null &&
+                  !isDeleted &&
+                  record.aiLabel == null)
+                Positioned(
+                  left: 4,
+                  right: 4,
+                  bottom: 4,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        filename,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 9,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (filenameMatch)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: HistorySearchMatches.amber(context),
+                          width: 2,
+                        ),
+                        borderRadius: radius,
                       ),
                     ),
                   ),

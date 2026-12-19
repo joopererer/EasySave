@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/dev_log.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
+import 'live_pairs.dart';
+
+enum RestoreKind { single, live, ambiguous }
 
 class UnbackedSummary {
   const UnbackedSummary({
@@ -233,8 +235,54 @@ class DriveBackupCoordinator extends ChangeNotifier {
     }
   }
 
-  static String roleForFile(HistoryFile file) {
-    if (file.pairId != null && !file.isImage) return 'live_video';
+  static RestoreKind restoreKind(HistoryRecord record, int index) {
+    final files = record.files.where((f) => f.itemIndex == index).toList();
+    if (files.length == 1) {
+      final file = files.single;
+      if ((file.pairId?.isNotEmpty ?? false) ||
+          file.assetId?.endsWith(':live_video') == true) {
+        return RestoreKind.ambiguous;
+      }
+      final json = record.itemsJson;
+      if (json != null && index > 0) {
+        try {
+          final items = jsonDecode(json);
+          if (items is List && index <= items.length &&
+              items[index - 1] is Map && items[index - 1]['type'] == 'live') {
+            return RestoreKind.ambiguous;
+          }
+        } on FormatException {
+          // A legacy record can still have a valid standalone file.
+        }
+      }
+      return RestoreKind.single;
+    }
+    if (files.length != 2 || files.first.isImage == files.last.isImage ||
+        pairingKeyOf(files.first) != pairingKeyOf(files.last)) {
+      return RestoreKind.ambiguous;
+    }
+    final ids = files.map((f) => f.pairId).whereType<String>()
+        .where((id) => id.isNotEmpty).toList();
+    if (ids.length == 2) {
+      return ids.first == ids.last ? RestoreKind.live : RestoreKind.ambiguous;
+    }
+    final video = files.firstWhere((f) => !f.isImage);
+    final hasRole = video.assetId == badgeKey(record.platform, record.postId, index, 'live_video');
+    final sameSave = files.every((f) => f.savedAt > 0) &&
+        (files.first.savedAt - files.last.savedAt).abs() <= kSameDownloadPairWindowMs;
+    return hasRole || sameSave ? RestoreKind.live : RestoreKind.ambiguous;
+  }
+
+  // Signed media is stored in this dedicated album with a separate XMP.
+  static bool expectsSidecar(HistoryFile file) =>
+      file.isImage && file.relativePath?.replaceAll('\\', '/').toLowerCase()
+          .split('/').where((part) => part.isNotEmpty).join('/') == 'download/easysave';
+
+  static String roleForFile(HistoryFile file, [HistoryRecord? record]) {
+    if (!file.isImage && ((file.pairId?.isNotEmpty ?? false) ||
+        (record != null && restoreKind(record, file.itemIndex) == RestoreKind.live))) {
+      return 'live_video';
+    }
     return 'main';
   }
 
@@ -261,7 +309,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   ) => '${canonicalPlatform(platform)}:$postId#$itemIndex:$role';
 
   static String assetIdForFile(HistoryRecord record, HistoryFile file) {
-    final role = roleForFile(file);
+    final role = roleForFile(file, record);
     return badgeKey(record.platform, record.postId, file.itemIndex, role);
   }
 
@@ -411,7 +459,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   /// (itemIndex +/- 0/1) could mistake a neighbouring file for a backed-up one
   /// and later cause a wrong file to be deleted during space release.
   DriveUploadJobStatus? _jobForFile(HistoryRecord record, HistoryFile file) {
-    final role = roleForFile(file);
+    final role = roleForFile(file, record);
     final canonical = badgeKey(
       record.platform,
       record.postId,
@@ -423,23 +471,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
     assert(() {
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_key post=${_shortHash(record.postId)} history=$canonical match=n',
+        '[DRIVE] badge_key post=${DevLog.shortHash(record.postId)} history=${DevLog.shortHash(canonical)} match=n',
         level: DevLogLevel.warn,
       );
       return true;
     }());
     return null;
-  }
-
-  static String _shortHash(String value) {
-    // Privacy-safe short hash for logs. Must match Kotlin DriveLog.shortHash
-    // (first 4 bytes of SHA-256, hex) so a badge_event line can be matched with
-    // the native [DRIVE] lines for the same asset.
-    final digest = sha256.convert(utf8.encode(value));
-    return digest.bytes
-        .take(4)
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join();
   }
 
   /// Splits a media asset id `{platform}:{postId}#{itemIndex}:{role}` back into
@@ -479,7 +516,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final now = DateTime.now().millisecondsSinceEpoch;
     DevLog.write(
       'DRIVE',
-      '[DRIVE] badge_card post=${_shortHash(postKeyValue)} state=${state.name} rebuild_ms=$now',
+      '[DRIVE] badge_card post=${DevLog.shortHash(postKeyValue)} state=${state.name} rebuild_ms=$now',
     );
   }
 
@@ -493,8 +530,8 @@ class DriveBackupCoordinator extends ChangeNotifier {
     unawaited(
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_trace post=${_shortHash(postKeyValue)} '
-            'asset=${_shortHash(assetId)} step=$step '
+        '[DRIVE] badge_trace post=${DevLog.shortHash(postKeyValue)} '
+            'asset=${DevLog.shortHash(assetId)} step=$step '
             'state=${state.name} changed=${changed ? 'y' : 'n'}',
       ),
     );
@@ -519,7 +556,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     unawaited(
       DevLog.write(
         'DRIVE',
-        '[DRIVE] badge_rebuild post=${_shortHash(key)} state=${state.name} rebuild_ms=$now',
+        '[DRIVE] badge_rebuild post=${DevLog.shortHash(key)} state=${state.name} rebuild_ms=$now',
       ),
     );
   }
@@ -630,7 +667,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   List<DriveUploadRequestItem> buildUploadItemsForRecord(HistoryRecord record) {
     final files = uploadableFilesForRecord(record);
     return files.map((file) {
-      final role = roleForFile(file);
+      final role = roleForFile(file, record);
       return DriveUploadRequestItem(
         mediaId: file.mediaId!,
         platform: record.platform,
@@ -950,7 +987,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
       unawaited(
         DevLog.write(
           'DRIVE',
-          '[DRIVE] badge_event asset=${_shortHash(event.assetId)} '
+          '[DRIVE] badge_event asset=${DevLog.shortHash(event.assetId)} '
               'state=${event.state.name} native_ms=${event.nativeMs} '
               'dart_recv_ms=${event.receivedAtMs}',
         ),

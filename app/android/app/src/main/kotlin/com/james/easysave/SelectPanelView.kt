@@ -37,7 +37,6 @@ import android.widget.GridLayout
 import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import android.content.res.ColorStateList
 import android.graphics.Canvas
@@ -70,6 +69,7 @@ class SelectPanelView(
     private val onPolicyRejected: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     private val onOpenPreview: () -> Unit = {},
     private val onRequestPreviewHd: ((Int, (String?) -> Unit) -> Unit)? = null,
+    private val onHdDecodeFailed: (Int, String) -> Unit = { _, _ -> },
     private val onCancelPreviewHd: ((Int?) -> Unit)? = null,
     private val onResult: (List<Int>?) -> Unit,
 ) : FrameLayout(context) {
@@ -172,6 +172,32 @@ class SelectPanelView(
         }
     }
 
+    /** Same geometry and animation in the translucent Activity and the service overlay. */
+    private class PreviewSpinner(context: Context) : View(context) {
+        private val disk = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x99000000.toInt()
+        }
+        private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 3f * resources.displayMetrics.density
+        }
+        private val startedAt = SystemClock.uptimeMillis()
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val radius = minOf(cx, cy)
+            canvas.drawCircle(cx, cy, radius, disk)
+            val r = radius * 14f / 24f
+            val elapsed = SystemClock.uptimeMillis() - startedAt
+            val angle = (elapsed % 1000L) * 0.36f
+            canvas.drawArc(cx - r, cy - r, cx + r, cy + r, angle, 240f, false, arc)
+            if (isShown) postInvalidateOnAnimation()
+        }
+    }
+
     private class HoldProgressView(context: Context) : View(context) {
         var progress = 0f
             set(value) { field = value; invalidate() }
@@ -199,6 +225,9 @@ class SelectPanelView(
     }
 
     private class Cell(
+        val originalSize: PreviewBounds?,
+        val gif: Boolean,
+        val hasSeparateThumb: Boolean,
         val thumbRequest: NativeMediaRequest,
         val imageRequest: NativeMediaRequest,
         val videoRequest: NativeMediaRequest,
@@ -229,6 +258,105 @@ class SelectPanelView(
 
     private lateinit var countLabel: TextView
     private lateinit var allBtn: TextView
+    private val pickedTags = linkedSetOf<Long>()
+    val selectedTagIds: List<Long> get() = pickedTags.toList()
+
+    fun allowSelectionRetry() {
+        finished = false
+        downloadBtn.isEnabled = true
+    }
+
+    private fun tagCheckmark(): android.graphics.drawable.Drawable {
+        val path = Path().apply {
+            moveTo(1.5f, 6.5f)
+            lineTo(5f, 10f)
+            lineTo(11.5f, 3f)
+        }
+        return android.graphics.drawable.ShapeDrawable(
+            android.graphics.drawable.shapes.PathShape(path, 13f, 13f)
+        ).apply {
+            paint.apply {
+                isAntiAlias = true
+                color = 0xFF1C1430.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = 1.6f
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            setBounds(0, 0, dp(13), dp(13))
+        }
+    }
+
+    fun setRecentTags(tags: List<*>) {
+        val sheet = downloadBtn.parent as LinearLayout
+        val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        val density = resources.displayMetrics.density
+        val seen = mutableSetOf<Long>()
+        for (raw in tags.take(8)) {
+            val item = raw as? Map<*, *> ?: continue
+            val id = (item["id"] as? Number)?.toLong() ?: continue
+            val name = item["name"] as? String ?: continue
+            if (id <= 0 || name.isBlank() || !seen.add(id)) continue
+            val linked = item["linked"] == true
+            val chip = TextView(context).apply {
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setPadding(dp(11), 0, dp(11), 0)
+                setSingleLine()
+                fun refresh() {
+                    val checked = linked || id in pickedTags
+                    isSelected = checked
+                    text = name
+                    compoundDrawablePadding = dp(6)
+                    setCompoundDrawablesRelative(if (checked) tagCheckmark() else null, null, null, null)
+                    contentDescription = if (linked) "$name，已添加" else name
+                    setTextColor(if (checked) 0xFF1C1430.toInt() else 0xFFCBC4C0.toInt())
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(15).toFloat()
+                        val stroke = (1.5f * density + 0.5f).toInt()
+                        if (checked) {
+                            setColor(0xFFA98BF5.toInt())
+                            setStroke(stroke, 0xFFA98BF5.toInt())
+                        } else {
+                            setColor(Color.TRANSPARENT)
+                            setStroke(stroke, 0xFF827973.toInt(), 3 * density, 3 * density)
+                        }
+                    }
+                }
+                refresh()
+                if (!linked) setOnClickListener {
+                    if (finished) return@setOnClickListener
+                    if (!pickedTags.add(id)) pickedTags.remove(id)
+                    refresh()
+                }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                if (row.childCount > 0) marginStart = dp(8)
+            })
+        }
+        if (row.childCount == 0) return
+        val strip = TagScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            contentDescription = "最近使用的标签"
+            addView(row)
+        }
+        val tagBar = LinearLayout(context).apply {
+            // Consume taps missed by the chips before they reach the dismiss backdrop.
+            isClickable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply {
+                text = "添加标签"
+                textSize = 13f
+                setTextColor(0xFFA8A29F.toInt())
+                setPaddingRelative(0, 0, dp(8), 0)
+            })
+            addView(strip, LinearLayout.LayoutParams(0, dp(30), 1f))
+        }
+        sheet.addView(tagBar, sheet.indexOfChild(downloadBtn),
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(30)).apply { topMargin = dp(8) })
+    }
+
     private lateinit var downloadBtn: TextView
     private lateinit var grid: GridLayout
     private lateinit var savedBanner: TextView
@@ -283,7 +411,7 @@ class SelectPanelView(
     private var previewOverlay: FrameLayout? = null
     private var previewImage: ImageView? = null
     private var previewTexture: TextureView? = null
-    private var previewProgress: ProgressBar? = null
+    private var previewProgress: PreviewSpinner? = null
     private var previewTitle: TextView? = null
     private var previewCloseBtn: TextView? = null
     private var mediaPlayer: ExoPlayer? = null
@@ -292,6 +420,11 @@ class SelectPanelView(
         it.release()
     }
     private var previewIndex = -1
+    private enum class StillState { IDLE, LOADING, READY, FAILED }
+    private var stillState = StillState.IDLE
+    private var stillAttempt = 0
+    private var stillFrame: PreviewBounds? = null
+    private lateinit var previewFailure: TextView
     private var previewGeneration = 0
     private var previewFrameTimeout: Runnable? = null
     private var previewOpenedAt = 0L
@@ -380,6 +513,12 @@ class SelectPanelView(
                 } ?: emptyList()
             cells.add(
                 Cell(
+                    originalSize = PreviewBounds(
+                        (m["imageWidth"] as? Number)?.toInt() ?: 0,
+                        (m["imageHeight"] as? Number)?.toInt() ?: 0,
+                    ).takeIf { it.width > 0 && it.height > 0 },
+                    gif = m["gif"] == true,
+                    hasSeparateThumb = m["hasSeparateThumb"] != false,
                     thumbRequest = request("thumbRequest"),
                     imageRequest = request("imageRequest"),
                     videoRequest = request("videoRequest"),
@@ -411,7 +550,7 @@ class SelectPanelView(
                     dp(20).toFloat(), dp(20).toFloat(),
                     dp(20).toFloat(), dp(20).toFloat(), 0f, 0f, 0f, 0f
                 )
-                setColor(0xFF1C1B1A.toInt())
+                setColor(PANEL_BACKGROUND)
             }
         }
         sheet.layoutParams =
@@ -628,6 +767,9 @@ class SelectPanelView(
         }
 
         val contentContainer = FrameLayout(context)
+        contentContainer.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            stillFrame?.let { fitStillFrame(view, it) }
+        }
         overlay.addView(
             contentContainer,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -723,14 +865,8 @@ class SelectPanelView(
             }
         )
 
-        previewProgress = ProgressBar(context).apply {
+        previewProgress = PreviewSpinner(context).apply {
             visibility = View.GONE
-            indeterminateTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0x99000000.toInt())
-            }
-            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         overlay.addView(
             previewProgress,
@@ -840,6 +976,26 @@ class SelectPanelView(
             }
         )
 
+        previewFailure = TextView(context).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            minHeight = dp(48)
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            background = GradientDrawable().apply {
+                setColor(0xCC202020.toInt())
+                cornerRadius = dp(24).toFloat()
+            }
+            setOnClickListener {
+                if (isStickyPreview && stillState == StillState.FAILED) {
+                    requestStillHd(previewIndex, previewGeneration)
+                }
+            }
+        }
+        overlay.addView(previewFailure, LayoutParams(
+            LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ))
         previewOverlay = overlay
         return overlay
     }
@@ -896,41 +1052,46 @@ class SelectPanelView(
             } else {
                 shimmer.visibility = View.GONE
             }
-            if (cells[i].thumbRequest.requiresAppPreview) {
-                box.addView(TextView(context).apply {
-                    text = "请在 App 内预览"
-                    setTextColor(Color.WHITE)
-                    textSize = 12f
+            val needsHint = cells[i].thumbRequest.requiresAppPreview
+            val badge = showThumbs && !needsHint
+            val number = TextView(context).apply {
+                text = "${i + 1}"
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                if (badge) {
+                    textSize = 11f
                     gravity = Gravity.CENTER
-                }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            }
-
-            // Item number (1-based), matching what the post shows. Large when
-            // thumbnails are off, small badge when they are on.
-            box.addView(
-                TextView(context).apply {
-                    text = "${i + 1}"
-                    setTextColor(Color.WHITE)
-                    typeface = Typeface.DEFAULT_BOLD
-                    if (showThumbs) {
-                        textSize = 11f
-                        gravity = Gravity.CENTER
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(4).toFloat()
-                            setColor(0x99000000.toInt())
-                        }
-                    } else {
-                        textSize = 26f
-                        gravity = Gravity.CENTER
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(4).toFloat()
+                        setColor(0x99000000.toInt())
                     }
-                },
-                if (showThumbs) {
+                } else {
+                    textSize = 26f
+                    gravity = Gravity.CENTER
+                }
+            }
+            if (needsHint) {
+                val stack = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    addView(number)
+                    addView(TextView(context).apply {
+                        text = "请在 App 内预览"
+                        setTextColor(Color.WHITE)
+                        textSize = 12f
+                        gravity = Gravity.CENTER
+                        setPadding(dp(3), dp(2), dp(3), 0)
+                    })
+                }
+                box.addView(stack, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            } else {
+                box.addView(number, if (badge) {
                     LayoutParams(dp(26), dp(18), Gravity.BOTTOM or Gravity.END)
                         .apply { setMargins(0, 0, dp(6), dp(6)) }
                 } else {
                     LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-                }
-            )
+                })
+            }
 
             if (cells[i].live) {
                 box.addView(TextView(context).apply {
@@ -1124,6 +1285,8 @@ class SelectPanelView(
         cancelHoldPreview()
         previewIndex = index
         val generation = ++previewGeneration
+        resetStill()
+        previewImage?.setImageBitmap(null)
         previewOpenedAt = SystemClock.uptimeMillis()
         val cell = cells[index]
         val playMotion = previewUsesVideo(cell.video, cell.live)
@@ -1224,18 +1387,12 @@ class SelectPanelView(
             if (cell.saved && !cell.video && savedId != null) {
                 loadSavedImage(savedId, generation)
             } else {
-                val hasHdBridge = onRequestPreviewHd != null && !cell.video
-                val thumbReqs = listOf(cell.thumbRequest) + cell.thumbFallbacks
-                if (hasHdBridge && thumbReqs.any { !it.requiresAppPreview }) {
-                    loadImage(thumbReqs, generation, keepProgress = true)
-                    onRequestPreviewHd?.invoke(index) { hdPath ->
-                        if (!previewCurrent(generation)) return@invoke
-                        if (hdPath != null) {
-                            loadLocalHdFile(hdPath, generation, cell)
-                        } else {
-                            loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
-                        }
+                if (onRequestPreviewHd != null && !cell.gif) {
+                    stillFrame = cell.originalSize
+                    if (cell.hasSeparateThumb && !cell.thumbRequest.requiresAppPreview) {
+                        loadStillThumbnail(cell, generation)
                     }
+                    requestStillHd(index, generation)
                 } else {
                     loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
                 }
@@ -1279,28 +1436,103 @@ class SelectPanelView(
         }
     }
 
-    private fun loadLocalHdFile(hdPath: String, generation: Int, cell: Cell) {
-        val target = previewImage ?: return
-        val maxDim = resources.displayMetrics.widthPixels.coerceAtLeast(resources.displayMetrics.heightPixels)
+    private fun resetStill() {
+        stillAttempt++
+        stillState = StillState.IDLE
+        stillFrame = null
+        previewFailure.visibility = View.GONE
+    }
+
+    private fun loadStillThumbnail(cell: Cell, generation: Int) {
+        val thumb = cell.thumbRequest
+        val pixels = (resources.displayMetrics.widthPixels - dp(28) - dp(8) * (COLS - 1)) / COLS
+        val memory = if (thumb.canUseMemory()) NativeThumbBitmaps.get(thumb.bitmapKey(pixels)) else null
+        if (memory != null) {
+            acceptStillThumbnail(memory, generation)
+            return
+        }
+        // Never walk the HD fallback ladder while the Flutter request is running.
         pool.execute {
-            val bitmap = runCatching {
-                val uri = android.net.Uri.fromFile(java.io.File(hdPath))
-                NativeLocalBitmap.decode(context, uri, maxDim)
-            }.getOrNull()
-            main.post {
-                if (!previewCurrent(generation)) return@post
-                if (bitmap != null) {
-                    val parent = target.parent as? View
-                    val fit = stillLetterbox(bitmap.width, bitmap.height,
-                        parent?.width ?: target.width, parent?.height ?: target.height)
-                    target.scaleType = ImageView.ScaleType.FIT_CENTER
-                    if (fit != null) target.layoutParams = LayoutParams(fit.width, fit.height, Gravity.CENTER)
-                    target.setImageBitmap(bitmap)
-                    previewProgress?.visibility = View.GONE
-                } else {
-                    loadImage(listOf(cell.imageRequest) + cell.imageFallbacks, generation)
+            val bitmap = decodeFirstImage(listOf(thumb), pixels).first ?: return@execute
+            main.post { acceptStillThumbnail(bitmap, generation) }
+        }
+    }
+
+    private fun acceptStillThumbnail(bitmap: Bitmap, generation: Int) {
+        if (!previewCurrent(generation) || stillState == StillState.READY) return
+        if (!previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) {
+            // With unknown source dimensions the first thumbnail fixes the frame until HD.
+            if (cells[previewIndex].originalSize == null) return
+            stillFrame = null
+        }
+        displayStill(bitmap)
+    }
+
+    private fun displayStill(bitmap: Bitmap) {
+        val target = previewImage ?: return
+        val frame = stillFrame ?: PreviewBounds(bitmap.width, bitmap.height).also { stillFrame = it }
+        target.scaleType = ImageView.ScaleType.FIT_CENTER
+        target.setImageBitmap(bitmap)
+        fitStillFrame(target.parent as? View ?: return, frame)
+    }
+
+    private fun fitStillFrame(parent: View, frame: PreviewBounds) {
+        val target = previewImage ?: return
+        val bounds = stillLetterbox(frame.width, frame.height, parent.width, parent.height) ?: return
+        val lp = target.layoutParams
+        if (lp.width != bounds.width || lp.height != bounds.height) {
+            target.layoutParams = LayoutParams(bounds.width, bounds.height, Gravity.CENTER)
+        }
+    }
+
+    private fun requestStillHd(index: Int, generation: Int) {
+        if (!previewCurrent(generation) || stillState == StillState.LOADING) return
+        val request = onRequestPreviewHd ?: return
+        val attempt = ++stillAttempt
+        stillState = StillState.LOADING
+        previewFailure.visibility = View.GONE
+        previewProgress?.visibility = View.VISIBLE
+        request(index) { path ->
+            if (!stillPending(generation, attempt)) return@request
+            if (path.isNullOrBlank()) {
+                failStill()
+                return@request
+            }
+            val maxDim = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+            pool.execute {
+                val bitmap = runCatching {
+                    NativeLocalBitmap.decode(context, Uri.fromFile(java.io.File(path)), maxDim)
+                }.getOrNull()
+                main.post {
+                    if (!stillPending(generation, attempt)) return@post
+                    if (bitmap == null) {
+                        onHdDecodeFailed(index, path)
+                        failStill()
+                    } else {
+                        if (!previewAspectMatches(bitmap.width, bitmap.height, stillFrame)) {
+                            stillFrame = null
+                        }
+                        stillState = StillState.READY
+                        displayStill(bitmap)
+                        previewProgress?.visibility = View.GONE
+                    }
                 }
             }
+        }
+    }
+
+    private fun stillPending(generation: Int, attempt: Int) =
+        previewCurrent(generation) && stillAttempt == attempt && stillState == StillState.LOADING
+
+    private fun failStill() {
+        stillState = StillState.FAILED
+        previewProgress?.visibility = View.GONE
+        previewFailure.apply {
+            val sticky = isStickyPreview
+            text = if (sticky) "加载失败，点击重试" else "加载失败"
+            isClickable = sticky
+            isFocusable = sticky
+            visibility = View.VISIBLE
         }
     }
 
@@ -1495,6 +1727,7 @@ class SelectPanelView(
         cancelHoldPreview()
         previewIndex = -1
         previewGeneration++
+        resetStill()
         releasePlayer()
         previewOverlay?.visibility = View.GONE
         previewImage?.setImageBitmap(null)
@@ -1700,6 +1933,7 @@ class SelectPanelView(
     private fun finish(result: List<Int>?) {
         if (finished) return
         finished = true
+        downloadBtn.isEnabled = false
         hidePreview()
         main.post { onResult(result) }
     }
@@ -1742,4 +1976,48 @@ internal fun videoFitScale(
         scaleX = scale * videoWidth / viewWidth,
         scaleY = scale * videoHeight / viewHeight,
     )
+}
+
+internal fun orderedRecentTags(tags: List<*>) =
+    tags.take(8).sortedByDescending { (it as? Map<*, *>)?.get("linked") == true }
+
+private val PANEL_BACKGROUND = 0xFF1C1B1A.toInt()
+
+internal class TagScrollView(context: android.content.Context) : android.widget.HorizontalScrollView(context) {
+    private val unit = resources.displayMetrics.density
+    private val fade = Paint().apply {
+        shader = android.graphics.LinearGradient(0f, 0f, 30 * unit, 0f,
+            PANEL_BACKGROUND, Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
+    }
+    private val arrow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * unit
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val outline = Paint(arrow).apply {
+        color = Color.BLACK
+        strokeWidth = arrow.strokeWidth + 2 * unit
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val chevron = Path().apply {
+        moveTo(10 * unit, -4 * unit)
+        lineTo(6 * unit, 0f)
+        lineTo(10 * unit, 4 * unit)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        for (direction in -1..1 step 2) {
+            if (!canScrollHorizontally(direction)) continue
+            canvas.save()
+            canvas.translate(scrollX.toFloat() + if (direction > 0) width else 0, 0f)
+            if (direction > 0) canvas.scale(-1f, 1f)
+            canvas.drawRect(0f, 0f, 30 * unit, height.toFloat(), fade)
+            canvas.translate(4 * unit, height / 2f)
+            canvas.drawPath(chevron, outline)
+            canvas.drawPath(chevron, arrow)
+            canvas.restore()
+        }
+    }
 }

@@ -2,6 +2,7 @@ package com.james.easysave.drive
 
 import android.util.Log
 import com.james.easysave.NativeLog
+import com.james.easysave.LogSanitizer
 import okhttp3.HttpUrl
 
 /**
@@ -26,7 +27,7 @@ object DriveLog {
 
     fun d(message: String) {
         try {
-            Log.d(TAG, message)
+            Log.d(TAG, LogSanitizer.scrub(message, preserveDigests = true))
         } catch (_: Throwable) {
             // Unit tests on JVM without Robolectric Log shadow
         }
@@ -38,7 +39,7 @@ object DriveLog {
 
     fun w(message: String) {
         try {
-            Log.w(TAG, message)
+            Log.w(TAG, LogSanitizer.scrub(message, preserveDigests = true))
         } catch (_: Throwable) {
         }
         try {
@@ -96,7 +97,7 @@ object DriveLog {
     /// history is the canonical key derived on the Dart/history side,
     /// db is the assetId stored in drive_upload.db.
     fun badgeKey(postId: String, history: String, db: String, match: Boolean) {
-        d("[DRIVE] badge_key post=${shortHash(postId)} history=$history db=$db match=${if (match) "y" else "n"}")
+        d("[DRIVE] badge_key post=${shortHash(postId)} history=${shortHash(history)} db=${shortHash(db)} match=${if (match) "y" else "n"}")
     }
 
     /// P1-4 reconciliation result line.
@@ -164,9 +165,5 @@ object DriveLog {
         d("[DRIVE] catalog_sync mode=$mode posts=$posts fetched=$fetched cached=$cached media=$media ms=$ms")
     }
 
-    fun shortHash(value: String): String {        val md = java.security.MessageDigest.getInstance("SHA-256")
-        val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
-        return bytes.take(4).joinToString("") { "%02x".format(it) }
-    }
+    fun shortHash(value: String): String = LogSanitizer.shortHash(value)
 }
-

@@ -353,6 +353,9 @@ void main() {
       await tester.tap(find.byKey(const Key('browser_select_toggle')));
       await tester.pumpAndSettle();
       await _tapRedownload(tester);
+      expect(find.text('已在本机，仍要重新下载？'), findsOneWidget);
+      await tester.tap(find.text('重下'));
+      await tester.pumpAndSettle();
 
       expect(
         _counter(tester),

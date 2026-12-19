@@ -198,14 +198,16 @@ class DriveChangesReconciler(
                 if (job.state == DriveJobState.CLOUD_MISSING && !auto) continue
                 if (auto && localPresent) {
                     // 本机有 + 云端缺失 + 自动备份 -> 自动补传（排在媒体文件之后）
-                    scheduler.markJobState(
+                    val queued = scheduler.markJobState(
                         job.assetId,
                         DriveJobState.QUEUED,
                         reason = null,
                         driveFileId = null,
                     )
-                    requeued++
-                    actions[job.assetId] = "requeued"
+                    if (queued?.state == DriveJobState.QUEUED) {
+                        requeued++
+                        actions[job.assetId] = "requeued"
+                    }
                 } else {
                     // 只标记：保留 assetId，清空 driveFileId（本机不在时也仅标记）
                     scheduler.markJobState(

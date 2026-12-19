@@ -79,8 +79,9 @@ String thumbnailIdentity(
 ) => '${SiteRegistry.current.canonicalId(platform)}:$postId:$index:$variant';
 
 String safeCacheLabel(String value) {
-  if (RegExp(r'^[A-Za-z0-9_:.-]{1,180}$').hasMatch(value)) return value;
-  return opaquePreviewKey(value).substring(0, 16);
+  // Keep the existing 16-digit URL fingerprint. Never expose a bare cache ID.
+  if (value.contains('://')) return opaquePreviewKey(value).substring(0, 16);
+  return DevLog.shortHash(value);
 }
 
 /// Query-string expiry hints supplement the explicit signed request deadline.

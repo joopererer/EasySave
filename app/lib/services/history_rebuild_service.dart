@@ -172,7 +172,7 @@ class HistoryRebuildService {
       if (sidecar.status == 'error') {
         failed = true;
         needsFixedDirectoryAccess |= sidecar.requiresAccess;
-        DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} '
+        DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} '
           'stage=${sidecar.stage} exception=${sidecar.errorClass}');
       }
 
@@ -184,7 +184,7 @@ class HistoryRebuildService {
         }
       } catch (e) {
         failed = true;
-        DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} stage=header-read exception=${e.runtimeType}');
+        DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} stage=header-read exception=${e.runtimeType}');
       }
 
       // Merge raw XMP so embedded user fields without prov:assetId survive.
@@ -194,11 +194,11 @@ class HistoryRebuildService {
         provenance = mergeProvenanceXml(MetadataService.readXmpXmlFromBytes(bytes), sidecar.xml);
       } catch (e) {
         failed = true;
-        DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} stage=xmp-parse exception=${e.runtimeType}');
+        DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} stage=xmp-parse exception=${e.runtimeType}');
       }
       if (failed) readFailures++;
       final grouped = provenance?.platform?.isNotEmpty == true && provenance?.sourceId?.isNotEmpty == true;
-      DevLog.write(_logTag, 'file=${asset.title ?? asset.id} path=${sourcePath ?? "<MediaStore>"} '
+      DevLog.write(_logTag, 'asset=${DevLog.shortHash(asset.id)} '
           'stage=rebuild-read sidecarFound=${sidecar.found} result=${failed ? "error" : sidecar.status} grouped=$grouped');
       if (provenance != null &&
           grouped) {
@@ -282,7 +282,7 @@ class HistoryRebuildService {
           if (imgPair != null && imgPair.isNotEmpty &&
               vidPair != null && vidPair.isNotEmpty) {
             if (imgPair != vidPair) {
-              fileDiags[vid.asset.id]?.reason = 'pairId mismatch ($vidPair != $imgPair)';
+              fileDiags[vid.asset.id]?.reason = 'pairId mismatch';
               continue;
             }
           }
@@ -302,9 +302,9 @@ class HistoryRebuildService {
           pairedImageIds.add(img.asset.id);
 
           fileDiags[img.asset.id]?.pairing = 'paired_live_image';
-          fileDiags[img.asset.id]?.reason = 'itemIndex match with ${matchedVid.asset.title ?? matchedVid.asset.id}';
+          fileDiags[img.asset.id]?.reason = 'itemIndex match with ${DevLog.shortHash(matchedVid.asset.id)}';
           fileDiags[matchedVid.asset.id]?.pairing = 'paired_live_video';
-          fileDiags[matchedVid.asset.id]?.reason = 'itemIndex match with ${img.asset.title ?? img.asset.id}';
+          fileDiags[matchedVid.asset.id]?.reason = 'itemIndex match with ${DevLog.shortHash(img.asset.id)}';
 
           final alignedVid = _AssetWithXmp(
             matchedVid.asset,
@@ -345,12 +345,12 @@ class HistoryRebuildService {
         final vidProv = img.provenance.copyWith(itemIndex: img.provenance.itemIndex);
 
         fileDiags[img.asset.id]?.pairing = 'paired_live_image';
-        fileDiags[img.asset.id]?.reason = 'fallback stem match with ${vidAsset.title ?? vidAsset.id}';
+        fileDiags[img.asset.id]?.reason = 'fallback stem match with ${DevLog.shortHash(vidAsset.id)}';
         final vidDiag = fileDiags[vidAsset.id];
         if (vidDiag != null) {
           vidDiag.groupKey = key;
           vidDiag.pairing = 'paired_live_video';
-          vidDiag.reason = 'fallback stem match with ${img.asset.title ?? img.asset.id}';
+          vidDiag.reason = 'fallback stem match with ${DevLog.shortHash(img.asset.id)}';
         }
 
         final alignedVid = _AssetWithXmp(
@@ -555,7 +555,7 @@ class HistoryRebuildService {
 
         await db.upsert(mergedRecord, restoreDeleted: true, source: 'rebuild');
         merged++;
-        DevLog.write(_logTag, 'Merged record: $platform:$sourceId'); // i18n:ignore 日志
+        DevLog.write(_logTag, 'Merged record: $platform:${DevLog.shortHash(sourceId)}'); // i18n:ignore 日志
       } else {
         final firstProv = earliestAwx.provenance;
         final recordCreatedAt = firstProv.capturedAt;
@@ -577,7 +577,7 @@ class HistoryRebuildService {
 
         await db.upsert(record, restoreDeleted: true, source: 'rebuild');
         created++;
-        DevLog.write(_logTag, 'Created record: $platform:$sourceId'); // i18n:ignore 日志
+        DevLog.write(_logTag, 'Created record: $platform:${DevLog.shortHash(sourceId)}'); // i18n:ignore 日志
       }
     }
 
@@ -642,9 +642,9 @@ class _FileDiag {
   void log() {
     DevLog.write(
       HistoryRebuildService._logTag,
-      'file=$filename mime=$mime sourceId=${sourceId ?? "-"} '
-      'itemIndex=${itemIndex ?? "-"} pairId=${pairId ?? "-"} '
-      'group=$groupKey pairing=$pairing reason=$reason',
+      'file=${DevLog.shortHash(filename)} mime=$mime sourceId=${sourceId == null ? "-" : DevLog.shortHash(sourceId!)} '
+      'itemIndex=${itemIndex ?? "-"} pairId=${pairId == null ? "-" : DevLog.shortHash(pairId!)} '
+      'group=${DevLog.shortHash(groupKey)} pairing=$pairing reason=$reason',
     );
   }
 }

@@ -17,6 +17,7 @@ import 'package:video_player/video_player.dart';
 import '../core/models.dart';
 import '../core/dev_log.dart';
 import '../core/media_request.dart';
+import '../models/history_selection_model.dart';
 import '../pages/login_page.dart';
 import '../services/drive_upload_service.dart';
 import '../services/drive_backup_state.dart';
@@ -30,6 +31,8 @@ import '../services/preview_hd_cache.dart';
 import '../services/preview_video.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/perf_trace.dart';
+import '../theme/app_theme.dart';
+import 'redownload_confirmation.dart';
 import 'shared.dart';
 import 'decoded_image_keeper.dart';
 import 'staged_photo.dart';
@@ -37,6 +40,7 @@ import 'verified_asset_image.dart';
 import 'ai_label_badge.dart';
 import 'drive_backup_badge.dart';
 import 'cloud_thumbnail.dart';
+import 'tag_batch_sheet.dart';
 
 /// How many live photos started their motion clip (v1.11 batch 3).
 ///
@@ -131,6 +135,7 @@ class GalleryBrowserItem {
     this.isGif = false,
     this.asset,
     this.liveVideoAsset,
+    this.fromSavedPost = false,
     this.status = FileStatus.found,
     this.missing = false,
     this.filename,
@@ -160,6 +165,7 @@ class GalleryBrowserItem {
     String? cachePostId,
     AssetEntity? asset,
     AssetEntity? liveVideoAsset,
+    bool fromSavedPost = false,
     FileStatus status = FileStatus.found,
     bool missing = false,
     String? filename,
@@ -179,6 +185,7 @@ class GalleryBrowserItem {
     cacheItemIndex: item.cacheItemIndex ?? index,
     asset: asset,
     liveVideoAsset: liveVideoAsset,
+    fromSavedPost: fromSavedPost,
     status: status,
     missing: missing,
     filename: filename ?? item.localFilename,
@@ -202,6 +209,14 @@ class GalleryBrowserItem {
   final bool isGif;
   final AssetEntity? asset;
   final AssetEntity? liveVideoAsset;
+  final bool fromSavedPost;
+
+  bool get localPlaybackOnly =>
+      fromSavedPost || status == FileStatus.cloudOnly ||
+      cloudAssetId != null || cloudDriveFileId != null;
+
+  bool get hasMotion => type == 'video' || type == 'live' || isGif;
+
   final FileStatus status;
 
   /// The album answered and this item is not on the device any more ("不在本机").
@@ -612,7 +627,7 @@ void _logViewerNotLocal({
   unawaited(
     DevLog.write(
       'HIST',
-      'viewer_not_local post=$postId index=$index reason=$reason '
+      'viewer_not_local post=${DevLog.shortHash(postId)} index=$index reason=$reason '
           'by=$by has_media_id=${hasMediaId ? 'y' : 'n'} '
           'uri_scheme=$uriScheme type=$type type_source=$typeSource '
           'row_ver=$rowVer',
@@ -635,13 +650,13 @@ void logOpenNoViewable(HistoryRecord record) {
   unawaited(
     DevLog.write(
       'HIST',
-      'open_no_viewable post=${record.postId} files=${record.files.length}',
+      'open_no_viewable post=${DevLog.shortHash(record.postId)} files=${record.files.length}',
     ),
   );
   for (var i = 0; i < record.files.length; i++) {
     final f = record.files[i];
     final hasMediaId = f.mediaId?.isNotEmpty == true;
-    final relDir = GalleryLocatorService.topRelDir(f.relativePath);
+    final relDir = GalleryLocatorService.diagnosticDirectory(f.relativePath);
     final isHidden = GalleryLocatorService.isHiddenPath(f.relativePath);
     final presentReason = locator.lastIsPresentFalseReason(f.mediaId);
     final String reason;
@@ -666,7 +681,7 @@ void logOpenNoViewable(HistoryRecord record) {
     unawaited(
       DevLog.write(
         'HIST',
-        'open_file_filtered post=${record.postId} index=$i reason=$reason '
+        'open_file_filtered post=${DevLog.shortHash(record.postId)} index=$i reason=$reason '
             'has_media_id=${hasMediaId ? 'y' : 'n'} rel_dir=$relDir '
             'is_hidden=${isHidden ? 'y' : 'n'}',
       ),
@@ -700,6 +715,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             post.items[i],
             index: i,
             cachePostId: record.postId,
+            fromSavedPost: true,
           ),
       ];
       return (items: items, initial: 0);
@@ -721,7 +737,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
           unawaited(
             DevLog.write(
               'HIST',
-              'viewer_locate post=${record.postId} by=cache result=ok',
+              'viewer_locate post=${DevLog.shortHash(record.postId)} by=cache result=ok',
             ),
           );
           return asset;
@@ -733,7 +749,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             unawaited(
               DevLog.write(
                 'HIST',
-                'viewer_locate post=${record.postId} by=mediaId result=ok',
+                'viewer_locate post=${DevLog.shortHash(record.postId)} by=mediaId result=ok',
               ),
             );
             return asset;
@@ -752,7 +768,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         unawaited(
           DevLog.write(
             'HIST',
-            'viewer_locate post=${record.postId} by=scan result=${asset != null ? 'ok' : 'fail'}',
+            'viewer_locate post=${DevLog.shortHash(record.postId)} by=scan result=${asset != null ? 'ok' : 'fail'}',
           ),
         );
         return asset;
@@ -851,6 +867,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     items.add(
       GalleryBrowserItem(
         index: zeroBased,
+        fromSavedPost: true,
         cachePostId: record.postId,
         mediaId: coverFile.mediaId,
         type: itemType,
@@ -890,7 +907,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
         ),
         itemIndex: rawIndex,
         isImage: coverFile.isImage,
-        cloudAssetId: cloudId == null
+        cloudAssetId: cloudId == null && !isCloudOnlyHistoryFile(coverFile)
             ? null
             : DriveBackupCoordinator.assetIdForFile(record, coverFile),
         cloudDriveFileId: cloudId,
@@ -911,7 +928,7 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
   final viewerLive = items.any((it) => it.type == 'live');
   DevLog.write(
     'LiveBadge',
-    'post=${record.postId} card=${cardLive ? "yes" : "no"} viewer=${viewerLive ? "yes" : "no"}',
+    'post=${DevLog.shortHash(record.postId)} card=${cardLive ? "yes" : "no"} viewer=${viewerLive ? "yes" : "no"}',
   );
   return (items: items, initial: initial);
 }
@@ -1072,6 +1089,7 @@ class GalleryBrowserPage extends StatefulWidget {
     this.onRestoreRefresh,
     this.onCheckDeletedSource,
     this.onRedownloadDeletedItem,
+    this.tagPost,
   });
 
   final List<GalleryBrowserItem> items;
@@ -1080,6 +1098,7 @@ class GalleryBrowserPage extends StatefulWidget {
   final String title;
   final String platform;
   final String postUrl;
+  final HistoryRecord? tagPost;
   final String? aiLabel;
   final String? aiLabelSource;
   final DriveBackupState? driveBackupState;
@@ -1221,6 +1240,13 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       return;
     }
     if (!mounted) return;
+    if (nextStatus == null &&
+        !DriveBackupCoordinator.instance.isRestoringAsset(item.cloudAssetId)) {
+      setState(() {
+        _pendingRecoverItems.remove(item.itemIndex);
+        _sawQueueActiveItems.remove(item.itemIndex);
+      });
+    }
     if (nextStatus != null) {
       setState(() {
         if (nextStatus == FileStatus.found) {
@@ -1240,6 +1266,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             isGif: item.isGif,
             asset: item.asset,
             liveVideoAsset: item.liveVideoAsset,
+            fromSavedPost: item.fromSavedPost,
             status: nextStatus!,
             missing: false,
             filename: item.filename,
@@ -1314,9 +1341,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
         final waitingWifi = drive.isRestoreWaitingWifi(it.cloudAssetId);
         final waitingNetwork = drive.isRestoreWaitingNetwork(it.cloudAssetId);
         final restoring = _isRecoverInProgress(it, drive, downloading: false);
-        final disabled = missing || restoring;
+        final disabled = restoring;
         final pillLabel = missing
-            ? '☁ 云端文件已删除'
+            ? '☁ 暂时无法访问 · 重试'
             : waitingWifi
             ? '☁ 等待 Wi-Fi'
             : waitingNetwork
@@ -1534,6 +1561,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   Future<void> _loadRemoteFileSize(String key, GalleryBrowserItem item) async {
+    if (item.localPlaybackOnly && item.hasMotion) return;
     if (item.index != _currentItem?.index) return;
     if (_remoteSizeRequested.contains(item.index)) return;
     _remoteSizeRequested.add(item.index);
@@ -2024,6 +2052,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       _currentIndex = _items.isEmpty
           ? 0
           : (at >= _items.length ? _items.length - 1 : at);
+      _resetHdWindow();
     });
     if (_items.isNotEmpty && _pageController.hasClients) {
       _pageController.jumpToPage(_currentIndex);
@@ -2037,6 +2066,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       final position = at < 0 || at > _items.length ? _items.length : at;
       _items.insert(position, item);
       _currentIndex = position;
+      _resetHdWindow();
     });
     if (_pageController.hasClients) _pageController.jumpToPage(_currentIndex);
   }
@@ -2058,6 +2088,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       _selected
         ..clear()
         ..addAll(keepSelection.where((i) => _items.any((it) => it.index == i)));
+      _resetHdWindow();
     });
     if (_pageController.hasClients && _items.isNotEmpty) {
       _pageController.jumpToPage(_currentIndex);
@@ -2077,10 +2108,41 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   /// Cached high-definition preview images keyed by page index.
   final Map<int, PreviewHdEntry> _hdEntries = {};
   final Map<int, PreviewHdCancelToken> _hdCancelTokens = {};
-  final Set<int> _hdLoadingIndices = {};
+  final Set<int> _hdFailed = {};
+
+  void _resetHdWindow() {
+    for (final token in _hdCancelTokens.values) {
+      token.cancel();
+    }
+    _hdCancelTokens.clear();
+    _hdEntries.clear();
+    _hdFailed.clear();
+    _scheduleHdWindow(_currentIndex);
+  }
+
+  void _retryHd(int idx, GalleryBrowserItem item) {
+    if (idx != _currentIndex ||
+        idx >= _items.length ||
+        !identical(item, _items[idx]) ||
+        _hdCancelTokens.containsKey(idx)) {
+      return;
+    }
+    setState(() {
+      _hdEntries.remove(idx);
+      _hdFailed.remove(idx);
+      _scheduleHdWindow(idx);
+    });
+  }
 
   bool _isRemotePreviewHdEligible(GalleryBrowserItem it) {
     return it.asset == null &&
+        it.cloudDriveFileId == null &&
+        !it.missing &&
+        !it.isDeleted &&
+        !it.undecodable &&
+        it.status != FileStatus.notFound &&
+        it.status != FileStatus.deleted &&
+        it.status != FileStatus.cloudOnly &&
         it.type != 'video' &&
         !it.isGif &&
         (it.cachePostId?.isNotEmpty ?? false);
@@ -2099,7 +2161,6 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       if (!targets.contains(entry.key)) {
         entry.value.cancel();
         _hdCancelTokens.remove(entry.key);
-        _hdLoadingIndices.remove(entry.key);
       }
     }
 
@@ -2110,7 +2171,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     ];
     for (final idx in ordered) {
       if (idx < 0 || idx >= _items.length) continue;
-      if (_hdEntries.containsKey(idx) || _hdLoadingIndices.contains(idx)) {
+      if (_hdEntries.containsKey(idx) ||
+          _hdCancelTokens.containsKey(idx) ||
+          _hdFailed.contains(idx)) {
         continue;
       }
       final it = _items[idx];
@@ -2118,7 +2181,6 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
 
       final token = PreviewHdCancelToken();
       _hdCancelTokens[idx] = token;
-      _hdLoadingIndices.add(idx);
       final expectedPostId = it.cachePostId!;
       final expectedIndex = it.itemIndex > 0 ? it.itemIndex : (it.index + 1);
 
@@ -2130,23 +2192,16 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             item: it.toMediaItem(),
             cancelToken: token,
           )
+          .catchError((Object _) => const PreviewHdLoadResult(failed: true))
           .then((res) {
-            if (!mounted) return;
-            _hdLoadingIndices.remove(idx);
-            if (identical(_hdCancelTokens[idx], token)) {
-              _hdCancelTokens.remove(idx);
-            }
-            if (idx >= _items.length) {
-              setState(() {});
-              return;
-            }
+            // A late completion must never clear a replacement request.
+            if (!mounted || !identical(_hdCancelTokens[idx], token)) return;
+            _hdCancelTokens.remove(idx);
+            if (idx >= _items.length || !identical(_items[idx], it)) return;
             final current = _items[idx];
-            if (current.cachePostId != expectedPostId ||
-                (current.itemIndex > 0
-                        ? current.itemIndex
-                        : (current.index + 1)) !=
-                    expectedIndex) {
-              setState(() {});
+            if (res.cancelled) {
+              // Rapid return to a page may have joined its cancelled in-flight load.
+              setState(() => _scheduleHdWindow(_currentIndex));
               return;
             }
             if (res.entry != null) {
@@ -2165,7 +2220,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                 }
               });
             } else {
-              setState(() {});
+              setState(() => _hdFailed.add(idx));
             }
           });
     }
@@ -2193,9 +2248,25 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     }
   }
 
+  int _tagCount = 0;
+
+  Future<void> _refreshTagCount() async {
+    final post = widget.tagPost;
+    if (post == null) return;
+    try {
+      final catalog = await (await HistoryDb.instance()).readTagCatalog();
+      if (mounted && widget.tagPost?.postKey == post.postKey) {
+        setState(() => _tagCount = catalog.byPost[post.postKey]?.length ?? 0);
+      }
+    } catch (error) {
+      DevLog.write('HIST', 'read gallery tag count: $error');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    unawaited(_refreshTagCount());
     if (widget.onRestoreRefresh != null) {
       HostBridge.historyRevision.addListener(_refreshRestoredItems);
     }
@@ -2234,7 +2305,6 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       token.cancel();
     }
     _hdCancelTokens.clear();
-    _hdLoadingIndices.clear();
     _decoded.dispose();
     _pageController.dispose();
     _thumbController.dispose();
@@ -2309,11 +2379,21 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   /// preview that re-parses the post; without one, the post is parsed again
   /// with everything selected, exactly like the old 「重新解析」.
   Future<void> _redownloadFromBar() async {
-    if (_selectionMode) {
-      await _redownload(Set<int>.of(_selected));
-      return;
+    if (_busy) return;
+    final selected = _selectionMode ? Set<int>.of(_selected) : null;
+    if (_targets.any((item) =>
+        !item.missing &&
+        (item.asset != null || item.status == FileStatus.found))) {
+      final ok = await confirmLocalRedownload(context);
+      if (!ok || !mounted) return;
     }
-    widget.onReparse?.call();
+    if (selected != null) {
+      await _redownload(selected);
+    } else if (widget.onReparse != null) {
+      widget.onReparse!();
+    } else if (_currentItem != null) {
+      await _redownload({_currentItem!.index});
+    }
   }
 
   /// Share what the bar acts on: the page in view, or every selected item that
@@ -2527,7 +2607,13 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       pageDistance: (idx - _currentIndex).abs(),
                       hasThumbStrip: _items.length > 1,
                       hdEntry: _hdEntries[idx],
-                      hdLoading: _hdLoadingIndices.contains(idx),
+                      hdLoading: _hdCancelTokens.containsKey(idx),
+                      hdFailed: _hdFailed.contains(idx),
+                      onRetryHd:
+                          _isRemotePreviewHdEligible(item) &&
+                              item.type != 'live'
+                          ? () => _retryHd(idx, item)
+                          : null,
                       loadDriveOriginalOverride:
                           widget.loadDriveOriginalOverride,
                       cancelDriveOriginalOverride:
@@ -2680,6 +2766,72 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           source: widget.aiLabelSource,
                           onMedia: true,
                         ),
+                        if (widget.tagPost case final HistoryRecord post)
+                          Builder(
+                            builder: (_) {
+                              final tagCount = _tagCount;
+                              final purple = AppTokens.selectionActionColor(
+                                context,
+                                HistorySelectionActionKind.tag,
+                              );
+                              return Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  IconButton(
+                                    key: const ValueKey('gallery_edit_tags'),
+                                    tooltip: tagCount == 0
+                                        ? '标签'
+                                        : '标签（$tagCount 个标签）',
+                                    icon: Icon(
+                                      Icons.label_outline,
+                                      color: purple,
+                                    ),
+                                    onPressed: () async {
+                                      await TagBatchSheet.show(context, [post]);
+                                      if (mounted) await _refreshTagCount();
+                                    },
+                                  ),
+                                  if (tagCount > 0)
+                                    Positioned(
+                                      top: 6,
+                                      right: 4,
+                                      child: IgnorePointer(
+                                        child: Container(
+                                          height: 16,
+                                          constraints: const BoxConstraints(
+                                            minWidth: 16,
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 4,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: purple,
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
+                                          ),
+                                          child: Center(
+                                            widthFactor: 1,
+                                            child: Text(
+                                              '$tagCount',
+                                              style: TextStyle(
+                                                fontSize: 9,
+                                                color: AppTokens.tagColor(
+                                                  context,
+                                                  AppTokens.tagOnSolid,
+                                                ),
+                                                fontWeight: FontWeight.w600,
+                                                height: 1.0,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
+                          ),
                         // Selection tools: 全选 and 取消选择 only make sense once
                         // something is selected, and they belong next to the
                         // circle that starts the selection.
@@ -3565,6 +3717,11 @@ class _ThumbnailImage extends StatelessWidget {
   }
 }
 
+@visibleForTesting
+var galleryNetworkPreview = networkPreviewController;
+
+const _downloadToPlay = '下载到本机后可播放';
+
 class _BrowserItemView extends StatefulWidget {
   const _BrowserItemView({
     super.key,
@@ -3590,6 +3747,8 @@ class _BrowserItemView extends StatefulWidget {
     this.hasThumbStrip = false,
     this.hdEntry,
     this.hdLoading = false,
+    this.hdFailed = false,
+    this.onRetryHd,
     this.loadDriveOriginalOverride,
     this.cancelDriveOriginalOverride,
     this.onCloudInteractionStarted,
@@ -3612,6 +3771,8 @@ class _BrowserItemView extends StatefulWidget {
   final bool hasThumbStrip;
   final PreviewHdEntry? hdEntry;
   final bool hdLoading;
+  final bool hdFailed;
+  final VoidCallback? onRetryHd;
   final Future<DriveOriginalResult> Function({
     required String assetId,
     required String driveFileId,
@@ -3699,7 +3860,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
     if (widget.item.status == FileStatus.found ||
         widget.item.url.startsWith('http')) {
-      if (widget.item.isGif || widget.item.type == 'video') {
+      if ((widget.item.isGif || widget.item.type == 'video') &&
+          (!widget.item.localPlaybackOnly || widget.item.asset != null)) {
         _initVideo();
       }
     }
@@ -3735,7 +3897,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _trace.dispose();
+    if (widget.item.type == 'live') _trace.dispose();
     _hideTimer?.cancel();
     _livePreloadTimer?.cancel();
     _liveClipGeneration++;
@@ -3767,6 +3929,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   /// local pair comes from the album and needs no preparation.
   bool _needsRemoteLiveClip(GalleryBrowserItem item) =>
       item.type == 'live' &&
+      !item.localPlaybackOnly &&
       item.liveVideoAsset == null &&
       (item.videoUrl?.startsWith('http') ?? false);
 
@@ -3851,7 +4014,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       }
     }
     final videoUrl = item.videoUrl;
-    if (videoUrl == null || videoUrl.isEmpty) {
+    if (item.localPlaybackOnly || videoUrl == null || videoUrl.isEmpty) {
       throw const FileSystemException('LIVE_CLIP_MISSING');
     }
     final controller = await _createPlayerController(videoUrl);
@@ -3908,29 +4071,22 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       VideoPlayerController controller;
       // A still can never be played as a video. The row's asset must be a
       // movie: when an older file of the same album sequence answered the
-      // lookup (an `…_1.jpg` cover next to the new `…_1.mp4`), fall through to
-      // the motion clip or the network instead of handing the still to the
-      // decoder, which is what produced "播放失败".
+      // lookup, never hand it to the decoder. Only new post previews
+      // may fetch a platform video when the local movie is unavailable.
       final playableAsset =
           it.asset != null &&
               (it.type == 'image' || it.asset!.type == AssetType.video)
           ? it.asset
           : null;
-      if (playableAsset != null) {
-        final f = await playableAsset.file;
-        if (f != null && await f.exists()) {
-          controller = VideoPlayerController.file(f);
-        } else {
-          final targetUrl = it.videoUrl ?? it.url;
-          controller = await networkPreviewController(
-            targetUrl,
-            widget.platform,
-            item: it.toMediaItem(),
-          );
-        }
+      final file = await playableAsset?.file;
+      if (file != null && await file.exists()) {
+        controller = VideoPlayerController.file(file);
       } else {
+        if (it.localPlaybackOnly) {
+          throw const FileSystemException('LOCAL_VIDEO_MISSING');
+        }
         final targetUrl = it.videoUrl ?? it.url;
-        controller = await networkPreviewController(
+        controller = await galleryNetworkPreview(
           targetUrl,
           widget.platform,
           item: it.toMediaItem(),
@@ -3964,7 +4120,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       unawaited(
         DevLog.write(
           'HIST',
-          'viewer_play_fail post=${it.cachePostId ?? '-'} '
+          'viewer_play_fail post=${DevLog.shortHash(it.cachePostId ?? '-')} '
               'mediaId=${hasMediaId ? 'present' : 'absent'} '
               'uri=${hasUri ? 'present' : 'absent'} '
               'reason=${playbackFailureType(e)}',
@@ -4009,7 +4165,13 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         ),
       );
       if (mounted) {
-        setState(() => _error = previewFailureMessage(e, widget.platform));
+        setState(() {
+          if (it.localPlaybackOnly && e is FileSystemException) {
+            _isNotFound = true;
+          } else {
+            _error = previewFailureMessage(e, widget.platform);
+          }
+        });
       }
     }
   }
@@ -4021,7 +4183,10 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   /// yet, the LIVE badge shows a spinner and playback starts the moment the clip
   /// arrives — still while the finger is down; releasing cancels.
   Future<void> _startLiveMotion() async {
-    if (_isLiveHolding) return;
+    if (_isLiveHolding ||
+        (widget.item.localPlaybackOnly && widget.item.liveVideoAsset == null)) {
+      return;
+    }
     _livePreloadTimer?.cancel();
     _livePreloadTimer = null;
     final prepared = _liveClip;
@@ -4038,6 +4203,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       return;
     }
     if (clip == null) {
+      if (widget.item.localPlaybackOnly) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text(_downloadToPlay)),
+        );
+      }
       setState(() {
         _isLiveHolding = false;
         _liveLoading = false;
@@ -4061,7 +4231,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   Future<VideoPlayerController> _createPlayerController(String target) async {
     if (target.startsWith('http://') || target.startsWith('https://')) {
-      return await networkPreviewController(
+      return await galleryNetworkPreview(
         target,
         widget.platform,
         item: widget.item.toMediaItem(),
@@ -4342,7 +4512,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     }
 
     // 1. Missing file: "不在本机" placeholder + [重新下载这张]
-    if (it.missing || _isNotFound || it.status == FileStatus.notFound) {
+    final needsDownload = it.localPlaybackOnly && it.hasMotion &&
+        (it.asset == null || _isNotFound || it.missing);
+    if (needsDownload || it.missing || _isNotFound || it.status == FileStatus.notFound) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -4369,9 +4541,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
-              '相册中未找到此文件',
-              style: TextStyle(color: Colors.white54, fontSize: 13),
+            Text(
+              needsDownload ? _downloadToPlay : '相册中未找到此文件',
+              style: const TextStyle(color: Colors.white54, fontSize: 13),
             ),
             if (widget.onRedownload != null) ...[
               const SizedBox(height: 20),
@@ -4663,20 +4835,16 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                 child: Center(
                   child: StagedPhoto(
                     aspectRatio: stillAspectOf(it),
+
                     placeholder: viewerStillPlaceholder(
                       item: it,
                       platform: widget.platform,
-                      fit: stillAspectOf(it) == null
-                          ? BoxFit.contain
-                          : BoxFit.cover,
-                      onFrame: _trace.placeholderShown,
+                      trace: _trace,
                     ),
                     buildFull: (signals) => viewerFullStill(
                       item: it,
                       platform: widget.platform,
-                      fit: stillAspectOf(it) == null
-                          ? BoxFit.contain
-                          : BoxFit.cover,
+                      fit: BoxFit.contain,
                       signals: signals,
                       hdEntry: widget.hdEntry,
                       onFrame: _trace.fullShown,
@@ -4745,9 +4913,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                     color: Colors.black54,
                     borderRadius: BorderRadius.circular(16),
                   ),
-                  child: const Text(
-                    '长按播放实况',
-                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  child: Text(
+                    it.localPlaybackOnly && it.liveVideoAsset == null
+                        ? _downloadToPlay
+                        : '长按播放实况',
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
                 ),
               ),
@@ -4758,19 +4928,15 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
     // 5. Standard Image: Zoomable with double-tap zoom & pinch pan
     return _withSelectionTap(
-      Stack(
-        fit: StackFit.expand,
-        children: [
-          _ZoomableImageView(
-            item: it,
-            platform: widget.platform,
-            hdEntry: widget.hdEntry,
-            onZoomChanged: widget.onZoomChanged,
-            onLongPress: widget.onToggleSelect,
-          ),
-          if (widget.hdLoading && widget.hdEntry == null)
-            _buildHdLoadingBadge(),
-        ],
+      _ZoomableImageView(
+        key: ObjectKey(it),
+        item: it,
+        platform: widget.platform,
+        hdEntry: widget.hdEntry,
+        hdFailed: widget.hdFailed,
+        onRetryHd: widget.onRetryHd,
+        onZoomChanged: widget.onZoomChanged,
+        onLongPress: widget.onToggleSelect,
       ),
     );
   }
@@ -4837,46 +5003,75 @@ double? stillAspectOf(GalleryBrowserItem item) {
   return stagedAspectRatio(asset.width, asset.height);
 }
 
+// XHS includes WB_PRV/H5_PRV in both infoList and fallbacks.
+// The CDN hostname alone cannot distinguish a preview from a full candidate.
+bool _isXhsThumbnail(String platform, String url) {
+  if (platform != 'xhs' && platform != 'xiaohongshu') return false;
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !(uri.host.endsWith('.xhscdn.com') ||
+          uri.host.endsWith('.xiaohongshu.com'))) {
+    return false;
+  }
+  final path = uri.path.toLowerCase();
+  if (RegExp(r'!(nd|h5|wb)_prv(?:_|$)').hasMatch(path)) return true;
+  return uri.query
+      .toLowerCase()
+      .split('&')
+      .any(
+        (part) =>
+            RegExp(r'^(?:imagescene=)?(?:wb|h5)_prv$').hasMatch(part) ||
+            RegExp(
+              r'^imageview2/(?:[^/]+/)*(?:w/\d+|h/\d+|thumbnail/[^/]+)(?:/|$)',
+            ).hasMatch(part),
+      );
+}
+
 /// The low-resolution layer of a still in the viewer (v1.11 batch 3).
 ///
 /// A local file shows the same medium-tier thumbnail its card uses, so it is
 /// usually already decoded — no original bytes are ever read into Dart. A
-/// remote file shows the cached preview thumbnail (400 px wide).
+/// remote still uses only a separate thumbnail, never the HD candidate.
 Widget viewerStillPlaceholder({
   required GalleryBrowserItem item,
   required String platform,
-  required BoxFit fit,
-  VoidCallback? onFrame,
+  required ViewerImageProbe trace,
 }) {
+  final aspect = stillAspectOf(item);
+
   final asset = item.asset;
   if (asset != null) {
-    return Image(
-      image: VerifiedAssetImage.providerFor(
+    return ViewerThumbnail(
+      provider: VerifiedAssetImage.providerFor(
         asset,
         thumbnailSize: LocalThumbnailTiers.medium,
       ),
-      fit: fit,
-      gaplessPlayback: true,
-      frameBuilder: (context, child, frame, wasSync) {
-        if (frame != null) onFrame?.call();
-        return child;
-      },
-      // A thumbnail this device cannot decode simply leaves the frame empty;
-      // the full-resolution layer below still tries.
-      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+      aspect: aspect,
+      onFrame: trace.placeholderShown,
+      onSkipped: trace.placeholderSkipped,
     );
   }
-  final mediaItem = item.toMediaItem();
-  final hasRemoteCover =
-      urlsFor(mediaItem).any((u) => u.isNotEmpty) ||
-      (mediaItem.thumbnailUrl?.isNotEmpty == true);
-  return CoverImage(
-    item: mediaItem,
-    platform: platform,
-    fit: fit,
-    cacheWidth: 400,
-    errorPlaceholder: hasRemoteCover ? null : const SizedBox.shrink(),
-    onFrame: onFrame,
+  final thumb = item.thumbnailUrl;
+  if (thumb == null || thumb.isEmpty) {
+    trace.placeholderSkipped(ViewerPlaceholderState.noThumb);
+    return const SizedBox.expand();
+  }
+  if (thumb == item.url ||
+      item.downloadOrder.contains(thumb) ||
+      (item.fallbacks.contains(thumb) && !_isXhsThumbnail(platform, thumb))) {
+    trace.placeholderSkipped(ViewerPlaceholderState.duplicateHd);
+    return const SizedBox.expand();
+  }
+  return ViewerThumbnail(
+    provider: CdnImage(
+      item.toMediaItem(),
+      platform: platform,
+      cacheWidth: 400,
+      thumbnailOnly: true,
+    ),
+    aspect: aspect,
+    onFrame: trace.placeholderShown,
+    onSkipped: trace.placeholderSkipped,
   );
 }
 
@@ -4938,7 +5133,7 @@ Widget viewerFullStill({
   if (hdEntry != null) {
     return _HdOverlayImage(
       lowRes: lowRes,
-      hdFile: hdEntry.file,
+      entry: hdEntry,
       fit: fit,
       onHdFrame: () {
         onFrame?.call();
@@ -4952,13 +5147,13 @@ Widget viewerFullStill({
 class _HdOverlayImage extends StatefulWidget {
   const _HdOverlayImage({
     required this.lowRes,
-    required this.hdFile,
+    required this.entry,
     required this.fit,
     this.onHdFrame,
   });
 
   final Widget lowRes;
-  final File hdFile;
+  final PreviewHdEntry entry;
   final BoxFit fit;
   final VoidCallback? onHdFrame;
 
@@ -4972,13 +5167,14 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
   @override
   void didUpdateWidget(covariant _HdOverlayImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.hdFile.path != widget.hdFile.path) {
+    if (oldWidget.entry.file.path != widget.entry.file.path) {
       _hdReady = false;
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final entry = widget.entry;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -4988,7 +5184,7 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOut,
           child: Image.file(
-            widget.hdFile,
+            entry.file,
             fit: widget.fit,
             gaplessPlayback: true,
             frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
@@ -5006,7 +5202,10 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
               }
               return child;
             },
-            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            errorBuilder: (_, _, _) {
+              unawaited(PreviewHdCache.instance.discardUndecodable(entry));
+              return const SizedBox.shrink();
+            },
           ),
         ),
       ],
@@ -5016,6 +5215,9 @@ class _HdOverlayImageState extends State<_HdOverlayImage> {
 
 class _ZoomableImageView extends StatefulWidget {
   const _ZoomableImageView({
+    super.key,
+    required this.hdFailed,
+    required this.onRetryHd,
     required this.item,
     required this.platform,
     this.hdEntry,
@@ -5027,6 +5229,8 @@ class _ZoomableImageView extends StatefulWidget {
   final PreviewHdEntry? hdEntry;
   final ValueChanged<bool>? onZoomChanged;
   final VoidCallback? onLongPress;
+  final bool hdFailed;
+  final VoidCallback? onRetryHd;
 
   @override
   State<_ZoomableImageView> createState() => _ZoomableImageViewState();
@@ -5048,6 +5252,52 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
 
   /// Display frame shared by the placeholder and the full image.
   double? get _aspect => stillAspectOf(widget.item);
+
+  int _attempt = 0;
+
+  Widget _managedFull(StagedPhotoSignals signals) {
+    Widget retry([Future<void>? pending]) {
+      _trace.failed();
+      signals.onFailure();
+      return Center(
+        child: TextButton.icon(
+          key: const ValueKey('preview_hd_retry'),
+          onPressed: () async {
+            final failed = widget.hdEntry;
+            if (pending != null) await pending;
+            if (!mounted || !identical(failed, widget.hdEntry)) return;
+            setState(() => _attempt++);
+            widget.onRetryHd!();
+          },
+          icon: const Icon(Icons.refresh),
+          label: const Text('加载失败，点击重试'),
+        ),
+      );
+    }
+
+    if (widget.hdFailed) return retry();
+    final entry = widget.hdEntry;
+    if (entry == null) return const SizedBox.expand();
+    return Image.file(
+      entry.file,
+      fit: BoxFit.contain,
+      frameBuilder: (_, child, frame, _) {
+        if (frame != null) {
+          _trace.fullShown();
+          final bitmap = child is RawImage ? child.image : null;
+          signals.decoded(
+            stagedAspectRatio(
+              bitmap?.width ?? entry.width,
+              bitmap?.height ?? entry.height,
+            ),
+          );
+        }
+        return child;
+      },
+      errorBuilder: (_, _, _) =>
+          retry(PreviewHdCache.instance.discardUndecodable(entry)),
+    );
+  }
 
   @override
   void initState() {
@@ -5119,22 +5369,31 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
         clipBehavior: Clip.none,
         child: Center(
           child: StagedPhoto(
+            key: ValueKey(_attempt),
             aspectRatio: _aspect,
+            loadingIndicator: widget.hdFailed || widget.onRetryHd == null
+                ? null
+                : ViewerLoadingIndicator(
+                    key: widget.onRetryHd != null && widget.hdEntry == null
+                        ? _BrowserItemViewState.kHdLoadingIndicatorKey
+                        : null,
+                  ),
             placeholder: viewerStillPlaceholder(
               item: widget.item,
               platform: widget.platform,
-              fit: _aspect == null ? BoxFit.contain : BoxFit.cover,
-              onFrame: _trace.placeholderShown,
+              trace: _trace,
             ),
-            buildFull: (signals) => viewerFullStill(
-              item: widget.item,
-              platform: widget.platform,
-              fit: _aspect == null ? BoxFit.contain : BoxFit.cover,
-              signals: signals,
-              hdEntry: widget.hdEntry,
-              onFrame: _trace.fullShown,
-              onFailed: _trace.failed,
-            ),
+            buildFull: (signals) => widget.onRetryHd != null
+                ? _managedFull(signals)
+                : viewerFullStill(
+                    item: widget.item,
+                    platform: widget.platform,
+                    fit: BoxFit.contain,
+                    signals: signals,
+                    hdEntry: widget.hdEntry,
+                    onFrame: _trace.fullShown,
+                    onFailed: _trace.failed,
+                  ),
           ),
         ),
       ),
@@ -5364,15 +5623,27 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
 
     return GestureDetector(
       onTap: widget.onToggleSelect,
-      child: InteractiveViewer(
-        transformationController: _transform,
-        minScale: 1.0,
-        maxScale: 4.0,
-        panEnabled: true,
-        scaleEnabled: true,
-        onInteractionStart: (_) => widget.onInteractionStarted?.call(),
-        onInteractionEnd: _handleInteractionEnd,
-        child: mediaContent,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          InteractiveViewer(
+            transformationController: _transform,
+            minScale: 1.0,
+            maxScale: 4.0,
+            onInteractionStart: (_) => widget.onInteractionStarted?.call(),
+            onInteractionEnd: _handleInteractionEnd,
+            child: mediaContent,
+          ),
+          if (it.hasMotion)
+            const Positioned(
+              bottom: 110,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(child: _CloudPillButton(label: _downloadToPlay, onTap: null)),
+              ),
+            ),
+        ],
       ),
     );
   }

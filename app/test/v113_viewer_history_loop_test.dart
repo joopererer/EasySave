@@ -241,7 +241,8 @@ void main() {
     expect(locator.getAssetById('9902'), isNull);
     expect(
       DevLog.recentLines(50).any(
-        (l) => l.contains('[HIST] row_replaced post=6b08096e000000002a019d88 source=gallery-scan'),
+        (l) => l.contains('[HIST] row_replaced post=${DevLog.shortHash('6b08096e000000002a019d88')} source=gallery-scan') &&
+            !l.contains('6b08096e000000002a019d88'),
       ),
       isTrue,
     );

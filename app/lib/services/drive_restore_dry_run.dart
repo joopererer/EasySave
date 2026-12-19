@@ -493,7 +493,7 @@ Future<RestoreDryRunResult> computeRestoreDryRun({
             .join();
         orphanLogs.add(
           '[DRIVE] restore_dryrun_orphan asset=$assetHash '
-          'platform=$platform postId=$postId reason=$reason',
+          'platform=$platform postId=${DevLog.shortHash(postId)} reason=$reason',
         );
       }
       continue;

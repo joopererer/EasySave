@@ -15,11 +15,6 @@ internal object NativeLog {
     @Volatile private var appContext: Context? = null
     private val startTimeMs = System.currentTimeMillis()
     private const val fileName = "v16dl.log"
-    private val url = Regex("""https?://[^\s"'<>]+""")
-    private val secret = Regex(
-        """(?i)(cookie|set-cookie|authorization|token|password|secret|session|sig)\s*[:=]\s*[^\s,;)]+"""
-    )
-
     fun init(context: Context) {
         appContext = context.applicationContext
     }
@@ -64,12 +59,8 @@ internal object NativeLog {
         write(Log.ERROR, tag, message, error)
 
     private fun write(priority: Int, tag: String, message: String, error: Throwable? = null) {
-        var safe = url.replace(secret.replace(message) { "${it.value.substringBefore('=')}=<redacted>" }) {
-            runCatching {
-                val uri = java.net.URI(it.value)
-                "${uri.host}${uri.path ?: ""}"
-            }.getOrDefault("<url>")
-        }
+        val line = LogSanitizer.scrub("[$tag] $message", preserveDigests = true)
+        var safe = line.substringAfter("] ")
         if (tag == "V16DL" && !safe.startsWith("t=")) {
             safe = "t=${System.currentTimeMillis() - startTimeMs} $safe"
         }
@@ -120,7 +111,9 @@ internal class NativeLogFileWriter(
 
     fun export(target: File): String? = locked {
         if (!file.exists()) null else {
-            file.copyTo(target, overwrite = true)
+            target.bufferedWriter().use { writer ->
+                file.forEachLine { writer.appendLine(LogSanitizer.scrub(it, preserveDigests = true)) }
+            }
             target.path
         }
     }

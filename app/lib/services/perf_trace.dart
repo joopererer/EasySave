@@ -139,6 +139,18 @@ class ModeSwitchProbe {
   void dispose() => _finish(superseded: true);
 }
 
+enum ViewerPlaceholderState {
+  shown('shown'),
+  noThumb('no_thumb'),
+  duplicateHd('duplicate_hd'),
+  aspectMismatch('aspect_mismatch'),
+  decodeFailed('decode_failed'),
+  hdFirst('hd_first');
+
+  const ViewerPlaceholderState(this.label);
+  final String label;
+}
+
 /// One still of the viewer: from opening the page to the full-resolution frame.
 class ViewerImageProbe {
   ViewerImageProbe({
@@ -158,12 +170,18 @@ class ViewerImageProbe {
   final PerfTraceSink _sink;
   final Stopwatch _watch = Stopwatch();
 
+  ViewerPlaceholderState? _state;
+  void placeholderSkipped(ViewerPlaceholderState state) {
+    if (!_done && _placeholderMs == null) _state = state;
+  }
+
   int? _placeholderMs;
   bool _done = false;
 
   /// The low-resolution placeholder painted.
   void placeholderShown() {
     if (_done) return;
+    _state = ViewerPlaceholderState.shown;
     _placeholderMs ??= _watch.elapsedMilliseconds;
   }
 
@@ -188,10 +206,15 @@ class ViewerImageProbe {
   void _emit(int fullMs) {
     _done = true;
     _watch.stop();
+    final state =
+        _state ??
+        (fullMs >= 0
+            ? ViewerPlaceholderState.hdFirst
+            : ViewerPlaceholderState.noThumb);
     _sink(
       'ViewerImage',
       'index=$index placeholder_ms=${_placeholderMs ?? -1} full_ms=$fullMs '
-          'source=$source',
+          'source=$source placeholder_state=${state.label}',
     );
   }
 }

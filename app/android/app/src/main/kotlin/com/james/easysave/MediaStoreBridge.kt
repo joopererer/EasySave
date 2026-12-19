@@ -39,6 +39,7 @@ data class PresentMediaInfo(
     val size: Long,
     val mimeType: String,
     val displayName: String,
+    val sidecarRequired: Boolean? = null,
 )
 
 class MediaStoreBridge(private val context: Context) {
@@ -116,6 +117,9 @@ class MediaStoreBridge(private val context: Context) {
                     size = size,
                     mimeType = mimeType,
                     displayName = displayName,
+                    sidecarRequired = relPath?.takeIf { it.isNotBlank() }?.let {
+                        it.trim('/').equals(C2paStoragePolicy.RELATIVE_PATH.trim('/'), ignoreCase = true)
+                    },
                 )
             } catch (_: Exception) {
                 null
@@ -176,6 +180,20 @@ class MediaStoreBridge(private val context: Context) {
         }
 
         /** Top-level directory summary (at most 2 segments, e.g. `Movies/EasySave`). */
+        fun diagnosticDirectory(path: String?, trashed: Boolean): String {
+            if (trashed) return "system_trash"
+            if (path.isNullOrBlank()) return "unknown"
+            if (isHiddenPath(path)) return "hidden"
+            val parts = path.replace('\\', '/').lowercase().split('/').filter { it.isNotBlank() }
+            return when {
+                parts.windowed(2).any { (root, album) ->
+                    root in setOf("pictures", "movies", "download", "dcim") && album == "easysave"
+                } -> "app_folder"
+                "download" in parts -> "download"
+                else -> "other"
+            }
+        }
+
         fun topRelDir(relativePath: String?): String {
             if (relativePath.isNullOrBlank()) return "unknown"
             val parts = relativePath.replace('\\', '/')
@@ -235,6 +253,7 @@ class MediaStoreBridge(private val context: Context) {
             "apiLevel" -> result.success(Build.VERSION.SDK_INT)
             "readMediaBytes" -> readMediaBytes(call, result)
             "mediaDuration" -> mediaDuration(call, result)
+            "probeReleasePresence" -> result.success(probeReleasePresence(call))
             "checkMediaPresent" -> checkMediaPresent(call, result)
             "diagnoseMediaDup" -> diagnoseMediaDup(call, result)
             "mediaMd5" -> mediaMd5(call, result)
@@ -463,6 +482,50 @@ class MediaStoreBridge(private val context: Context) {
      * non-hidden publish directory, has size > 0, and can genuinely be opened via
      * [ContentResolver.openFileDescriptor]. Read-only.
      */
+    // A filtered or unreadable row is inconclusive. Only a successful query
+    // with full access can establish that a local item is gone.
+    private fun probeReleasePresence(call: MethodCall): String {
+        val id = call.argument<String>("id")?.toLongOrNull() ?: return "unknown"
+        if (id <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "unknown"
+        val albums = call.argument<List<String>>("albums").orEmpty()
+        val uri = MediaStore.Files.getContentUri("external")
+        val columns = arrayOf(
+            MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.IS_TRASHED,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+        )
+        val args = android.os.Bundle().apply {
+            putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, "_id = ?")
+            putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(id.toString()))
+            putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+            putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+        }
+        return try {
+            val full = permission() == "granted"
+            context.contentResolver.query(uri, columns, args, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    return if (full && permission() == "granted") "absent" else "unknown"
+                }
+                if (cursor.getInt(2) != 0) return "unknown"
+                if (cursor.getInt(3) != 0) return "absent"
+                val path = cursor.getString(1) ?: return "unknown"
+                if (cursor.getLong(0) <= 0 || isHiddenPath(path) ||
+                    (albums.isNotEmpty() && !isAllowedPublishPath(path, albums))) return "unknown"
+                val collection = when (cursor.getInt(4)) {
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    else -> return "unknown"
+                }
+                val item = ContentUris.withAppendedId(collection, id)
+                context.contentResolver.openFileDescriptor(item, "r")?.use {
+                    if (it.statSize > 0) "present" else "unknown"
+                } ?: "unknown"
+            } ?: "unknown"
+        } catch (_: Exception) {
+            "unknown"
+        }
+    }
+
     private fun checkMediaPresent(call: MethodCall, result: MethodChannel.Result) {
         val idStr = call.argument<String>("id")
         val mediaId = idStr?.toLongOrNull()
@@ -641,7 +704,7 @@ class MediaStoreBridge(private val context: Context) {
                 val idHash = shortIdHash(idStr)
                 val isRow = if (rowMediaId != null && rowMediaId == idStr) "y" else "n"
                 val owner = classifyOwner(ownerPkg, context.packageName)
-                val relDir = topRelDir(relOrData)
+                val relDir = diagnosticDirectory(relOrData, isTrashed != 0)
                 val isHidden = if (isHiddenPath(relOrData)) 1 else 0
 
                 NativeLog.i(

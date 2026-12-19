@@ -79,7 +79,10 @@ class RestoreCloudPostFile {
 
 /// Full parsed representation of one post in Drive `posts/*.json`.
 class RestoreCloudPost {
+  final RestoreTags? tags;
+
   const RestoreCloudPost({
+    this.tags,
     required this.driveFileId,
     required this.platform,
     required this.postId,
@@ -148,6 +151,7 @@ class RestoreCloudPost {
       }
 
       return RestoreCloudPost(
+        tags: RestoreTags.parse(map),
         driveFileId: driveFileId,
         platform: platform,
         postId: postId,
@@ -310,6 +314,7 @@ class DriveRestoreCatalogService {
   /// and [galleryAssets] following L1/L2/L3 + Decisions 1, 2, 3.
   static Future<List<HistoryRecord>> buildMergedRecords({
     required List<RestoreCloudPost> cloudPosts,
+    Map<String, RestoreTags>? tagSnapshots,
     required List<DryRunCloudMedia> cloudMedia,
     required List<HistoryRecord> realRecords,
     required List<DryRunGalleryAsset> galleryAssets,
@@ -327,8 +332,14 @@ class DriveRestoreCatalogService {
 
     // 2. Deduplicate cloud posts by postKey.
     final cloudPostByKey = <String, RestoreCloudPost>{};
+    // Keep the original media winner even if another copy has newer tags.
+    final latestTags = <String, RestoreTags>{};
     for (final cp in cloudPosts) {
       cloudPostByKey.putIfAbsent(cp.postKey, () => cp);
+      final tags = cp.tags;
+      if (tags != null && tags.version > (latestTags[cp.postKey]?.version ?? 0)) {
+        latestTags[cp.postKey] = tags;
+      }
     }
 
     // 3. Index live cloud media by driveFileId and assetId.
@@ -457,6 +468,8 @@ class DriveRestoreCatalogService {
       final cp = entry.value;
       handledKeys.add(postKey);
       final local = realByKey[postKey];
+      final tags = latestTags[postKey];
+      if (tags != null) tagSnapshots?[postKey] = tags;
 
       // Decision 1 & 3: post-level deletion state.
       final allCloudFilesDeleted =
@@ -477,6 +490,10 @@ class DriveRestoreCatalogService {
         }
       }
 
+      final liveIndices = {
+        for (final file in cp.files)
+          if (file.role == 'live_video') file.itemIndex,
+      };
       final fileMap = <String, HistoryFile>{};
       final metaByIndex =
           <
@@ -488,6 +505,10 @@ class DriveRestoreCatalogService {
         if (pf.role == 'xmp') continue;
         final fKey = '${pf.itemIndex}_${pf.isImage}';
         final lf = localFileByKey[fKey];
+        final pairId = liveIndices.contains(pf.itemIndex)
+            ? (lf?.pairId ?? localFileByKey['${pf.itemIndex}_${!pf.isImage}']?.pairId ??
+                '${cp.postId}#${pf.itemIndex}')
+            : lf?.pairId;
         final cm =
             mediaByDriveId[pf.driveFileId] ?? mediaByAssetId[pf.assetId];
         final resolvedDriveId = cm?.fileId.isNotEmpty == true
@@ -529,9 +550,7 @@ class DriveRestoreCatalogService {
             assetId: lf?.assetId ?? (pf.assetId.isNotEmpty ? pf.assetId : null),
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? (lf?.pairId ?? '${cp.postId}#${pf.itemIndex}')
-                : lf?.pairId,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.deleted,
@@ -559,9 +578,7 @@ class DriveRestoreCatalogService {
             assetId: lf?.assetId ?? (pf.assetId.isNotEmpty ? pf.assetId : null),
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? (lf?.pairId ?? '${cp.postId}#${pf.itemIndex}')
-                : lf?.pairId,
+            pairId: pairId,
             size: matchedGallery.size > 0 ? matchedGallery.size : resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.found,
@@ -580,9 +597,7 @@ class DriveRestoreCatalogService {
             assetId: pf.assetId.isNotEmpty ? pf.assetId : null,
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? '${cp.postId}#${pf.itemIndex}'
-                : null,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.deleted,
@@ -598,9 +613,7 @@ class DriveRestoreCatalogService {
             assetId: pf.assetId.isNotEmpty ? pf.assetId : lf?.assetId,
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: pf.role == 'live_video'
-                ? (lf?.pairId ?? '${cp.postId}#${pf.itemIndex}')
-                : lf?.pairId,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.cloudOnly,
@@ -617,7 +630,7 @@ class DriveRestoreCatalogService {
             assetId: lf?.assetId ?? (pf.assetId.isNotEmpty ? pf.assetId : null),
             itemIndex: pf.itemIndex,
             isImage: pf.isImage,
-            pairId: lf?.pairId,
+            pairId: pairId,
             size: resolvedSize,
             md5: resolvedMd5,
             status: FileStatus.notFound,
@@ -681,6 +694,9 @@ class DriveRestoreCatalogService {
           title: pickStr(local?.title, cp.title),
           authorName: pickStr(local?.authorName, cp.authorName),
           caption: local?.caption,
+          tagsUpdatedAt: tags != null && tags.version > (local?.tagsUpdatedAt ?? 0)
+              ? tags.version
+              : local?.tagsUpdatedAt,
           thumbnailUrl: local?.thumbnailUrl,
           fileCount: savedCount,
           createdAt: createdAt,
@@ -806,7 +822,7 @@ class DriveRestoreCatalogService {
       for (final fEntry in shadowFiles.entries) {
         final sf = fEntry.value;
         final rf = realFiles[fEntry.key];
-        final role = DriveBackupCoordinator.roleForFile(sf);
+        final role = DriveBackupCoordinator.roleForFile(sf, sr);
         if (rf == null) {
           addedCount++;
           pushDetail(
@@ -875,7 +891,7 @@ class DriveRestoreCatalogService {
               postId: rr.postId,
               platform: rr.platform,
               itemIndex: rf.itemIndex,
-              role: DriveBackupCoordinator.roleForFile(rf),
+              role: DriveBackupCoordinator.roleForFile(rf, rr),
               realState: rf.status.name,
               shadowState: 'absent',
               diffFields: const ['file'],
@@ -999,7 +1015,9 @@ class DriveRestoreCatalogService {
     final gallery = await (galleryLoaderForTesting?.call() ??
         DriveRestoreDryRunService.loadGalleryReadOnly());
 
+    final tagSnapshots = <String, RestoreTags>{};
     final merged = await buildMergedRecords(
+      tagSnapshots: tagSnapshots,
       cloudPosts: cloudPosts,
       cloudMedia: cloudMedia,
       realRecords: realRecords,
@@ -1016,7 +1034,10 @@ class DriveRestoreCatalogService {
       persistedShadow = await shadowWriterForTesting!(targetPath, merged);
     } else {
       final shadowDb = await HistoryDb.instance(dbPath: targetPath);
-      await shadowDb.replaceAllForShadow(merged);
+      await shadowDb.replaceAllForShadow(merged,
+        source: realRecordsLoaderForTesting == null ? await HistoryDb.instance() : null,
+        cloudTags: tagSnapshots,
+      );
       persistedShadow = await shadowDb.getAllIncludingDeletedReadOnly();
     }
 
@@ -1102,7 +1123,9 @@ class DriveRestoreCatalogService {
     final gallery = await (galleryLoaderForTesting?.call() ??
         DriveRestoreDryRunService.loadGalleryReadOnly());
 
+    final tagSnapshots = <String, RestoreTags>{};
     final merged = await buildMergedRecords(
+      tagSnapshots: tagSnapshots,
       cloudPosts: cloudPosts,
       cloudMedia: cloudMedia,
       realRecords: realRecords,
@@ -1120,7 +1143,10 @@ class DriveRestoreCatalogService {
       persistedShadow = await shadowWriterForTesting!(targetPath, merged);
     } else {
       final shadowDb = await HistoryDb.instance(dbPath: targetPath);
-      await shadowDb.replaceAllForShadow(merged);
+      await shadowDb.replaceAllForShadow(merged,
+        source: realRecordsLoaderForTesting == null ? await HistoryDb.instance() : null,
+        cloudTags: tagSnapshots,
+      );
       persistedShadow = await shadowDb.getAllIncludingDeletedReadOnly();
     }
 
@@ -1181,7 +1207,7 @@ class DriveRestoreCatalogService {
           deletedFilesInActivePostsCount++;
         }
         if (driveId != null) {
-          final role = DriveBackupCoordinator.roleForFile(f);
+          final role = DriveBackupCoordinator.roleForFile(f, r);
           final canonical = DriveBackupCoordinator.badgeKey(
             r.platform,
             r.postId,
@@ -1209,7 +1235,15 @@ class DriveRestoreCatalogService {
       }
     }
 
+    final tagSummary = await RestoreTagSummary.prepare(
+      snapshots: tagSnapshots,
+      records: persistedShadow,
+      localKeys: realKeys,
+      readLocal: () async => (await HistoryDb.instance()).readTagCatalog(),
+    );
     return RestorePlan(
+      tagSummary: tagSummary,
+      cloudTags: tagSnapshots,
       mergedRecords: persistedShadow,
       realRecords: realRecords,
       shadowReport: report,
@@ -1308,6 +1342,7 @@ class DriveRestoreCatalogService {
     try {
       await realDb.applyRestoreTransactionally(
         plan.mergedRecords,
+        cloudTags: plan.cloudTags,
         verifyInTxn: (written) async {
           final verifyDiff = computeDiffReport(
             realRecords: written,
@@ -1434,9 +1469,84 @@ class DriveRestoreCatalogService {
       'ms=$elapsedMs';
 }
 
+typedef RestoreTagCounts = ({int tagged, int different, int cleared});
+
+/// Preview only. Snapshot timestamps still determine writes in HistoryDb.
+class RestoreTagSummary {
+  const RestoreTagSummary({
+    this.visible = (tagged: 0, different: 0, cleared: 0),
+    this.all = (tagged: 0, different: 0, cleared: 0),
+  });
+
+  final RestoreTagCounts visible;
+  final RestoreTagCounts all;
+
+  static Future<RestoreTagSummary> prepare({
+    required Map<String, RestoreTags> snapshots,
+    required List<HistoryRecord> records,
+    required Set<String> localKeys,
+    required Future<HistoryTagCatalog> Function() readLocal,
+  }) async {
+    if (snapshots.isEmpty) return const RestoreTagSummary();
+    final visibleKeys = <String>{};
+    final allKeys = <String>{};
+    for (final record in records) {
+      final key = '${DryRunCloudPost.normalizePlatform(record.platform)}:${record.postId.trim()}';
+      if ((snapshots[key]?.version ?? 0) <= 0) continue;
+      allKeys.add(key);
+      if (!record.isDeleted) visibleKeys.add(key);
+    }
+
+    final shared = allKeys.intersection(localKeys);
+    HistoryTagCatalog? catalog;
+    if (shared.isNotEmpty) {
+      try {
+        catalog = await readLocal();
+      } catch (_) {
+        await DevLog.write(
+          'DRIVE',
+          'restore_tag_summary reason=local_tags_unavailable count=${shared.length}',
+        );
+      }
+    }
+
+    final tagged = <String>{};
+    final different = <String>{};
+    final cleared = <String>{};
+    for (final key in allKeys) {
+      // RestoreTags.parse and HistoryTag.normalizedName use the same historyTagKey.
+      final cloud = snapshots[key]!.names.keys.toSet();
+      if (cloud.isNotEmpty) tagged.add(key);
+      if (catalog == null || !shared.contains(key)) continue;
+      final local = {
+        for (final tag in catalog.byPost[key] ?? const <HistoryTag>[])
+          tag.normalizedName,
+      };
+      if (cloud.isEmpty) {
+        if (local.isNotEmpty) cleared.add(key);
+      } else if (!setEquals(cloud, local)) {
+        different.add(key);
+      }
+    }
+    return RestoreTagSummary(
+      visible: (
+        tagged: tagged.intersection(visibleKeys).length,
+        different: different.intersection(visibleKeys).length,
+        cleared: cleared.intersection(visibleKeys).length,
+      ),
+      all: (tagged: tagged.length, different: different.length, cleared: cleared.length),
+    );
+  }
+}
+
 /// Prepared P2-2b restore plan derived from the shadow DB & diff report.
 class RestorePlan {
+  final RestoreTagSummary tagSummary;
+  final Map<String, RestoreTags> cloudTags;
+
   const RestorePlan({
+    this.tagSummary = const RestoreTagSummary(),
+    this.cloudTags = const {},
     required this.mergedRecords,
     required this.realRecords,
     required this.shadowReport,

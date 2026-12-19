@@ -108,7 +108,7 @@ class DriveUploadScheduler(
      * never needs a Flutter engine. Null disables the post task.
      */
     private val postJsonBuilder: ((platform: String, postId: String) -> String?)? = null,
-    /** Returns true when a job's item or post is already deleted locally. */
+    val postTags: DrivePostTags? = null,
 ) : ReconcileJobSink {
     companion object {
         val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
@@ -319,6 +319,8 @@ class DriveUploadScheduler(
         if (files == 0) return false
         val assetId = NativePostJsonBuilder.postAssetId(canonicalPlatform, canonicalPost)
         val current = jobs[assetId]
+        val tagOnly = reason == "tags_changed"
+        if (tagOnly && postTags?.enabled?.invoke() != true) return false
         if (current != null && current.state in setOf(
                 DriveJobState.QUEUED,
                 DriveJobState.UPLOADING,
@@ -336,7 +338,8 @@ class DriveUploadScheduler(
             platform = canonicalPlatform,
             postId = canonicalPost,
             itemIndex = 0,
-            role = "post",
+            role = if (tagOnly) "post_tags" else "post",
+            driveFileId = current?.driveFileId,
             fileName = "posts/${canonicalPlatform}_$canonicalPost.json",
             mimeType = "application/json",
             downloadedAt = System.currentTimeMillis(),
@@ -468,7 +471,7 @@ class DriveUploadScheduler(
         sessionUri: String? = cur.sessionUri,
     ): DriveUploadJob {
         if (!DriveJobState.isValidTransition(cur.state, newState)) {
-            DriveLog.w("illegal_transition asset=${cur.assetId.take(12)} ${cur.state.value}->${newState.value} reason=${reason ?: "none"}")
+            DriveLog.w("illegal_transition asset=${DriveLog.shortHash(cur.assetId)} ${cur.state.value}->${newState.value} reason=${reason ?: "none"}")
             return cur
         }
         if (cur.state != newState || cur.reason != reason) {
@@ -604,7 +607,7 @@ class DriveUploadScheduler(
                     cur,
                     DriveJobState.QUEUED,
                     reason = null,
-                    driveFileId = null,
+                    driveFileId = cur.driveFileId.takeIf { cur.kind == DriveUploadJob.KIND_POST },
                     sessionUri = null,
                     updatedAt = nextOrderTs(),
                 )
@@ -620,7 +623,7 @@ class DriveUploadScheduler(
                             cur,
                             DriveJobState.QUEUED,
                             reason = null,
-                            driveFileId = null,
+                            driveFileId = cur.driveFileId.takeIf { cur.kind == DriveUploadJob.KIND_POST },
                             sessionUri = null,
                             updatedAt = nextOrderTs(),
                         )
@@ -750,6 +753,24 @@ class DriveUploadScheduler(
                         uploadedBytes = if (event.uploadedBytes > 0) event.uploadedBytes else cur.uploadedBytes,
                         md5 = event.md5 ?: cur.md5,
                     )
+                    if (updated.kind == DriveUploadJob.KIND_POST && postTags != null) {
+                        val key = NativePostJsonBuilder.postKey(updated.platform, updated.postId)
+                        if (updated.state == DriveJobState.DONE) {
+                            // Compare only after the actor commits DONE. Notifications during
+                            // upload coalesce, and a later edit sees a terminal job.
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    if (postTags.enabled() && postTags.needsUpdate(key)) {
+                                        enqueuePostJson(updated.platform, updated.postId, "tags_changed")
+                                    }
+                                } catch (_: Exception) {
+                                    DriveLog.w("[DRIVE] tags_recheck_failed post=${DriveLog.shortHash(key)}")
+                                }
+                            }
+                        } else if (updated.state == DriveJobState.FAILED) {
+                            DriveLog.w("[DRIVE] tags_write_failed post=${DriveLog.shortHash(key)}")
+                        }
+                    }
                     if (updated.state == DriveJobState.DONE) {
                         if (updated.kind == DriveUploadJob.KIND_DELETE) {
                             val target = updated.mediaId
@@ -1172,6 +1193,11 @@ class DriveUploadScheduler(
         while (true) {
             try {
                 awaitNetworkConstraint(job)
+                val tagOnly = job.role == "post_tags"
+                if (tagOnly && postTags?.enabled?.invoke() != true) {
+                    send(DriveSchedulerEvent.WorkerFinished(job.assetId, DriveJobState.CANCELLED, "backup_disabled"))
+                    return
+                }
                 val json = builder?.invoke(job.platform, job.postId)
                 if (json == null) {
                     send(
@@ -1192,7 +1218,9 @@ class DriveUploadScheduler(
                     folderCache = folderCache,
                     networkChecker = networkChecker,
                     waitForNetwork = { awaitNetworkConstraint(job) },
+                    updateOnly = tagOnly,
                 )
+                postTags?.acknowledged(postKey, json)
                 send(
                     DriveSchedulerEvent.WorkerFinished(
                         assetId = job.assetId,

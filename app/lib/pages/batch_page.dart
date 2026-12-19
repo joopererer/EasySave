@@ -205,7 +205,7 @@ class _BatchPageState extends State<BatchPage> {
               ClipboardData(
                 text:
                     'platform=${_platformOf(item.link)}, '
-                    'code=${item.errorCode}, url=${item.link}, '
+                    'code=${item.errorCode}, host=${Uri.tryParse(item.link)?.host ?? "-"}, '
                     'parser=${ParserVersion.version}',
               ),
             );

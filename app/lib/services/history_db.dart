@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:characters/characters.dart';
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -11,10 +12,13 @@ import '../core/models.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
-import 'drive_upload_service.dart' show DriveUploadJobStatus;
+import 'drive_upload_service.dart' show DriveUploadJobStatus, DriveUploadService;
 import 'gallery_locator_service.dart';
+import 'history_text_normalization.dart';
 import 'media_header_service.dart';
 import 'site_registry.dart';
+
+part 'history_db_tags.dart';
 
 enum FileStatus {
   /// Never resolved against the album (a legacy guess, or a row written before
@@ -449,7 +453,7 @@ Future<void> _cleanResidualFileRows(Database db) async {
     );
     DevLog.write(
       'HIST',
-      'file rows cleaned source=migration post=${row['post_id']} '
+      'file rows cleaned source=migration post=${DevLog.shortHash(row['post_id'].toString())} '
           'deleted=1 from=${files.length} kept=0',
     );
   }
@@ -637,6 +641,7 @@ class HistoryRecord {
     List<HistoryFile>? files,
     this.isDeleted = false,
     this.downloadError,
+    this.tagsUpdatedAt,
   }) : platformDisplayName =
            platformDisplayName ??
            SiteRegistry.current.byId(platform)?.displayName,
@@ -644,6 +649,7 @@ class HistoryRecord {
 
   final int? id;
   final String platform;
+  String get postKey => DriveBackupCoordinator.postKey(platform, postId);
   final String? platformDisplayName;
   final String postId;
   final String? authorName;
@@ -742,6 +748,7 @@ class HistoryRecord {
   /// It keeps a failed post retryable when no download batch exists (after a
   /// restart or a backup restore).
   final String? downloadError;
+  final int? tagsUpdatedAt;
 
   /// Rebuild the parsed post from the stored `items_json`. Shared by the
   /// history cards and the preview page so both decode identically. Falls back
@@ -896,6 +903,7 @@ class HistoryRecord {
     'files_json': jsonEncode([for (final f in files) f.toMap()]),
     'is_deleted': isDeleted ? 1 : 0,
     'download_error': downloadError,
+    'tags_updated_at': tagsUpdatedAt,
   };
 
   static HistoryRecord fromMap(Map<String, Object?> map) {
@@ -951,6 +959,7 @@ class HistoryRecord {
       files: resolvedFiles,
       isDeleted: isDeleted,
       downloadError: map['download_error'] as String?,
+      tagsUpdatedAt: map['tags_updated_at'] as int?,
     );
   }
 }
@@ -1095,7 +1104,7 @@ class HistoryDb {
   static void logRefreshTrigger(String postId, String cause) {
     DevLog.write(
       'HIST',
-      'refresh_trigger post=$postId cause=$cause seq=${++_refreshSeq}',
+      'refresh_trigger post=${DevLog.shortHash(postId)} cause=$cause seq=${++_refreshSeq}',
     );
   }
 
@@ -1133,7 +1142,7 @@ class HistoryDb {
     final typeChanged = oldType != newType;
     DevLog.write(
       'HIST',
-      'row_replaced post=$postId source=$source '
+      'row_replaced post=${DevLog.shortHash(postId)} source=$source '
           'old_has_media_id=${oldHas ? 'y' : 'n'} '
           'new_has_media_id=${newHas ? 'y' : 'n'} '
           'media_id_changed=${mediaIdChanged ? 'y' : 'n'} '
@@ -1262,16 +1271,87 @@ class HistoryDb {
     }
   }
 
-  static void resetInstanceForTesting() {
-    for (final db in _readyInstances.values) {
-      for (final timer in db._coalescedNotifyTimers.values) {
+  static Future<void>? _closingForTesting;
+  static Future<HistoryDb>? _injectedOpening;
+
+  /// Old tearDown callbacks don't all await reset. A subsequent open waits
+  /// for the old handles, but never for a simulated hung open.
+  @visibleForTesting
+  static Future<void> resetInstanceForTesting() {
+    final previous = _closingForTesting;
+    if (previous != null) return previous;
+    if (_instances.isEmpty) return Future<void>.value();
+    final cached = Map.of(_instances);
+    final injected = _injectedOpening;
+    _injectedOpening = null;
+    // A widget's fake clock can stop as soon as its callback returns.
+    return _closingForTesting = Zone.root.run<Future<void>>(
+      () => _closeForTesting(cached, injected)
+          .whenComplete(() => _closingForTesting = null),
+    );
+  }
+
+  static Future<void> _closeForTesting(
+    Map<String, Future<HistoryDb>> cached,
+    Future<HistoryDb>? injected,
+  ) async {
+    final stores = _readyInstances.values.toSet();
+    var failures = 0;
+    for (final entry in cached.entries) {
+      if (_readyInstances.containsKey(entry.key) ||
+          identical(entry.value, injected)) {
+        continue;
+      }
+      try {
+        stores.add(await entry.value.timeout(const Duration(seconds: 2)));
+      } on TimeoutException {
+        // A widget can leave an open parked on its stopped fake clock.
+        // If it completes later, never close a handle reused by a new test.
+        unawaited(
+          entry.value.then<void>((store) async {
+            final handle = store._db;
+            if (handle.isOpen &&
+                !_readyInstances.values.any((db) => identical(db._db, handle))) {
+              await handle.close();
+            }
+          }).catchError((Object _) {
+            debugPrint('[TEST_CLEANUP] type=sqlite count=1');
+          }),
+        );
+      } catch (_) {
+        // A failed open has no connection to close.
+      }
+    }
+    for (final store in stores) {
+      for (final timer in store._coalescedNotifyTimers.values) {
         timer.cancel();
       }
-      db._coalescedNotifyTimers.clear();
-      db._coalescedNotifyReasons.clear();
+      store._coalescedNotifyTimers.clear();
+      store._coalescedNotifyReasons.clear();
     }
-    _instances.clear();
-    _readyInstances.clear();
+    for (final handle in stores.map((store) => store._db).toSet()) {
+      if (!handle.isOpen) continue;
+      try {
+        // Drain queued statements before sqflite marks the handle closed.
+        await handle.rawQuery('SELECT 1').timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // Still attempt close if the queue could not be drained.
+      }
+      try {
+        await handle.close();
+      } catch (_) {
+        failures++;
+      }
+    }
+    for (final entry in cached.entries) {
+      if (identical(_instances[entry.key], entry.value)) {
+        _instances.remove(entry.key);
+        _readyInstances.remove(entry.key);
+      }
+    }
+    if (failures != 0) {
+      debugPrint('[TEST_CLEANUP] type=sqlite count=$failures');
+    }
   }
 
   static void setInstanceForTesting(HistoryDb? db) {
@@ -1286,6 +1366,7 @@ class HistoryDb {
 
   @visibleForTesting
   static void setOpeningForTesting(Future<HistoryDb> opening) {
+    _injectedOpening = opening;
     _instances[_defaultKey] = opening;
     _readyInstances.remove(_defaultKey);
   }
@@ -1313,6 +1394,10 @@ class HistoryDb {
   static const String _defaultKey = '<default>';
 
   static Future<HistoryDb> instance({String? dbPath}) {
+    final closing = _closingForTesting;
+    if (closing != null) {
+      return closing.then((_) => instance(dbPath: dbPath));
+    }
     final key = dbPath ?? _defaultKey;
     final existing = _instances[key];
     if (existing != null) return existing;
@@ -1334,7 +1419,7 @@ class HistoryDb {
     final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
     final db = await openDatabase(
       path,
-      version: 10,
+      version: 11,
       // Two engines (main UI isolate + background isolate) can hold a
       // connection to the same file. WAL lets readers work while a writer is
       // active, and busy_timeout makes a writer wait for the lock instead of
@@ -1365,6 +1450,7 @@ class HistoryDb {
           'CREATE INDEX IF NOT EXISTS history_post_id_folded '
           'ON history_records(LOWER(post_id))',
         );
+        await _deleteOrphanPostTags(db);
       },
       onCreate: (db, version) async {
         await db.execute(
@@ -1385,9 +1471,11 @@ class HistoryDb {
           'items_json TEXT,'
           'files_json TEXT,'
           'is_deleted INTEGER DEFAULT 0,'
-          'download_error TEXT)',
+          'download_error TEXT,'
+          'tags_updated_at INTEGER)',
         );
         await db.execute(_createFreeSpaceJournalSql);
+        await _createHistoryTagTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -1419,7 +1507,7 @@ class HistoryDb {
             );
             DevLog.write(
               'HIST',
-              'file rows written source=migration post=$postId count=${inferred.length}',
+              'file rows written source=migration post=${DevLog.shortHash(postId)} count=${inferred.length}',
             );
           }
         }
@@ -1458,6 +1546,12 @@ class HistoryDb {
         if (oldVersion < 10) {
           await db.execute(_createFreeSpaceJournalSql);
         }
+        if (oldVersion < 11) {
+          await db.execute(
+            'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
+          );
+          await _createHistoryTagTables(db);
+        }
       },
     );
     // Save names while a site is known, so later removal keeps records legible.
@@ -1475,9 +1569,10 @@ class HistoryDb {
       isShadowInstance: dbPath != null && dbPath != _defaultKey,
     );
     if (dbPath == null) {
+      unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
       DevLog.write(
         'HIST',
-        'instance opened #${identityHashCode(historyDb)} path=$path',
+        'instance opened #${identityHashCode(historyDb)}',
       ); // i18n:ignore 日志
     }
     return historyDb;
@@ -1536,7 +1631,7 @@ class HistoryDb {
     validateHistoryFiles(record.files);
     DevLog.write(
       'HIST', // i18n:ignore 日志
-      'history write post=${record.postId} files=${record.files.length} '
+      'history write post=${DevLog.shortHash(record.postId)} files=${record.files.length} '
           'restoreDeleted=$restoreDeleted',
     );
     final isRecovery = source == 'download-recovery';
@@ -1758,6 +1853,9 @@ class HistoryDb {
           // The newest write states the download outcome: a placeholder or a
           // successful save clears it, a failed terminal write or restore sets it.
           downloadError: resolvedDownloadError,
+          tagsUpdatedAt: existing.postKey == record.postKey
+              ? existing.tagsUpdatedAt
+              : await _historyTagVersion(txn, record.postKey),
         );
         final nextMap = mergedRecord.toMap();
         final prevMap = existing.toMap();
@@ -1778,13 +1876,16 @@ class HistoryDb {
         return mergedFiles.length;
       }
 
+      final tagVersion = await _historyTagVersion(txn, record.postKey);
       final insertedId = await txn.insert('history_records', {
         ...record.toMap(),
         'file_count': record.savedFiles.length,
+        'tags_updated_at': tagVersion,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
       committedRecord = HistoryRecord.fromMap({
         ...record.toMap(),
         'id': insertedId,
+        'tags_updated_at': tagVersion,
       });
       return record.files.length;
     });
@@ -1808,11 +1909,11 @@ class HistoryDb {
       }
       DevLog.write(
         'HIST',
-        'file rows written source=$source post=${record.postId} '
+        'file rows written source=$source post=${DevLog.shortHash(record.postId)} '
             'count=$writtenCount kept=$mergedKept dropped=$mergedDropped',
       );
       logRefreshTrigger(record.postId, 'notify-upsert');
-      notifyChanged('upsert post=${record.postId}');
+      notifyChanged('upsert post=${DevLog.shortHash(record.postId)}');
     }
   }
 
@@ -1904,7 +2005,19 @@ class HistoryDb {
       );
       if (index < 0) return null;
       final original = files[index];
-      files[index] = original.copyWith(
+      final kind = DriveBackupCoordinator.restoreKind(record, original.itemIndex);
+      if (kind == RestoreKind.ambiguous) return null;
+      if (kind == RestoreKind.live) {
+        final pair = files.where((f) => f.itemIndex == original.itemIndex);
+        final id = pair.map((f) => f.pairId).whereType<String>()
+            .where((id) => id.isNotEmpty).firstOrNull ?? '$postId#${original.itemIndex}';
+        for (var i = 0; i < files.length; i++) {
+          if (files[i].itemIndex == original.itemIndex) {
+            files[i] = files[i].copyWith(pairId: id);
+          }
+        }
+      }
+      files[index] = files[index].copyWith(
         status: FileStatus.found,
         driveFileId: driveFileId,
         filename: filename,
@@ -1937,7 +2050,7 @@ class HistoryDb {
     );
     notifyChangedCoalesced(
       '${platform.trim().toLowerCase()}:${postId.trim()}',
-      reason: 'recordDriveRestore post=$postId',
+      reason: 'recordDriveRestore post=${DevLog.shortHash(postId)}',
     );
     return true;
   }
@@ -1990,7 +2103,7 @@ class HistoryDb {
         final postId = '${records.first['post_id']}';
         DevLog.write(
           'HIST',
-          'file rows written source=$source post=$postId count=${normalized.length}',
+          'file rows written source=$source post=${DevLog.shortHash(postId)} count=${normalized.length}',
         );
         logRefreshTrigger(
           postId,
@@ -1999,6 +2112,36 @@ class HistoryDb {
         notifyChanged('updateFiles id=$id rows=$rows');
       }
       _knownRecords.removeWhere((_, record) => record.id == id);
+    });
+  }
+
+  /// A download, restore or intentional deletion may have raced the album probe.
+  Future<void> markReleaseAbsent(HistoryRecord observed, HistoryFile file) async {
+    final id = observed.id;
+    if (id == null || file.status != FileStatus.found) return;
+    await withPostLock(id, () async {
+      final changed = await _writeTransaction((txn) async {
+        final rows = await txn.query('history_records', where: 'id = ?', whereArgs: [id]);
+        if (rows.isEmpty) return false;
+        final current = HistoryRecord.fromMap(rows.single);
+        if (current.isDeleted || current.postKey != observed.postKey) return false;
+        final files = current.files.toList();
+        final index = files.indexWhere((f) =>
+            f.itemIndex == file.itemIndex && f.isImage == file.isImage);
+        if (index < 0 || jsonEncode(files[index].toMap()) != jsonEncode(file.toMap())) {
+          return false;
+        }
+        files[index] = file.copyWith(status: FileStatus.notFound);
+        await txn.update('history_records', {
+          'files_json': jsonEncode([for (final f in files) f.toMap()]),
+          'file_count': files.where(isSavedHistoryFile).length,
+        }, where: 'id = ?', whereArgs: [id]);
+        return true;
+      });
+      if (changed) {
+        _knownRecords.remove(observed.postKey);
+        notifyChanged('release album absence');
+      }
     });
   }
 
@@ -2136,10 +2279,10 @@ class HistoryDb {
         }
         DevLog.write(
           'HIST',
-          'file rows written source=gallery-scan post=${result.postId} count=${result.files.length} kept=${result.kept} removed=${result.removed} skippedUserDeleted=${result.skippedUserDeleted}',
+          'file rows written source=gallery-scan post=${DevLog.shortHash(result.postId)} count=${result.files.length} kept=${result.kept} removed=${result.removed} skippedUserDeleted=${result.skippedUserDeleted}',
         );
         logRefreshTrigger(result.postId, 'gallery-scan');
-        notifyChanged('gallery scan post=${result.postId}');
+        notifyChanged('gallery scan post=${DevLog.shortHash(result.postId)}');
       }
       return result.files;
     });
@@ -2195,7 +2338,7 @@ class HistoryDb {
             .join(';');
         DevLog.write(
           'HIST',
-          'file rows before repair post=${record.postId} count=${files.length} rows=[$details]',
+          'file rows before repair post=${DevLog.shortHash(record.postId)} count=${files.length} rows=[$details]',
         );
         final updated = await txn.update(
           'history_records',
@@ -2233,19 +2376,19 @@ class HistoryDb {
         }
         DevLog.write(
           'HIST',
-          'file rows repaired post=${record.postId} kept=${result.record.files.length} deleted=${result.deleted} updated=${result.updated} committed=1 verified=1',
+          'file rows repaired post=${DevLog.shortHash(record.postId)} kept=${result.record.files.length} deleted=${result.deleted} updated=${result.updated} committed=1 verified=1',
         );
         DevLog.write(
           'HIST',
-          'file rows written source=repair post=${record.postId} count=${result.record.files.length}',
+          'file rows written source=repair post=${DevLog.shortHash(record.postId)} count=${result.record.files.length}',
         );
-        notifyChanged('file repair post=${record.postId}');
+        notifyChanged('file repair post=${DevLog.shortHash(record.postId)}');
       }
       return result.record;
     } catch (error) {
       DevLog.write(
         'HIST',
-        'file repair failed post=${record.postId} committed=0 exception=${error.runtimeType}',
+        'file repair failed post=${DevLog.shortHash(record.postId)} committed=0 exception=${error.runtimeType}',
         level: DevLogLevel.error,
       );
       rethrow;
@@ -2394,6 +2537,40 @@ class HistoryDb {
     return null;
   }
 
+  /// History search gives the exact saved URL priority over remembered aliases.
+  Future<String?> findSavedPostKeyByLink(String link) async {
+    final exact = await _getByPostUrl(_db, link);
+    if (exact != null) return exact.postKey;
+    final alias = await _db.query(
+      'resolved_post_links',
+      where: 'link_key = ?',
+      whereArgs: [linkKey(link)],
+      limit: 1,
+    );
+    if (alias.isNotEmpty) {
+      final row = alias.single;
+      final key = DriveBackupCoordinator.postKey(
+        row['platform'] as String,
+        row['post_id'] as String,
+      );
+      final rows = await _db.rawQuery(
+        'SELECT 1 FROM history_records WHERE $_historyPostKeySql = ? LIMIT 1',
+        [key],
+      );
+      if (rows.isNotEmpty) return key;
+    }
+    final canonical = SiteRegistry.current.canonicalUrl(link);
+    if (canonical != null) {
+      final saved = await _getByPostUrl(_db, canonical);
+      if (saved != null) return saved.postKey;
+    }
+    final id = postIdOfUrl(link);
+    final site = SiteRegistry.current.match(link);
+    return id == null || site == null
+        ? null
+        : DriveBackupCoordinator.postKey(site.platform, id);
+  }
+
   Future<List<HistoryRecord>> recent({int limit = 50}) async {
     final watch = Stopwatch()..start();
     final rows = await _db.query(
@@ -2465,7 +2642,7 @@ class HistoryDb {
           'platform': records.first['platform'],
           'post_id': records.first['post_id'],
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
-        return txn.delete('history_records', where: 'id = ?', whereArgs: [id]);
+        return _hardDeleteHistoryPost(txn, id);
       }
       String nextFilesJson = '[]';
       if (records.isNotEmpty) {
@@ -2506,18 +2683,19 @@ class HistoryDb {
 
   Future<void> permanentlyDelete(int id) async {
     // Hard delete only used for testing or cleanup
-    final rows = await _db.delete(
-      'history_records',
-      where: 'id = ?',
-      whereArgs: [id],
+    final rows = await _writeTransaction(
+      (txn) => _hardDeleteHistoryPost(txn, id),
     );
     notifyChanged('permanentlyDelete id=$id rows=$rows');
     _knownRecords.removeWhere((_, record) => record.id == id);
   }
 
   Future<void> clear() async {
-    final rows = await _db.delete('history_records');
-    await _db.delete('free_space_journal');
+    final rows = await _writeTransaction((txn) async {
+      await txn.delete('post_tags');
+      await txn.delete('free_space_journal');
+      return txn.delete('history_records');
+    });
     _knownRecords.clear();
     notifyChanged('clear rows=$rows');
   }
@@ -2537,15 +2715,35 @@ class HistoryDb {
   /// Replaces all records in a shadow restore database inside one transaction.
   ///
   /// P2-2a guard: refuses to run on the default production database.
-  Future<void> replaceAllForShadow(List<HistoryRecord> records) async {
+  Future<void> replaceAllForShadow(List<HistoryRecord> records, {
+    HistoryDb? source,
+    Map<String, RestoreTags> cloudTags = const {},
+  }) async {
     if (!isShadowInstance || identical(this, _readyInstances[_defaultKey])) {
       throw StateError('Refusing shadow restore write on default HistoryDb');
     }
+    final seed = await source?._db.transaction((txn) async => (
+      versions: await _historyTagVersions(txn),
+      tags: await txn.query('tags'),
+      links: await txn.query('post_tags'),
+    ));
     await _writeTransaction<void>((txn) async {
+      final tagVersions = seed?.versions ?? await _historyTagVersions(txn);
+      if (seed != null) {
+        await txn.delete('post_tags');
+        await txn.delete('tags');
+        for (final row in seed.tags) {
+          await txn.insert('tags', row);
+        }
+        for (final row in seed.links) {
+          await txn.insert('post_tags', row);
+        }
+      }
       await txn.delete('history_records');
       for (final record in records) {
         final map = record.toMap()
           ..remove('id')
+          ..['tags_updated_at'] = tagVersions[record.postKey]
           ..['file_count'] = record.savedFiles.length;
         await txn.insert(
           'history_records',
@@ -2553,6 +2751,8 @@ class HistoryDb {
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+      await _deleteOrphanPostTags(txn);
+      await _restoreTags(txn, tagVersions, cloudTags);
     });
   }
 
@@ -2562,9 +2762,12 @@ class HistoryDb {
   Future<void> applyRestoreTransactionally(
     List<HistoryRecord> records, {
     required Future<void> Function(List<HistoryRecord> written) verifyInTxn,
+    Map<String, RestoreTags> cloudTags = const {},
   }) async {
     late List<HistoryRecord> committed;
+    late Set<String> changed;
     await _writeTransaction<void>((txn) async {
+      final tagVersions = await _historyTagVersions(txn);
       await txn.delete('history_records');
       for (final record in records) {
         final removed = await txn.query(
@@ -2575,6 +2778,7 @@ class HistoryDb {
         if (removed.isNotEmpty) continue;
         final map = record.toMap()
           ..remove('id')
+          ..['tags_updated_at'] = tagVersions[record.postKey]
           ..['file_count'] = record.savedFiles.length;
         await txn.insert(
           'history_records',
@@ -2582,6 +2786,8 @@ class HistoryDb {
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+      await _deleteOrphanPostTags(txn);
+      changed = await _restoreTags(txn, tagVersions, cloudTags);
       final rows = await txn.query(
         'history_records',
         orderBy: 'created_at DESC, id DESC',
@@ -2593,7 +2799,7 @@ class HistoryDb {
     for (final r in committed) {
       _remember(r);
     }
-    notifyChanged('drive restore');
+    _tagsChanged('drive restore', changed);
   }
 
   /// P2-2b "找回": unhides a soft-deleted post and restores any `deleted`
@@ -2685,6 +2891,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: false,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2695,7 +2902,7 @@ class HistoryDb {
     });
     if (updated != null) {
       _remember(updated!);
-      notifyChanged('unhide restored post=${updated!.postId}');
+      notifyChanged('unhide restored post=${DevLog.shortHash(updated!.postId)}');
       return true;
     }
     return false;
@@ -2771,6 +2978,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: false,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2847,6 +3055,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: existing.isDeleted,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2857,7 +3066,7 @@ class HistoryDb {
     });
     if (updated != null) {
       _remember(updated!);
-      notifyChanged('mark freed post=${updated!.postId}');
+      notifyChanged('mark freed post=${DevLog.shortHash(updated!.postId)}');
     }
     return updated;
   }
@@ -2896,6 +3105,7 @@ class HistoryDb {
         files: nextFiles,
         isDeleted: existing.isDeleted,
         downloadError: existing.downloadError,
+        tagsUpdatedAt: existing.tagsUpdatedAt,
       );
       await txn.update(
         'history_records',
@@ -2906,7 +3116,7 @@ class HistoryDb {
     });
     if (updated != null) {
       _remember(updated!);
-      notifyChanged('recover freed post=${updated!.postId}');
+      notifyChanged('recover freed post=${DevLog.shortHash(updated!.postId)}');
     }
     return updated;
   }
@@ -2945,7 +3155,7 @@ class HistoryDb {
           final backup = matches.single;
           if (backup.platform != record.platform ||
               backup.postId != record.postId ||
-              backup.role != DriveBackupCoordinator.roleForFile(file) ||
+              backup.role != DriveBackupCoordinator.roleForFile(file, record) ||
               backup.itemIndex == file.itemIndex) {
             continue;
           }
@@ -3074,14 +3284,18 @@ class HistoryDb {
   /// deleted does not come back by itself. [reason] shows up in the device log
   /// to make that distinction visible.
   Future<void> reinsert(HistoryRecord record, {String reason = 'undo'}) async {
-    final id = await _db.insert(
-      'history_records',
-      record.toMap()
-        ..remove('id')
-        ..['is_deleted'] = 0,
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-    notifyChanged('reinsert ($reason) post=${record.postId} id=$id');
+    final id = await _writeTransaction((txn) async {
+      final version = await _historyTagVersion(txn, record.postKey);
+      return txn.insert(
+        'history_records',
+        record.toMap()
+          ..remove('id')
+          ..['tags_updated_at'] = version
+          ..['is_deleted'] = 0,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+    notifyChanged('reinsert ($reason) post=${DevLog.shortHash(record.postId)} id=$id');
   }
 
   /// Repairs existing new-pipeline history file rows that have a [mediaId]

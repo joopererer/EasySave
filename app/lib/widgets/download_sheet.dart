@@ -17,6 +17,8 @@ import '../services/share_service.dart';
 import '../services/media_request_policy.dart';
 import '../theme/app_theme.dart';
 import 'shared.dart';
+import 'download_tags.dart';
+import '../services/history_db.dart';
 
 /// What the app says when a download is started (v1.11 batch 2).
 ///
@@ -37,8 +39,9 @@ class DownloadSheet extends StatefulWidget {
   static Future<DownloadBatch?> show(
     BuildContext context,
     ParsedPost post,
-    List<int> selected,
-  ) async {
+    List<int> selected, {
+    DownloadTagDraft tags = DownloadTagDraft.empty,
+  }) async {
     final settings = await AppSettings.load();
     final author = post.author.name ?? '';
     final manager = DownloadManager.instance;
@@ -46,6 +49,7 @@ class DownloadSheet extends StatefulWidget {
     final batch = await manager.startBatch(
       post,
       selected,
+      tags: tags,
       album: settings.albumName,
       nameFor: (label, seq, ext) =>
           settings.fileName(postId: post.id, seq: seq, author: author),
@@ -177,6 +181,7 @@ class _DownloadSheetState extends State<DownloadSheet> {
                     ),
                   ],
                 ),
+                DownloadTagNotice(batch),
                 if (!running && failed == 0)
                   if (imageFormatCompletionNote(batch) != null)
                     Padding(

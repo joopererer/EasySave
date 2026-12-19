@@ -146,8 +146,8 @@ Future<LegacyRepairResult> repairLegacyExportNames(Iterable<String> albums) asyn
     final changed = <String>[];
     for (final row in rows.whereType<Map>()) {
       final status = row['status'];
-      DevLog.write('HistoryRebuild', 'file=${row['file']} path=${row['path']} stage=legacy-name-repair '
-        'result=$status target=${row['target'] ?? "-"} exception=${row['errorClass'] ?? "-"} candidates=${row['candidates'] ?? "-"}');
+      DevLog.write('HistoryRebuild', 'stage=legacy-name-repair '
+        'result=$status exception=${row['errorClass'] ?? "-"} candidates=${row['candidates'] ?? "-"}');
       if (status == 'renamed') renamed++;
       if (status == 'target_exists' || status == 'missing_sidecar') skipped++;
       if (status == 'error' || status == 'rollback_failed') failures++;
@@ -159,10 +159,10 @@ Future<LegacyRepairResult> repairLegacyExportNames(Iterable<String> albums) asyn
     return LegacyRepairResult(renamed: renamed, skipped: skipped, failures: failures, requiresAccess: access, changedIds: changed);
   } on MissingPluginException {
     if (!Platform.isAndroid) return const LegacyRepairResult();
-    DevLog.write('HistoryRebuild', 'file=<directory> path=$c2paRelativePath stage=legacy-name-repair exception=MissingPluginException');
+    DevLog.write('HistoryRebuild', 'stage=legacy-name-repair exception=MissingPluginException');
     return const LegacyRepairResult(failures: 1);
   } catch (e) {
-    DevLog.write('HistoryRebuild', 'file=<directory> path=$c2paRelativePath stage=legacy-name-repair exception=${e.runtimeType}');
+    DevLog.write('HistoryRebuild', 'stage=legacy-name-repair exception=${e.runtimeType}');
     return const LegacyRepairResult(failures: 1);
   }
 }
@@ -177,12 +177,12 @@ Future<List<AssetEntity>> fixedC2paAssets() async {
         await _channel.invokeListMethod<dynamic>('queryFixedMedia') ?? [];
     for (final row in rows) {
       if (row is Map && row['diagnostic'] == true) {
-        DevLog.write('HistoryRebuild', 'queryFixedMedia path=$c2paRelativePath file=${row['file'] ?? "-"} '
+        DevLog.write('HistoryRebuild', 'queryFixedMedia '
           'stage=${row['stage']} visible=${row['visible']} owned=${row['owned'] ?? "unknown"} '
           'count=${row['count'] ?? "-"} exception=${row['errorClass'] ?? "-"}');
       }
     }
-    DevLog.write('HistoryRebuild', 'queryFixedMedia path=$c2paRelativePath returned=${rows.where((r) => r is Map && r["diagnostic"] != true).length}');
+    DevLog.write('HistoryRebuild', 'queryFixedMedia returned=${rows.where((r) => r is Map && r["diagnostic"] != true).length}');
     return [
       for (final row in rows)
         if (row is Map &&

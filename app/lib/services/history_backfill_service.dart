@@ -165,14 +165,14 @@ class HistoryBackfillService {
             asset = locator.locateAsset(file, record.postId);
             if (asset == null) {
               skippedNoMediaId++;
-              DevLog.write(_logTag, 'Skipped (no mediaId, not found in gallery): ${file.filename}');
+              DevLog.write(_logTag, 'Skipped (no mediaId, not found in gallery): ${DevLog.shortHash(file.filename)}');
               continue;
             }
             // Found via locate - log and continue processing
-            DevLog.write(_logTag, 'Located in gallery (no prior mediaId): ${file.filename} -> ${asset.id}');
+            DevLog.write(_logTag, 'Located in gallery (no prior mediaId): ${DevLog.shortHash(file.filename)} -> ${asset.id}');
           } else {
             fileNotFound++;
-            DevLog.write(_logTag, 'Asset not found by mediaId: ${file.filename} (mediaId: ${file.mediaId})');
+            DevLog.write(_logTag, 'Asset not found by mediaId: ${DevLog.shortHash(file.filename)} (mediaId: ${file.mediaId})');
             continue;
           }
         }
@@ -183,13 +183,13 @@ class HistoryBackfillService {
           filePath = await _resolveAssetFile(asset);
         } catch (e) {
           fileNotFound++;
-          DevLog.write(_logTag, 'Failed to get file path for ${file.filename}: $e');
+          DevLog.write(_logTag, 'Failed to get file path for ${DevLog.shortHash(file.filename)}: ${e.runtimeType}');
           continue;
         }
 
         if (filePath == null || !await filePath.exists()) {
           fileNotFound++;
-          DevLog.write(_logTag, 'File not accessible: ${file.filename}');
+          DevLog.write(_logTag, 'File not accessible: ${DevLog.shortHash(file.filename)}');
           continue;
         }
 
@@ -198,12 +198,12 @@ class HistoryBackfillService {
           final existing = await MetadataService.readProvenance(filePath.path);
           if (existing != null && existing.assetId.isNotEmpty) {
             alreadyHasMetadata++;
-            DevLog.write(_logTag, 'Already has metadata: ${asset.title}');
+            DevLog.write(_logTag, 'Already has metadata: ${DevLog.shortHash(asset.id)}');
             continue;
           }
         } catch (e) {
           otherError++;
-          DevLog.write(_logTag, 'Error reading provenance from ${asset.title}: $e');
+          DevLog.write(_logTag, 'Error reading provenance from ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
           continue;
         }
 
@@ -272,7 +272,7 @@ class HistoryBackfillService {
     // Build provenance from history record, using savedAt from files_json as capturedAt
     final provenance = provenanceForHistoryFile(record, file, asset);
     if (provenance == null) {
-      DevLog.write(_logTag, 'Failed to build provenance for ${asset.title}');
+      DevLog.write(_logTag, 'Failed to build provenance for ${DevLog.shortHash(asset.id)}');
       return _BackfillStatusResult(_BackfillStatus.otherError);
     }
 
@@ -283,12 +283,12 @@ class HistoryBackfillService {
 
     final format = await MetadataService.detectFormat(targetFile.path);
     if (format == MediaFormat.other) {
-      DevLog.write(_logTag, 'Format not supported: ${asset.title}');
+      DevLog.write(_logTag, 'Format not supported: ${DevLog.shortHash(asset.id)}');
       return _BackfillStatusResult(_BackfillStatus.formatNotSupported);
     }
 
     if (await MetadataService.hasC2pa(targetFile.path)) {
-      DevLog.write(_logTag, 'Skipped C2PA: ${asset.title}');
+      DevLog.write(_logTag, 'Skipped C2PA: ${DevLog.shortHash(asset.id)}');
       return _BackfillStatusResult(_BackfillStatus.otherError);
     }
 
@@ -326,7 +326,7 @@ class HistoryBackfillService {
         }
 
         if (!result.success) {
-          DevLog.write(_logTag, 'Video write failed for ${asset.title}: ${result.errorMessage}');
+          DevLog.write(_logTag, 'Video write failed for ${DevLog.shortHash(asset.id)}: ${result.errorMessage.runtimeType}');
           if (result.isFormatError) {
             return _BackfillStatusResult(_BackfillStatus.formatNotSupported);
           }
@@ -344,13 +344,13 @@ class HistoryBackfillService {
       if (reReadProvenance?.assetId != provenance.assetId) {
         DevLog.write(
           _logTag,
-          'Verification failed (写入了副本): expected ${provenance.assetId}, read ${reReadProvenance?.assetId}',
+          'Verification failed (写入了副本): reason=asset_mismatch',
         );
         return _BackfillStatusResult(_BackfillStatus.otherError);
       }
 
       await _updateAssetId(record, file, provenance.assetId);
-      DevLog.write(_logTag, 'Wrote provenance to video ${asset.title}');
+      DevLog.write(_logTag, 'Wrote provenance to video ${DevLog.shortHash(asset.id)}');
       return _BackfillStatusResult(_BackfillStatus.success);
     }
 
@@ -359,7 +359,7 @@ class HistoryBackfillService {
     try {
       originalBytes = await targetFile.readAsBytes();
     } catch (e) {
-      DevLog.write(_logTag, 'Failed to read ${asset.title}: $e');
+      DevLog.write(_logTag, 'Failed to read ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
       return _BackfillStatusResult(_BackfillStatus.otherError);
     }
 
@@ -376,7 +376,7 @@ class HistoryBackfillService {
           return _BackfillStatusResult(_BackfillStatus.formatNotSupported);
       }
     } catch (e) {
-      DevLog.write(_logTag, 'Failed to write XMP into bytes for ${asset.title}: $e');
+      DevLog.write(_logTag, 'Failed to write XMP into bytes for ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
       return _BackfillStatusResult(_BackfillStatus.otherError);
     }
 
@@ -385,7 +385,7 @@ class HistoryBackfillService {
       await targetFile.writeAsBytes(newBytes, flush: true);
       await MediaHeaderService.scanFile(targetFile.path, asset.mimeType);
       await _updateAssetId(record, file, provenance.assetId);
-      DevLog.write(_logTag, 'Wrote provenance to ${asset.title}');
+      DevLog.write(_logTag, 'Wrote provenance to ${DevLog.shortHash(asset.id)}');
       return _BackfillStatusResult(_BackfillStatus.success);
     } on FileSystemException catch (e) {
       final msg = e.message;
@@ -399,7 +399,7 @@ class HistoryBackfillService {
             await targetFile.writeAsBytes(newBytes, flush: true);
             await MediaHeaderService.scanFile(targetFile.path, asset.mimeType);
             await _updateAssetId(record, file, provenance.assetId);
-            DevLog.write(_logTag, 'Wrote provenance after auth: ${asset.title}');
+            DevLog.write(_logTag, 'Wrote provenance after auth: ${DevLog.shortHash(asset.id)}');
             return _BackfillStatusResult(_BackfillStatus.success);
           } catch (retryError) {
             DevLog.write(_logTag, 'Retry write failed: $retryError');
@@ -409,7 +409,7 @@ class HistoryBackfillService {
         return _BackfillStatusResult(_BackfillStatus.authRequired);
       }
 
-      DevLog.write(_logTag, 'Write failed for ${asset.title}: $e');
+      DevLog.write(_logTag, 'Write failed for ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
       return _BackfillStatusResult(_BackfillStatus.otherError);
     } catch (e) {
       final msg = '$e';
@@ -423,7 +423,7 @@ class HistoryBackfillService {
             await targetFile.writeAsBytes(newBytes, flush: true);
             await MediaHeaderService.scanFile(targetFile.path, asset.mimeType);
             await _updateAssetId(record, file, provenance.assetId);
-            DevLog.write(_logTag, 'Wrote provenance after auth: ${asset.title}');
+            DevLog.write(_logTag, 'Wrote provenance after auth: ${DevLog.shortHash(asset.id)}');
             return _BackfillStatusResult(_BackfillStatus.success);
           } catch (retryError) {
             DevLog.write(_logTag, 'Retry write failed: $retryError');
@@ -433,7 +433,7 @@ class HistoryBackfillService {
         return _BackfillStatusResult(_BackfillStatus.authRequired);
       }
 
-      DevLog.write(_logTag, 'Write failed for ${asset.title}: $e');
+      DevLog.write(_logTag, 'Write failed for ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
       return _BackfillStatusResult(_BackfillStatus.otherError);
     }
   }

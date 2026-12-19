@@ -281,7 +281,7 @@ object ProvenancePairWriter {
                     "relativePath" to C2paStoragePolicy.RELATIVE_PATH))
             }
         }
-        NativeLog.i("EasySavePair", "queryFixedMedia directory=${C2paStoragePolicy.RELATIVE_PATH} media=${result.size}")
+        NativeLog.i("EasySavePair", "queryFixedMedia media=${result.size}")
         return result
     }
 

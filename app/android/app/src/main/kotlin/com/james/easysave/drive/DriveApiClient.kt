@@ -97,6 +97,7 @@ data class DriveExistingFile(
     val id: String,
     val size: Long,
     val md5Checksum: String?,
+    val name: String? = null,
 )
 
 data class DriveStorageQuota(
@@ -244,7 +245,7 @@ class DriveApiClient(
                 "q",
                 "appProperties has { key='assetId' and value='$escaped' } and trashed=false and $kindQuery",
             )
-            .addQueryParameter("fields", "files(id,size,md5Checksum)")
+            .addQueryParameter("fields", "files(id,size,md5Checksum,name)")
             .addQueryParameter("spaces", "drive")
             .addQueryParameter("pageSize", "1")
             .build()
@@ -266,7 +267,7 @@ class DriveApiClient(
             if (id.isBlank()) return null
             val size = obj.optString("size", "0").toLongOrNull() ?: 0L
             val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
-            return DriveExistingFile(id = id, size = size, md5Checksum = md5)
+            return DriveExistingFile(id = id, size = size, md5Checksum = md5, name = obj.optString("name"))
         }
     }
 
@@ -703,7 +704,7 @@ class DriveApiClient(
     /**
      * Creates or updates `posts/<platform>_<postId>.json` by [postKey] (never a
      * duplicate): existing -> files.update on the same driveFileId, otherwise a
-     * new file in the posts folder. appProperties = kind=post, postKey, schema=1.
+     * new file in the posts folder. appProperties = kind=post, postKey, schema=2.
      */
     suspend fun upsertPost(
         postKey: String,
@@ -713,9 +714,11 @@ class DriveApiClient(
         folderCache: DriveFolderCache? = null,
         networkChecker: NetworkCapabilityChecker? = null,
         waitForNetwork: (suspend () -> Unit)? = null,
+        updateOnly: Boolean = false,
     ): DriveUploadResult {
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
         val existing = findPostByPostKey(postKey, tokenProvider)
+        if (updateOnly && existing == null) throw DriveApiException("post_missing", "Post no longer exists")
         val folderId = if (existing == null) {
             ensurePostsFolder(tokenProvider, folderCache, verifyCached = true)
         } else {
@@ -725,7 +728,7 @@ class DriveApiClient(
             "assetId" to "post:$postKey",
             "kind" to "post",
             "postKey" to postKey,
-            "schema" to "1",
+            "schema" to NativePostJsonBuilder.SCHEMA.toString(),
         )
         return uploadSourceResumable(
             uploadId = "post:$postKey",

@@ -232,7 +232,7 @@ void main() {
   );
 
   testWidgets(
-    'C aligns seven actions in a two by four grid and leaves the eighth slot empty',
+    'C aligns eight actions in a two by four grid with tag seventh and delete eighth',
     (tester) async {
       HistorySelectionActionItem? tapped;
       await tester.pumpWidget(
@@ -255,15 +255,24 @@ void main() {
       );
       expect(find.text('找回'), findsOneWidget);
       expect(find.byType(SelectionCountBadge), findsOneWidget);
-      expect(find.byType(IconButton), findsNWidgets(7));
+      expect(find.byType(IconButton), findsNWidgets(8));
       expect(tester.widget<IconButton>(redownload).onPressed, isNull);
-      await tester.tapAt(
-        Offset(
-          tester.getCenter(action(HistorySelectionActionKind.download)).dx,
-          tester.getCenter(redownload).dy,
-        ),
-      );
+      await tester.tap(redownload);
       expect(tapped, isNull);
+      final tag = action(HistorySelectionActionKind.tag);
+      final delete = action(HistorySelectionActionKind.delete);
+      expect(
+        tester.getCenter(tag).dx,
+        tester.getCenter(action(HistorySelectionActionKind.freeSpace)).dx,
+      );
+      expect(
+        tester.getCenter(delete).dx,
+        tester.getCenter(action(HistorySelectionActionKind.download)).dx,
+      );
+      expect(tester.getCenter(tag).dy, tester.getCenter(redownload).dy);
+      expect(tester.getCenter(delete).dy, tester.getCenter(redownload).dy);
+      await tester.tap(delete);
+      expect(tapped?.kind, HistorySelectionActionKind.delete);
     },
   );
 
@@ -313,7 +322,7 @@ void main() {
     expect(find.text('删除'), findsNothing);
   });
 
-  testWidgets('all seven action icons use the theme color or disabled grey', (
+  testWidgets('all eight action icons use the theme color or disabled grey', (
     tester,
   ) async {
     for (final theme in [buildLightTheme(), buildDarkTheme()]) {
@@ -348,11 +357,13 @@ void main() {
             final dark = theme.brightness == Brightness.dark;
             final expected = switch (item.kind) {
               HistorySelectionActionKind.share =>
-                dark ? const Color(0xFF2EC4B6) : const Color(0xFF087F75),
+                dark ? AppTokens.darkTextPrimary : AppTokens.textPrimary,
               HistorySelectionActionKind.backup =>
                 dark ? const Color(0xFF5AA9F0) : const Color(0xFF176BA9),
               HistorySelectionActionKind.download =>
-                dark ? Colors.white : AppTokens.textPrimary,
+                dark ? const Color(0xFF8BD46E) : const Color(0xFF3D7A24),
+              HistorySelectionActionKind.tag =>
+                dark ? const Color(0xFFA98BF5) : const Color(0xFF6B3FCC),
               _ => null,
             };
             if (expected != null) expect(icon.color, expected);

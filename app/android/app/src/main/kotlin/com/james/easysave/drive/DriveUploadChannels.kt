@@ -360,7 +360,7 @@ object DriveUploadChannels {
                     driveStore.upsertJob(refreshed)
                     schedulerOverride?.jobs?.set(candidate.assetId, refreshed)
                 }
-                DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${candidate.assetId}")
+                DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${DriveLog.shortHash(candidate.assetId)}")
                 return
             }
             driveJobs.add(candidate)
@@ -508,6 +508,31 @@ object DriveUploadChannels {
         DriveLog.autoEnqueue(postLabel, "native", enqueued, "none")
     }
 
+    private val tagMutex = Mutex()
+
+    private suspend fun scanTags(
+        context: Context, scheduler: DriveUploadScheduler, keys: Set<String>? = null,
+        enqueue: Boolean = true,
+    ): Map<String, Int> = tagMutex.withLock {
+        scheduler.awaitActorIdle()
+        val status = checkNotNull(scheduler.postTags).scan(scheduler, keys, enqueue)
+        if (status.getValue("queued") > 0) {
+            scheduler.awaitActorIdle()
+            TransferService.startService(context.applicationContext)
+        }
+        status
+    }
+
+    private fun reconcileTags(context: Context, scheduler: DriveUploadScheduler) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                scanTags(context, scheduler)
+            } catch (_: Exception) {
+                DriveLog.w("[DRIVE] tags_reconcile_failed")
+            }
+        }
+    }
+
     private val reconcileMutex = Mutex()
 
     private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult =
@@ -596,7 +621,11 @@ object DriveUploadChannels {
                     historyCatalog.isLocallyDeleted(job.platform, job.postId, job.itemIndex, job.role)
             },
         )
-        val res = reconciler.reconcile(force = force)
+        val res = try {
+            reconciler.reconcile(force = force)
+        } finally {
+            reconcileTags(appContext, sched)
+        }
         if (res.adopted > 0 || res.mode == "baseline") {
             // Adopted / restored records change what every badge should show.
             // Tell any live engine to pull a fresh snapshot right away instead of
@@ -699,6 +728,12 @@ object DriveUploadChannels {
             { sharedScheduler?.wifiOnly ?: initialWifiOnly },
             freedThumbs = freedThumbs,
         )
+        val tags = DrivePostTags(
+            DriveHistoryCatalog(sourceFactory = { SqliteHistoryCatalogSource(appContext) }), store,
+        ) {
+            prefs.getBoolean("flutter.driveAutoBackup", false) &&
+                auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        }
         val postJsonBuilder = NativePostJsonBuilder(
             jobStore = store,
             postMetaStore = store,
@@ -729,11 +764,15 @@ object DriveUploadChannels {
                 TransferService.instance?.checkCombinedIdle()
             },
             initialWifiOnly = initialWifiOnly,
-            postJsonBuilder = { platform, postId -> postJsonBuilder.build(platform, postId) },
+            postTags = tags,
+            postJsonBuilder = { platform, postId ->
+                postJsonBuilder.build(platform, postId, tags.forWrite("$platform:$postId"))
+            },
         )
         scheduler.restoreFromStore()
         sharedScheduler = scheduler
         sharedThumbnails = thumbnails
+        reconcileTags(appContext, scheduler)
         return scheduler
     }
 
@@ -1092,7 +1131,7 @@ object DriveUploadChannels {
                                 totalBytes += n
                             }
                             val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes)
+                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes, "sidecarRequired" to info.sidecarRequired)
                         } ?: mapOf("ok" to false, "reason" to "open_failed")
                     } catch (_: Throwable) {
                         mapOf("ok" to false, "reason" to "read_failed")
@@ -1476,34 +1515,16 @@ object DriveUploadChannels {
                     mainHandler.post { result.success(actions) }
                 }
             }
-            "upsertPost" -> {
-                val platform = call.argument<String>("platform")
-                val postId = call.argument<String>("postId")
-                val json = call.argument<String>("json")
-                if (platform.isNullOrBlank() || postId.isNullOrBlank() || json == null) {
-                    result.error("bad_args", "platform/postId/json required", null)
-                    return
-                }
+            "notifyPostTagsChanged", "reconcilePostTags", "postTagSyncStatus" -> {
+                val keys = if (call.method == "notifyPostTagsChanged") {
+                    (call.arguments as? List<*>)?.filterIsInstance<String>()?.toSet().orEmpty()
+                } else null
                 scope.launch(Dispatchers.IO) {
                     try {
-                        val appContext2 = context.applicationContext
-                        val auth = DriveAuthManager.getInstance(appContext2)
-                        val postKey = "${platform.trim().lowercase()}:${postId.trim()}"
-                        val fileName = "${platform.trim().lowercase()}_${postId.trim()}.json"
-                        val res = DriveApiClient().upsertPost(
-                            postKey,
-                            json,
-                            fileName,
-                            auth.tokenProvider(appContext2),
-                            folderCache = DriveUploadStore(appContext2),
-                        )
-                        mainHandler.post {
-                            result.success(mapOf("driveFileId" to res.driveFileId))
-                        }
-                    } catch (e: Throwable) {
-                        mainHandler.post {
-                            result.error("upsert_post_failed", e.message, null)
-                        }
+                        val status = scanTags(context, scheduler, keys, call.method != "postTagSyncStatus")
+                        mainHandler.post { result.success(status) }
+                    } catch (_: Exception) {
+                        mainHandler.post { result.error("tag_status", "Tag catalog unavailable", null) }
                     }
                 }
             }

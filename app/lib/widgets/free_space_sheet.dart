@@ -8,11 +8,11 @@ import '../services/free_space_service.dart';
 import '../services/history_db.dart';
 
 /// User-facing explanation for each [FreeSpaceSkipReason].
-String freeSpaceSkipReasonLabel(String reason) {
+String freeSpaceSkipReasonLabel(String reason, {bool requeued = false}) {
+  final suffix = requeued ? '并重新备份' : '';
   return switch (reason) {
-    FreeSpaceSkipReason.cloudTrashed ||
-    FreeSpaceSkipReason.cloudNotFound =>
-      '云端备份已被删除，已保留本机文件，并已重新开始备份',
+    FreeSpaceSkipReason.cloudTrashed => '云端备份已移入回收站，已保留本机文件$suffix',
+    FreeSpaceSkipReason.cloudNotFound => '暂时无法找到云端备份，已保留本机文件$suffix',
     FreeSpaceSkipReason.notBackedUp => '尚未备份到 Google Drive',
     FreeSpaceSkipReason.sizeMismatch ||
     FreeSpaceSkipReason.md5Mismatch =>
@@ -22,11 +22,36 @@ String freeSpaceSkipReasonLabel(String reason) {
     FreeSpaceSkipReason.thumbFailed => '无法生成预览图',
     FreeSpaceSkipReason.transferInProgress => '文件正在上传或下载',
     FreeSpaceSkipReason.cloudError => '暂时无法连接 Google Drive，请稍后重试',
+    FreeSpaceSkipReason.groupBlocked => '同组受阻',
+    FreeSpaceSkipReason.albumUnknown => '无法确认相册状态',
+    FreeSpaceSkipReason.notAttempted => '未执行',
     FreeSpaceSkipReason.userCancelled => '已取消',
     FreeSpaceSkipReason.stillPresent => '系统未删除该文件',
     FreeSpaceSkipReason.notFoundInAlbum => '相册中未找到该文件',
     _ => '未能释放该文件',
   };
+}
+
+Iterable<String> _summaryLines(FreeSpaceSummary summary) sync* {
+  final unbacked = summary.postsFor(FreeSpaceSkipReason.notBackedUp);
+  if (unbacked > 0) yield '$unbacked 个帖子还没备份';
+  final groups = summary.incompleteLiveGroupCount;
+  if (groups > 0) yield '$groups 组实况照片不完整';
+  const labels = {
+    FreeSpaceSkipReason.notFoundInAlbum: '已不在相册',
+    FreeSpaceSkipReason.albumUnknown: '无法确认相册状态',
+    FreeSpaceSkipReason.md5Mismatch: '本地与云端不一致',
+    FreeSpaceSkipReason.userCancelled: '已取消或未执行',
+    FreeSpaceSkipReason.transferInProgress: '正在上传或下载',
+    FreeSpaceSkipReason.cloudError: '无法确认云端状态',
+    FreeSpaceSkipReason.md5Unavailable: '无法校验文件完整性',
+    FreeSpaceSkipReason.thumbFailed: '无法生成预览图',
+    FreeSpaceSkipReason.stillPresent: '仍在相册中',
+  };
+  for (final entry in labels.entries) {
+    final count = summary.fileCounts[entry.key] ?? 0;
+    if (count > 0) yield '$count 个文件${entry.value}';
+  }
 }
 
 String formatFreeSpaceMb(int bytes) {
@@ -341,6 +366,7 @@ class FreeSpaceResultSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final mb = formatFreeSpaceMb(result.freedBytes);
+    final summary = result.summary;
     final skipped = result.fileOutcomes.where((o) => !o.freed).toList();
     final fileLookup = _buildFileLookup();
     final scheme = Theme.of(context).colorScheme;
@@ -357,7 +383,7 @@ class FreeSpaceResultSheet extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '已释放 ${result.freedCount} 项，节省 $mb MB',
+                '已释放 ${result.freedCount} 个文件，节省 $mb MB',
                 style: Theme.of(context).textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w600,
                 ),
@@ -392,11 +418,18 @@ class FreeSpaceResultSheet extends StatelessWidget {
                     child: ExpansionTile(
                       tilePadding: EdgeInsets.zero,
                       childrenPadding: const EdgeInsets.only(bottom: 8),
-                      title: Text('${skipped.length} 项未释放'),
+                      title: Text('${summary.blockedPostCount} 个帖子有项目未释放'),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final line in _summaryLines(summary)) Text(line),
+                        ],
+                      ),
                       children: [
                         for (final outcome in skipped)
                           _SkippedOutcomeTile(
                             outcome: outcome,
+                            requeued: result.requeuedAssetIds.contains(outcome.assetId),
                             file:
                                 fileLookup['${outcome.recordId}:${outcome.fileKey}'],
                             thumbBuilder: skippedThumbBuilder,
@@ -422,17 +455,22 @@ class FreeSpaceResultSheet extends StatelessWidget {
 class _SkippedOutcomeTile extends StatelessWidget {
   const _SkippedOutcomeTile({
     required this.outcome,
+    required this.requeued,
     required this.file,
     this.thumbBuilder,
   });
 
   final FreeSpaceFileOutcome outcome;
+  final bool requeued;
   final HistoryFile? file;
   final Widget Function(HistoryFile? file)? thumbBuilder;
 
   @override
   Widget build(BuildContext context) {
-    final reasonText = freeSpaceSkipReasonLabel(outcome.skipReason ?? '');
+    final reasonText = freeSpaceSkipReasonLabel(
+      outcome.skipReason ?? '',
+      requeued: requeued,
+    );
     final filename = file?.filename;
     return ListTile(
       contentPadding: EdgeInsets.zero,

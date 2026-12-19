@@ -19,6 +19,8 @@ import 'media_header_service.dart';
 import 'provenance_pair.dart';
 import 'settings.dart';
 
+enum ReleasePresence { present, absent, unknown }
+
 class GalleryLocatorService extends ChangeNotifier {
   final Map<String, DateTime> _unreadableIds = {};
   final Map<String, DateTime> _recentlyPublishedIds = {};
@@ -127,6 +129,24 @@ class GalleryLocatorService extends ChangeNotifier {
         .any((seg) => seg.isNotEmpty && seg.startsWith('.'));
   }
 
+  static String diagnosticDirectory(
+    String? path, {
+    bool trashed = false,
+    bool hidden = false,
+  }) {
+    if (trashed) return 'system_trash';
+    if (hidden || isHiddenPath(path)) return 'hidden';
+    if (path == null || path.trim().isEmpty) return 'unknown';
+    final parts = path.replaceAll('\\', '/').toLowerCase().split('/')
+        .where((part) => part.trim().isNotEmpty).toList();
+    for (var i = 1; i < parts.length; i++) {
+      if (parts[i] == 'easysave' && _allowedPublishRoots.contains(parts[i - 1])) {
+        return 'app_folder';
+      }
+    }
+    return parts.contains('download') ? 'download' : 'other';
+  }
+
   static String topRelDir(String? relativePath) {
     if (relativePath == null || relativePath.trim().isEmpty) return 'unknown';
     final parts = relativePath
@@ -215,6 +235,15 @@ class GalleryLocatorService extends ChangeNotifier {
       final out = <Map<String, dynamic>>[];
       for (final item in raw) {
         final m = item.map((k, v) => MapEntry(k.toString(), v));
+        // A previous native build may still return raw directory segments.
+        final dir = m['rel_dir']?.toString();
+        if (!const {'system_trash', 'hidden', 'app_folder', 'download', 'other', 'unknown'}.contains(dir)) {
+          m['rel_dir'] = diagnosticDirectory(
+            dir,
+            trashed: m['is_trashed'] == 1,
+            hidden: m['is_hidden'] == 1,
+          );
+        }
         out.add(m);
         unawaited(
           DevLog.write(
@@ -245,6 +274,24 @@ class GalleryLocatorService extends ChangeNotifier {
     final clean = prefix.trim();
     if (clean.isEmpty || !_diagnosedPrefixes.add(clean)) return;
     await diagnoseMediaDup(clean, rowMediaId: rowMediaId);
+  }
+
+  Future<ReleasePresence> probeReleasePresence(String id) async {
+    if (id.trim().isEmpty) return ReleasePresence.unknown;
+    await _ensureEffectiveAlbumsLoaded();
+    try {
+      final state = await _mediaChannel.invokeMethod<String>(
+        'probeReleasePresence',
+        {'id': id, 'albums': _effectiveAlbumsCache},
+      ).timeout(lookupTimeout);
+      return switch (state) {
+        'present' => ReleasePresence.present,
+        'absent' => ReleasePresence.absent,
+        _ => ReleasePresence.unknown,
+      };
+    } catch (_) {
+      return ReleasePresence.unknown;
+    }
   }
 
   Future<bool> isPresent(String id) async {
@@ -1583,7 +1630,7 @@ class GalleryLocatorService extends ChangeNotifier {
     final store = db ?? await HistoryDb.instance();
     DevLog.write(
       'V16DL', // i18n:ignore 日志
-      'history write post=${post.id} source=associate-existing '
+      'history write post=${DevLog.shortHash(post.id)} source=associate-existing '
       'restoreDeleted=$restoreDeleted files=${files.length}',
     );
     await store.upsert(

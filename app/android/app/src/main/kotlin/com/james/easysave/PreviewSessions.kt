@@ -19,6 +19,13 @@ internal class PreviewSessions<T : Any>(private val release: (T) -> Unit) {
     }
 }
 
+internal fun previewAspectMatches(width: Int, height: Int, reference: PreviewBounds?): Boolean {
+    if (width <= 0 || height <= 0) return false
+    if (reference == null) return true
+    val expected = reference.width.toDouble() * height
+    return kotlin.math.abs(width.toDouble() * reference.height - expected) <= expected * .01
+}
+
 internal data class PreviewBounds(val width: Int, val height: Int)
 internal fun stillLetterbox(imageWidth: Int, imageHeight: Int, width: Int, height: Int): PreviewBounds? {
     if (minOf(imageWidth, imageHeight, width, height) <= 0) return null

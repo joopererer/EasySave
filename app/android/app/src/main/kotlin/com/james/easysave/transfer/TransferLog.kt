@@ -28,7 +28,7 @@ object TransferLog {
         while (cleaned.startsWith("[XFER]")) {
             cleaned = cleaned.removePrefix("[XFER]").trim()
         }
-        return cleaned
+        return com.james.easysave.LogSanitizer.scrub(cleaned, preserveDigests = true)
     }
 
     private fun formatUiLine(cleaned: String): String = "[XFER] $cleaned"

@@ -27,3 +27,4 @@ t/
 
 
 .claude/settings.local.json
+/app/android/app/build/

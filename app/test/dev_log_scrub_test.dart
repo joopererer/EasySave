@@ -3,11 +3,12 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('DevLog.scrub', () {
-    test('keeps only host and path of a url', () {
+    test('keeps only the host of a url', () {
       final out = DevLog.scrub(
         'parse https://www.xiaohongshu.com/explore/abc123?xsec_token=SECRET',
       );
-      expect(out, contains('www.xiaohongshu.com/explore/abc123'));
+      expect(out, 'parse www.xiaohongshu.com');
+      expect(out, isNot(contains('abc123')));
       expect(out, isNot(contains('xsec_token')));
       expect(out, isNot(contains('SECRET')));
     });
@@ -53,16 +54,19 @@ void main() {
       expect(out, contains('share_id=def'));
     });
 
-    test('keeps harmless diagnostics untouched', () {
+    test('hashes the post and preserves batch diagnostics', () {
       const msg = 'batch start id=background-123 source=background post=abc123';
-      expect(DevLog.scrub(msg), msg);
+      final clean = DevLog.scrub(msg);
+      expect(clean, 'batch start id=background-123 source=background post=${DevLog.shortHash('abc123')}');
+      expect(clean, isNot(contains('abc123')));
     });
 
     test('redacts a url inside an exception message', () {
       final out = DevLog.scrub(
         'failed: java.io.IOException: https://cdn.example.com/a.jpg?token=zzz',
       );
-      expect(out, contains('cdn.example.com/a.jpg'));
+      expect(out, contains('cdn.example.com'));
+      expect(out, isNot(contains('/a.jpg')));
       expect(out, isNot(contains('token=zzz')));
     });
   });

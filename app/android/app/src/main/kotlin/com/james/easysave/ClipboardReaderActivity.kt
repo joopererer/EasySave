@@ -74,8 +74,8 @@ class ClipboardReaderActivity : Activity() {
         val text: String? =
             if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString() else null
         // Never log the clipboard content itself (it can contain a share link
-        // with tokens) — only its length and the host of the first URL.
-        NativeLog.i(TAG, "CLIPBOARD=${LogSanitizer.summarize(text)}")
+        // with tokens) — only a platform code and a short digest.
+        NativeLog.i(TAG, LogSanitizer.summarize(text, this))
         if (ExternalHandlers.handle(this, text)) {
             deliver(null)
             finish()

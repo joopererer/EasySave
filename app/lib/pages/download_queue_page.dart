@@ -14,6 +14,7 @@ import '../services/download_status_display.dart';
 import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
 import '../widgets/shared.dart';
+import '../widgets/download_tags.dart';
 
 /// Media items of a batch, decoded from its stored `itemsJson`; used to show
 /// a real preview next to each file instead of only its file name.
@@ -145,13 +146,16 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
   bool _restoreFailed(TransferJobSnapshot job) =>
       job.state == 'failed' || job.state == 'interrupted';
 
-  String _restoreFailureLabel(TransferJobSnapshot job) {
-    if (job.cloudMissing ||
+  bool _hasMissingMember(TransferJobSnapshot job) =>
+      job.cloudMissing ||
         (job.pairId != null &&
             _restores.any(
               (other) => other.pairId == job.pairId && other.cloudMissing,
-            ))) {
-      return '云端文件已删除';
+            ));
+
+  String _restoreFailureLabel(TransferJobSnapshot job) {
+    if (_hasMissingMember(job)) {
+      return '暂时无法访问云端文件，请从已保存页重新尝试';
     }
     return switch (job.restoreFailure) {
       'needs_auth' => 'Google Drive 需要重新授权',
@@ -324,7 +328,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
                   final job = _restores[index];
                   final failed = _restoreFailed(job);
                   final failureLabel = _restoreFailureLabel(job);
-                  final canRetry = failed && failureLabel != '云端文件已删除';
+                  final canRetry = failed && !_hasMissingMember(job);
                   final details = switch (job.state) {
                     'waiting_network' => job.waitingWifi ? '等待 Wi-Fi' : '等待网络',
                     'finishing' => '正在写入相册',
@@ -481,6 +485,7 @@ class _BatchCard extends StatelessWidget {
                       : AppTokens.textSecondary,
                 ),
               ),
+              DownloadTagNotice(batch),
               const SizedBox(height: 6),
               LinearProgressIndicator(
                 value: paused || batch.progress > 0 ? batch.progress : null,
