@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -116,7 +117,7 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     tempDir = await Directory.systemTemp.createTemp('tt_cookie_test_');
-    HistoryDb.resetInstanceForTesting();
+    await HistoryDb.resetInstanceForTesting();
     testDb = await HistoryDb.instance(dbPath: '${tempDir.path}/history.db');
     HistoryDb.setInstanceForTesting(testDb);
     fakeClient = _RecordingTransferClient();
@@ -144,7 +145,7 @@ void main() {
     dm.reparseForTesting = null;
     fakeClient.dispose();
     HistoryDb.setInstanceForTesting(null);
-    HistoryDb.resetInstanceForTesting();
+    await HistoryDb.resetInstanceForTesting();
     try {
       await tempDir.delete(recursive: true);
     } catch (_) {}
@@ -288,6 +289,31 @@ void main() {
   });
 
   group('reresolve loop limit and failure reasons', () {
+    Future<void> failAndSettle(
+      DownloadBatch batch,
+      TransferReresolveRequiredEvent event,
+    ) async {
+      final dm = DownloadManager.instance;
+      final prefs = await SharedPreferences.getInstance();
+      final settled = Completer<void>();
+      void onChange() {
+        // The in-memory flag is set before the write. Wait for the terminal
+        // snapshot published after the write before retrying or tearing down.
+        final raw = prefs.getString('easysave_batch_${batch.batchId}');
+        if (raw != null && jsonDecode(raw)['historyWritten'] == true) {
+          if (!settled.isCompleted) settled.complete();
+        }
+      }
+
+      dm.addListener(onChange);
+      try {
+        fakeClient.controller.add(event);
+        await settled.future.timeout(const Duration(seconds: 10));
+      } finally {
+        dm.removeListener(onChange);
+      }
+    }
+
     test('caps reresolve at 2 attempts, marks failed, and resets on manual retry', () async {
       final dm = DownloadManager.instance;
       var parseCount = 0;
@@ -349,8 +375,10 @@ void main() {
       expect(fakeClient.updatedUrls.last['allowedCookieDomains'], isEmpty);
 
       // 3rd reresolve must stop without reparsing and fail with explicit reason
-      fakeClient.controller.add(TransferReresolveRequiredEvent(jobId: jobId, reason: 'url_expired'));
-      await waitUntil(() => job.state == JobState.failed);
+      await failAndSettle(
+        batch,
+        TransferReresolveRequiredEvent(jobId: jobId, reason: 'url_expired'),
+      );
       expect(parseCount, 2);
       expect(job.state, JobState.failed);
       expect(job.error, '链接已失效，请重新解析后重试');
@@ -364,13 +392,6 @@ void main() {
 
     test('classifies LOGIN_REQUIRED, POST_NOT_FOUND, and TimeoutException cleanly', () async {
       final dm = DownloadManager.instance;
-      Future<void> waitUntil(bool Function() check) async {
-        for (var i = 0; i < 200; i++) {
-          if (check()) return;
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        fail('Timed out waiting for condition');
-      }
 
       Future<void> runFailureCase(
         String id,
@@ -398,8 +419,10 @@ void main() {
           requestGalleryAccess: false,
         );
         final job = batch.jobs.single;
-        fakeClient.controller.add(TransferReresolveRequiredEvent(jobId: job.transferJobId!));
-        await waitUntil(() => job.state == JobState.failed);
+        await failAndSettle(
+          batch,
+          TransferReresolveRequiredEvent(jobId: job.transferJobId!),
+        );
         expect(job.state, JobState.failed);
         expect(job.error, contains(expectedMessagePart));
         if (expectedErrorCode != null) {
