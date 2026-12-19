@@ -47,11 +47,9 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     messenger.removeCurrentSnackBar();
     messenger.showSnackBar(
       const SnackBar(
-        content: Text('请连接 Wi-Fi 后播放', textAlign: TextAlign.center),
+        content: Text('请连接 Wi-Fi 后播放'),
         duration: Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-        shape: StadiumBorder(),
-        width: 220,
+        behavior: SnackBarBehavior.fixed,
       ),
     );
   }
@@ -97,7 +95,8 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       }
       _elapsed.stop();
       _elapsed.reset();
-    } else if (!_background) {
+    } else if (!_background &&
+        (state == AppLifecycleState.hidden || state == AppLifecycleState.paused)) {
       _background = true;
       _pause('background');
       if (_session != null) {

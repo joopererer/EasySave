@@ -41,7 +41,7 @@ void main() {
     expect(calls, ['wifi']);
     expect(find.text('请连接 Wi-Fi 后播放'), findsOneWidget);
     expect(find.byTooltip('播放云端视频'), findsOneWidget);
-    expect(tester.widget<SnackBar>(find.byType(SnackBar)).shape, isA<StadiumBorder>());
+    expect(tester.widget<SnackBar>(find.byType(SnackBar)), isA<SnackBar>().having((bar) => bar.shape, 'shape', isNull).having((bar) => bar.behavior, 'behavior', SnackBarBehavior.fixed));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();

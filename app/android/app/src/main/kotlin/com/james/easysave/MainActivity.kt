@@ -149,11 +149,6 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    override fun onPause() {
-        playback?.background()
-        super.onPause()
-    }
-
     override fun onResume() {
         super.onResume()
         playback?.foreground()
