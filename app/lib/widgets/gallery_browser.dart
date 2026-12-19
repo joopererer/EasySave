@@ -16,6 +16,7 @@ import 'package:video_player/video_player.dart';
 
 import '../core/models.dart';
 import '../core/dev_log.dart';
+import 'cloud_video.dart';
 import '../core/media_request.dart';
 import '../models/history_selection_model.dart';
 import '../pages/login_page.dart';
@@ -1220,6 +1221,10 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   Future<void> _triggerRecover(int idx, GalleryBrowserItem item) async {
+    if (item.type == 'video' && item.status == FileStatus.cloudOnly) {
+      await CloudVideo.stop();
+      if (!mounted) return;
+    }
     final onRecover = widget.onRecoverItem;
     if (onRecover == null) return;
     if (_pendingRecoverItems.contains(item.itemIndex)) return;
@@ -5634,7 +5639,17 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
             onInteractionEnd: _handleInteractionEnd,
             child: mediaContent,
           ),
-          if (it.hasMotion)
+          if (_isVideo &&
+              it.status == FileStatus.cloudOnly &&
+              it.cloudAssetId != null &&
+              widget.pageDistance == 0 &&
+              widget.onToggleSelect == null)
+            CloudVideo(
+              key: ValueKey((it.cloudAssetId, it.cloudDriveFileId)),
+              asset: it.cloudAssetId!,
+              file: it.cloudDriveFileId!,
+            )
+          else if (it.hasMotion)
             const Positioned(
               bottom: 110,
               left: 0,
