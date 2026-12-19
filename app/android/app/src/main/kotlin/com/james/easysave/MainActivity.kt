@@ -149,8 +149,26 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onPause() {
+        playback?.background()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        playback?.foreground()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        // UI_HIDDEN is sent on an ordinary Home press, without memory pressure.
+        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            playback?.stop("memory")
+        }
+        super.onTrimMemory(level)
+    }
+
     override fun onStop() {
-        playback?.stop()
+        playback?.background()
         if (receiverRegistered) {
             try {
                 unregisterReceiver(historyReceiver)

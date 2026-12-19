@@ -145,7 +145,7 @@ class DriveDataSourceTest {
         val data = ByteArray(3)
         assertThrows(PlaybackFailure::class.java) { ds.read(data, 0, 3) }
         assertArrayEquals(ByteArray(3), data)
-        assertEquals(3, calls.size)
+        assertEquals(2, calls.size)
         ds.close()
     }
 
@@ -173,8 +173,10 @@ class DriveDataSourceTest {
         }
         ds.open(spec)
         val data = ByteArray(3)
-        assertEquals("changed", assertThrows(PlaybackFailure::class.java) { ds.read(data, 0, 3) }.reason)
-        assertArrayEquals(ByteArray(3), data)
+        assertEquals(3, ds.read(data, 0, 3))
+        ds.close()
+        assertEquals("changed", assertThrows(PlaybackFailure::class.java) { ds.open(spec) }.reason)
+        assertEquals(1, calls.count { it.header("Range") != null })
         ds.close()
         ds.close()
         val before = calls.size

@@ -16,6 +16,10 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.*
 import io.flutter.view.TextureRegistry
 import okhttp3.OkHttpClient
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.Response
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.Executors
 
@@ -29,6 +33,22 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     private val events = EventChannel(engine.dartExecutor.binaryMessenger, "easysave/playback/events")
     private var sink: EventChannel.EventSink? = null
     @Volatile private var current: Session? = null
+    private var backgroundAt: Long? = null
+    private val timeout = Runnable { if (backgroundAt != null) stop("timeout") }
+
+    fun background() {
+        if (backgroundAt != null) return
+        backgroundAt = SystemClock.elapsedRealtime()
+        current?.pause("background")
+        main.postDelayed(timeout, 300_000L)
+    }
+
+    fun foreground() {
+        main.removeCallbacks(timeout)
+        val since = backgroundAt ?: return
+        backgroundAt = null
+        if (SystemClock.elapsedRealtime() - since >= 300_000L) stop("timeout")
+    }
 
     private fun wifi(): Network? {
         val n = cm.activeNetwork ?: return null
@@ -50,7 +70,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             when (call.method) {
                 "wifi" -> return@setMethodCallHandler result.success(wifi() != null)
                 "create" -> {
-                    stop()
+                    if (backgroundAt != null) return@setMethodCallHandler result.error("background", null, null)
+                    stop("replace")
                     val network = wifi() ?: return@setMethodCallHandler result.error("wifi", null, null)
                     val asset = call.argument<String>("asset").orEmpty()
                     val file = call.argument<String>("file").orEmpty()
@@ -63,13 +84,15 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                         session.start()
                         return@setMethodCallHandler result.success(session.surface.id())
                     } catch (_: Exception) {
-                        stop()
+                        stop("error")
                         return@setMethodCallHandler result.error("player", null, null)
                     }
                 }
-                "release" -> if (active != null) stop()
-                "pause" -> active?.player?.pause()
-                "play" -> active?.let { if (it.valid()) it.player.play() }
+                "release" -> if (active != null) stop(if (call.argument<String>("reason") == "timeout") "timeout" else "page")
+                "pause" -> active?.pause(if (call.argument<String>("reason") == "background") "background" else "user")
+                "play" -> if (backgroundAt == null) active?.resume()
+                "seek" -> call.argument<Number>("position")?.let { active?.seek(it.toLong()) }
+                "mute" -> active?.player?.volume = if (call.argument<Boolean>("muted") == true) 0f else 1f
                 else -> return@setMethodCallHandler result.notImplemented()
             }
             result.success(null)
@@ -77,16 +100,20 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events }
-    override fun onCancel(arguments: Any?) { sink = null; stop() }
+    override fun onCancel(arguments: Any?) { sink = null; stop("page") }
 
-    fun stop() {
+    fun stop(reason: String) {
         val old = current ?: return
         current = null
-        old.release()
+        if (reason == "timeout" || reason == "memory") {
+            sink?.success(mapOf("session" to old.id, "released" to true))
+        }
+        old.release(reason)
     }
 
     fun dispose() {
-        stop()
+        main.removeCallbacks(timeout)
+        stop("engine")
         worker.shutdownNow()
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
@@ -104,6 +131,39 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         private var first = false
         private var ratio = 1.0
         private var stream: DriveStream? = null
+        private var paused = false
+        private var pendingSeek: Long? = null
+
+        fun pause(reason: String) {
+            if (paused || current !== this) return
+            paused = true
+            stream?.pause()
+            player.pause()
+            DriveLog.d("$tag event=pause reason=$reason")
+            emit()
+        }
+
+        fun resume() {
+            if (!valid()) return
+            paused = false
+            pendingSeek?.let { player.seekTo(it) }
+            pendingSeek = null
+            stream?.resume()
+            player.play()
+            DriveLog.d("$tag event=resume reason=user")
+            emit()
+        }
+
+        fun seek(position: Long) {
+            if (!valid() || !player.isCurrentMediaItemSeekable || player.duration <= 0) return
+            val target = position.coerceIn(0L, player.duration)
+            // Media3 may seek in its buffer while paused. If it needs a new
+            // range the loader will wait at the stream gate until resume.
+            pendingSeek = null
+            player.seekTo(target)
+            emit()
+        }
+
         val surface = engine.renderer.createSurfaceProducer()
         val player = ExoPlayer.Builder(activity).build()
         private val listener = object : ConnectivityManager.NetworkCallback() {
@@ -155,6 +215,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     main.post {
                         if (!valid()) return@post
                         stream = source
+                        if (paused) source.pause()
                         val factory = ProgressiveMediaSource.Factory(DataSource.Factory { DriveDataSource(source) })
                             .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy() {
                                 override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo) =
@@ -162,7 +223,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                             })
                         player.setMediaSource(factory.createMediaSource(MediaItem.fromUri("playback:///clip.mp4")))
                         player.prepare()
-                        player.play()
+                        if (!paused) player.play()
                     }
                 } catch (e: Exception) {
                     main.post { fail((e as? PlaybackFailure)?.reason ?: "binding") }
@@ -173,6 +234,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         private fun resolve(): DriveStream {
             guard()
             val client = OkHttpClient.Builder().socketFactory(network.socketFactory)
+                .eventListenerFactory { PlaybackHttpLog(tag) }
                 .proxy(java.net.Proxy.NO_PROXY)
                 .dns(object : okhttp3.Dns {
                     override fun lookup(hostname: String): List<InetAddress> {
@@ -194,9 +256,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                 DriveStream(asset, file, auth.tokenProvider(checkAccess = ::guard), client, ::guard,
                     (remote?.size ?: done?.expectedSize)?.takeIf { it > 0 },
                     (remote?.md5 ?: done?.md5)?.takeIf { it.isNotBlank() },
-                    onChanged = { main.post { fail("changed") } }) {
-                    DriveLog.d("$tag event=http status=$it")
-                }
+                    onChanged = { main.post { fail("changed") } },
+                    onMetadata = { size -> DriveLog.d("$tag event=file sizeBytes=$size") })
             }
         }
 
@@ -209,8 +270,10 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         private fun emit(error: String? = null, ended: Boolean = false) {
             if (current !== this) return
             sink?.success(mapOf("session" to id, "first" to first, "ratio" to ratio,
-                "position" to player.currentPosition, "duration" to player.duration.coerceAtLeast(0),
-                "playing" to player.playWhenReady, "buffering" to (player.playbackState == Player.STATE_BUFFERING),
+                "position" to (pendingSeek ?: player.currentPosition), "duration" to player.duration.coerceAtLeast(0),
+                "playing" to (!paused && player.playWhenReady), "buffering" to (player.playbackState == Player.STATE_BUFFERING),
+                "buffered" to player.bufferedPosition, "seekable" to player.isCurrentMediaItemSeekable,
+                "muted" to (player.volume == 0f),
                 "error" to error, "ended" to ended))
         }
 
@@ -218,7 +281,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             if (current !== this) return
             DriveLog.w("$tag event=error type=$reason status=$status")
             emit(reason)
-            stop()
+            stop("error")
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -226,9 +289,15 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             fail(cause?.reason ?: "decoder", cause?.status ?: 0)
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady && !paused && current === this) pause("player")
+        }
+
         override fun onRenderedFirstFrame() {
             if (!first && valid()) {
                 first = true
+                val bitrate = player.videoFormat?.bitrate ?: -1
+                if (bitrate > 0) DriveLog.d("$tag event=format bitrate=$bitrate")
                 DriveLog.d("$tag event=first_frame elapsedMs=${SystemClock.elapsedRealtime() - started}")
                 emit()
             }
@@ -244,11 +313,15 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         override fun onPlaybackStateChanged(state: Int) {
             if (current !== this) return
             if (state == Player.STATE_BUFFERING) DriveLog.d("$tag event=buffer count=${++buffers}")
+            if (state == Player.STATE_ENDED) {
+                DriveLog.d("$tag event=end buffers=$buffers")
+                pause("ended")
+                pendingSeek = 0L
+            }
             emit(ended = state == Player.STATE_ENDED)
-            if (state == Player.STATE_ENDED) stop()
         }
 
-        fun release() {
+        fun release(reason: String) {
             main.removeCallbacks(this)
             stream?.cancel()
             runCatching { cm.unregisterNetworkCallback(listener) }
@@ -257,7 +330,32 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             player.clearVideoSurface()
             player.release()
             surface.release()
-            DriveLog.d("$tag event=end buffers=$buffers")
+            DriveLog.d("$tag event=release reason=$reason buffers=$buffers")
         }
+    }
+}
+
+// Each redirect and auth retry creates a separate Call. Do not log request
+// objects, HTTP headers, redirect targets or exception messages.
+private class PlaybackHttpLog(private val tag: String) : EventListener() {
+    private val start = SystemClock.elapsedRealtime()
+    private var status = 0
+    private var bytes = 0L
+
+    override fun responseHeadersEnd(call: Call, response: Response) {
+        status = response.code
+    }
+
+    override fun responseBodyEnd(call: Call, byteCount: Long) {
+        bytes = byteCount
+    }
+
+    override fun callEnd(call: Call) = report(call)
+    override fun callFailed(call: Call, ioe: IOException) = report(call)
+
+    private fun report(call: Call) {
+        val op = if (call.request().header("Range") == null) "meta" else "media"
+        val elapsed = SystemClock.elapsedRealtime() - start
+        DriveLog.d("$tag event=http op=$op status=$status bytes=$bytes elapsedMs=$elapsed")
     }
 }

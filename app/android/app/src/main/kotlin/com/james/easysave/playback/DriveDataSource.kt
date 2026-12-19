@@ -29,7 +29,7 @@ internal class DriveStream(
     private val expectedSize: Long? = null,
     private val expectedMd5: String? = null,
     private val onChanged: () -> Unit = {},
-    private val http: (Int) -> Unit = {},
+    private val onMetadata: (Long) -> Unit = {},
 ) {
     private val api = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
         .newBuilder().addPathSegment(file).build()
@@ -45,33 +45,100 @@ internal class DriveStream(
         require(!client.followRedirects && !client.retryOnConnectionFailure)
     }
 
+    // Loader threads wait here. A pause cancels even calls whose headers
+    // have already arrived and which have left OkHttp's dispatcher.
+    private val lock = Object()
+    @Volatile private var generation = 0L
+    private var paused = false
+    private val active = mutableSetOf<Call>()
+
+    fun pause() {
+        val calls = synchronized(lock) {
+            if (paused) return
+            paused = true
+            generation++
+            active.toList()
+        }
+        calls.forEach { it.cancel() }
+    }
+
+    fun resume() = synchronized(lock) {
+        paused = false
+        lock.notifyAll()
+    }
+
     fun cancel() {
         cancelled.set(true)
         authorization.cancel()
-        client.dispatcher.cancelAll()
-    }
-
-    fun guard() {
-        if (cancelled.get() || Thread.currentThread().isInterrupted) throw PlaybackFailure("cancelled")
-        checkAccess()
+        val calls = synchronized(lock) {
+            lock.notifyAll()
+            active.toList()
+        }
+        calls.forEach { it.cancel() }
     }
 
     inner class Reader {
         @Volatile private var closed = false
         @Volatile private var call: Call? = null
+        private var response: Response? = null
+        private var epoch = -1L
+        private var verifiedEpoch = -1L
 
         fun close() {
             closed = true
-            call?.cancel()
+            synchronized(lock) { lock.notifyAll() }
+            finish()
+        }
+
+        private fun finish() {
+            call?.let {
+                it.cancel()
+                synchronized(lock) { active.remove(it) }
+            }
+            call = null
+            response?.close()
+            response = null
         }
 
         fun check() {
-            if (closed) throw PlaybackFailure("cancelled")
-            guard()
+            // Network changes revoke the stream through the session callback.
+            // Avoid binder calls for every small MP4 extractor read.
+            if (closed || cancelled.get() || Thread.currentThread().isInterrupted)
+                throw PlaybackFailure("cancelled")
+        }
+
+        private fun awaitPlayback(): Long {
+            val value = synchronized(lock) {
+                while (paused && !closed && !cancelled.get()) lock.wait()
+                generation
+            }
+            check()
+            return value
+        }
+
+        private inline fun <T> whilePlaying(action: () -> T): T {
+            while (true) {
+                val current = awaitPlayback()
+                if (epoch != current) {
+                    finish()
+                    epoch = current
+                }
+                try {
+                    val result = action()
+                    check()
+                    if (generation == current) return result
+                } catch (e: IOException) {
+                    if (e is PlaybackFailure) throw e
+                    check()
+                    if (generation == current) throw e
+                }
+                finish()
+            }
         }
 
         private fun token(stale: String? = null): String {
             check()
+            checkAccess()
             return try {
                 runBlocking(authorization) {
                     if (stale == null) tokens.getAccessToken() else tokens.refreshAccessToken(stale)
@@ -92,6 +159,7 @@ internal class DriveStream(
             val visited = mutableSetOf<HttpUrl>()
             while (true) {
                 check()
+                checkAccess()
                 val authorized = url == start
                 if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() ||
                     url.password.isNotEmpty() || url.fragment != null ||
@@ -103,12 +171,18 @@ internal class DriveStream(
                     if (range != null) header("Range", range)
                 }.build()
                 val next = client.newCall(request)
-                call = next
+                synchronized(lock) {
+                    if (closed || cancelled.get()) throw PlaybackFailure("cancelled")
+                    if (paused || epoch != generation) throw IOException()
+                    call = next
+                    active.add(next)
+                }
                 check()
                 var refresh = false
-                next.execute().use { r ->
+                val r = next.execute()
+                try {
                     check()
-                    http(r.code)
+                    checkAccess()
                     when (r.code) {
                         301, 302, 303, 307, 308 -> {
                             val location = r.header("Location") ?: throw PlaybackFailure("redirect", r.code)
@@ -135,6 +209,12 @@ internal class DriveStream(
                             return result
                         }
                     }
+                } finally {
+                    if (response !== r) {
+                        r.close()
+                        synchronized(lock) { active.remove(next) }
+                        call = null
+                    }
                 }
                 if (refresh) {
                     bearer = token(bearer)
@@ -144,7 +224,9 @@ internal class DriveStream(
             }
         }
 
-        fun verify(): Revision = request(metadata, null) { r ->
+        fun open(): Revision = whilePlaying { verify() }
+
+        private fun verify(): Revision = request(metadata, null) { r ->
             if (r.code != 200) throw PlaybackFailure("http", r.code)
             val json = JSONObject(r.peekBody(65536).string())
             if (json.optBoolean("trashed")) throw PlaybackFailure("trashed")
@@ -165,27 +247,40 @@ internal class DriveStream(
                 onChanged()
                 throw PlaybackFailure("changed")
             }
+            if (revision == null) onMetadata(current.size)
             revision = current
+            verifiedEpoch = epoch
             current
         }
 
-        fun window(offset: Long, count: Int): ByteArray {
-            val before = verify()
-            val interval = "$offset-${offset + count - 1}"
-            val bytes = request(media, "bytes=$interval") { r ->
-                if (r.code != 206 || r.headers("Content-Range") != listOf("bytes $interval/${before.size}") ||
-                    r.headers("Content-Encoding").any { !it.equals("identity", true) } ||
-                    r.headers("Content-Length").let { it.isNotEmpty() && it != listOf(count.toString()) })
-                    throw PlaybackFailure("range", r.code)
+        fun read(buffer: ByteArray, start: Int, length: Int, offset: Long, remaining: Long): Int =
+            whilePlaying {
+                val r = response ?: openRange(offset, remaining)
                 val source = r.body.source()
-                if (!source.request(count.toLong())) throw PlaybackFailure("range", 206)
-                val data = source.readByteArray(count.toLong())
-                if (!source.exhausted()) throw PlaybackFailure("range", 206)
-                data
+                val count = minOf(length.toLong(), remaining).toInt()
+                val n = source.read(buffer, start, count)
+                if (n <= 0) throw PlaybackFailure("range", 206)
+                if (n.toLong() == remaining) {
+                    if (!source.exhausted()) throw PlaybackFailure("range", 206)
+                    finish()
+                }
+                n
             }
-            // No assumption that the metadata ETag also describes alt=media.
-            verify()
-            return bytes
+
+        private fun openRange(offset: Long, remaining: Long): Response {
+            // Drive 206 responses have no revision validator. Recheck once
+            // when resuming an interrupted HTTP stream, never per buffer.
+            val file = if (verifiedEpoch != epoch) verify() else revision ?: throw PlaybackFailure("binding")
+            val interval = "$offset-${offset + (remaining - 1)}"
+            return request(media, "bytes=$interval") { r ->
+                if (r.code != 206 || r.headers("Content-Range") != listOf("bytes $interval/${file.size}") ||
+                    r.headers("Content-Encoding").any { !it.equals("identity", true) } ||
+                    r.headers("Content-Length").let { it.isNotEmpty() && it != listOf(remaining.toString()) } ||
+                    r.body.contentLength().let { it >= 0 && it != remaining })
+                    throw PlaybackFailure("range", r.code)
+                response = r
+                r
+            }
         }
     }
 }
@@ -195,8 +290,6 @@ internal class DriveDataSource(private val stream: DriveStream) : BaseDataSource
     private var uri: Uri? = null
     private var offset = 0L
     private var remaining = 0L
-    private var bytes = ByteArray(0)
-    private var cursor = 0
 
     private inline fun <T> sanitized(block: () -> T): T = try {
         block()
@@ -212,7 +305,7 @@ internal class DriveDataSource(private val stream: DriveStream) : BaseDataSource
         transferInitializing(dataSpec)
         val active = stream.Reader()
         reader = active
-        val size = active.verify().size
+        val size = active.open().size
         offset = dataSpec.position
         if (offset > size) throw DataSourceException(androidx.media3.common.PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
         remaining = size - offset
@@ -230,14 +323,7 @@ internal class DriveDataSource(private val stream: DriveStream) : BaseDataSource
         val active = reader ?: throw PlaybackFailure("cancelled")
         active.check()
         if (remaining == 0L) return C.RESULT_END_OF_INPUT
-        if (cursor == bytes.size) {
-            bytes = active.window(this.offset, minOf(remaining, 1048576L).toInt())
-            cursor = 0
-        }
-        active.check()
-        val n = minOf(length, bytes.size - cursor)
-        bytes.copyInto(buffer, offset, cursor, cursor + n)
-        cursor += n
+        val n = active.read(buffer, offset, length, this.offset, remaining)
         this.offset += n
         remaining -= n
         bytesTransferred(n)
@@ -247,8 +333,6 @@ internal class DriveDataSource(private val stream: DriveStream) : BaseDataSource
     override fun close() {
         reader?.close()
         reader = null
-        bytes = ByteArray(0)
-        cursor = 0
         if (uri != null) {
             uri = null
             transferEnded()
