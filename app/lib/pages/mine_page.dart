@@ -101,6 +101,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   Set<String> _lastExpired = const {};
   bool _pendingBubbleEnable = false;
   int _tagCount = 0;
+  static const _playback = MethodChannel('easysave/playback');
+  int? _playbackBytes;
+  int _cacheRequest = 0;
   bool _runningRestoreDryRun = false;
   CatalogSyncProgress? _restoreDryRunProgress;
   RestoreDryRunResult? _restoreDryRunResult;
@@ -116,6 +119,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _lastExpired = LoginExpiredBus.expired.value;
     _load();
+    if (widget.isActive) unawaited(_refreshPlaybackCache());
     LoginExpiredBus.expired.addListener(_onExpired);
     // Reconcile the bubble toggle with the actual service state on first frame
     // (covers a cold start where the bubble was closed via drag elsewhere).
@@ -130,6 +134,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   void didUpdateWidget(covariant MinePage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.isActive && !oldWidget.isActive) {
+      unawaited(_refreshPlaybackCache());
       unawaited(_loadTagCount());
     }
   }
@@ -547,6 +552,27 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     if (result != null && result.isNotEmpty && mounted) {
       setState(() => onSave(result));
       await _saveSettings();
+    }
+  }
+
+  Future<void> _refreshPlaybackCache({bool clear = false}) async {
+    final request = ++_cacheRequest;
+    int? bytes;
+    try {
+      bytes = await _playback.invokeMethod<int>(
+        clear ? 'clearPlaybackCache' : 'playbackCacheSize',
+      );
+    } on PlatformException {
+      bytes = null;
+    } on MissingPluginException {
+      bytes = null;
+    }
+    if (!mounted || request != _cacheRequest) return;
+    setState(() => _playbackBytes = bytes);
+    if (clear) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(bytes == 0 ? '视频播放缓存已清除' : '视频播放缓存清除失败')),
+      );
     }
   }
 
@@ -1172,6 +1198,13 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   onTap: _backfillMetadata,
                 ),
                 ListTile(title: const Text('清除缓存'), onTap: _clearCache),
+                ListTile(
+                  title: const Text('清除视频播放缓存'),
+                  subtitle: Text(_playbackBytes == null
+                      ? '上限 128 MiB'
+                      : '已用 ${_formatBytes(_playbackBytes!)} · 上限 128 MiB'),
+                  onTap: () => _refreshPlaybackCache(clear: true),
+                ),
                 ListTile(
                   title: const Text('导出日志'),
                   subtitle: const Text('调试用：把脱敏后的运行日志复制到可读取目录'),

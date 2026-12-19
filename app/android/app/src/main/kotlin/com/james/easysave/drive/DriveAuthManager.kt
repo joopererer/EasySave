@@ -166,12 +166,14 @@ class DriveAuthManager private constructor(context: Context) {
             val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
             val email = googleCred.id
             val displayName = googleCred.displayName
+            val switched = email != getStoredEmail()
             tokenCache.invalidate()
             prefs.edit()
                 .putString(KEY_ACCOUNT_EMAIL, email)
                 .putString(KEY_DISPLAY_NAME, displayName)
                 .putBoolean(KEY_NEEDS_REAUTH, false)
                 .apply()
+            if (switched) clearPlaybackCache()
             val masked = DriveLog.maskEmail(email)
             DriveLog.d("[DRIVE] signIn success account=$masked")
             return DriveSignInResult(maskedEmail = masked, displayName = displayName)
@@ -193,7 +195,16 @@ class DriveAuthManager private constructor(context: Context) {
             DriveLog.w("[DRIVE] clearCredentialState error=${t.javaClass.simpleName}")
         }
         prefs.edit().clear().apply()
+        clearPlaybackCache()
         DriveLog.d("[DRIVE] signed out (local only)")
+    }
+
+    private suspend fun clearPlaybackCache() = kotlinx.coroutines.withContext(
+        kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.NonCancellable
+    ) {
+        if (!com.james.easysave.playback.PlaybackCache.get(appContext).clear()) {
+            DriveLog.w("[PLAYBACK] event=cache clear_failed")
+        }
     }
 
     /**

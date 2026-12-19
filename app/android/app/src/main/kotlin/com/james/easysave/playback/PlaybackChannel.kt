@@ -68,6 +68,19 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             val id = call.argument<Number>("session")?.toLong()
             val active = current?.takeIf { it.id == id }
             when (call.method) {
+                "playbackCacheSize", "clearPlaybackCache" -> {
+                    worker.execute {
+                        try {
+                            val cache = PlaybackCache.get(activity)
+                            if (call.method == "clearPlaybackCache" && !cache.clear()) throw IOException()
+                            val bytes = cache.size()
+                            main.post { result.success(bytes) }
+                        } catch (_: Exception) {
+                            main.post { result.error("cache", null, null) }
+                        }
+                    }
+                    return@setMethodCallHandler
+                }
                 "wifi" -> return@setMethodCallHandler result.success(wifi() != null)
                 "create" -> {
                     if (backgroundAt != null) return@setMethodCallHandler result.error("background", null, null)
@@ -258,7 +271,9 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     (remote?.size ?: done?.expectedSize)?.takeIf { it > 0 },
                     (remote?.md5 ?: done?.md5)?.takeIf { it.isNotBlank() },
                     onChanged = { main.post { fail("changed") } },
-                    onMetadata = { size -> DriveLog.d("$tag event=file sizeBytes=$size") })
+                    onMetadata = { size -> DriveLog.d("$tag event=file sizeBytes=$size") },
+                    cache = PlaybackCache.get(activity).session(account ?: throw PlaybackFailure("auth"), file),
+                    onCache = { state, bytes -> DriveLog.d("$tag event=cache $state bytes=$bytes") })
             }
         }
 
@@ -359,6 +374,8 @@ private class PlaybackHttpLog(private val tag: String) : EventListener() {
     private fun report(call: Call) {
         val op = if (call.request().header("Range") == null) "meta" else "media"
         val elapsed = SystemClock.elapsedRealtime() - start
+        // responseBodyEnd may never fire when a loader is interrupted.
+        bytes = maxOf(bytes, call.request().tag(java.util.concurrent.atomic.AtomicLong::class.java)?.get() ?: 0L)
         DriveLog.d("$tag event=http op=$op status=$status bytes=$bytes elapsedMs=$elapsed")
     }
 }

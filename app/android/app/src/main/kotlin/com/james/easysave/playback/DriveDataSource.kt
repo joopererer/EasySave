@@ -14,6 +14,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal class PlaybackFailure(val reason: String, val status: Int = 0) : IOException(reason)
 
@@ -30,6 +31,8 @@ internal class DriveStream(
     private val expectedMd5: String? = null,
     private val onChanged: () -> Unit = {},
     private val onMetadata: (Long) -> Unit = {},
+    private val cache: PlaybackCache.Session? = null,
+    private val onCache: (String, Long) -> Unit = { _, _ -> },
 ) {
     private val api = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
         .newBuilder().addPathSegment(file).build()
@@ -83,14 +86,38 @@ internal class DriveStream(
         private var response: Response? = null
         private var epoch = -1L
         private var verifiedEpoch = -1L
+        private var disk = cache
+        private var cached: ByteArray? = null
+        private var cursor = 0
+        private var rangeLeft = 0L
+        private var staged: ByteArray? = null
+        private var filled = 0
+        private var hits = 0L
+        private var missed = false
+        private var reported = false
 
         fun close() {
             closed = true
             synchronized(lock) { lock.notifyAll() }
             finish()
+            reportCache()
+        }
+
+        private fun reportCache() {
+            if (cache == null || reported || (hits == 0L && !missed)) return
+            reported = true
+            onCache(when {
+                hits == 0L -> "miss"
+                missed -> "partial"
+                else -> "hit"
+            }, hits)
         }
 
         private fun finish() {
+            cached = null
+            staged = null
+            filled = 0
+            rangeLeft = 0
             call?.let {
                 it.cancel()
                 synchronized(lock) { active.remove(it) }
@@ -168,7 +195,10 @@ internal class DriveStream(
                     !visited.add(url) || visited.size > 6) throw PlaybackFailure("redirect")
                 val request = Request.Builder().url(url).header("Accept-Encoding", "identity").apply {
                     if (authorized) header("Authorization", "Bearer $bearer")
-                    if (range != null) header("Range", range)
+                    if (range != null) {
+                        header("Range", range)
+                        tag(AtomicLong::class.java, AtomicLong())
+                    }
                 }.build()
                 val next = client.newCall(request)
                 synchronized(lock) {
@@ -239,6 +269,11 @@ internal class DriveStream(
             val current = Revision(json.optString("version").toLongOrNull() ?: 0,
                 json.optString("size").toLongOrNull() ?: 0, json.optString("headRevisionId"),
                 json.optString("md5Checksum"))
+            try {
+                disk?.bind(current)
+            } catch (_: IOException) {
+                disk = null
+            }
             if (current.version <= 0 || current.size <= 0 ||
                 (revision != null && revision != current) ||
                 (expectedSize != null && expectedSize != current.size) ||
@@ -255,17 +290,68 @@ internal class DriveStream(
 
         fun read(buffer: ByteArray, start: Int, length: Int, offset: Long, remaining: Long): Int =
             whilePlaying {
-                val r = response ?: openRange(offset, remaining)
+                if (verifiedEpoch != epoch) verify()
+                if (rangeLeft == 0L) {
+                    val slice = try {
+                        disk?.lookup(offset, remaining)
+                    } catch (_: IOException) {
+                        disk = null
+                        null
+                    }
+                    rangeLeft = slice?.length ?: remaining
+                    cached = slice?.bytes
+                    cursor = 0
+                    if (cached == null) {
+                        missed = true
+                        if (rangeLeft == remaining) reportCache()
+                    }
+                }
+                val count = minOf(length.toLong(), rangeLeft).toInt()
+                cached?.let {
+                    it.copyInto(buffer, start, cursor, cursor + count)
+                    cursor += count
+                    hits += count
+                    if (count.toLong() == remaining) reportCache()
+                    rangeLeft -= count
+                    if (rangeLeft == 0L) cached = null
+                    return@whilePlaying count
+                }
+                val r = response ?: openRange(offset, rangeLeft)
                 val source = r.body.source()
-                val count = minOf(length.toLong(), remaining).toInt()
                 val n = source.read(buffer, start, count)
                 if (n <= 0) throw PlaybackFailure("range", 206)
-                if (n.toLong() == remaining) {
-                    if (!source.exhausted()) throw PlaybackFailure("range", 206)
-                    finish()
-                }
+                r.request.tag(AtomicLong::class.java)?.addAndGet(n.toLong())
+                if (n.toLong() == rangeLeft && !source.exhausted()) throw PlaybackFailure("range", 206)
+                check()
+                if (disk != null) stage(buffer, start, n, offset)
+                rangeLeft -= n
+                if (rangeLeft == 0L) finish()
                 n
             }
+
+        // Keep the HTTP response open across disk blocks. A short read,
+        // pause or cancellation discards only the unfinished block.
+        private fun stage(data: ByteArray, start: Int, n: Int, offset: Long) {
+            var copied = 0
+            while (copied < n) {
+                val block = staged ?: ByteArray(minOf(PlaybackCache.BLOCK.toLong(), rangeLeft - copied).toInt())
+                    .also { staged = it }
+                val take = minOf(n - copied, block.size - filled)
+                data.copyInto(block, filled, start + copied, start + copied + take)
+                copied += take
+                filled += take
+                if (filled == block.size) {
+                    try {
+                        disk?.store(offset + copied - filled, block)
+                    } catch (_: IOException) {
+                        disk = null
+                        return
+                    }
+                    staged = null
+                    filled = 0
+                }
+            }
+        }
 
         private fun openRange(offset: Long, remaining: Long): Response {
             // Drive 206 responses have no revision validator. Recheck once
