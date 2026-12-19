@@ -175,6 +175,7 @@
 - [ ] **技术债（测试清理）** 每轮全量测试有一个测试的内存 SQLite 要等 8 秒超时才关闭（`[TEST_CLEANUP] type=sqlite`），找出是哪个测试留下了未完成的操作。
 
 - [ ] **技术债（172-3）** Flutter 全量测试耗时波动大（同一文件两轮相差 4 到 10 倍），`v111_batch3_scroll_position_test` 平均约 100 秒。
+      - [ ] Build 181 首轮全量测试中，`v111_batch3_scroll_position_test.dart:488` 的 `a shrinking list lands at the top, never at the end` 偶发失败，报 `Expected: 2, Actual: 1`（`the records are gone`）。失败发生在记录数断言，尚未检查滚动位置。用例单独串行复测，181 工作区和 Build 180（`b4ce4ae`）均为 10/10 通过。按既有不稳定测试跟踪，待排查异步刷新与断言的时序。
 
 - [ ] **技术债（对负载敏感的测试）**：以下测试在高负载下（如 v1.16.0 发布门禁全量 `flutter test` 用时 7m39s）偶发超时，单独运行全部通过，后续需继续排查固定等待或共享状态：
       - [x] `v115_preview_hd_cache_test`（v1.16.1 改为事件/完成信号驱动，移除 3s 墙钟轮询）；
