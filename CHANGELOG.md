@@ -5,6 +5,24 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-18
+
+### 新增 / Added
+
+- 「已保存」可搜索标题、作者、正文、话题和文件名，结果高亮关键词，摘要显示命中上下文。
+  Search Saved by title, author, caption, topic or filename. Results highlight matches and show the surrounding text.
+- 下载时可选帖子标签，原生面板也能选已有标签。支持批量编辑和管理标签，标签可同步到 Google Drive，恢复前可查看带标签的帖子数。
+  Choose tags when downloading, including existing tags in the native panel. Manage tags, edit them in bulk, sync them to Google Drive and preview the tagged post count before restoring.
+
+### 改进与修复 / Changed and Fixed
+
+- 统一操作配色，修复悬浮球任务结束时的进度显示。重新下载本机已有内容前会先确认。
+  Actions use consistent colors. The floating button now shows final progress correctly. EasySave asks before downloading local items again.
+- 实况照片的图片和视频成对恢复，释放空间时加强整组检查。查看云端图片不再向来源平台请求视频。
+  Restore both parts of a Live Photo together and check the pair before freeing space. Viewing cloud photos no longer requests videos from the source platform.
+- 改进高清预览缓存和占位图比例，隐藏诊断日志中的链接、路径和帖子标识。
+  Improved HD preview caching and placeholder sizing. Diagnostic logs redact links, paths and post IDs.
+
 ## [1.16.1] - 2026-12-12
 
 ### 新增 / Added
