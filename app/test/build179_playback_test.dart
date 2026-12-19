@@ -40,7 +40,13 @@ void main() {
     await start(tester);
     expect(calls, ['wifi']);
     expect(find.text('请连接 Wi-Fi 后播放'), findsOneWidget);
-    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(find.byTooltip('播放云端视频'), findsOneWidget);
+    expect(tester.widget<SnackBar>(find.byType(SnackBar)).shape, isA<StadiumBorder>());
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(find.text('请连接 Wi-Fi 后播放'), findsNothing);
+    expect(calls, ['wifi']);
   });
 
   testWidgets('Wi-Fi shows texture and progress, pauses and releases on exit', (

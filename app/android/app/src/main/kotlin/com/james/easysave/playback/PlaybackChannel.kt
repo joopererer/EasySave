@@ -157,6 +157,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         fun seek(position: Long) {
             if (!valid() || !player.isCurrentMediaItemSeekable || player.duration <= 0) return
             val target = position.coerceIn(0L, player.duration)
+            DriveLog.d("$tag event=seek reason=user positionMs=$target")
             // Media3 may seek in its buffer while paused. If it needs a new
             // range the loader will wait at the stream gate until resume.
             pendingSeek = null
@@ -285,6 +286,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            // A socket failure can beat the network callback on Wi-Fi loss.
+            if (!valid()) return
             val cause = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<PlaybackFailure>().firstOrNull()
             fail(cause?.reason ?: "decoder", cause?.status ?: 0)
         }

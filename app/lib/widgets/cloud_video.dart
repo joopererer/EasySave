@@ -3,14 +3,19 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../services/network_status.dart';
 import 'gallery_video_controls.dart';
 
 class CloudVideo extends StatefulWidget {
-  const CloudVideo({super.key, required this.asset, required this.file});
+  const CloudVideo({
+    super.key,
+    required this.asset,
+    required this.file,
+    this.hasThumbStrip = false,
+  });
 
   final String asset;
   final String file;
+  final bool hasThumbStrip;
 
   static _CloudVideoState? _active;
   static Future<void> stop() async {
@@ -37,17 +42,18 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   Timer? _timeout;
   final _elapsed = Stopwatch();
 
-  void _networkChanged() {
-    if (_error == 'wifi' && NetworkStatus.instance.networkType == 'wifi') {
-      unawaited(_recheckWifi());
-    }
-  }
-
-  Future<void> _recheckWifi() async {
-    final available = await _methods.invokeMethod<bool>('wifi');
-    if (mounted && _error == 'wifi' && available == true) {
-      setState(() => _error = null);
-    }
+  void _showWifiHint() {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.removeCurrentSnackBar();
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text('请连接 Wi-Fi 后播放', textAlign: TextAlign.center),
+        duration: Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+        shape: StadiumBorder(),
+        width: 220,
+      ),
+    );
   }
 
   Future<void> _command(
@@ -79,7 +85,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    NetworkStatus.instance.addListener(_networkChanged);
   }
 
   @override
@@ -92,7 +97,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       }
       _elapsed.stop();
       _elapsed.reset();
-      if (_error == 'wifi') unawaited(_recheckWifi());
     } else if (!_background) {
       _background = true;
       _pause('background');
@@ -108,7 +112,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    NetworkStatus.instance.removeListener(_networkChanged);
     _timeout?.cancel();
     unawaited(_finish(disposing: true));
     super.dispose();
@@ -127,7 +130,8 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     _timeout?.cancel();
     _paused = false;
     _state = const {};
-    _error = error;
+    _error = error == 'wifi' ? null : error;
+    if (error == 'wifi' && mounted && !disposing) _showWifiHint();
     unawaited(_subscription?.cancel());
     _subscription = null;
     if (!disposing && mounted) setState(() {});
@@ -155,7 +159,8 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       if (wifi != true) {
         _session = null;
         CloudVideo._active = null;
-        setState(() => _error = 'wifi');
+        setState(() {});
+        _showWifiHint();
         return;
       }
       _subscription = _events.listen(
@@ -190,7 +195,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   }
 
   String get _message => switch (_error) {
-    'wifi' => '请连接 Wi-Fi 后播放',
     'auth' => '请重新连接 Google Drive',
     'binding' => '暂时找不到云端备份，请刷新后重试',
     'changed' => '云端文件已更新，请重新播放',
@@ -218,12 +222,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         ),
       ),
     );
-    if (_error == 'wifi') {
-      return GestureDetector(onTap: _recheckWifi, child: message);
-    }
     Duration time(String key) =>
         Duration(milliseconds: _state[key] as int? ?? 0);
     return GalleryVideoControls(
+      hasThumbStrip: widget.hasThumbStrip,
       ready: first,
       playLabel: _session == null ? '播放云端视频' : '继续播放',
       loading: !first || _state['buffering'] == true,

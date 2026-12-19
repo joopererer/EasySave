@@ -4,6 +4,11 @@ import 'package:flutter/material.dart';
 
 /// Shared full-screen controls. Dragging previews locally and commits one seek.
 class GalleryVideoControls extends StatefulWidget {
+  static const double thumbnailHeight = 56;
+  // Bottom action row (48) + its vertical padding (8 + 12).
+  static const double actionHeight = 68;
+  static const double barSpace = 76;
+
   const GalleryVideoControls({
     super.key,
     required this.child,
@@ -20,10 +25,12 @@ class GalleryVideoControls extends StatefulWidget {
     this.playLabel = '继续播放',
     this.loading = false,
     this.ready = true,
+    this.hasThumbStrip = false,
   });
 
   final Widget child;
   final bool playing, muted, loading, ready;
+  final bool hasThumbStrip;
   final Duration position, duration, buffered;
   final VoidCallback onPlay, onPause, onMute;
   final ValueChanged<Duration>? onSeek;
@@ -165,9 +172,15 @@ class _GalleryVideoControlsState extends State<GalleryVideoControls> {
           ),
         if (widget.ready && _visible)
           Positioned(
-            bottom: 100,
+            bottom:
+                GalleryVideoControls.actionHeight +
+                8 +
+                (widget.hasThumbStrip
+                    ? GalleryVideoControls.thumbnailHeight
+                    : 0),
             left: 16,
-            right: 16,
+            // 15 dp outer margin + 29 dp cloud/info buttons + 12 dp gap.
+            right: 56,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               decoration: BoxDecoration(

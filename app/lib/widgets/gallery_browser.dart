@@ -2910,17 +2910,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                   bottom: 0,
                   left: 0,
                   right: 0,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: [
-                          Colors.black.withValues(alpha: 0.85),
-                          Colors.transparent,
-                        ],
-                      ),
-                    ),
+                  child: _BottomScrim(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -2970,10 +2960,18 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                             },
                           ),
                         ],
+                        // Expanded pills can span the whole screen. Collapsed
+                        // icons fit beside the video controls in the right rail.
+                        if (currentItem?.type == 'video' &&
+                            (!_infoCollapsed ||
+                                (currentItem?.status == FileStatus.cloudOnly &&
+                                    widget.onRecoverItem != null &&
+                                    !_cloudPillCollapsed)))
+                          const SizedBox(height: GalleryVideoControls.barSpace),
                         // Thumbnails strip
                         if (_items.length > 1)
                           SizedBox(
-                            height: 56,
+                            height: GalleryVideoControls.thumbnailHeight,
                             child: ListView.builder(
                               controller: _thumbController,
                               scrollDirection: Axis.horizontal,
@@ -3105,6 +3103,32 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       ),
     );
   }
+}
+
+/// Only the actual footer buttons should receive events above the PageView.
+class _BottomScrim extends StatelessWidget {
+  const _BottomScrim({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    children: [
+      Positioned.fill(
+        child: IgnorePointer(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.bottomCenter,
+                end: Alignment.topCenter,
+                colors: [Colors.black.withValues(alpha: 0.85), Colors.transparent],
+              ),
+            ),
+          ),
+        ),
+      ),
+      child,
+    ],
+  );
 }
 
 /// What the 「更多」 menu keeps once the bar cannot fit them all.
@@ -4460,6 +4484,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     if (it.asset == null && it.cloudDriveFileId != null) {
       return _CloudOnlyDriveView(
         item: it,
+        hasThumbStrip: widget.hasThumbStrip,
         pageDistance: widget.pageDistance,
         onZoomChanged: widget.onZoomChanged,
         onToggleSelect: widget.selectionMode ? widget.onToggleSelect : null,
@@ -4683,6 +4708,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
             ),
           ),
           builder: (context, value, child) => GalleryVideoControls(
+            hasThumbStrip: widget.hasThumbStrip,
             playing: value.isPlaying,
             muted: value.volume == 0,
             position: value.position,
@@ -5320,6 +5346,7 @@ Widget previewMoreButton() {
 class _CloudOnlyDriveView extends StatefulWidget {
   const _CloudOnlyDriveView({
     required this.item,
+    required this.hasThumbStrip,
     required this.pageDistance,
     required this.onZoomChanged,
     required this.onToggleSelect,
@@ -5332,6 +5359,7 @@ class _CloudOnlyDriveView extends StatefulWidget {
   });
 
   final GalleryBrowserItem item;
+  final bool hasThumbStrip;
   final int pageDistance;
   final ValueChanged<bool>? onZoomChanged;
   final VoidCallback? onToggleSelect;
@@ -5539,6 +5567,7 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
               widget.pageDistance == 0 &&
               widget.onToggleSelect == null)
             CloudVideo(
+              hasThumbStrip: widget.hasThumbStrip,
               key: ValueKey((it.cloudAssetId, it.cloudDriveFileId)),
               asset: it.cloudAssetId!,
               file: it.cloudDriveFileId!,
