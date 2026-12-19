@@ -39,7 +39,8 @@ void main() {
     wifi = false;
     await start(tester);
     expect(calls, ['wifi']);
-    expect(find.text('请连接 Wi-Fi 后播放（下个版本支持移动数据确认）'), findsOneWidget);
+    expect(find.text('请连接 Wi-Fi 后播放'), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
   });
 
   testWidgets('Wi-Fi shows texture and progress, pauses and releases on exit', (
@@ -62,20 +63,24 @@ void main() {
     );
     await tester.pump();
     expect(find.byType(Texture), findsOneWidget);
-    expect(find.text('0:02 / 1:01'), findsOneWidget);
+    final progress = tester.widgetList<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).last;
+    expect(progress.value, closeTo(2 / 61, 0.0001));
+    expect(progress.color, const Color(0xFFFF2442));
+    expect(find.byIcon(Icons.volume_up), findsOneWidget);
+    expect(find.byIcon(Icons.close), findsNothing);
     await tester.tap(find.byTooltip('暂停'));
     await tester.pumpWidget(const SizedBox());
     expect(calls, ['wifi', 'create', 'pause', 'release']);
   });
 
-  testWidgets('background cancels a pending first frame', (tester) async {
+  testWidgets('background pauses a pending first frame until manual resume', (tester) async {
     wifi = true;
     await start(tester);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
-    expect(calls, ['wifi', 'create', 'release']);
-    expect(find.byTooltip('播放云端视频'), findsOneWidget);
+    expect(calls, ['wifi', 'create', 'pause']);
+    expect(find.byTooltip('继续播放'), findsOneWidget);
   });
 }

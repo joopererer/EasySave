@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/network_status.dart';
+import 'gallery_video_controls.dart';
+
 class CloudVideo extends StatefulWidget {
   const CloudVideo({super.key, required this.asset, required this.file});
 
@@ -29,37 +32,109 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   int? _texture;
   Map<dynamic, dynamic> _state = const {};
   String? _error;
+  bool _background = false;
+  bool _paused = false;
+  Timer? _timeout;
+  final _elapsed = Stopwatch();
+
+  void _networkChanged() {
+    if (_error == 'wifi' && NetworkStatus.instance.networkType == 'wifi') {
+      unawaited(_recheckWifi());
+    }
+  }
+
+  Future<void> _recheckWifi() async {
+    final available = await _methods.invokeMethod<bool>('wifi');
+    if (mounted && _error == 'wifi' && available == true) {
+      setState(() => _error = null);
+    }
+  }
+
+  Future<void> _command(
+    String method, [
+    Map<String, Object> args = const {},
+  ]) async {
+    final id = _session;
+    if (id == null) return;
+    await _methods.invokeMethod<void>(method, {'session': id, ...args});
+  }
+
+  void _pause(String reason) {
+    if (_session == null || _paused) return;
+    setState(() => _paused = true);
+    unawaited(_command('pause', {'reason': reason}));
+  }
+
+  void _play() {
+    if (_background) return;
+    if (_session == null) {
+      unawaited(_start());
+    } else {
+      setState(() => _paused = false);
+      unawaited(_command('play'));
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    NetworkStatus.instance.addListener(_networkChanged);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) unawaited(_finish());
+    if (state == AppLifecycleState.resumed) {
+      _background = false;
+      _timeout?.cancel();
+      if (_elapsed.elapsed >= const Duration(minutes: 5)) {
+        unawaited(_finish(reason: 'timeout'));
+      }
+      _elapsed.stop();
+      _elapsed.reset();
+      if (_error == 'wifi') unawaited(_recheckWifi());
+    } else if (!_background) {
+      _background = true;
+      _pause('background');
+      if (_session != null) {
+        _elapsed.start();
+        _timeout = Timer(const Duration(minutes: 5), () {
+          if (_background) unawaited(_finish(reason: 'timeout'));
+        });
+      }
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    NetworkStatus.instance.removeListener(_networkChanged);
+    _timeout?.cancel();
     unawaited(_finish(disposing: true));
     super.dispose();
   }
 
-  Future<void> _finish({String? error, bool disposing = false}) async {
+  Future<void> _finish({
+    String? error,
+    bool disposing = false,
+    String reason = 'page',
+  }) async {
     final id = _session;
     if (id == null) return;
     if (CloudVideo._active == this) CloudVideo._active = null;
     _session = null;
     _texture = null;
+    _timeout?.cancel();
+    _paused = false;
     _state = const {};
     _error = error;
     unawaited(_subscription?.cancel());
     _subscription = null;
     if (!disposing && mounted) setState(() {});
-    await _methods.invokeMethod<void>('release', {'session': id});
+    await _methods.invokeMethod<void>('release', {
+      'session': id,
+      'reason': reason,
+    });
   }
 
   Future<void> _start() async {
@@ -73,6 +148,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     try {
       final wifi = await _methods.invokeMethod<bool>('wifi');
       if (_session != id) return;
+      if (_background || _paused) {
+        await _finish(reason: 'uncreated');
+        return;
+      }
       if (wifi != true) {
         _session = null;
         CloudVideo._active = null;
@@ -82,7 +161,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _subscription = _events.listen(
         (event) {
           if (_session != id || event is! Map || event['session'] != id) return;
-          if (event['error'] != null || event['ended'] == true) {
+          if (event['error'] != null || event['released'] == true) {
             unawaited(_finish(error: event['error'] as String?));
           } else {
             setState(() => _state = event);
@@ -98,7 +177,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         'file': widget.file,
       });
       if (_session != id) {
-        await _methods.invokeMethod<void>('release', {'session': id});
+        await _methods.invokeMethod<void>('release', {
+          'session': id,
+          'reason': 'late',
+        });
         return;
       }
       setState(() => _texture = texture);
@@ -107,11 +189,8 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     }
   }
 
-  String _time(int ms) =>
-      '${ms ~/ 60000}:${(ms ~/ 1000 % 60).toString().padLeft(2, '0')}';
-
   String get _message => switch (_error) {
-    'wifi' => '请连接 Wi-Fi 后播放（下个版本支持移动数据确认）',
+    'wifi' => '请连接 Wi-Fi 后播放',
     'auth' => '请重新连接 Google Drive',
     'binding' => '暂时找不到云端备份，请刷新后重试',
     'changed' => '云端文件已更新，请重新播放',
@@ -125,97 +204,53 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final first = _texture != null && _state['first'] == true;
-    final playing = _state['playing'] == true;
-    final id = _session;
-    final position = _state['position'] as int? ?? 0;
-    final duration = _state['duration'] as int? ?? 0;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (first)
-          ColoredBox(
-            color: Colors.black,
-            child: Center(
-              child: AspectRatio(
-                aspectRatio: (_state['ratio'] as num).toDouble(),
-                child: Texture(textureId: _texture!),
-              ),
-            ),
-          ),
-        Align(
-          alignment: first ? const Alignment(0, .48) : Alignment.center,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: Colors.black87,
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_error != null)
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      _message,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white),
-                    ),
-                  ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (id == null)
-                      IconButton(
-                        tooltip: '播放云端视频',
-                        onPressed: _start,
-                        icon: const Icon(
-                          Icons.play_arrow,
-                          size: 36,
-                          color: Colors.white,
-                        ),
-                      )
-                    else ...[
-                      if (!first || _state['buffering'] == true)
-                        const Padding(
-                          padding: EdgeInsets.all(12),
-                          child: SizedBox.square(
-                            dimension: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                      if (first) ...[
-                        IconButton(
-                          tooltip: playing ? '暂停' : '继续播放',
-                          onPressed: () => _methods.invokeMethod<void>(
-                            playing ? 'pause' : 'play',
-                            {'session': id},
-                          ),
-                          icon: Icon(
-                            playing ? Icons.pause : Icons.play_arrow,
-                            color: Colors.white,
-                          ),
-                        ),
-                        Text(
-                          '${_time(position)} / ${_time(duration)}',
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                      ],
-                      IconButton(
-                        tooltip: '关闭播放',
-                        onPressed: () => _finish(),
-                        icon: const Icon(Icons.close, color: Colors.white),
-                      ),
-                    ],
-                  ],
-                ),
-              ],
-            ),
+    final playing = !_paused && _session != null && _state['playing'] != false;
+    final message = Center(
+      child: ColoredBox(
+        color: Colors.black54,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Text(
+            _message,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white),
           ),
         ),
-      ],
+      ),
+    );
+    if (_error == 'wifi') {
+      return GestureDetector(onTap: _recheckWifi, child: message);
+    }
+    Duration time(String key) =>
+        Duration(milliseconds: _state[key] as int? ?? 0);
+    return GalleryVideoControls(
+      ready: first,
+      playLabel: _session == null ? '播放云端视频' : '继续播放',
+      loading: !first || _state['buffering'] == true,
+      playing: playing,
+      muted: _state['muted'] == true,
+      position: time('position'),
+      duration: time('duration'),
+      buffered: time('buffered'),
+      onPause: () => _pause('user'),
+      onPlay: _play,
+      onMute: () => _command('mute', {'muted': _state['muted'] != true}),
+      onSeek: _state['seekable'] == true
+          ? (value) => _command('seek', {'position': value.inMilliseconds})
+          : null,
+      child: first
+          ? ColoredBox(
+              color: Colors.black,
+              child: Center(
+                child: AspectRatio(
+                  aspectRatio: (_state['ratio'] as num).toDouble(),
+                  child: Texture(textureId: _texture!),
+                ),
+              ),
+            )
+          : _error != null
+          ? Padding(padding: const EdgeInsets.only(top: 180), child: message)
+          : const SizedBox.expand(),
     );
   }
 }

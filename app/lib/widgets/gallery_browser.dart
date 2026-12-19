@@ -17,6 +17,7 @@ import 'package:video_player/video_player.dart';
 import '../core/models.dart';
 import '../core/dev_log.dart';
 import 'cloud_video.dart';
+import 'gallery_video_controls.dart';
 import '../core/media_request.dart';
 import '../models/history_selection_model.dart';
 import '../pages/login_page.dart';
@@ -3800,8 +3801,6 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     with WidgetsBindingObserver {
   VideoPlayerController? _videoController;
   bool _isPlaying = false;
-  bool _controlsVisible = true;
-  Timer? _hideTimer;
   bool _isLiveHolding = false;
   bool _deletedBusy = false;
   bool _deletedSawQueueActive = false;
@@ -3903,7 +3902,6 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     if (widget.item.type == 'live') _trace.dispose();
-    _hideTimer?.cancel();
     _livePreloadTimer?.cancel();
     _liveClipGeneration++;
     // Leaving the page releases whatever was prepared for it: a clip is only
@@ -4049,25 +4047,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       setState(() => _error = previewPlaybackError(widget.platform));
       return;
     }
-    final playing = c.value.isPlaying;
-    if (playing == _isPlaying && (playing || _controlsVisible)) return;
-    if (!playing) _hideTimer?.cancel();
-    setState(() {
-      _isPlaying = playing;
-      if (!playing) _controlsVisible = true;
-    });
-    if (playing) _scheduleHide();
-  }
-
-  void _scheduleHide() {
-    _hideTimer?.cancel();
-    _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted) return;
-      final c = _videoController;
-      if (c != null && c.value.isPlaying) {
-        setState(() => _controlsVisible = false);
-      }
-    });
+    if (c.value.isPlaying != _isPlaying) {
+      setState(() => _isPlaying = c.value.isPlaying);
+    }
   }
 
   Future<void> _initVideo({bool retried = false}) async {
@@ -4114,7 +4096,6 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         // user starts playback (and audio) on purpose.
         await controller.pause();
         _isPlaying = false;
-        _controlsVisible = true;
       }
 
       setState(() => _videoController = controller);
@@ -4153,7 +4134,6 @@ class _BrowserItemViewState extends State<_BrowserItemView>
             } else {
               await retryController.pause();
               _isPlaying = false;
-              _controlsVisible = true;
             }
             setState(() => _videoController = retryController);
             _attachVideoListener(retryController);
@@ -4678,130 +4658,44 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       );
     }
 
-    // 3. Regular Video playback: starts paused, tap the play button to start
+    // 3. Regular video. Keep the same player and update only its controls.
     if (it.type == 'video') {
       final c = _videoController;
+      if (c == null || !c.value.isInitialized) {
+        return _withSelectionTap(
+          GestureDetector(
+            onLongPress: widget.onToggleSelect,
+            child: Center(
+              child: _error == null
+                  ? const CircularProgressIndicator(color: Colors.white)
+                  : Text('播放失败：$_error', style: const TextStyle(color: Colors.white)),
+            ),
+          ),
+        );
+      }
       return _withSelectionTap(
-        GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          // Long-press toggles selection; tap shows/hides the controls bar.
-          onLongPress: widget.onToggleSelect,
-          // Tap the video itself toggles the controls bar, never playback.
-          onTap: () => setState(() {
-            _controlsVisible = !_controlsVisible;
-            if (_controlsVisible) {
-              _scheduleHide();
-            } else {
-              _hideTimer?.cancel();
-            }
-          }),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              if (c != null && c.value.isInitialized)
-                Center(
-                  child: AspectRatio(
-                    aspectRatio: c.value.aspectRatio == 0
-                        ? 16 / 9
-                        : c.value.aspectRatio,
-                    child: VideoPlayer(c),
-                  ),
-                )
-              else if (_error != null)
-                Center(
-                  child: Text(
-                    '播放失败：$_error',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                )
-              else
-                const Center(
-                  child: CircularProgressIndicator(color: Colors.white),
-                ),
-
-              // Tap-to-play overlay: videos don't autoplay.
-              if (c != null && c.value.isInitialized && !_isPlaying)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => c.play(),
-                  child: Container(
-                    width: 72,
-                    height: 72,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.45),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.play_arrow,
-                      color: Colors.white,
-                      size: 44,
-                    ),
-                  ),
-                ),
-
-              // Video control overlay: auto-hides a few seconds after playback
-              // starts so it doesn't cover the picture.
-              if (c != null && c.value.isInitialized && _controlsVisible)
-                Positioned(
-                  bottom: 100,
-                  left: 16,
-                  right: 16,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Row(
-                      children: [
-                        IconButton(
-                          icon: Icon(
-                            c.value.isPlaying ? Icons.pause : Icons.play_arrow,
-                            color: Colors.white,
-                          ),
-                          onPressed: () {
-                            if (c.value.isPlaying) {
-                              c.pause();
-                            } else {
-                              c.play();
-                            }
-                          },
-                        ),
-                        Expanded(
-                          child: VideoProgressIndicator(
-                            c,
-                            allowScrubbing: true,
-                            colors: const VideoProgressColors(
-                              playedColor: Color(0xFFFF2442),
-                              bufferedColor: Colors.white24,
-                              backgroundColor: Colors.white12,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ValueListenableBuilder<VideoPlayerValue>(
-                          valueListenable: c,
-                          builder: (context, value, _) => IconButton(
-                            icon: Icon(
-                              value.volume == 0
-                                  ? Icons.volume_off
-                                  : Icons.volume_up,
-                              color: Colors.white,
-                              size: 20,
-                            ),
-                            onPressed: () {
-                              c.setVolume(value.volume == 0 ? 1.0 : 0.0);
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
+        ValueListenableBuilder<VideoPlayerValue>(
+          valueListenable: c,
+          child: Center(
+            child: AspectRatio(
+              aspectRatio: c.value.aspectRatio == 0 ? 16 / 9 : c.value.aspectRatio,
+              child: VideoPlayer(c),
+            ),
+          ),
+          builder: (context, value, child) => GalleryVideoControls(
+            playing: value.isPlaying,
+            muted: value.volume == 0,
+            position: value.position,
+            duration: value.duration,
+            buffered: value.buffered.isEmpty
+                ? Duration.zero
+                : value.buffered.last.end,
+            onLongPress: widget.onToggleSelect,
+            onPlay: c.play,
+            onPause: c.pause,
+            onMute: () => c.setVolume(value.volume == 0 ? 1 : 0),
+            onSeek: c.seekTo,
+            child: child!,
           ),
         ),
       );
