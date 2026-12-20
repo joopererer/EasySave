@@ -483,7 +483,24 @@ void main() {
       });
       HostBridge.historyRevision.value++;
       unawaited(page.reload());
-      await settle(tester, frames: 16);
+      // Cross the page's 500 ms structural refresh window. SQLite runs on
+      // real time, so yield to it while advancing any late refresh timers.
+      await tester.pump(const Duration(milliseconds: 501));
+      final deadline = tester.binding.clock.fromNowBy(
+        const Duration(seconds: 5),
+      );
+      while (page.recordCountForTesting != 2 &&
+          tester.binding.clock.now().isBefore(deadline)) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      // Scroll restoration retries the missing anchor in post-frame callbacks.
+      while (page.scrollOffsetForTesting != 0 &&
+          tester.binding.clock.now().isBefore(deadline)) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
 
       expect(
         page.recordCountForTesting,
