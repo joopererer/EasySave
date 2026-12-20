@@ -21,6 +21,7 @@ internal data class DriveRestoreSource(
     val originalName: String,
     val savedAt: Long,
     val groupSize: Int = 1,
+    val restoreStartedAtMicros: Long? = null,
 ) {
     val role: String get() = assetId.substringAfterLast(':')
     val url: HttpUrl get() = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
@@ -39,6 +40,7 @@ internal data class DriveRestoreSource(
         .put("originalName", originalName)
         .put("savedAt", savedAt)
         .put("groupSize", groupSize)
+        .put("restoreStartedAtMicros", restoreStartedAtMicros)
 
     fun matches(file: File): Boolean =
         file.isFile && file.length() == size &&
@@ -75,6 +77,7 @@ internal data class DriveRestoreSource(
             originalName = json.getString("originalName"),
             savedAt = json.getLong("savedAt"),
             groupSize = json.optInt("groupSize", 1),
+            restoreStartedAtMicros = json.optLong("restoreStartedAtMicros").takeIf { it > 0 },
         ).also {
             require(it.fileId.isNotBlank() && it.assetId.isNotBlank() && it.accountKey.isNotBlank())
             require(it.size >= 0 && it.md5.matches(Regex("[0-9a-fA-F]{32}")))

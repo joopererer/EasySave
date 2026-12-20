@@ -9,6 +9,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../core/dev_log.dart';
 import '../core/models.dart';
+import '../core/monotonic_clock.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
@@ -1979,6 +1980,7 @@ class HistoryDb {
     required String mediaId,
     required String filename,
     required int startedAt,
+    int? startedAtMicros,
     String? relativePath,
     String? md5,
     int? size,
@@ -1994,7 +1996,12 @@ class HistoryDb {
       final barriers = await txn.query(
         'download_delete_barriers',
         where: 'platform = ? AND post_id = ? AND deleted_at >= ?',
-        whereArgs: [record.platform, postId, startedAt * 1000],
+        // Legacy transfer jobs only have the native creation time in ms.
+        whereArgs: [
+          record.platform,
+          postId,
+          startedAtMicros ?? startedAt * Duration.microsecondsPerMillisecond,
+        ],
         limit: 1,
       );
       if (barriers.isNotEmpty) return null;
@@ -2649,7 +2656,7 @@ class HistoryDb {
         await txn.insert('download_delete_barriers', {
           'platform': records.first['platform'],
           'post_id': records.first['post_id'],
-          'deleted_at': DateTime.now().microsecondsSinceEpoch,
+          'deleted_at': MonotonicClock.nowMicros(),
         }, conflictAlgorithm: ConflictAlgorithm.replace);
         final rawFiles = records.first['files_json'] as String?;
         clearedFiles = _countStoredFiles(rawFiles);

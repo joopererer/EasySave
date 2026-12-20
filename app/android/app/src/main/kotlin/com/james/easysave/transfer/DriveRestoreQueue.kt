@@ -129,7 +129,8 @@ internal class DriveRestoreQueue(
                             member == "live_video" && mime?.startsWith("image/") == true) {
                             throw Rejected("pair_ambiguous")
                         }
-                        val source = DriveRestoreSource(fileId, assetId, account, md5, bytes, name, savedAt, roles.size)
+                        val source = DriveRestoreSource(fileId, assetId, account, md5, bytes, name, savedAt, roles.size,
+                            restoreStartedAtMicros = (request["restoreStartedAtMicros"] as? Number)?.toLong())
                         if (live && fresh == null && !verifyMember(source)) throw Rejected("remote_unavailable")
                         return source to mime
                     }

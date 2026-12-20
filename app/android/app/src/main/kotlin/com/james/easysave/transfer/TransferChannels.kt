@@ -59,6 +59,7 @@ object TransferChannels {
         return base + mapOf(
             "driveAssetId" to payload.optString("assetId"),
             "driveFileId" to payload.optString("fileId"),
+            "restoreStartedAtMicros" to payload.optLong("restoreStartedAtMicros").takeIf { it > 0 },
             "restoreFailure" to meta.restoreFailure,
             "cloudMissing" to (job.state == JobState.FAILED &&
                 (meta.restoreFailure == "cloud_missing" ||
