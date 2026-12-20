@@ -22,6 +22,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var playback: com.james.easysave.playback.PlaybackChannel? = null
     companion object {
         private const val SEAL_CHANNEL = "easysave/seal"
         private const val SEAL_PACKAGE = "com.junkfood.seal"
@@ -148,7 +149,18 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        playback?.foreground()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        playback?.trimMemory(level)
+        super.onTrimMemory(level)
+    }
+
     override fun onStop() {
+        playback?.background()
         if (receiverRegistered) {
             try {
                 unregisterReceiver(historyReceiver)
@@ -164,6 +176,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        playback?.dispose()
+        playback = null
         SharedPreviewBridge.detach(flutterEngine.dartExecutor.binaryMessenger)
         NetworkStatusChannel.detach(flutterEngine.dartExecutor.binaryMessenger)
         super.cleanUpFlutterEngine(flutterEngine)
@@ -174,6 +188,7 @@ class MainActivity : FlutterActivity() {
         // 3): the two engines can no longer drift apart.
         NativeChannels.registerShared(this, flutterEngine.dartExecutor.binaryMessenger)
         super.configureFlutterEngine(flutterEngine)
+        playback = com.james.easysave.playback.PlaybackChannel(this, flutterEngine)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SEAL_CHANNEL)
             .setMethodCallHandler { call, result ->

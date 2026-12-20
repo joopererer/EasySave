@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/services.dart';
 
+import '../core/monotonic_clock.dart';
+
 /// 传输任务状态快照
 class TransferJobSnapshot {
   const TransferJobSnapshot({
@@ -29,6 +31,7 @@ class TransferJobSnapshot {
     this.postId,
     this.driveAssetId,
     this.driveFileId,
+    this.restoreStartedAtMicros,
     this.waitingWifi = false,
     this.cloudMissing = false,
     this.restoreFailure,
@@ -61,6 +64,7 @@ class TransferJobSnapshot {
       postId: map['postId'] as String?,
       driveAssetId: map['driveAssetId'] as String?,
       driveFileId: map['driveFileId'] as String?,
+      restoreStartedAtMicros: (map['restoreStartedAtMicros'] as num?)?.toInt(),
       waitingWifi: map['waitingWifi'] == true,
       cloudMissing: map['cloudMissing'] == true,
       restoreFailure: map['restoreFailure'] as String?,
@@ -92,6 +96,7 @@ class TransferJobSnapshot {
   final String? postId;
   final String? driveAssetId;
   final String? driveFileId;
+  final int? restoreStartedAtMicros;
   final bool waitingWifi;
   final bool cloudMissing;
   final String? restoreFailure;
@@ -168,9 +173,13 @@ class TransferReresolveRequiredEvent extends TransferEvent {
 /// 传输客户端（薄封装）
 class TransferClient {
   Future<List<String>> enqueueDriveRestore(List<Map<String, Object?>> files) async {
+    // Capture once for the whole restore, before any native work or retries.
+    final startedAt = MonotonicClock.nowMicros();
     final result = await _methodChannel.invokeListMethod<String>(
       'enqueueDriveRestore',
-      files,
+      [
+        for (final file in files) {...file, 'restoreStartedAtMicros': startedAt},
+      ],
     );
     return result ?? const [];
   }

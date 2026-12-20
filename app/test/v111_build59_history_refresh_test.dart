@@ -387,6 +387,29 @@ void main() {
     testWidgets('a post deleted here and downloaded again is back in 今天',
         (tester) async {
       final state = await pumpPage(tester);
+      Future<void> waitForPost({required bool present, bool resume = false}) async {
+        if (resume) {
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          await tester.pump();
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        }
+        // Cross the structural refresh window, then let SQLite and any
+        // subsequently scheduled frame callbacks finish within the deadline.
+        await tester.pump(const Duration(milliseconds: 501));
+        final deadline = tester.binding.clock.fromNowBy(
+          const Duration(seconds: 5),
+        );
+        while (state.postGroupsForTesting.any((e) => e.postId == 'post-500') !=
+                present &&
+            tester.binding.clock.now().isBefore(deadline)) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        await tester.pump();
+      }
+
       final old = await tester.runAsync(() async {
         final record = _record(
           500,
@@ -396,7 +419,7 @@ void main() {
         await db.upsert(record);
         return (await db.getByPostId('post-500'))!;
       });
-      await returnToTheApp(tester);
+      await waitForPost(present: true, resume: true);
       expect(
         state.postGroupsForTesting
             .where((entry) => entry.postId == 'post-500')
@@ -408,14 +431,14 @@ void main() {
 
       // The user deletes it on the history page.
       await tester.runAsync(() => state.deleteRecordsForTesting([old!]));
-      await settle(tester);
+      await waitForPost(present: false);
       expect(find.text('Post 500'), findsNothing);
 
       // The bubble downloads the same post again: the record is restored.
       await tester.runAsync(
         () => writeBatchHistory(db, _batch(500, [1]), recovered: false),
       );
-      await returnToTheApp(tester);
+      await waitForPost(present: true, resume: true);
 
       final entry = state.postGroupsForTesting
           .where((e) => e.postId == 'post-500')
@@ -431,6 +454,8 @@ void main() {
         reason: 'newest save first',
       );
       expect(find.text('Post 500'), findsOneWidget);
+      // Give the resumed album scan real I/O turns before draining fake timers.
+      await settle(tester);
       await flushBackgroundTimers(tester);
     });
 
@@ -442,7 +467,17 @@ void main() {
         () => writeBatchHistory(db, _batch(777, [1]), recovered: false),
       );
       HostBridge.historyRevision.value++;
-      await settle(tester);
+      await tester.pump(const Duration(milliseconds: 501));
+      final deadline = tester.binding.clock.fromNowBy(
+        const Duration(seconds: 5),
+      );
+      while (find.text('Post 777').evaluate().isEmpty &&
+          tester.binding.clock.now().isBefore(deadline)) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
 
       expect(find.text('Post 777'), findsOneWidget);
       expect(
@@ -451,6 +486,8 @@ void main() {
         reason: 'the mode in view is never pending',
       );
       expect(find.byType(WaterfallPostCard), findsWidgets);
+      // Allow the album scan to complete its I/O before draining fake timers.
+      await settle(tester);
       await flushBackgroundTimers(tester);
     });
   });

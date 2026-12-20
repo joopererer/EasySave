@@ -19,6 +19,7 @@ import 'package:path_provider/path_provider.dart';
 import '../core/app_version.dart';
 import '../core/dev_log.dart';
 import '../core/models.dart';
+import '../core/monotonic_clock.dart';
 import '../core/media_request.dart';
 import '../metadata/metadata_service.dart';
 import '../metadata/site_provenance.dart';
@@ -810,7 +811,7 @@ class DownloadBatch {
     this.jpegFallbackPlanned = false,
     String? pipeline,
     bool usesNewTransferPipeline = false,
-  }) : startedAt = startedAt ?? DateTime.now().microsecondsSinceEpoch,
+  }) : startedAt = startedAt ?? MonotonicClock.nowMicros(),
        pipeline =
            pipeline ??
            (usesNewTransferPipeline ? pipelineTransfer : pipelineLegacy);
@@ -9805,6 +9806,7 @@ class DownloadManager extends ChangeNotifier {
                 mediaId: mediaId,
                 filename: title,
                 startedAt: snap.createdAt,
+                startedAtMicros: snap.restoreStartedAtMicros,
                 relativePath: snap.relativePath,
                 size: snap.fileSize,
                 md5: snap.md5,

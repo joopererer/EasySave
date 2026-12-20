@@ -114,6 +114,8 @@ class DriveAuthManager private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val tokenCache = DriveTokenCache()
+    internal val playbackEpoch = java.util.concurrent.atomic.AtomicLong()
+
     private val refreshMutex = Mutex()
 
     fun isSignedIn(): Boolean = !getStoredEmail().isNullOrBlank()
@@ -138,6 +140,7 @@ class DriveAuthManager private constructor(context: Context) {
     }
 
     suspend fun signIn(activity: Activity): DriveSignInResult {
+        playbackEpoch.incrementAndGet()
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(false)
             .setServerClientId(SERVER_CLIENT_ID)
@@ -163,12 +166,14 @@ class DriveAuthManager private constructor(context: Context) {
             val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
             val email = googleCred.id
             val displayName = googleCred.displayName
+            val switched = email != getStoredEmail()
             tokenCache.invalidate()
             prefs.edit()
                 .putString(KEY_ACCOUNT_EMAIL, email)
                 .putString(KEY_DISPLAY_NAME, displayName)
                 .putBoolean(KEY_NEEDS_REAUTH, false)
                 .apply()
+            if (switched) clearPlaybackCache()
             val masked = DriveLog.maskEmail(email)
             DriveLog.d("[DRIVE] signIn success account=$masked")
             return DriveSignInResult(maskedEmail = masked, displayName = displayName)
@@ -181,6 +186,7 @@ class DriveAuthManager private constructor(context: Context) {
      * Local sign-out only: clears Credential Manager state, in-memory token cache, and local prefs.
      */
     suspend fun signOutOnly() {
+        playbackEpoch.incrementAndGet()
         tokenCache.invalidate()
         try {
             CredentialManager.create(appContext)
@@ -189,7 +195,16 @@ class DriveAuthManager private constructor(context: Context) {
             DriveLog.w("[DRIVE] clearCredentialState error=${t.javaClass.simpleName}")
         }
         prefs.edit().clear().apply()
+        clearPlaybackCache()
         DriveLog.d("[DRIVE] signed out (local only)")
+    }
+
+    private suspend fun clearPlaybackCache() = kotlinx.coroutines.withContext(
+        kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.NonCancellable
+    ) {
+        if (!com.james.easysave.playback.PlaybackCache.get(appContext).clear()) {
+            DriveLog.w("[PLAYBACK] event=cache clear_failed")
+        }
     }
 
     /**
@@ -237,6 +252,7 @@ class DriveAuthManager private constructor(context: Context) {
                 clearTokenFromPlayServices(stale)
             }
         }
+        val epoch = playbackEpoch.get()
         val builder = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
         getStoredEmail()?.takeIf { it.isNotBlank() }?.let { email ->
@@ -245,6 +261,9 @@ class DriveAuthManager private constructor(context: Context) {
         val request = builder.build()
 
         val authResult = Identity.getAuthorizationClient(callerContext).authorize(request).awaitTask()
+        if (epoch != playbackEpoch.get()) {
+            throw DriveApiException("needs_auth", "账号已变更")
+        }
         return if (authResult.hasResolution()) {
             tokenCache.invalidate()
             prefs.edit()
@@ -304,11 +323,12 @@ class DriveAuthManager private constructor(context: Context) {
         }
     }
 
-    fun tokenProvider(callerContext: Context = appContext): DriveTokenProvider {
+    fun tokenProvider(callerContext: Context = appContext, checkAccess: () -> Unit = {}): DriveTokenProvider {
         return CachedDriveTokenProvider(
             cache = tokenCache,
             refreshMutex = refreshMutex,
             fetcher = {
+                checkAccess()
                 when (val outcome = authorizeDriveScope(callerContext)) {
                     is DriveAuthOutcome.Authorized -> outcome.accessToken
                     is DriveAuthOutcome.NeedsResolution -> {
@@ -317,6 +337,7 @@ class DriveAuthManager private constructor(context: Context) {
                 }
             },
             clearToken = { failedToken ->
+                checkAccess()
                 clearTokenFromPlayServices(failedToken)
             },
             onReauthRequired = { markNeedsReauth(true) },
