@@ -49,7 +49,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   bool get _live => widget.liveCover != null;
   bool _holding = false;
   Timer? _armed;
-  bool _forceConfirm = false;
 
   void _hold() {
     if (_background || _holding || _confirmation != null) return;
@@ -64,7 +63,8 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _armed = null;
       unawaited(_create(id, accepted: true));
     } else {
-      unawaited(_start(forceConfirm: _forceConfirm));
+      // Each hold is a new attempt. The route and cache may both have changed.
+      unawaited(_start());
     }
   }
 
@@ -217,7 +217,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
 
   Future<void> _restart(Map<dynamic, dynamic> event) async {
     if (_live) {
-      _forceConfirm = event['forceConfirm'] == true;
       await _finish(error: 'retryLive');
       return;
     }
@@ -288,7 +287,6 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
 
   Future<void> _create(int id, {required bool accepted}) async {
     if (_session != id || _background || (_live && !_holding)) return;
-    _forceConfirm = false;
     try {
       _subscription = _events.listen(
         (event) {

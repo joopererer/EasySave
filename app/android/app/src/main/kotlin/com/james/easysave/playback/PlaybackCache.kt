@@ -16,6 +16,7 @@ internal class PlaybackCache(
 ) {
     companion object {
         const val BLOCK = 512 * 1024
+        private const val CONTENT_PREFIX = "c1-"
         private var instance: PlaybackCache? = null
 
         @Synchronized fun get(context: Context): PlaybackCache =
@@ -51,7 +52,10 @@ internal class PlaybackCache(
             val p = f.name.split('.')
             val start = p.getOrNull(2)?.toLongOrNull()
             val n = f.length()
+            // Discard legacy version-based keys before a cellular preflight
+            // can mistake their complete spans for a playable cache entry.
             if ((p.size != 4 && !(p.size == 5 && p[3] == "end")) ||
+                !p[1].startsWith(CONTENT_PREFIX) ||
                 start == null || start < 0 || n !in 1L..BLOCK.toLong() ||
                 start > Long.MAX_VALUE - n || !f.isFile) {
                 if (!f.delete()) throw IOException()
@@ -154,7 +158,7 @@ internal class PlaybackCache(
             if (epoch != generation || disabled) return@synchronized
             load()
             if (epoch != generation || rev.version <= 0 || rev.size <= 0) return@synchronized
-            val next = owner + "." + hash("${rev.version}:${rev.size}:${rev.head}:${rev.md5}")
+            val next = owner + "." + CONTENT_PREFIX + hash(rev.contentKey)
             if (key.isNotEmpty() && versions[owner] != key) return@synchronized
             versions[owner] = next
             spans.filter { it.key.startsWith("$owner.") && it.key != next }.forEach { remove(it) }

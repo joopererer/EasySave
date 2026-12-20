@@ -54,6 +54,10 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
     internal data class Scope(val id: Long, val asset: String, val file: String, val account: String,
         val epoch: Long, val network: Network, val cellular: Boolean) {
+        val live get() = asset.endsWith(":live_video")
+        fun retryAfterGap(previous: Scope?) =
+            cellular && !live && previous?.copy(id = id) == this
+
         fun validate(session: Long, media: String, remote: String, identity: String?, generation: Long,
                      active: Network?, accepted: Boolean, cacheOnly: Boolean): String? = when {
             id != session || asset != media || file != remote -> "binding"
@@ -64,6 +68,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         }
     }
     private var pending: Scope? = null
+    private var failedCacheScope: Scope? = null
     private var cachedOnly = false
     // Keep an exact lookup usable for a later hold, including a cellular
     // cache preflight, without persisting an unverified history binding.
@@ -116,6 +121,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     }
 
     private fun probe(call: MethodCall, result: MethodChannel.Result) {
+        val retry = failedCacheScope
+        failedCacheScope = null
         pending = null
         cachedOnly = false
         val cellular = route(false) == null
@@ -126,7 +133,11 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             account, auth.playbackEpoch.get(), network, cellular)
         pending = scope
         if (!cellular) return result.success(true)
-        if (call.argument<Boolean>("forceConfirm") == true) return result.success("cellular")
+        // Only an immediate retry of the same ordinary playback on the same
+        // route may skip the preflight after a verified gap. Never carry it
+        // across a network switch or into another live hold.
+        if (call.argument<Boolean>("forceConfirm") == true && scope.retryAfterGap(retry))
+            return result.success("cellular")
         worker.execute {
             val complete = runCatching {
                 val size = DriveUploadStore(activity).use { store ->
@@ -150,7 +161,6 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         DriveLog.d("${scope.tag} event=cellular_confirm result=$result")
     }
 
-    private val Scope.live get() = asset.endsWith(":live_video")
     private val Scope.tag get() = "[PLAYBACK] file=${DriveLog.shortHash(file.ifEmpty { asset })}" +
         if (live) " kind=live" else ""
 
@@ -511,7 +521,10 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             // A socket failure can beat the network callback on Wi-Fi loss.
             if (!valid()) return
             val cause = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<PlaybackFailure>().firstOrNull()
-            if (cause?.reason == "confirm") return restart(forceConfirm = true)
+            if (cause?.reason == "confirm") {
+                if (!scope.live) failedCacheScope = scope
+                return restart(forceConfirm = !scope.live)
+            }
             fail(cause?.reason ?: "decoder", cause?.status ?: 0)
         }
 

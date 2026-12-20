@@ -24,7 +24,15 @@ internal class MediaRead {
     val bytes = AtomicLong()
 }
 
-internal data class Revision(val version: Long, val size: Long, val head: String, val md5: String)
+internal data class Revision(val version: Long, val size: Long, val head: String, val md5: String) {
+    // Drive's version also advances on metadata edits. Only fall back to
+    // that broader validator if Drive supplied neither content identifier.
+    val contentKey = when {
+        md5.isNotBlank() -> "md5:$size:${md5.lowercase()}"
+        head.isNotBlank() -> "head:$size:$head"
+        else -> "version:$size:$version"
+    }
+}
 
 // Shared across extractor reopens. Never expose the Drive URI to Media3.
 internal class DriveStream(
@@ -327,8 +335,8 @@ internal class DriveStream(
             if (asset.endsWith(":live_video") && props.optString("role", "live_video") != "live_video")
                 throw PlaybackFailure("binding")
             val current = Revision(json.optString("version").toLongOrNull() ?: 0,
-                json.optString("size").toLongOrNull() ?: 0, json.optString("headRevisionId"),
-                json.optString("md5Checksum"))
+                json.optString("size").toLongOrNull() ?: 0, json.opt("headRevisionId") as? String ?: "",
+                json.opt("md5Checksum") as? String ?: "")
             if (disk == null && cache == null && resolvedCache != null) {
                 cache = resolvedCache.invoke(fileId)
                 disk = cache
@@ -339,7 +347,7 @@ internal class DriveStream(
                 disk = null
             }
             if (current.version <= 0 || current.size <= 0 ||
-                (revision != null && revision != current) ||
+                revision?.let { it.contentKey != current.contentKey } == true ||
                 (expectedSize != null && expectedSize != current.size) ||
                 (expectedMd5 != null && !expectedMd5.equals(current.md5, true))) {
                 cancel()
