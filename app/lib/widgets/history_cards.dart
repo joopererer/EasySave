@@ -6,6 +6,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
@@ -230,6 +231,28 @@ class HistoryThumb extends StatelessWidget {
   final ThumbnailSize thumbnailSize;
   final bool showDeleted;
 
+  static final _durationAttempts = <String, DateTime>{};
+  static const _playback = MethodChannel('easysave/playback');
+
+  Future<void> _recoverDuration(HistoryFile video, String file, String asset) async {
+    final now = DateTime.now();
+    final last = _durationAttempts[file];
+    if (last != null && now.difference(last) < const Duration(minutes: 2)) return;
+    if (_durationAttempts.length >= 512) {
+      _durationAttempts.remove(_durationAttempts.keys.first);
+    }
+    _durationAttempts[file] = now;
+    try {
+      final ms = await _playback.invokeMethod<int>('videoDuration', {
+        'asset': asset, 'file': file,
+      });
+      if (ms == null || ms <= 0) return;
+      await (await HistoryDb.instance()).saveVideoDuration(record, video, ms);
+    } catch (_) {
+      // Keep the existing thumbnail when Drive cannot supply metadata.
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final locator = GalleryLocatorService.instance;
@@ -311,8 +334,14 @@ class HistoryThumb extends StatelessWidget {
       final coordinator = DriveBackupCoordinator.instance;
       final id = coordinator.cloudFileId(record, matched);
       if (id != null) {
+        final assetId = DriveBackupCoordinator.assetIdForFile(record, matched);
+        if (!matched.isImage && isCloudOnlyHistoryFile(matched) &&
+            assetId.endsWith(':main') && (remote?.duration ?? 0) <= 0 &&
+            record.id != null && matched.driveFileId == id) {
+          unawaited(_recoverDuration(matched, id, assetId));
+        }
         return CloudThumbnail(
-          assetId: DriveBackupCoordinator.assetIdForFile(record, matched),
+          assetId: assetId,
           driveFileId: id,
           fit: fit,
           placeholder: neutralPlaceholder,
@@ -992,6 +1021,14 @@ List<Widget> coverBadges(
 }
 
 /// Small white pill used on list rows (视频 / LIVE / GIF).
+String? _historyBadge(MediaItem? item, HistoryFile? file) {
+  final label = listTypeBadge(item);
+  if (label == '视频' && file != null && isCloudOnlyHistoryFile(file)) {
+    return videoDurationLabel(item) ?? label;
+  }
+  return label;
+}
+
 String? listTypeBadge(MediaItem? item) {
   if (item == null) return null;
   if (item.type == 'video') return item.isGif == true ? 'GIF' : '视频';
@@ -1395,7 +1432,7 @@ class ListPostRow extends StatelessWidget {
       showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
     );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
-    final badge = listTypeBadge(cover);
+    final badge = _historyBadge(cover, record.visibleFiles.firstOrNull);
     final matches = searchMatches;
     final searching = matches != null;
     final radius = BorderRadius.circular(searching ? 14 : AppTokens.cardRadius);
@@ -1760,7 +1797,8 @@ class AllMediaCard extends StatelessWidget {
         .where((file) => file.itemIndex == itemIndex)
         .firstOrNull
         ?.filename;
-    final badge = listTypeBadge(item);
+    final badge = _historyBadge(item,
+        record.visibleFiles.where((file) => file.itemIndex == itemIndex).firstOrNull);
 
     return GestureDetector(
       onTap: selectionMode ? onToggleSelect : onTap,

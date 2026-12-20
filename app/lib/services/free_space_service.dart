@@ -1359,6 +1359,22 @@ class FreeSpaceService {
         ),
       );
 
+      // Album metadata is no longer available once the OS removes the file.
+      for (final c in batch) {
+        if (c.file.isImage || c.isLiveGroup) continue;
+        try {
+          final asset = await GalleryLocatorService.instance.getAssetByIdAsync(c.file.mediaId);
+          if (asset != null && asset.id == c.file.mediaId) {
+            await historyDb.saveVideoDuration(c.record, c.file, asset.videoDuration.inMilliseconds);
+          }
+        } catch (_) {
+          // A missing duration can be recovered later from Drive metadata.
+        }
+      }
+      if (cancelToken?.isCancelled == true) {
+        cancelled = true;
+        break;
+      }
       // Write journal entries BEFORE initiating OS delete confirmation.
       final journalEntries = <FreeSpaceJournalEntry>[
         for (final c in batch)

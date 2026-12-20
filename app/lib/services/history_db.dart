@@ -2995,6 +2995,46 @@ class HistoryDb {
     return false;
   }
 
+  /// Patch only the still-matching item. A delayed Drive reply must not
+  /// overwrite a restored file, a replacement or newer parser metadata.
+  Future<void> saveVideoDuration(
+    HistoryRecord record, HistoryFile video, int milliseconds,
+  ) async {
+    if (record.id == null || video.isImage || milliseconds <= 0) return;
+    final changed = await _writeTransaction<bool>((txn) async {
+      final rows = await txn.query('history_records', where: 'id = ?', whereArgs: [record.id]);
+      if (rows.isEmpty) return false;
+      final current = HistoryRecord.fromMap(rows.single);
+      if (current.isDeleted || current.postKey != record.postKey) return false;
+      final group = current.files.where((f) => f.itemIndex == video.itemIndex);
+      if (group.length != 1) return false;
+      final file = group.single;
+      if (file.isImage || file.status != video.status || file.mediaId != video.mediaId ||
+          file.driveFileId != video.driveFileId || file.filename != video.filename ||
+          file.savedAt != video.savedAt || file.assetId != video.assetId ||
+          file.size != video.size || file.md5 != video.md5) {
+        return false;
+      }
+      final json = current.itemsJson ?? buildItemsJsonFromFiles(current.files);
+      if (json == null) return false;
+      final items = jsonDecode(json) as List;
+      final index = video.itemIndex - (current.files.every((f) => f.itemIndex > 0) ? 1 : 0);
+      final localSlot = items.indexWhere(
+        (item) => item['url'] == video.filename || item['videoUrl'] == video.filename,
+      );
+      final slot = localSlot >= 0 ? localSlot : index;
+      if (slot < 0 || slot >= items.length || items[slot]['type'] != 'video' ||
+          ((items[slot]['duration'] as num?) ?? 0) > 0) {
+        return false;
+      }
+      items[slot]['duration'] = milliseconds / 1000;
+      await txn.update('history_records', {'items_json': jsonEncode(items)},
+          where: 'id = ?', whereArgs: [record.id]);
+      return true;
+    });
+    if (changed) notifyChangedCoalesced(record.postKey, reason: 'video duration');
+  }
+
   /// v1.16 P3-0: marks freed files of [recordId] as [FileStatus.cloudOnly]
   /// with `mediaId = null` and `freedAt = freedAtMs`, preserving `driveFileId`
   /// and keeping the post visible (`isDeleted = false`).
