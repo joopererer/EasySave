@@ -26,10 +26,29 @@ import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.Executors
 
+// Pressure threshold only. The session state determines whether it is safe to release.
 @Suppress("DEPRECATION")
 internal fun releaseForTrim(level: Int) =
     level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
         level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+
+internal enum class TrimState {
+    LOADING, PLAYING, PAUSED;
+
+    @Suppress("DEPRECATION")
+    fun shouldRelease(level: Int, background: Boolean): Boolean {
+        if (!releaseForTrim(level)) return false
+        return if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) background else this == PAUSED
+    }
+
+    companion object {
+        fun of(paused: Boolean, firstFrame: Boolean, playing: Boolean) = when {
+            paused -> PAUSED
+            firstFrame && playing -> PLAYING
+            else -> LOADING
+        }
+    }
+}
 
 internal class PlaybackChannel(private val activity: Activity, private val engine: FlutterEngine) :
     EventChannel.StreamHandler {
@@ -279,8 +298,9 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     override fun onCancel(arguments: Any?) { sink = null; stop("page") }
 
     fun trimMemory(level: Int) {
-        val release = releaseForTrim(level)
-        DriveLog.d("[PLAYBACK] event=trim level=$level release=$release")
+        val state = current?.trimState ?: return
+        val release = state.shouldRelease(level, backgroundAt != null)
+        DriveLog.d("[PLAYBACK] event=trim level=$level release=$release state=${state.name.lowercase()}")
         if (release) stop("memory")
     }
 
@@ -288,7 +308,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         val old = current ?: return
         current = null
         if (reason == "timeout" || reason == "memory") {
-            sink?.success(mapOf("session" to old.id, "released" to true))
+            sink?.success(mapOf("session" to old.id, "released" to true, "reason" to reason))
         }
         old.release(reason)
     }
@@ -325,6 +345,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         private var ratio = 1.0
         private var stream: DriveStream? = null
         private var paused = false
+        val trimState get() = TrimState.of(paused, first, player.isPlaying)
         private var pendingSeek: Long? = null
 
         fun pause(reason: String) {

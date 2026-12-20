@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/dev_log.dart';
 import 'gallery_video_controls.dart';
 
 class CloudVideo extends StatefulWidget {
@@ -42,6 +43,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   Map<dynamic, dynamic> _state = const {};
   String? _error;
   bool _background = false;
+  String? _pendingInterruption;
   bool _paused = false;
   DialogRoute<bool>? _confirmation;
   int _resumePosition = 0;
@@ -104,16 +106,66 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     return accepted == true;
   }
 
-  void _showWifiHint() {
+  void _showHint({bool interrupted = false, bool wifi = false}) {
+    if (Scaffold.maybeOf(context) == null) return;
     final messenger = ScaffoldMessenger.of(context);
     messenger.removeCurrentSnackBar();
     messenger.showSnackBar(
-      const SnackBar(
-        content: Text('请连接 Wi-Fi 后播放'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (interrupted) const Text('播放中断，请重试'),
+            if (wifi) const Text('请连接 Wi-Fi 后播放'),
+          ],
+        ),
+        duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.fixed,
       ),
     );
+  }
+
+  void _interrupted(String reason) {
+    // Platform errors may contain arbitrary text. Log known codes only.
+    final code =
+        const {
+          'memory',
+          'timeout',
+          'wifi',
+          'decoder',
+          'auth',
+          'binding',
+          'changed',
+          'player',
+          'permission',
+          'quota',
+          'http',
+          'range',
+          'io',
+          'retry',
+          'missing',
+          'trashed',
+          'background',
+          'cancelled',
+          'format',
+          'channel',
+          'released',
+          'retryLive',
+        }.contains(reason)
+        ? reason
+        : 'unknown';
+    unawaited(
+      DevLog.write(
+        'PLAYBACK',
+        'event=interrupted reason=$code kind=${_live ? 'live' : 'video'}',
+      ),
+    );
+    if (_background) {
+      _pendingInterruption = code;
+    } else {
+      _showHint(interrupted: true, wifi: code == 'wifi');
+    }
   }
 
   Future<void> _command(
@@ -151,6 +203,11 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _background = false;
+      final interruption = _pendingInterruption;
+      _pendingInterruption = null;
+      if (interruption != null) {
+        _showHint(interrupted: true, wifi: interruption == 'wifi');
+      }
       _timeout?.cancel();
       if (_elapsed.elapsed >= const Duration(minutes: 5)) {
         unawaited(_finish(reason: 'timeout'));
@@ -205,7 +262,14 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     _paused = false;
     _state = const {};
     _error = error == 'wifi' ? null : error;
-    if (error == 'wifi' && mounted && !disposing) _showWifiHint();
+    if (mounted &&
+        !disposing &&
+        (error != null ||
+            reason == 'timeout' ||
+            reason == 'memory' ||
+            reason == 'released')) {
+      _interrupted(error ?? reason);
+    }
     unawaited(_subscription?.cancel());
     _subscription = null;
     if (!disposing && mounted) setState(() {});
@@ -224,10 +288,13 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     _resumeMuted = event['muted'] == true;
     await _finish();
     if (!mounted || _background || CloudVideo._active != null) return;
-    await _start(forceConfirm: event['forceConfirm'] == true);
+    await _start(restarting: true, forceConfirm: event['forceConfirm'] == true);
   }
 
-  Future<void> _start({bool forceConfirm = false}) async {
+  Future<void> _start({
+    bool restarting = false,
+    bool forceConfirm = false,
+  }) async {
     final id = ++_sequence;
     unawaited(CloudVideo.stop());
     CloudVideo._active = this;
@@ -267,7 +334,11 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         _holding = false;
         CloudVideo._active = null;
         setState(() {});
-        _showWifiHint();
+        if (restarting) {
+          _interrupted('wifi');
+        } else {
+          _showHint(wifi: true);
+        }
         return;
       }
       await _create(id, accepted: network == 'cellular');
@@ -295,14 +366,24 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
             unawaited(_finish(reason: 'ended'));
           } else if (event['restart'] == true) {
             unawaited(_restart(event));
-          } else if (event['error'] != null || event['released'] == true) {
+          } else if (event['error'] != null) {
             unawaited(_finish(error: event['error'] as String?));
+          } else if (event['released'] == true) {
+            final reason = switch (event['reason']) {
+              'memory' => 'memory',
+              'timeout' => 'timeout',
+              _ => 'released',
+            };
+            unawaited(_finish(reason: reason));
           } else {
             setState(() => _state = event);
           }
         },
         onError: (Object _) {
           if (_session == id) unawaited(_finish(error: 'player'));
+        },
+        onDone: () {
+          if (_session == id) unawaited(_finish(error: 'channel'));
         },
       );
       final texture = await _methods.invokeMethod<int>('create', {
@@ -322,6 +403,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       }
       _resumePosition = 0;
       _resumeMuted = false;
+      if (texture == null) return _finish(error: 'player');
       setState(() => _texture = texture);
     } on PlatformException catch (e) {
       if (_session == id) await _finish(error: e.code);
