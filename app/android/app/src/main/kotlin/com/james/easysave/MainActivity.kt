@@ -155,10 +155,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onTrimMemory(level: Int) {
-        // UI_HIDDEN is sent on an ordinary Home press, without memory pressure.
-        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            playback?.stop("memory")
-        }
+        playback?.trimMemory(level)
         super.onTrimMemory(level)
     }
 

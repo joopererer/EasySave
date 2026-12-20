@@ -18,6 +18,12 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal class PlaybackFailure(val reason: String, val status: Int = 0) : IOException(reason)
 
+internal class MediaRead {
+    companion object { private val sequence = AtomicLong() }
+    val id = sequence.incrementAndGet()
+    val bytes = AtomicLong()
+}
+
 internal data class Revision(val version: Long, val size: Long, val head: String, val md5: String)
 
 // Shared across extractor reopens. Never expose the Drive URI to Media3.
@@ -31,22 +37,27 @@ internal class DriveStream(
     private val expectedMd5: String? = null,
     private val onChanged: () -> Unit = {},
     private val onMetadata: (Long) -> Unit = {},
-    private val cache: PlaybackCache.Session? = null,
+    private var cache: PlaybackCache.Session? = null,
     private val onCache: (String, Long) -> Unit = { _, _ -> },
     private val cacheOnly: Boolean = false,
+    private val resolvedCache: ((String) -> PlaybackCache.Session)? = null,
+    private val onDuration: ((Long) -> Unit)? = null,
 ) {
-    private val api = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
-        .newBuilder().addPathSegment(file).build()
-    private val metadata = api.newBuilder().addQueryParameter("fields",
-        "id,appProperties,trashed,capabilities(canDownload),size,mimeType,version,headRevisionId,md5Checksum").build()
-    private val media = api.newBuilder().addQueryParameter("alt", "media").build()
+    private val files = "https://www.googleapis.com/drive/v3/files".toHttpUrl()
+    private var fileId = file
+    private val api get() = files.newBuilder().addPathSegment(fileId).build()
+    private val metadata get() = api.newBuilder().addQueryParameter("fields",
+        "id,appProperties,trashed,capabilities(canDownload),size,mimeType,version,headRevisionId,md5Checksum" +
+            if (onDuration != null) ",videoMediaMetadata(durationMillis)" else "").build()
+    private val media get() = api.newBuilder().addQueryParameter("alt", "media").build()
     private val cancelled = AtomicBoolean()
     @Volatile private var revision: Revision? = null
     private val metadataRequested = AtomicBoolean()
     private val authorization = Job()
 
     init {
-        require(file.matches(Regex("[a-zA-Z0-9_-]+")))
+        require(file.matches(Regex("[a-zA-Z0-9_-]+")) ||
+            (file.isEmpty() && asset.endsWith(":live_video") && !cacheOnly))
         require(!client.followRedirects && !client.retryOnConnectionFailure)
     }
 
@@ -72,14 +83,20 @@ internal class DriveStream(
         lock.notifyAll()
     }
 
-    fun cancel() {
-        cancelled.set(true)
-        authorization.cancel()
+    private var totalRead = 0L
+
+    fun cancel(snapshot: (Long, Long) -> Unit = { _, _ -> }): Long {
         val calls = synchronized(lock) {
+            cancelled.set(true)
             lock.notifyAll()
             active.toList()
         }
         calls.forEach { it.cancel() }
+        authorization.cancel()
+        calls.forEach { call ->
+            call.request().tag(MediaRead::class.java)?.let { snapshot(it.id, it.bytes.get()) }
+        }
+        return totalRead
     }
 
     inner class Reader {
@@ -203,7 +220,9 @@ internal class DriveStream(
                     if (authorized) header("Authorization", "Bearer $bearer")
                     if (range != null) {
                         header("Range", range)
-                        tag(AtomicLong::class.java, AtomicLong())
+                        val read = MediaRead()
+                        tag(MediaRead::class.java, read)
+                        tag(AtomicLong::class.java, read.bytes)
                     }
                 }.build()
                 val next = client.newCall(request)
@@ -270,6 +289,23 @@ internal class DriveStream(
         fun open(): Revision = whilePlaying { verify() }
 
         private fun verify(): Revision {
+            if (fileId.isEmpty()) {
+                val escaped = asset.replace("\\", "\\\\").replace("'", "\\'")
+                val search = files.newBuilder()
+                    .addQueryParameter("q", "trashed=false and appProperties has { key='kind' and value='media' } " +
+                        "and appProperties has { key='assetId' and value='$escaped' }")
+                    .addQueryParameter("pageSize", "2")
+                    .addQueryParameter("fields", "nextPageToken,incompleteSearch,files(id)").build()
+                fileId = request(search, null) { r ->
+                    if (r.code != 200) throw PlaybackFailure("http", r.code)
+                    val json = JSONObject(r.peekBody(65536).string())
+                    val matches = json.optJSONArray("files")
+                    if (json.optBoolean("incompleteSearch") || json.optString("nextPageToken").isNotEmpty() ||
+                        matches?.length() != 1) throw PlaybackFailure("binding")
+                    matches.getJSONObject(0).optString("id").takeIf { it.matches(Regex("[a-zA-Z0-9_-]+")) }
+                        ?: throw PlaybackFailure("binding")
+                }
+            }
             if (cacheOnly) revision?.let {
                 checkAccess()
                 verifiedEpoch = epoch
@@ -288,9 +324,15 @@ internal class DriveStream(
             if (json.optJSONObject("capabilities")?.optBoolean("canDownload") != true)
                 throw PlaybackFailure("permission")
             if (json.optString("mimeType") != "video/mp4") throw PlaybackFailure("format")
+            if (asset.endsWith(":live_video") && props.optString("role", "live_video") != "live_video")
+                throw PlaybackFailure("binding")
             val current = Revision(json.optString("version").toLongOrNull() ?: 0,
                 json.optString("size").toLongOrNull() ?: 0, json.optString("headRevisionId"),
                 json.optString("md5Checksum"))
+            if (disk == null && cache == null && resolvedCache != null) {
+                cache = resolvedCache.invoke(fileId)
+                disk = cache
+            }
             try {
                 disk?.bind(current)
             } catch (_: IOException) {
@@ -305,6 +347,8 @@ internal class DriveStream(
                 throw PlaybackFailure("changed")
             }
             if (revision == null) onMetadata(current.size)
+            json.optJSONObject("videoMediaMetadata")?.optLong("durationMillis")?.takeIf { it > 0 }
+                ?.let { onDuration?.invoke(it) }
             revision = current
             verifiedEpoch = epoch
             current
@@ -352,9 +396,7 @@ internal class DriveStream(
                 }
                 val r = response ?: openRange(offset, rangeLeft)
                 val source = r.body.source()
-                val n = source.read(buffer, start, count)
-                if (n <= 0) throw PlaybackFailure("range", 206)
-                r.request.tag(AtomicLong::class.java)?.addAndGet(n.toLong())
+                val n = readMedia(r, buffer, start, count)
                 if (n.toLong() == rangeLeft && !source.exhausted()) throw PlaybackFailure("range", 206)
                 check()
                 if (disk != null) stage(buffer, start, n, offset)
@@ -362,6 +404,19 @@ internal class DriveStream(
                 if (rangeLeft == 0L) finish()
                 n
             }
+
+        private fun readMedia(r: Response, data: ByteArray, offset: Int, length: Int): Int {
+            check()
+            // Never hold the cancellation lock over a blocking socket read.
+            val n = r.body.source().read(data, offset, length)
+            synchronized(lock) {
+                check()
+                if (n <= 0) throw PlaybackFailure("range", 206)
+                totalRead += n
+                r.request.tag(MediaRead::class.java)?.bytes?.addAndGet(n.toLong())
+            }
+            return n
+        }
 
         private fun readTail(offset: Long): ByteArray {
             val r = response ?: openRange(offset, rangeLeft)
@@ -371,9 +426,7 @@ internal class DriveStream(
             while (used < data.size) {
                 check()
                 if (epoch != generation) throw IOException()
-                val n = source.read(data, used, data.size - used)
-                if (n <= 0) throw PlaybackFailure("range", 206)
-                r.request.tag(AtomicLong::class.java)?.addAndGet(n.toLong())
+                val n = readMedia(r, data, used, data.size - used)
                 used += n
             }
             if (!source.exhausted()) throw PlaybackFailure("range", 206)

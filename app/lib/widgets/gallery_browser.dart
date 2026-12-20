@@ -156,6 +156,9 @@ class GalleryBrowserItem {
     this.isImage = true,
     this.cloudAssetId,
     this.cloudDriveFileId,
+    this.cloudMotionAsset,
+    this.cloudMotionFile,
+    this.ambiguousMotion = false,
     this.sizeBytes,
     this.mimeType,
   });
@@ -238,6 +241,9 @@ class GalleryBrowserItem {
   final bool canRecover;
   final String? cloudAssetId;
   final String? cloudDriveFileId;
+  final String? cloudMotionAsset;
+  final String? cloudMotionFile;
+  final bool ambiguousMotion;
   final int? sizeBytes;
   final String? mimeType;
   bool get hasPreview =>
@@ -861,6 +867,16 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
     }
 
     final deleted = isDeletedHistoryFile(coverFile);
+    final cloudMotion = entry.isLive && videoAsset == null && entry.video != null &&
+        !deleted && !isDeletedHistoryFile(entry.video!) &&
+        (isCloudOnlyHistoryFile(entry.video!) || isCloudOnlyHistoryFile(coverFile) ||
+            DriveBackupCoordinator.instance.cloudFileId(record, entry.video!) != null);
+    final motionAsset = cloudMotion
+        ? DriveBackupCoordinator.badgeKey(record.platform, record.postId, rawIndex, 'live_video')
+        : null;
+    final motionFile = cloudMotion
+        ? DriveBackupCoordinator.instance.cloudFileId(record, entry.video!)
+        : null;
     final cloudId =
         coverAsset == null &&
             (deleted || missing || isCloudOnlyHistoryFile(coverFile))
@@ -913,6 +929,11 @@ Future<({List<GalleryBrowserItem> items, int initial})> savedBrowserItems({
             ? null
             : DriveBackupCoordinator.assetIdForFile(record, coverFile),
         cloudDriveFileId: cloudId,
+        cloudMotionAsset: motionAsset,
+        cloudMotionFile: motionFile,
+        ambiguousMotion: cloudMotion &&
+            (DriveBackupCoordinator.restoreKind(record, rawIndex) != RestoreKind.live ||
+                (motionFile != null && motionFile == cloudId)),
         sizeBytes:
             coverFile.size ??
             DriveBackupCoordinator.instance
@@ -1291,6 +1312,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             isImage: item.isImage,
             cloudAssetId: item.cloudAssetId,
             cloudDriveFileId: item.cloudDriveFileId,
+            cloudMotionAsset: item.cloudMotionAsset,
+            cloudMotionFile: item.cloudMotionFile,
+            ambiguousMotion: item.ambiguousMotion,
             sizeBytes: item.sizeBytes,
             mimeType: item.mimeType,
           );
@@ -4481,6 +4505,30 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   }
 
   Widget _buildItemBody(BuildContext context, GalleryBrowserItem it) {
+    if (it.asset != null && it.type == 'live' && it.cloudMotionAsset != null &&
+        widget.isCurrentPage && !widget.selectionMode) {
+      return CloudVideo(
+        key: ValueKey((it.cloudMotionAsset, it.cloudMotionFile)),
+        asset: it.cloudMotionAsset!,
+        file: it.cloudMotionFile ?? '',
+        ambiguous: it.ambiguousMotion,
+        liveCover: InteractiveViewer(
+          minScale: 1,
+          maxScale: 4,
+          child: Center(
+            child: StagedPhoto(
+              aspectRatio: stillAspectOf(it),
+              placeholder: viewerStillPlaceholder(item: it, platform: widget.platform, trace: _trace),
+              buildFull: (signals) => viewerFullStill(
+                item: it, platform: widget.platform, fit: BoxFit.contain,
+                signals: signals, hdEntry: widget.hdEntry,
+                onFrame: _trace.fullShown, onFailed: _trace.failed,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     if (it.asset == null && it.cloudDriveFileId != null) {
       return _CloudOnlyDriveView(
         item: it,
@@ -5548,19 +5596,33 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
       ],
     );
 
+    final cover = InteractiveViewer(
+      transformationController: _transform,
+      minScale: 1.0,
+      maxScale: 4.0,
+      onInteractionStart: (_) => widget.onInteractionStarted?.call(),
+      onInteractionEnd: _handleInteractionEnd,
+      child: mediaContent,
+    );
+    if (it.type == 'live' && it.status == FileStatus.cloudOnly &&
+        widget.pageDistance == 0 && widget.onToggleSelect == null &&
+        it.cloudAssetId?.endsWith(':main') == true) {
+      final motion = it.cloudMotionAsset ??
+          it.cloudAssetId!.replaceFirst(RegExp(r':main$'), ':live_video');
+      return CloudVideo(
+        key: ValueKey((motion, it.cloudMotionFile)),
+        asset: motion,
+        file: it.cloudMotionFile ?? '',
+        ambiguous: it.ambiguousMotion || it.cloudDriveFileId == it.cloudMotionFile,
+        liveCover: cover,
+      );
+    }
     return GestureDetector(
       onTap: widget.onToggleSelect,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          InteractiveViewer(
-            transformationController: _transform,
-            minScale: 1.0,
-            maxScale: 4.0,
-            onInteractionStart: (_) => widget.onInteractionStarted?.call(),
-            onInteractionEnd: _handleInteractionEnd,
-            child: mediaContent,
-          ),
+          cover,
           if (_isVideo &&
               it.status == FileStatus.cloudOnly &&
               it.cloudAssetId != null &&

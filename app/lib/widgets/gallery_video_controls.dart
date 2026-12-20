@@ -90,9 +90,17 @@ class _GalleryVideoControlsState extends State<GalleryVideoControls> {
     _hideLater();
   }
 
+  String _clock(int milliseconds) {
+    final seconds = milliseconds ~/ 1000;
+    return '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
+
   Widget _progress() => LayoutBuilder(
     builder: (context, bounds) {
       final length = widget.duration.inMilliseconds;
+      final elapsed = _drag == null
+          ? widget.position.inMilliseconds.clamp(0, length)
+          : (_drag! * length).round();
       final enabled = length > 0 && widget.onSeek != null;
       double ratio(Duration d) =>
           length > 0 ? (d.inMilliseconds / length).clamp(0, 1) : 0;
@@ -127,6 +135,24 @@ class _GalleryVideoControlsState extends State<GalleryVideoControls> {
                 value: _drag ?? ratio(widget.position),
                 color: const Color(0xFFFF2442),
                 backgroundColor: Colors.transparent,
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 15,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    '${_clock(elapsed)} / ${_clock(length)}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      height: 1.15,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
               ),
             ],
           ),

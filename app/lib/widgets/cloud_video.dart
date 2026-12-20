@@ -11,11 +11,15 @@ class CloudVideo extends StatefulWidget {
     required this.asset,
     required this.file,
     this.hasThumbStrip = false,
+    this.liveCover,
+    this.ambiguous = false,
   });
 
   final String asset;
   final String file;
   final bool hasThumbStrip;
+  final Widget? liveCover;
+  final bool ambiguous;
 
   static _CloudVideoState? _active;
   static Future<void> stop() async {
@@ -42,6 +46,36 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   DialogRoute<bool>? _confirmation;
   int _resumePosition = 0;
   bool _resumeMuted = false;
+  bool get _live => widget.liveCover != null;
+  bool _holding = false;
+  Timer? _armed;
+  bool _forceConfirm = false;
+
+  void _hold() {
+    if (_background || _holding || _confirmation != null) return;
+    if (widget.ambiguous) {
+      setState(() => _error = 'binding');
+      return;
+    }
+    setState(() => _holding = true);
+    final id = _session;
+    if (_armed != null && id != null) {
+      _armed?.cancel();
+      _armed = null;
+      unawaited(_create(id, accepted: true));
+    } else {
+      unawaited(_start(forceConfirm: _forceConfirm));
+    }
+  }
+
+  void _lift() {
+    if (!_holding) return;
+    setState(() => _holding = false);
+    if (_confirmation == null && _armed == null) {
+      unawaited(_finish(reason: 'lift'));
+    }
+  }
+
   Timer? _timeout;
   final _elapsed = Stopwatch();
 
@@ -124,9 +158,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _elapsed.stop();
       _elapsed.reset();
     } else if (!_background &&
-        (state == AppLifecycleState.hidden || state == AppLifecycleState.paused)) {
+        (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused)) {
       _background = true;
-      if (_confirmation != null) {
+      if (_live || _confirmation != null) {
         unawaited(_finish());
         return;
       }
@@ -156,6 +191,9 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
     final id = _session;
     if (id == null) return;
     if (CloudVideo._active == this) CloudVideo._active = null;
+    _holding = false;
+    _armed?.cancel();
+    _armed = null;
     _session = null;
     final dialog = _confirmation;
     _confirmation = null;
@@ -178,6 +216,11 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   }
 
   Future<void> _restart(Map<dynamic, dynamic> event) async {
+    if (_live) {
+      _forceConfirm = event['forceConfirm'] == true;
+      await _finish(error: 'retryLive');
+      return;
+    }
     _resumePosition = event['position'] as int? ?? 0;
     _resumeMuted = event['muted'] == true;
     await _finish();
@@ -194,11 +237,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _session = id;
     });
     try {
-      final scope = {
-        'session': id,
-        'asset': widget.asset,
-        'file': widget.file,
-      };
+      final scope = {'session': id, 'asset': widget.asset, 'file': widget.file};
       final network = await _methods.invokeMethod<Object>('wifi', {
         ...scope,
         'forceConfirm': forceConfirm,
@@ -215,17 +254,48 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
           await _finish(reason: 'cancel');
           return;
         }
+        if (_live) {
+          setState(() {
+            _holding = false;
+            _armed = Timer(const Duration(seconds: 15), () {
+              if (_session == id) unawaited(_finish(reason: 'expired'));
+            });
+          });
+          return;
+        }
       } else if (network != true && network != 'cached') {
         _session = null;
+        _holding = false;
         CloudVideo._active = null;
         setState(() {});
         _showWifiHint();
         return;
       }
+      await _create(id, accepted: network == 'cellular');
+    } on MissingPluginException {
+      if (_session == id) {
+        CloudVideo._active = null;
+        setState(() {
+          _session = null;
+          _holding = false;
+          _error = 'binding';
+        });
+      }
+    } on PlatformException catch (e) {
+      if (_session == id) await _finish(error: e.code);
+    }
+  }
+
+  Future<void> _create(int id, {required bool accepted}) async {
+    if (_session != id || _background || (_live && !_holding)) return;
+    _forceConfirm = false;
+    try {
       _subscription = _events.listen(
         (event) {
           if (_session != id || event is! Map || event['session'] != id) return;
-          if (event['restart'] == true) {
+          if (_live && event['ended'] == true) {
+            unawaited(_finish(reason: 'ended'));
+          } else if (event['restart'] == true) {
             unawaited(_restart(event));
           } else if (event['error'] != null || event['released'] == true) {
             unawaited(_finish(error: event['error'] as String?));
@@ -238,10 +308,12 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         },
       );
       final texture = await _methods.invokeMethod<int>('create', {
-        ...scope,
-        'accepted': network == 'cellular',
+        'session': id,
+        'asset': widget.asset,
+        'file': widget.file,
+        'accepted': accepted,
         'position': _resumePosition,
-        'muted': _resumeMuted,
+        'muted': _live || _resumeMuted,
       });
       if (_session != id) {
         await _methods.invokeMethod<void>('release', {
@@ -273,6 +345,74 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final first = _texture != null && _state['first'] == true;
+    if (_live) {
+      final label = _armed != null
+          ? '再次长按播放'
+          : _error == 'binding' || _error == 'missing'
+          ? '暂时无法匹配实况视频'
+          : _error != null
+          ? '再次长按重试'
+          : '长按播放实况';
+      return Listener(
+        onPointerCancel: (_) => _lift(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onLongPressStart: (_) => _hold(),
+          onLongPressEnd: (_) => _lift(),
+          onLongPressCancel: _lift,
+          onLongPressMoveUpdate: (details) {
+            if (details.offsetFromOrigin.distance > 48) _lift();
+          },
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              widget.liveCover!,
+              if (_holding && first)
+                ColoredBox(
+                  color: Colors.black,
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: (_state['ratio'] as num).toDouble(),
+                      child: Texture(textureId: _texture!),
+                    ),
+                  ),
+                )
+              else if (_holding)
+                const Center(
+                  child: CircularProgressIndicator(color: Colors.white),
+                )
+              else
+                Positioned(
+                  bottom: 110,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: DecoratedBox(
+                      decoration: const ShapeDecoration(
+                        color: Colors.black54,
+                        shape: StadiumBorder(),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        child: Text(
+                          label,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
     final playing = !_paused && _session != null && _state['playing'] != false;
     final message = Center(
       child: ColoredBox(

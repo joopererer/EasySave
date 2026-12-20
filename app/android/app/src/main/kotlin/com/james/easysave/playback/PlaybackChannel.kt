@@ -2,6 +2,7 @@ package com.james.easysave.playback
 
 import android.app.Activity
 import android.content.Context
+import android.content.ComponentCallbacks2
 import android.content.SharedPreferences
 import android.net.*
 import android.os.Handler
@@ -25,12 +26,18 @@ import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.Executors
 
+@Suppress("DEPRECATION")
+internal fun releaseForTrim(level: Int) =
+    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+
 internal class PlaybackChannel(private val activity: Activity, private val engine: FlutterEngine) :
     EventChannel.StreamHandler {
     private val cm = activity.getSystemService(ConnectivityManager::class.java)
     private val auth = DriveAuthManager.getInstance(activity)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val durations = Executors.newSingleThreadExecutor()
     private val methods = MethodChannel(engine.dartExecutor.binaryMessenger, "easysave/playback")
     private val events = EventChannel(engine.dartExecutor.binaryMessenger, "easysave/playback/events")
     private var sink: EventChannel.EventSink? = null
@@ -58,6 +65,12 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     }
     private var pending: Scope? = null
     private var cachedOnly = false
+    // Keep an exact lookup usable for a later hold, including a cellular
+    // cache preflight, without persisting an unverified history binding.
+    private val resolvedMotion = android.util.LruCache<Pair<Long, String>, String>(128)
+    private fun Scope.mediaFile() = file.ifEmpty {
+        resolvedMotion.get(epoch to asset).orEmpty()
+    }
     private val changes = object : ConnectivityManager.NetworkCallback() {
         override fun onLost(network: Network) = changed(network, true)
         override fun onAvailable(network: Network) = changed(network, false)
@@ -117,9 +130,10 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         worker.execute {
             val complete = runCatching {
                 val size = DriveUploadStore(activity).use { store ->
-                    store.getRemoteMediaCache(scope.file)?.size ?: store.getJob(scope.asset)?.expectedSize
+                    store.getRemoteMediaCache(scope.mediaFile())?.size ?: store.getJob(scope.asset)?.expectedSize
                 }
-                PlaybackCache.get(activity).session(account, scope.file).complete(size?.takeIf { it > 0 })
+                val file = scope.mediaFile()
+                file.isNotEmpty() && PlaybackCache.get(activity).session(account, file).complete(size?.takeIf { it > 0 })
             }.getOrDefault(false)
             main.post {
                 if (pending !== scope || network != route(true)) result.success(false)
@@ -131,9 +145,50 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         }
     }
 
-    private fun confirmation(file: String, accepted: Boolean) {
+    private fun confirmation(scope: Scope, accepted: Boolean) {
         val result = if (accepted) "accept" else "cancel"
-        DriveLog.d("[PLAYBACK] file=${DriveLog.shortHash(file)} event=cellular_confirm result=$result")
+        DriveLog.d("${scope.tag} event=cellular_confirm result=$result")
+    }
+
+    private val Scope.live get() = asset.endsWith(":live_video")
+    private val Scope.tag get() = "[PLAYBACK] file=${DriveLog.shortHash(file.ifEmpty { asset })}" +
+        if (live) " kind=live" else ""
+
+    private fun videoDuration(call: MethodCall, result: MethodChannel.Result) {
+        val network = route(false) ?: return result.success(null)
+        val epoch = auth.playbackEpoch.get()
+        val asset = call.argument<String>("asset").orEmpty()
+        val file = call.argument<String>("file").orEmpty()
+        if (!asset.endsWith(":main") || file.isEmpty()) return result.success(null)
+        durations.execute {
+            val ms = runCatching {
+                fun guard() {
+                    if (route(false) != network || auth.playbackEpoch.get() != epoch ||
+                        !auth.hasDriveScopeCached() || auth.needsReauth() || durations.isShutdown)
+                        throw PlaybackFailure("cancelled")
+                }
+                guard()
+                val client = OkHttpClient.Builder().socketFactory(network.socketFactory)
+                    .proxy(java.net.Proxy.NO_PROXY)
+                    .dns(object : okhttp3.Dns {
+                        override fun lookup(hostname: String): List<InetAddress> {
+                            guard()
+                            return network.getAllByName(hostname).toList()
+                        }
+                    })
+                    .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+                    .addNetworkInterceptor { chain -> guard(); chain.proceed(chain.request()) }.build()
+                var duration: Long? = null
+                val stream = DriveStream(asset, file, auth.tokenProvider(checkAccess = ::guard), client, ::guard,
+                    onDuration = { duration = it })
+                try {
+                    stream.Reader().open()
+                    guard()
+                    duration
+                } finally { stream.cancel() }
+            }.getOrNull()
+            main.post { result.success(ms.takeIf { auth.playbackEpoch.get() == epoch }) }
+        }
     }
 
     init {
@@ -144,6 +199,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
             val id = call.argument<Number>("session")?.toLong()
             val active = current?.takeIf { it.id == id }
             when (call.method) {
+                "videoDuration" -> return@setMethodCallHandler videoDuration(call, result)
                 "playbackCacheSize", "clearPlaybackCache" -> {
                     worker.execute {
                         try {
@@ -165,8 +221,8 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     pending = null
                     val asset = call.argument<String>("asset").orEmpty()
                     val file = call.argument<String>("file").orEmpty()
-                    if (id == null || !asset.matches(Regex(".+:.+#[0-9]+:main")) ||
-                        !file.matches(Regex("[a-zA-Z0-9_-]+")))
+                    if (id == null || !asset.matches(Regex(".+:.+#[0-9]+:(main|live_video)")) ||
+                        (!file.matches(Regex("[a-zA-Z0-9_-]+")) && !(file.isEmpty() && scope?.live == true)))
                         return@setMethodCallHandler result.error("binding", null, null)
                     if (scope == null)
                         return@setMethodCallHandler result.error("wifi", null, null)
@@ -175,7 +231,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                         cachedOnly)
                     if (blocked != null) return@setMethodCallHandler result.error(blocked, null, null)
                     if (scope.cellular && !cachedOnly) {
-                        confirmation(file, true)
+                        confirmation(scope, true)
                     }
                     try {
                         val session = Session(scope, cachedOnly,
@@ -191,7 +247,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                 }
                 "release" -> {
                     if (pending?.id == id) {
-                        pending?.takeIf { it.cellular && !cachedOnly }?.let { confirmation(it.file, false) }
+                        pending?.takeIf { it.cellular && !cachedOnly }?.let { confirmation(it, false) }
                         pending = null
                     }
                     if (active != null) stop(if (call.argument<String>("reason") == "timeout") "timeout" else "page")
@@ -202,7 +258,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                 }
                 "play" -> if (backgroundAt == null) active?.resume()
                 "seek" -> call.argument<Number>("position")?.let { active?.seek(it.toLong()) }
-                "mute" -> active?.player?.volume = if (call.argument<Boolean>("muted") == true) 0f else 1f
+                "mute" -> active?.player?.volume = if (active?.scope?.live == true || call.argument<Boolean>("muted") == true) 0f else 1f
                 else -> return@setMethodCallHandler result.notImplemented()
             }
             result.success(null)
@@ -211,6 +267,12 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events }
     override fun onCancel(arguments: Any?) { sink = null; stop("page") }
+
+    fun trimMemory(level: Int) {
+        val release = releaseForTrim(level)
+        DriveLog.d("[PLAYBACK] event=trim level=$level release=$release")
+        if (release) stop("memory")
+    }
 
     fun stop(reason: String) {
         val old = current ?: return
@@ -228,6 +290,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         main.removeCallbacks(timeout)
         stop("engine")
         worker.shutdownNow()
+        durations.shutdownNow()
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
         sink = null
@@ -238,7 +301,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
     ) : Player.Listener, Runnable {
         val id = scope.id
         val network = scope.network
-        private val file = scope.file
+        private val file = scope.mediaFile()
         private val asset = scope.asset
         private val account = scope.account
         private val epoch = scope.epoch
@@ -246,7 +309,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         private var switching = false
         private var continueAfterSwitch = false
         private val started = SystemClock.elapsedRealtime()
-        private val tag = "[PLAYBACK] file=${DriveLog.shortHash(file)}"
+        private val tag = scope.tag
         private var buffers = 0
         private var first = false
         private var ratio = 1.0
@@ -309,6 +372,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
         fun switchNetwork() {
             if (current !== this || switching) return
+            if (scope.live) return fail("wifi")
             switching = true
             expired = true
             continueAfterSwitch = !paused
@@ -342,7 +406,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
         fun start() {
             DriveLog.d("$tag event=start")
-            if (muted) player.volume = 0f
+            if (muted || scope.live) player.volume = 0f
             surface.setSize(1, 1)
             surface.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                 override fun onSurfaceAvailable() {
@@ -353,7 +417,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                 }
             })
             player.setVideoSurface(surface.surface)
-            player.setAudioAttributes(AudioAttributes.DEFAULT, true)
+            player.setAudioAttributes(AudioAttributes.DEFAULT, !scope.live)
             player.addListener(this)
             main.post(this)
             worker.execute {
@@ -410,7 +474,11 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     (remote?.md5 ?: done?.md5)?.takeIf { it.isNotBlank() },
                     onChanged = { main.post { fail("changed") } },
                     onMetadata = { size -> DriveLog.d("$tag event=file sizeBytes=$size") },
-                    cache = PlaybackCache.get(activity).session(account, file),
+                    cache = file.takeIf { it.isNotEmpty() }?.let { PlaybackCache.get(activity).session(account, it) },
+                    resolvedCache = {
+                        resolvedMotion.put(epoch to asset, it)
+                        PlaybackCache.get(activity).session(account, it)
+                    },
                     cacheOnly = cacheOnly,
                     onCache = { state, bytes -> DriveLog.d("$tag event=cache $state bytes=$bytes") })
             }
@@ -482,13 +550,15 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
         fun release(reason: String) {
             main.removeCallbacks(this)
-            stream?.cancel()
+            val bytes = stream?.cancel { request, read ->
+                DriveLog.d("$tag event=release_snapshot request=$request bytes=$read")
+            } ?: 0L
             player.removeListener(this)
             player.pause()
             player.clearVideoSurface()
             player.release()
             surface.release()
-            DriveLog.d("$tag event=release reason=$reason buffers=$buffers")
+            DriveLog.d("$tag event=release reason=$reason buffers=$buffers bytes=$bytes")
         }
     }
 }
@@ -508,14 +578,20 @@ private class PlaybackHttpLog(private val tag: String) : EventListener() {
         bytes = byteCount
     }
 
-    override fun callEnd(call: Call) = report(call)
-    override fun callFailed(call: Call, ioe: IOException) = report(call)
+    override fun callEnd(call: Call) = report(call, false)
+    override fun callFailed(call: Call, ioe: IOException) = report(call, true)
 
-    private fun report(call: Call) {
+    private fun report(call: Call, failed: Boolean) {
         val op = if (call.request().header("Range") == null) "meta" else "media"
         val elapsed = SystemClock.elapsedRealtime() - start
         // responseBodyEnd may never fire when a loader is interrupted.
-        bytes = maxOf(bytes, call.request().tag(java.util.concurrent.atomic.AtomicLong::class.java)?.get() ?: 0L)
-        DriveLog.d("$tag event=http op=$op status=$status bytes=$bytes elapsedMs=$elapsed")
+        val trace = call.request().tag(MediaRead::class.java)
+        if (trace != null) bytes = if (call.isCanceled()) trace.bytes.get() else maxOf(bytes, trace.bytes.get())
+        val result = when {
+            call.isCanceled() -> "cancelled"
+            failed -> "failed"
+            else -> "complete"
+        }
+        DriveLog.d("$tag event=http op=$op status=$status bytes=$bytes elapsedMs=$elapsed request=${trace?.id ?: 0} result=$result")
     }
 }

@@ -74,7 +74,7 @@ void main() {
       expect(view.controller!.page, closeTo(page, 0.01));
       expect(requests, isEmpty, reason: 'page $page');
     }
-    expect(find.text('下载到本机后可播放'), findsWidgets);
+    expect(find.text('长按播放实况'), findsWidgets);
     await tester.longPress(find.byType(PageView));
     await tester.pump();
     expect(requests, isEmpty, reason: 'manual live playback');
