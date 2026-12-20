@@ -5,6 +5,24 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-20
+
+### 新增 / Added
+
+- 在「已保存」中直接播放仅在 Google Drive 的视频。长按实况照片可静音播放，松手停止。
+  Stream videos stored only in Google Drive from Saved. Press and hold a Live Photo to play it silently, then release to stop.
+- 播放缓存最多占用 128 MiB，可查看用量并清除。使用移动数据时每次播放前都会询问，已完整缓存的内容免确认。
+  View and clear up to 128 MiB of playback cache. EasySave asks before each playback on mobile data unless the entire file is cached.
+
+### 改进与修复 / Changed and Fixed
+
+- 本机和云端视频共用控制条，显示当前时间和总时长，可拖动进度。释放本机空间后，视频卡片仍可显示时长。
+  Local and cloud videos share playback controls with elapsed time, total duration and seeking. Video cards can still show duration after you free up device space.
+- 切到后台自动暂停，前台播放和加载不再因内存信号中断。播放意外中断时会提示重试。
+  Playback pauses in the background. Memory notifications no longer interrupt foreground playback or loading. Unexpected interruptions show a retry message.
+- 修复删除帖子后立即重新下载时，记录可能未回到「已保存」的问题。
+  Fixed an issue where a post downloaded again immediately after deletion could be missing from Saved.
+
 ## [1.17.0] - 2026-12-18
 
 ### 新增 / Added
