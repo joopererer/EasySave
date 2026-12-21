@@ -125,7 +125,9 @@ void main() {
       GalleryLocatorService.instance.resetForTesting();
       HistoryDb.resetInstanceForTesting();
     });
-    final now = DateTime.now();
+    final today = DateTime.now();
+    // Keep all 200 fixture timestamps in one date group even around midnight.
+    final now = DateTime(today.year, today.month, today.day, 12);
     await tester.runAsync(() async {
       final db = await HistoryDb.instance(dbPath: ':memory:');
       HistoryDb.setInstanceForTesting(db);

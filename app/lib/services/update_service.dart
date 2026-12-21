@@ -40,6 +40,59 @@ const Duration kAutomaticCheckInterval = Duration(hours: 6);
 
 enum ParserSource { builtin, remote }
 
+/// Only emit identifiers produced by our own validators, never exception data.
+String parserUpdateErrorCode(String stage, Object error) {
+  if (error is TimeoutException) return 'timeout';
+  if (error is FormatException) {
+    final message = error.message;
+    const knownCodes = {
+      'parser_state',
+      'parser_recovery_no_verified_version',
+      'parser_rollback',
+      'parser_reference',
+      'parser_compatibility',
+      'parser_hash',
+      'parser_candidate',
+      'parser_redirect_scheme',
+      'parser_redirect_limit',
+      'builtin_parser_hash',
+      'manifest_size',
+      'manifest_signature',
+      'manifest_hex',
+      'manifest_version',
+      'manifest_schema',
+      'manifest_parser_url',
+      'manifest_duplicate_site',
+      'manifest_url_order',
+      'manifest_domain',
+      'manifest_route',
+      'manifest_path',
+      'manifest_cookie_domain',
+      'manifest_login_url',
+      'manifest_header',
+      'sites',
+      'sites.xhs.auth.openDomains',
+      'sites.xhs.auth.probeUrls',
+      'sites.xhs.auth.sessionCookieNames',
+      'sites.xhs.auth.openDomains.xiaohongshu.com',
+      'sites.xhs.auth.openDomains.rednote.com',
+      'sites.xhs.load.terminalPages',
+      'sites.xhs.load.accessTokenParams',
+      'sites.xhs.shortLinks.stopAtPost',
+    };
+    if (knownCodes.contains(message)) return message;
+    if (message.startsWith('missing_config:')) return 'missing_config';
+    if (stage == 'state_read' ||
+        stage == 'state_recovery' ||
+        stage == 'watermark') {
+      return 'parser_state';
+    }
+    if (stage == 'manifest_verify') return 'manifest_format';
+    return 'format';
+  }
+  return 'exception';
+}
+
 /// One update check, reported as a single `[ParserUpdate] event=check` line.
 class ParserCheckOutcome {
   const ParserCheckOutcome(
@@ -47,6 +100,8 @@ class ParserCheckOutcome {
     this.remoteVersion,
     this.remoteManifest,
     this.reason,
+    this.stage,
+    this.code,
     this.activated = false,
   });
 
@@ -56,6 +111,8 @@ class ParserCheckOutcome {
   final String? remoteVersion;
   final int? remoteManifest;
   final String? reason;
+  final String? stage;
+  final String? code;
   final bool activated;
 }
 
@@ -460,8 +517,9 @@ class ParserManager {
   /// present). The line is written once per distinct outcome, because
   /// [getActiveScript] re-runs the selection before every parse.
   void _logSelection(ParserSelection selection) {
-    String describe(SignedParserManifest? manifest) =>
-        manifest == null ? '-' : '${manifest.parserVersion}/${manifest.version}';
+    String describe(SignedParserManifest? manifest) => manifest == null
+        ? '-'
+        : '${manifest.parserVersion}/${manifest.version}';
     final line =
         'event=select builtin=${describe(selection.builtin)} '
         'stored=${describe(selection.stored?.manifest)} '
@@ -510,14 +568,19 @@ class ParserManager {
 
   Future<bool> _runCheck({required bool force, required String trigger}) async {
     ParserCheckOutcome outcome;
+    var stage = 'state_recovery';
     try {
-      outcome = await _checkForUpdates(force);
+      outcome = await _checkForUpdates(force, (value) => stage = value);
     } catch (error) {
       _logMissingConfig(error);
-      debugPrint('ParserManager: v2 update rejected; retaining current release');
+      debugPrint(
+        'ParserManager: v2 update rejected; retaining current release',
+      );
       outcome = ParserCheckOutcome(
         'error',
         reason: error is FormatException ? 'format' : 'exception',
+        stage: stage,
+        code: parserUpdateErrorCode(stage, error),
       );
     }
     _logCheck(trigger, outcome);
@@ -537,14 +600,20 @@ class ParserManager {
             'remoteVersion=${outcome.remoteVersion ?? '-'} '
             'remoteManifest=${outcome.remoteManifest ?? '-'} '
             'localManifest=$localManifest localVersion=$localVersion'
-            '${outcome.reason == null ? '' : ' reason=${outcome.reason}'}',
+            '${outcome.reason == null ? '' : ' reason=${outcome.reason}'}'
+            '${outcome.stage == null ? '' : ' stage=${outcome.stage}'}'
+            '${outcome.code == null ? '' : ' code=${outcome.code}'}',
       ),
     );
   }
 
-  Future<ParserCheckOutcome> _checkForUpdates(bool force) async {
+  Future<ParserCheckOutcome> _checkForUpdates(
+    bool force,
+    void Function(String) stage,
+  ) async {
     final store = await _store();
     await store.recoverStateIfNeeded();
+    stage('interval');
     final prefs = _prefs ??= await SharedPreferences.getInstance();
     final now = DateTime.now().millisecondsSinceEpoch;
     final last = prefs.getInt(kPrefKeyLastUpdateCheckMs) ?? 0;
@@ -553,10 +622,12 @@ class ParserManager {
     }
     // Count failed attempts too: automatic checks run at most every 6 hours.
     await prefs.setInt(kPrefKeyLastUpdateCheckMs, now);
+    stage('manifest_url');
     final uri = Uri.parse(_manifestUrl);
     if (uri.scheme != 'https' || uri.userInfo.isNotEmpty) {
-      return const ParserCheckOutcome('error', reason: 'manifest_url');
+      return const ParserCheckOutcome('error', reason: 'manifest_url', stage: 'manifest_url', code: 'manifest_url');
     }
+    stage('state_read');
     final stateBeforeFetch = store.readState();
     final cachedBeforeFetch = await store.load();
     // A cached ETag cannot stand in for a damaged/missing current bundle.
@@ -566,26 +637,35 @@ class ParserManager {
             cachedBeforeFetch != null
         ? prefs.getString('parser_v2_etag')
         : null;
+    stage('manifest_request');
     final response = await _client
         .get(uri, headers: {if (!force && etag != null) 'If-None-Match': etag})
         .timeout(const Duration(seconds: 15));
     if (response.statusCode == 304) {
+      stage('select_verified');
       await _selectVerified();
+      stage('recognition');
       await _refreshRecognitionView();
       return const ParserCheckOutcome('same', reason: 'not_modified');
     }
     if (response.statusCode != 200) {
-      return ParserCheckOutcome('error', reason: 'http');
+      return const ParserCheckOutcome('error', reason: 'http', stage: 'manifest_request', code: 'manifest_http');
     }
     final SignedParserManifest manifest;
+    stage('manifest_verify');
     try {
       manifest = await SignedParserManifest.verify(
         response.bodyBytes,
         publicKeyHex: _publicKeyHex,
         schema: _schema!,
       );
-    } catch (_) {
-      return const ParserCheckOutcome('error', reason: 'verify');
+    } catch (error) {
+      return ParserCheckOutcome(
+        'error',
+        reason: 'verify',
+        stage: 'manifest_verify',
+        code: parserUpdateErrorCode('manifest_verify', error),
+      );
     }
     final remoteVersion = manifest.parserVersion;
     final remoteManifest = manifest.version;
@@ -595,9 +675,13 @@ class ParserManager {
         remoteVersion: remoteVersion,
         remoteManifest: remoteManifest,
         reason: 'min_app_version',
+        stage: 'manifest_verify',
+        code: 'min_app_version',
       );
     }
+    stage('config');
     _validateConfig(manifest);
+    stage('watermark');
     try {
       store.checkWatermark(manifest, store.readState());
     } on FormatException catch (error) {
@@ -606,10 +690,13 @@ class ParserManager {
           'older',
           remoteVersion: remoteVersion,
           remoteManifest: remoteManifest,
+          stage: 'watermark',
+          code: 'parser_rollback',
         );
       }
       rethrow;
     }
+    stage('current_load');
     final current = await store.load();
     // With no stored release active, the APK's own manifest is what the device
     // runs: after the builtin wins a startup selection the online channel still
@@ -626,6 +713,7 @@ class ParserManager {
         reason: current == null ? 'same_as_builtin' : null,
       );
     }
+    stage('parser_download');
     final parser = await downloadParserHttps(
       _client,
       Uri.parse(manifest.parserUrl),
@@ -637,11 +725,17 @@ class ParserManager {
         remoteVersion: remoteVersion,
         remoteManifest: remoteManifest,
         reason: 'parser_download',
+        stage: 'parser_download',
+        code: parser.statusCode != 200 ? 'parser_http' : 'parser_size',
       );
     }
+    stage('activate');
     final release = await store.activate(manifest, parser.bodyBytes);
+    stage('select_verified');
     _useRemote(release);
+    stage('recognition');
     await _refreshRecognitionView();
+    stage('etag');
     final nextEtag = response.headers['etag'];
     if (nextEtag != null) {
       await prefs.setString('parser_v2_etag', nextEtag);

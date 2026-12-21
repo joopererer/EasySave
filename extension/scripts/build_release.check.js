@@ -10,6 +10,30 @@ import { buildRelease, createPayload } from './build_release.js';
 import { verifyRelease } from './verify_release.js';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+test('191 signature-only manifest passes the v1.18.0 APK schema; Origin remains forbidden', async () => {
+  const { validatePayload } = await import('./sites_config.js');
+  const old = spawnSync('git', ['show', 'v1.18.0:app/assets/parser/sites-manifest.schema.json'], {
+    cwd: repo, encoding: 'utf8',
+  });
+  assert.equal(old.status, 0, old.stderr);
+  const oldSchema = JSON.parse(old.stdout);
+  const payload = createPayload(repo);
+  validatePayload(payload, oldSchema);
+  const oldConfig = spawnSync('git', ['show', 'v1.18.0:app/assets/parser/builtin-manifest.json'], {
+    cwd: repo, encoding: 'utf8',
+  });
+  assert.equal(oldConfig.status, 0, oldConfig.stderr);
+  const previous = JSON.parse(oldConfig.stdout);
+  for (const id of ['xhs', 'instagram']) {
+    assert.deepEqual(payload.sites.find(site => site.id === id), previous.sites.find(site => site.id === id));
+  }
+  const x = payload.sites.find(site => site.id === 'x');
+  assert.ok(x.load.endpointTemplate.includes('&{signature}'));
+  x.load.headers.Origin = 'https://platform.twitter.com';
+  assert.throws(() => validatePayload(payload, oldSchema));
+});
+
 function fixture(t) {
   const root = mkdtempSync(resolve(tmpdir(), 'easysave-v2-release-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

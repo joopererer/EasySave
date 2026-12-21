@@ -91,6 +91,25 @@ describe("calculateSignature", () => {
   }
 });
 
+describe("191 syndication responses", () => {
+  for (const [file, message] of [
+    ["syndication_signed_2135014788677976157", "帖子已删除或不可见"],
+    ["syndication_signed_2118566677374022101", "作者账号已被暂停"],
+  ]) {
+    it(`shows the exact unavailable message for ${file}`, () => {
+      const input = readFileSync(join(fixtureDir, `${file}.json`), "utf-8");
+      expect(parseX(input, sources.x![file])).toEqual({ ok: false, error: {
+        code: "PRIVATE_OR_UNAVAILABLE", message,
+      } });
+    });
+  }
+  it("reports a Forbidden response even when the previous App omits HTTP status", () => {
+    const file = "syndication_forbidden_2135014788677976157";
+    expect(parseX(readFileSync(join(fixtureDir, `${file}.json`), "utf-8"), sources.x![file]))
+      .toEqual({ ok: false, error: { code: "INVALID_PAGE", message: "X 暂时无法返回帖子内容，请稍后重试" } });
+  });
+});
+
 describe("extractTweetId", () => {
   it("extracts numeric status id from x.com and twitter.com URLs", () => {
     expect(

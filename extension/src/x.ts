@@ -11,6 +11,7 @@ export type XErrorCode =
   | "AGE_RESTRICTED"
   | "PROTECTED"
   | "PRIVATE_OR_UNAVAILABLE"
+  | "POST_NOT_FOUND"
   | "BLOCKED"
   | "INVALID_PAGE"
   | "UNSUPPORTED_URL";
@@ -98,6 +99,12 @@ function xFailure(code: keyof typeof X_ERROR_COPY): XResult {
   return { ok: false, error: { code, message: X_ERROR_COPY[code].zh } };
 }
 
+export function xSyndicationFailure(statusCode: number): XResult | undefined {
+  if (statusCode === 404) return { ok: false, error: { code: "POST_NOT_FOUND", message: "帖子不存在" } };
+  if (statusCode === 403) return { ok: false, error: { code: "INVALID_PAGE", message: "X 暂时无法返回帖子内容，请稍后重试" } };
+  return undefined;
+}
+
 /**
  * Classify an unavailable tweet result (syndication or GraphQL). Returns
  * undefined when the object is not an unavailable result.
@@ -111,6 +118,7 @@ export function classifyXUnavailable(result: Record<string, unknown>): XResult |
       case "NsfwViewerHasNoStatedAge": return xFailure("AGE_NOT_SET");
       case "NsfwViewerIsUnderage": return xFailure("AGE_RESTRICTED");
       case "Protected": return xFailure("PROTECTED");
+      case "Suspended": return { ok: false, error: { code: "PRIVATE_OR_UNAVAILABLE", message: "作者账号已被暂停" } };
     }
     if (/log.?in|sign.?in|authentication/i.test(reason)) return xFailure("LOGIN_REQUIRED");
     if (/age/i.test(reason)) return xFailure("AGE_RESTRICTED");
@@ -120,7 +128,8 @@ export function classifyXUnavailable(result: Record<string, unknown>): XResult |
     const text = tombstoneText(result);
     if (/^age.restricted/i.test(text.trim())) return xFailure("AGE_RESTRICTED");
     if (/(?:log|sign)\s*in\b/i.test(text)) return xFailure("LOGIN_REQUIRED");
-    return xFailure("PRIVATE_OR_UNAVAILABLE");
+    return { ok: false, error: { code: "PRIVATE_OR_UNAVAILABLE", message: /suspended account|account.{0,30}suspended/i.test(text)
+      ? "作者账号已被暂停" : "帖子已删除或不可见" } };
   }
   return undefined;
 }
@@ -248,6 +257,9 @@ export function parseX(
   // Syndication can also return a singular error (including HTTP 403).
   // The URL's tweet ID must not turn this response into an empty post.
   if (Object.hasOwn(root, "error")) {
+    if (typeof root["error"] === "string" && /^forbidden\.?$/i.test(root["error"].trim())) {
+      return xSyndicationFailure(403)!;
+    }
     return {
       ok: false,
       error: { code: "INVALID_PAGE", message: "X syndication returned an error." },

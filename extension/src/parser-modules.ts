@@ -1,5 +1,5 @@
 import { withMediaResources } from './media-resources';
-import { parseX, parseXGraphql, xProbe, calculateToken, calculateSignature, extractTweetId, X_SENSITIVE_MEDIA_HINT, X_SESSION_EXPIRED } from './x';
+import { parseX, parseXGraphql, xProbe, calculateToken, calculateSignature, extractTweetId, xSyndicationFailure, X_SENSITIVE_MEDIA_HINT, X_SESSION_EXPIRED } from './x';
 import { findNoteInStates, xhsImageDownloadOrder, xhsImageProbe, xhsLandingPage, xhsPageSignal, xhsStreamProbe, XHS_LOGIN_REQUIRED } from './xhs';
 import { parseTiktok, extractTiktokPostId, tiktokExpiresAt } from './tiktok';
 import { gateMediaUnavailable, instagramPageSignal } from './instagram';
@@ -63,9 +63,7 @@ const modules: Record<string, Hooks> = {
       return { url,
         headers: c.site.load.headers || {} };
     },
-    parse: (c) => c.statusCode === 404
-      ? { ok: false, error: failure('PRIVATE_OR_UNAVAILABLE', 'Post is unavailable or private') }
-      : parseX(c.input || '', c.url),
+    parse: (c) => xSyndicationFailure(c.statusCode ?? 0) ?? parseX(c.input || '', c.url),
   },
   xhs: {
     // App-only download order: original resolution first, preview scenes

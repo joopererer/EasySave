@@ -61,3 +61,42 @@ TS `parseX` 原先只识别复数 `errors`，单数 `error` 会落入 URL ID 回
 本分支保留 TS 错误处理修复及签名实现，未修改 App 业务逻辑。完整 X 热更新修复受 191 的 App 请求契约限制，不能直接发布。
 
 复测结果：`npm run build:parser` 通过；`npm test` 全部通过（30 个 Vitest 文件、355 个测试，其中 X fixture/签名测试 29 个，发布及一致性 Node 测试 33 个）；`npm run build:candidate` 通过。当前候选包未签名，未提交、打 tag、推送或发布。
+
+## 191 — James 确认方案 A
+
+从 `feature/parser-1.4.18` 以普通 merge commit `965fc36` 合入 `feature/v1.19`。不额外发布 v1.18.1；parser-v1.4.18 与 v1.19.0 一起发布。未发布的 15 号候选 bundle 后续发生内容变化，按仓库规则将 manifestVersion 更新为 16。
+
+旧版 schema 的实际验证表明，新增 `Origin` 会拒绝整份 manifest，只有签名占位符的配置可通过。最终方案保留 schema 和 manifest 请求头白名单原样，X endpointTemplate 增加 `&{signature}`；Dart 原生 JSON 请求仅在 X 站点、HTTPS 默认端口、精确主机 `cdn.syndication.twimg.com` 和路径 `/tweet-result` 时补固定 Origin。模块或 manifest 不能提供 Origin/Cookie，带 Origin 的请求禁止自动重定向，确保不会向其他路径或主机转发。真实 HTTP statusCode 传给 parse hook。生成的内置资产由同一 TS 和配置构建。
+
+| 响应 | App 识别的既有错误码 | 展示文案 |
+|---|---|---|
+| 普通 tombstone | PRIVATE_OR_UNAVAILABLE | 帖子已删除或不可见 |
+| 作者被暂停 | PRIVATE_OR_UNAVAILABLE | 作者账号已被暂停 |
+| HTTP 404 | POST_NOT_FOUND | 帖子不存在 |
+| HTTP 403 / `Forbidden.` | INVALID_PAGE | X 暂时无法返回帖子内容，请稍后重试 |
+
+保留原本显式登录及年龄限制的分类。App 的消息清理器保留上述中文提示，无需新增错误码，也不改变其他站点的提示。v1.18.0 即使未传 statusCode，也能通过原始 `Forbidden.` 返回正确提示。旧版 schema 验证和小红书/IG 的新旧站点配置一致性纳入发布测试。
+
+191 热更新诊断为 `event=check` 增加 `stage` 与安全 `code`，覆盖本地状态、manifest 请求与验证、配置、watermark、parser 下载、激活、选择及识别视图等阶段。已测试候选哈希错误产生 `stage=activate code=parser_candidate` 并保留原缓存与 watermark；配置错误记录受信任的字段名。190 真机单条 `reason=format` 日志无法追溯到确切异常，本轮未调整签名或回滚逻辑，等待新的分阶段日志定位。
+
+首次 191 全量 Flutter 测试在本地跨日时触发既有瀑布流懒加载测试失败（2154 通过、5 跳过、1 失败）。其 200 条记录原以当前时刻逐秒递减，在午夜附近被划入两个日期组。将测试数据固定在当日中午，保留原有懒加载、滚动、缓存范围断言；定向复测通过。此后重新执行两轮完整门禁。
+
+| 门禁 | 第 1 轮（重新执行） | 第 2 轮 |
+|---|---|---|
+| Extension Vitest | 358/358（30 文件） | 358/358（30 文件） |
+| Node 发布及一致性测试 | 34/34 | 34/34 |
+| Extension 生产构建、未签名候选包 | 通过 | 通过 |
+| QR 脚本 | 4/4 | 4/4 |
+| Flutter 静态分析 | 退出 0，64 非致命提示、0 error | 同左 |
+| Flutter 测试 | 2155 通过、5 条既有条件用例跳过、0 失败 | 同左 |
+| debug APK 构建 | 通过 | 通过 |
+| Android 单测 | 502 项、1 跳过、0 失败、0 错误（92 suites） | 同左，使用 `:app:testDebugUnitTest --rerun` 确保实际执行 |
+
+191 bundle SHA-256：`9f0a448779ec773b24f029373e0c5befa5a517b8b30cbf211ec88b2b0f6c166d`，manifestVersion 16，parserVersion 1.4.18。旧版 v1.18.0 的实际 APK schema 接受新配置，XHS/IG 站点配置与旧版完全一致；Origin 仍被旧版和新版 schema 拒绝。旧版 X 收到 403 响应可由新 TS 返回准确的 `INVALID_PAGE`，未在旧 APK 真机重复运行。
+
+191 release 验证包 `app/build/app/outputs/flutter-apk/EasySave-1.19.0-dev+191.apk` 构建成功，大小 32,163,447 字节，实际 package `com.joopererer.easysave`、versionName `1.19.0-dev`、versionCode 191。
+
+- APK SHA-256：`46e0875d9f3272aee692c964da54d1a310d0ce4c72d8d03fda4fb7139e2e2760`。
+- `apksigner verify` 通过，证书 SHA-256：`08d7da286f2a84251ddfa85d1a49dc1b1d6b3ffc59ab7d117d8db783b0633907`，与 190 完全一致。
+- 包内 parser 与 schema 字节均与仓库生成资产一致，manifest 中 bundle SHA-256 匹配。
+- `adb devices -l` 确认设备 `ead4148c`，`adb install -r` 成功，随后查询已安装版本为 191 / `1.19.0-dev`。等待 James 真机验收，未启动 App 进行替代验收。

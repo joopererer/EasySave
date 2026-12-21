@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { moduleCall } from '../src/_parse_page';
@@ -11,6 +11,7 @@ import sites from '../../config/sites.json';
 
 const fixtureRoot = fileURLToPath(new URL('../../spec/fixtures/x/', import.meta.url));
 const graphqlDir = join(fixtureRoot, 'graphql');
+const parserVersion = readFileSync(new URL('../../spec/PARSER_VERSION', import.meta.url), 'utf8').trim();
 const pageUrl = 'https://x.com/i/status/1234567890123456789';
 const read = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
 const site = sites.find((s) => s.id === 'x')!;
@@ -20,7 +21,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('X GraphQL fixtures', () => {
   const cases = readdirSync(graphqlDir)
-    .filter((name) => name.endsWith('.json') && !name.endsWith('.expected.json'))
+    .filter((name) => name.endsWith('.json') && !name.includes('.expected.'))
     .map((name) => name.replace(/\.json$/, ''))
     .sort();
   it('covers every unavailable shape and the success shapes', () => {
@@ -31,7 +32,8 @@ describe('X GraphQL fixtures', () => {
   });
   for (const name of cases) {
     it(`${name}.json matches ${name}.expected.json`, () => {
-      const expected = read(join(graphqlDir, `${name}.expected.json`));
+      const versioned = join(graphqlDir, `${name}.expected.${parserVersion}.json`);
+      const expected = read(existsSync(versioned) ? versioned : join(graphqlDir, `${name}.expected.json`));
       const result = parseXGraphql([read(join(graphqlDir, `${name}.json`))], pageUrl);
       expect(result).toEqual('error' in expected
         ? { ok: false, error: expected.error }
@@ -57,7 +59,10 @@ describe('X unavailable reasons', () => {
   ];
   for (const [input, code] of cases) {
     it(`maps ${JSON.stringify(input)} to ${code} with its copy`, () => {
-      const expected = { ok: false, error: { code, message: X_ERROR_COPY[code as keyof typeof X_ERROR_COPY].zh } };
+      const message = input.reason === 'Suspended' ? '作者账号已被暂停' :
+        input.__typename === 'TweetTombstone' && code === 'PRIVATE_OR_UNAVAILABLE' ? '帖子已删除或不可见' :
+        X_ERROR_COPY[code as keyof typeof X_ERROR_COPY].zh;
+      const expected = { ok: false, error: { code, message } };
       expect(classifyXUnavailable(input)).toEqual(expected);
       expect(parseX(input, pageUrl)).toEqual(expected);
     });
@@ -74,7 +79,8 @@ describe('X unavailable reasons', () => {
   });
   it('keeps syndication fixtures at top level with their new codes', () => {
     for (const name of ['build29-no-stated-age', 'build29-protected', 'build29-age-restricted-tombstone', 'build29-unavailable-other']) {
-      const expected = read(join(fixtureRoot, `${name}.expected.json`));
+      const versioned = join(fixtureRoot, `${name}.expected.${parserVersion}.json`);
+      const expected = read(existsSync(versioned) ? versioned : join(fixtureRoot, `${name}.expected.json`));
       expect(parseX(readFileSync(join(fixtureRoot, `${name}.json`), 'utf8'), pageUrl))
         .toEqual({ ok: false, error: expected.error });
     }

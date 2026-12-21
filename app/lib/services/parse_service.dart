@@ -690,6 +690,70 @@ String _mediaProblem(dynamic item) {
   return '';
 }
 
+/// Fetch the parser module's guest JSON request without a browser session.
+Future<http.Response> fetchParserJson(
+  SiteDefinition site,
+  dynamic request, {
+  http.Client? client,
+}) async {
+  if (request is! Map || request['url'] is! String) {
+    _logParseCheck(
+      'REQUEST_SHAPE',
+      site,
+      expected: '{url, headers}',
+      actual: request is Map ? 'url_missing' : 'not_object',
+    );
+    throw ParseFailure(ParseErrorCode.invalidPage, '解析模块返回无效请求');
+  }
+  final endpoint = Uri.parse(site.load['endpointTemplate'] as String);
+  final uri = Uri.parse(request['url'] as String);
+  if (uri.scheme != 'https' ||
+      uri.host != endpoint.host ||
+      uri.userInfo.isNotEmpty) {
+    _logParseCheck(
+      'REQUEST_HOST',
+      site,
+      expected: endpoint.host,
+      actual: _hostPathOf(request['url'] as String),
+    );
+    throw ParseFailure(ParseErrorCode.invalidPage, '解析模块请求超出声明范围');
+  }
+  final headers = (request['headers'] as Map? ?? {}).cast<String, String>();
+  const allowed = {'user-agent', 'accept', 'accept-language', 'referer'};
+  if (headers.keys.any((key) => !allowed.contains(key.toLowerCase()))) {
+    _logParseCheck(
+      'REQUEST_HEADER',
+      site,
+      expected: 'user-agent|accept|accept-language|referer',
+      actual: headers.keys
+          .where((key) => !allowed.contains(key.toLowerCase()))
+          .map((key) => key.toLowerCase())
+          .join(','),
+    );
+    throw ParseFailure(ParseErrorCode.invalidPage, '解析模块请求头超出许可范围');
+  }
+  final syndication =
+      site.id == 'x' &&
+      uri.host == 'cdn.syndication.twimg.com' &&
+      uri.port == 443 &&
+      uri.path == '/tweet-result';
+  final outgoing = http.Request('GET', uri)..headers.addAll(headers);
+  if (syndication) {
+    outgoing.headers['Origin'] = 'https://platform.twitter.com';
+    // A redirect must never forward this Origin to a different destination.
+    outgoing.followRedirects = false;
+  }
+  final transport = client ?? http.Client();
+  try {
+    return await transport
+        .send(outgoing)
+        .then(http.Response.fromStream)
+        .timeout(const Duration(seconds: 15));
+  } finally {
+    if (client == null) transport.close();
+  }
+}
+
 /// Validate module results before creating application records.
 ParseOutcome validateParserResult(dynamic value, SiteDefinition site) {
   if (value is! Map) {
@@ -1308,62 +1372,11 @@ Future<ParseOutcome> _run(
     dynamic result;
     if (jsonMode) {
       final request = await hooks.call(controller, 'request', targetUrl);
-      if (request is! Map || request['url'] is! String) {
-        _logParseCheck(
-          'REQUEST_SHAPE',
-          hooks.site,
-          expected: '{url, headers}',
-          actual: request is Map ? 'url_missing' : 'not_object',
-        );
-        throw ParseFailure(ParseErrorCode.invalidPage, '解析模块返回无效请求');
-      }
-      final endpoint = Uri.parse(hooks.site.load['endpointTemplate'] as String);
-      final uri = Uri.parse(request['url'] as String);
-      if (uri.scheme != 'https' ||
-          uri.host != endpoint.host ||
-          uri.userInfo.isNotEmpty) {
-        _logParseCheck(
-          'REQUEST_HOST',
-          hooks.site,
-          expected: endpoint.host,
-          actual: _hostPathOf(request['url'] as String),
-        );
-        throw ParseFailure(ParseErrorCode.invalidPage, '解析模块请求超出声明范围');
-      }
-      final headers = (request['headers'] as Map? ?? {}).cast<String, String>();
-      if (headers.keys.any(
-        (key) => !{
-          'user-agent',
-          'accept',
-          'accept-language',
-          'referer',
-        }.contains(key.toLowerCase()),
-      )) {
-        _logParseCheck(
-          'REQUEST_HEADER',
-          hooks.site,
-          expected: 'user-agent|accept|accept-language|referer',
-          actual: headers.keys
-              .where(
-                (key) => !{
-                  'user-agent',
-                  'accept',
-                  'accept-language',
-                  'referer',
-                }.contains(key.toLowerCase()),
-              )
-              .map((key) => key.toLowerCase())
-              .join(','),
-        );
-        throw ParseFailure(ParseErrorCode.invalidPage, '解析模块请求头超出许可范围');
-      }
-      // The guest request carries no cookies: only the declared headers.
-      final response = await http
-          .get(uri, headers: headers)
-          .timeout(const Duration(seconds: 15));
+      final response = await fetchParserJson(hooks.site, request);
       final body = utf8.decode(response.bodyBytes);
       result = await hooks.call(controller, 'parse', targetUrl, {
         'input': body,
+        'statusCode': response.statusCode,
       });
       await _logParserProbe(hooks, controller, targetUrl, {'input': body});
       stage = 'session';
