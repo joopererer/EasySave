@@ -74,8 +74,9 @@ Future<void> seedV11(String path, {bool failMigration = false}) async {
         'file_key': '1_true',
         'freed_at': 200,
       });
-      if (failMigration)
+      if (failMigration) {
         await db.execute('CREATE TABLE auto_free_run(conflict TEXT)');
+      }
     },
   );
   await db.close();

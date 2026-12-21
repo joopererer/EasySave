@@ -297,8 +297,9 @@ class AutoFreeService {
                 final local = await _md5Loader(file.mediaId!);
                 if (local.ok) {
                   hash ??= local.md5?.trim().toLowerCase();
-                  if (hash?.isEmpty ?? false)
+                  if (hash?.isEmpty ?? false) {
                     hash = local.md5?.trim().toLowerCase();
+                  }
                   if (size <= 0) size = local.size ?? 0;
                 }
               } catch (_) {
