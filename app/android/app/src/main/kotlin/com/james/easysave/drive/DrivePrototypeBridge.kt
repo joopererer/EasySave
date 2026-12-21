@@ -110,6 +110,7 @@ object DrivePrototypeBridge {
                 pending?.success(
                     mapOf(
                         "signedIn" to auth.isSignedIn(),
+                        "accountKey" to auth.thumbnailAccountKey(),
                         "authorized" to granted,
                         "needsReauth" to auth.needsReauth(),
                         "maskedEmail" to auth.getMaskedEmail(),
@@ -149,6 +150,7 @@ object DrivePrototypeBridge {
                 result.success(
                     mapOf(
                         "signedIn" to auth.isSignedIn(),
+                        "accountKey" to auth.thumbnailAccountKey(),
                         "maskedEmail" to auth.getMaskedEmail(),
                         "displayName" to auth.getDisplayName(),
                         "hasDriveScope" to auth.hasDriveScopeCached(),

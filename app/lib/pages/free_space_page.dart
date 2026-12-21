@@ -40,7 +40,9 @@ class FreeSpacePage extends StatefulWidget {
     super.key,
     this.scanCandidatesOverride,
     this.runFreeSpaceOverride,
+    this.onConfigureAutoFree,
   });
+  final VoidCallback? onConfigureAutoFree;
 
   final Future<FreeSpaceCandidateScanResult> Function(
     FreeSpaceFilterCriteria criteria,
@@ -191,6 +193,12 @@ class _FreeSpacePageState extends State<FreeSpacePage> {
       appBar: AppBar(
         title: const Text('释放空间'),
         actions: [
+          if (widget.onConfigureAutoFree != null)
+            IconButton(
+              tooltip: '配置自动释放提醒',
+              icon: const Icon(Icons.settings_outlined),
+              onPressed: widget.onConfigureAutoFree,
+            ),
           if (posts.isNotEmpty)
             TextButton(
               key: const Key('free_space_select_toggle'),

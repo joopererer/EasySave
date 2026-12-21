@@ -20,6 +20,7 @@ import 'media_header_service.dart';
 import 'site_registry.dart';
 
 part 'history_db_tags.dart';
+part 'history_db_auto_free.dart';
 
 enum FileStatus {
   /// Never resolved against the album (a legacy guess, or a row written before
@@ -1420,7 +1421,7 @@ class HistoryDb {
     final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
     final db = await openDatabase(
       path,
-      version: 11,
+      version: 12,
       // Two engines (main UI isolate + background isolate) can hold a
       // connection to the same file. WAL lets readers work while a writer is
       // active, and busy_timeout makes a writer wait for the lock instead of
@@ -1477,6 +1478,7 @@ class HistoryDb {
         );
         await db.execute(_createFreeSpaceJournalSql);
         await _createHistoryTagTables(db);
+        await createAutoFreeSchema(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -1552,6 +1554,9 @@ class HistoryDb {
             'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
           );
           await _createHistoryTagTables(db);
+        }
+        if (oldVersion < 12) {
+          await createAutoFreeSchema(db);
         }
       },
     );

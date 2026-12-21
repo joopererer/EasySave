@@ -64,6 +64,8 @@ sealed interface DriveSchedulerEvent {
         val uploadedBytes: Long = 0L,
         val pauseQueueReason: String? = null,
         val md5: String? = null,
+        val uploadSuccessAccount: String? = null,
+        val uploadSuccessAt: Long? = null,
     ) : DriveSchedulerEvent
     data class Sync(val ack: CompletableDeferred<Unit>) : DriveSchedulerEvent
 }
@@ -109,6 +111,7 @@ class DriveUploadScheduler(
      */
     private val postJsonBuilder: ((platform: String, postId: String) -> String?)? = null,
     val postTags: DrivePostTags? = null,
+    private val uploadAccountKey: () -> String? = { null },
 ) : ReconcileJobSink {
     companion object {
         val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
@@ -469,6 +472,8 @@ class DriveUploadScheduler(
         updatedAt: Long = System.currentTimeMillis(),
         md5: String? = cur.md5,
         sessionUri: String? = cur.sessionUri,
+        successAccount: String? = null,
+        successAt: Long? = null,
     ): DriveUploadJob {
         if (!DriveJobState.isValidTransition(cur.state, newState)) {
             DriveLog.w("illegal_transition asset=${DriveLog.shortHash(cur.assetId)} ${cur.state.value}->${newState.value} reason=${reason ?: "none"}")
@@ -477,6 +482,8 @@ class DriveUploadScheduler(
         if (cur.state != newState || cur.reason != reason) {
             DriveLog.jobTransition(cur.assetId, cur.role, cur.state.value, newState.value, reason)
         }
+        val preserveReceipt = newState == DriveJobState.DONE &&
+            cur.state == DriveJobState.DONE && driveFileId == cur.driveFileId && md5 == cur.md5
         val next = cur.copy(
             state = newState,
             reason = reason,
@@ -486,6 +493,11 @@ class DriveUploadScheduler(
             completedAt = if (newState.isTerminal) cur.completedAt ?: updatedAt else null,
             md5 = md5,
             sessionUri = sessionUri,
+            uploadSuccessAt = successAt ?: cur.uploadSuccessAt.takeIf { preserveReceipt },
+            uploadSuccessAccount = successAccount ?: cur.uploadSuccessAccount.takeIf { preserveReceipt },
+            uploadSuccessFileId = if (successAt != null) driveFileId else cur.uploadSuccessFileId.takeIf { preserveReceipt },
+            uploadSuccessMd5 = if (successAt != null) md5 else cur.uploadSuccessMd5.takeIf { preserveReceipt },
+            uploadSuccessSize = if (successAt != null) uploadedBytes else cur.uploadSuccessSize.takeIf { preserveReceipt },
         )
         jobs[next.assetId] = next
         jobStore.upsertJob(next)
@@ -745,6 +757,9 @@ class DriveUploadScheduler(
                         }
                         jobStore.deleteJob(target)
                     }
+                    val receiptAccount = event.uploadSuccessAccount?.takeIf {
+                        event.state == DriveJobState.DONE && it == uploadAccountKey()
+                    }
                     val updated = updateJobState(
                         cur = cur,
                         newState = event.state,
@@ -752,6 +767,8 @@ class DriveUploadScheduler(
                         driveFileId = event.driveFileId ?: cur.driveFileId,
                         uploadedBytes = if (event.uploadedBytes > 0) event.uploadedBytes else cur.uploadedBytes,
                         md5 = event.md5 ?: cur.md5,
+                        successAccount = receiptAccount,
+                        successAt = event.uploadSuccessAt?.takeIf { receiptAccount != null },
                     )
                     if (updated.kind == DriveUploadJob.KIND_POST && postTags != null) {
                         val key = NativePostJsonBuilder.postKey(updated.platform, updated.postId)
@@ -901,6 +918,7 @@ class DriveUploadScheduler(
     }
 
     private suspend fun runWorker(job: DriveUploadJob) {
+        val receiptAccount = uploadAccountKey()
         if (job.kind == DriveUploadJob.KIND_DELETE) {
             runDeleteWorker(job)
             return
@@ -1058,6 +1076,8 @@ class DriveUploadScheduler(
                         driveFileId = res.driveFileId,
                         uploadedBytes = res.uploadedBytes,
                         md5 = res.md5Checksum,
+                        uploadSuccessAccount = receiptAccount,
+                        uploadSuccessAt = System.currentTimeMillis(),
                     ),
                 )
                 return
@@ -1188,6 +1208,7 @@ class DriveUploadScheduler(
      * metadata, so this runs with no Flutter engine and no media file access.
      */
     private suspend fun runPostJsonWorker(job: DriveUploadJob) {
+        val receiptAccount = uploadAccountKey()
         val builder = postJsonBuilder
         var retryCount = 0
         while (true) {
@@ -1229,6 +1250,8 @@ class DriveUploadScheduler(
                         driveFileId = res.driveFileId,
                         uploadedBytes = res.uploadedBytes,
                         md5 = res.md5Checksum,
+                        uploadSuccessAccount = receiptAccount,
+                        uploadSuccessAt = System.currentTimeMillis(),
                     ),
                 )
                 return

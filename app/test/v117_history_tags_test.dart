@@ -41,7 +41,7 @@ void main() {
     final db = await HistoryDb.instance(dbPath: path);
     await db.upsert(_post('A'));
     final raw = await openDatabase(path);
-    expect(await raw.getVersion(), 11);
+    expect(await raw.getVersion(), 12);
     final tables = await raw.rawQuery(
       "SELECT name FROM sqlite_master WHERE name IN ('tags', 'post_tags', 'post_tags_tag_id')",
     );

@@ -106,6 +106,11 @@ data class DriveUploadJob(
     val localDeletedAt: Long? = null,
     val addedAt: Long = updatedAt,
     val completedAt: Long? = if (state.isTerminal) updatedAt else null,
+    val uploadSuccessAt: Long? = null,
+    val uploadSuccessAccount: String? = null,
+    val uploadSuccessFileId: String? = null,
+    val uploadSuccessMd5: String? = null,
+    val uploadSuccessSize: Long? = null,
 ) {
     companion object {
         const val KIND_MEDIA = "media"
@@ -267,7 +272,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 10
+        const val DB_VERSION = 11
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -407,7 +412,12 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 md5 TEXT,
                 local_deleted_at INTEGER,
                 added_at INTEGER,
-                completed_at INTEGER
+                completed_at INTEGER,
+                upload_success_at INTEGER,
+                upload_success_account TEXT,
+                upload_success_file_id TEXT,
+                upload_success_md5 TEXT,
+                upload_success_size INTEGER
             )
             """.trimIndent(),
         )
@@ -465,6 +475,23 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 9 && "added_at" !in tableColumns(db, TABLE_JOBS)) {
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN added_at INTEGER")
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN completed_at INTEGER")
+        }
+        if (oldVersion < 11) {
+            createJobsTable(db)
+            addUploadSuccessColumns(db)
+        }
+    }
+
+    internal fun addUploadSuccessColumns(db: SQLiteDatabase) {
+        val columns = tableColumns(db, TABLE_JOBS)
+        for ((name, type) in listOf(
+            "upload_success_at" to "INTEGER",
+            "upload_success_account" to "TEXT",
+            "upload_success_file_id" to "TEXT",
+            "upload_success_md5" to "TEXT",
+            "upload_success_size" to "INTEGER",
+        )) {
+            if (name !in columns) db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $name $type")
         }
     }
 
@@ -625,6 +652,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("local_deleted_at", job.localDeletedAt)
             put("added_at", job.addedAt)
             put("completed_at", job.completedAt)
+            put("upload_success_at", job.uploadSuccessAt)
+            put("upload_success_account", job.uploadSuccessAccount)
+            put("upload_success_file_id", job.uploadSuccessFileId)
+            put("upload_success_md5", job.uploadSuccessMd5)
+            put("upload_success_size", job.uploadSuccessSize)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -881,6 +913,15 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 else cursor.getLong(column)
             },
             completedAt = cursor.getColumnIndexOrThrow("completed_at").let { column ->
+                if (cursor.isNull(column)) null else cursor.getLong(column)
+            },
+            uploadSuccessAt = cursor.getColumnIndexOrThrow("upload_success_at").let { column ->
+                if (cursor.isNull(column)) null else cursor.getLong(column)
+            },
+            uploadSuccessAccount = cursor.getString(cursor.getColumnIndexOrThrow("upload_success_account")),
+            uploadSuccessFileId = cursor.getString(cursor.getColumnIndexOrThrow("upload_success_file_id")),
+            uploadSuccessMd5 = cursor.getString(cursor.getColumnIndexOrThrow("upload_success_md5")),
+            uploadSuccessSize = cursor.getColumnIndexOrThrow("upload_success_size").let { column ->
                 if (cursor.isNull(column)) null else cursor.getLong(column)
             },
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,

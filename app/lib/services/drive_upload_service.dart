@@ -151,6 +151,11 @@ class DriveUploadJobStatus {
     this.updatedAt = 0,
     this.addedAt = 0,
     this.completedAt,
+    this.uploadSuccessAt,
+    this.uploadSuccessAccount,
+    this.uploadSuccessFileId,
+    this.uploadSuccessMd5,
+    this.uploadSuccessSize,
   });
 
   final String assetId;
@@ -165,6 +170,11 @@ class DriveUploadJobStatus {
   final int updatedAt;
   final int addedAt;
   final int? completedAt;
+  final int? uploadSuccessAt;
+  final String? uploadSuccessAccount;
+  final String? uploadSuccessFileId;
+  final String? uploadSuccessMd5;
+  final int? uploadSuccessSize;
   final int expectedSize;
   final int uploadedBytes;
   final DriveBackupState state;
@@ -197,6 +207,11 @@ class DriveUploadJobStatus {
       updatedAt: (map['updatedAt'] as num?)?.toInt() ?? 0,
       addedAt: (map['addedAt'] as num?)?.toInt() ?? 0,
       completedAt: (map['completedAt'] as num?)?.toInt(),
+      uploadSuccessAt: (map['uploadSuccessAt'] as num?)?.toInt(),
+      uploadSuccessAccount: map['uploadSuccessAccount'] as String?,
+      uploadSuccessFileId: map['uploadSuccessFileId'] as String?,
+      uploadSuccessMd5: map['uploadSuccessMd5'] as String?,
+      uploadSuccessSize: (map['uploadSuccessSize'] as num?)?.toInt(),
       expectedSize: (map['expectedSize'] as num?)?.toInt() ?? 0,
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
       state: DriveBackupState.fromValue(map['state'] as String?),
@@ -228,6 +243,11 @@ class DriveUploadJobStatus {
       updatedAt: updatedAt,
       addedAt: addedAt,
       completedAt: completedAt,
+      uploadSuccessAt: uploadSuccessAt,
+      uploadSuccessAccount: uploadSuccessAccount,
+      uploadSuccessFileId: uploadSuccessFileId,
+      uploadSuccessMd5: uploadSuccessMd5,
+      uploadSuccessSize: uploadSuccessSize,
       expectedSize: expectedSize ?? this.expectedSize,
       uploadedBytes: uploadedBytes ?? this.uploadedBytes,
       state: state ?? this.state,

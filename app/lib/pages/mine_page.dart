@@ -1157,7 +1157,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                 ListTile(
                   key: const Key('mine_cloud_backup_entry'),
                   leading: const CloudPhotoBackupIcon(),
-                  title: const Text('云备份'),
+                  title: const Text('云备份与释放'),
                   subtitle: const Text('自动备份到 Google Drive'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {

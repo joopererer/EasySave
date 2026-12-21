@@ -15,6 +15,7 @@ import '../services/history_db.dart';
 import '../services/settings.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
+import '../widgets/auto_free_settings.dart';
 import 'cloud_restore_page.dart';
 import 'free_space_page.dart';
 import 'upload_queue_page.dart';
@@ -144,6 +145,8 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   bool _freeSpaceEstimating = false;
   int? _freeSpaceEstimateBytes;
   String? _notice;
+  final _autoFreeKey = GlobalKey();
+  final _scrollController = ScrollController();
   StreamSubscription<DriveUploadEvent>? _eventSub;
 
   @override
@@ -220,6 +223,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   @override
   void dispose() {
     _eventSub?.cancel();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -725,7 +729,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('云备份'),
+        title: const Text('云备份与释放'),
         actions: [
           if (widget.gateway is DefaultCloudBackupGateway)
             IconButton(
@@ -739,6 +743,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
+              controller: _scrollController,
               padding: const EdgeInsets.all(16),
               children: [
                 if (!isSignedIn) ...[
@@ -1102,7 +1107,25 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                         : () async {
                             await Navigator.of(context).push<void>(
                               MaterialPageRoute<void>(
-                                builder: (_) => const FreeSpacePage(),
+                                builder: (pageContext) => FreeSpacePage(
+                                  onConfigureAutoFree: () {
+                                    Navigator.of(pageContext).pop();
+                                    WidgetsBinding.instance.addPostFrameCallback((_) async {
+                                      if (!mounted || !_scrollController.hasClients) return;
+                                      if (_autoFreeKey.currentContext == null) {
+                                        await _scrollController.animateTo(
+                                          _scrollController.position.maxScrollExtent,
+                                          duration: const Duration(milliseconds: 250),
+                                          curve: Curves.easeOut,
+                                        );
+                                      }
+                                      final target = _autoFreeKey.currentContext;
+                                      if (mounted && target != null && target.mounted) {
+                                        await Scrollable.ensureVisible(target);
+                                      }
+                                    });
+                                  },
+                                ),
                               ),
                             );
                             if (mounted) {
@@ -1112,6 +1135,13 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
+                if (widget.gateway is DefaultCloudBackupGateway)
+                  AutoFreeSettings(
+                    key: _autoFreeKey,
+                    accountKey: auth?.accountKey,
+                    connected: canUpload,
+                    autoBackup: _settings?.driveAutoBackup ?? false,
+                  ),
                 Card(
                   child: ListTile(
                     key: const Key('cloud_upload_queue_entry'),

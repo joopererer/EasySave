@@ -764,6 +764,7 @@ object DriveUploadChannels {
                 TransferService.instance?.checkCombinedIdle()
             },
             initialWifiOnly = initialWifiOnly,
+            uploadAccountKey = auth::thumbnailAccountKey,
             postTags = tags,
             postJsonBuilder = { platform, postId ->
                 postJsonBuilder.build(platform, postId, tags.forWrite("$platform:$postId"))
@@ -1740,6 +1741,11 @@ object DriveUploadChannels {
         "updatedAt" to job.updatedAt,
         "addedAt" to job.addedAt,
         "completedAt" to job.completedAt,
+        "uploadSuccessAt" to job.uploadSuccessAt,
+        "uploadSuccessAccount" to job.uploadSuccessAccount,
+        "uploadSuccessFileId" to job.uploadSuccessFileId,
+        "uploadSuccessMd5" to job.uploadSuccessMd5,
+        "uploadSuccessSize" to job.uploadSuccessSize,
         "expectedSize" to job.expectedSize,
         "uploadedBytes" to job.uploadedBytes,
         "state" to job.state.value,
