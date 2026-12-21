@@ -1,5 +1,5 @@
 import { withMediaResources } from './media-resources';
-import { parseX, parseXGraphql, xProbe, calculateToken, extractTweetId, X_SENSITIVE_MEDIA_HINT, X_SESSION_EXPIRED } from './x';
+import { parseX, parseXGraphql, xProbe, calculateToken, calculateSignature, extractTweetId, X_SENSITIVE_MEDIA_HINT, X_SESSION_EXPIRED } from './x';
 import { findNoteInStates, xhsImageDownloadOrder, xhsImageProbe, xhsLandingPage, xhsPageSignal, xhsStreamProbe, XHS_LOGIN_REQUIRED } from './xhs';
 import { parseTiktok, extractTiktokPostId, tiktokExpiresAt } from './tiktok';
 import { gateMediaUnavailable, instagramPageSignal } from './instagram';
@@ -55,7 +55,12 @@ const modules: Record<string, Hooks> = {
       const id = extractTweetId(c.url);
       if (!id) throw new Error('UNSUPPORTED_URL');
       const template = c.site.load.endpointTemplate;
-      return { url: template.replaceAll('{id}', id).replaceAll('{token}', calculateToken(id)),
+      let url = template.replaceAll('{id}', id).replaceAll('{token}', calculateToken(id));
+      if (url.includes('{signature}')) {
+        const query = new URLSearchParams(calculateSignature(id)).toString();
+        url = url.replaceAll('{signature}', query);
+      }
+      return { url,
         headers: c.site.load.headers || {} };
     },
     parse: (c) => c.statusCode === 404

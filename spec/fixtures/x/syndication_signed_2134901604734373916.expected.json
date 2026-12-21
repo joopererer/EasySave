@@ -1,0 +1,17 @@
+{
+  "platform": "x",
+  "id": "2134901604734373916",
+  "url": "https://x.com/i/status/2134901604734373916",
+  "author": {},
+  "caption": "",
+  "items": [
+    {
+      "type": "video",
+      "url": "https://video.twimg.com/amplify_video/2134901576116670464/vid/avc1/720x1280/3ZZi8T5CfUBoCIYu.mp4",
+      "posterUrl": "https://pbs.twimg.com/amplify_video_thumb/2134901576116670464/img/BL6EBkkMFz_6ArrB.jpg?name=orig",
+      "width": 720,
+      "height": 1280,
+      "duration": 10.033
+    }
+  ]
+}

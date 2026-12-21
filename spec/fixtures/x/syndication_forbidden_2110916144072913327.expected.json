@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "INVALID_PAGE",
+    "message": "X syndication returned an error."
+  }
+}
