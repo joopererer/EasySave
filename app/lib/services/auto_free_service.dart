@@ -90,9 +90,11 @@ class AutoFreeScanResult {
     this.files,
     this.bytes,
     this.newlyVerified, {
+    this.confirmed = 0,
     this.items = const [],
   });
   final int groups, files, bytes, newlyVerified;
+  final int confirmed;
   final List<({HistoryRecord record, FreeSpaceCandidateItem item})> items;
 }
 
@@ -191,7 +193,11 @@ class AutoFreeService {
         rule.revision == revision;
   }
 
-  Future<AutoFreeScanResult> scan({int? nowMs, HistoryDb? historyDb}) async {
+  Future<AutoFreeScanResult> scan({
+    int? nowMs,
+    HistoryDb? historyDb,
+    void Function(int done, int total)? onProgress,
+  }) async {
     if (_scanning) throw StateError('scan already running');
     _scanning = true;
     try {
@@ -208,21 +214,23 @@ class AutoFreeService {
       final byAsset = {for (final job in jobs) job.assetId: job};
       final activePosts = await _activePostLoader();
       final restoring = _restoringProbe;
-      final age = switch (rule.savedDays) {
-        30 => FreeSpaceTimeFilter.days30,
-        180 => FreeSpaceTimeFilter.days180,
-        _ => FreeSpaceTimeFilter.days90,
-      };
+      // Start evidence collection early, but never shorten either eligibility gate.
+      const day = Duration.millisecondsPerDay;
+      final leadAge = (rule.savedDays - rule.backupDays).clamp(
+        0,
+        rule.savedDays,
+      );
       final candidates = await FreeSpaceService.instance.scanCandidates(
         db: db,
         nowMs: now,
-        criteria: FreeSpaceFilterCriteria(timeFilter: age),
+        savedBeforeOrAt: now - leadAge * day,
         loadDriveSnapshot: () async => jobs,
         isMediaPresent: _presenceProbe,
         isRestoringAsset: restoring,
         loadActiveDownloadKeys: () async => {},
       );
       var groups = 0, files = 0, bytes = 0, verified = 0;
+      var confirmed = 0, processed = 0;
       final items = <({HistoryRecord record, FreeSpaceCandidateItem item})>[];
       for (final post in candidates.posts) {
         final record = post.record;
@@ -238,18 +246,17 @@ class AutoFreeService {
                   j.postId == record.postId &&
                   (j.state != DriveBackupState.done || restoring(j.assetId)),
             )) {
+          processed += post.items.length;
           continue;
         }
         final postJob = byAsset['post:${record.postKey}'];
-        if (postJob == null || postJob.state != DriveBackupState.done) continue;
+        if (postJob == null || postJob.state != DriveBackupState.done) {
+          processed += post.items.length;
+          continue;
+        }
         for (final item in post.items) {
-          final savedCutoff =
-              now - rule.savedDays * Duration.millisecondsPerDay;
-          if (item.files.any(
-            (file) => file.savedAt <= 0 || file.savedAt > savedCutoff,
-          )) {
-            continue;
-          }
+          onProgress?.call(processed, candidates.totalItems);
+          processed++;
           if (!await _current(account, rule.revision, db)) {
             return const AutoFreeScanResult(0, 0, 0, 0);
           }
@@ -382,6 +389,9 @@ class AutoFreeService {
           )) {
             return const AutoFreeScanResult(0, 0, 0, 0);
           }
+          confirmed++;
+          final savedCutoff = now - rule.savedDays * day;
+          if (item.files.any((file) => file.savedAt > savedCutoff)) continue;
           final cutoff =
               (nowMs ?? _clock()) -
               rule.backupDays * Duration.millisecondsPerDay;
@@ -400,16 +410,18 @@ class AutoFreeService {
         return const AutoFreeScanResult(0, 0, 0, 0);
       }
       await db.recordAutoFreeScan(account, rule.revision, _clock());
+      onProgress?.call(processed, candidates.totalItems);
       DevLog.write(
         'AUTO_FREE',
         'scan_end account_hash=${DevLog.shortHash(account)} '
-            'eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified',
+            'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified',
       );
       return AutoFreeScanResult(
         groups,
         files,
         bytes,
         verified,
+        confirmed: confirmed,
         items: List.unmodifiable(items),
       );
     } finally {

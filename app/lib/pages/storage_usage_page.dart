@@ -1,0 +1,202 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../core/dev_log.dart';
+
+const _protectedDb = '不可清理，包含业务记录和数据库日志。';
+const _categories = {
+  'history': ('历史与标签数据库', _protectedDb),
+  'drive': ('云备份数据库', _protectedDb),
+  'transferDb': ('传输数据库', _protectedDb),
+  'shadow': ('恢复对照数据库', _protectedDb),
+  'work': ('后台任务数据库', _protectedDb),
+  'otherDb': ('其他数据库', _protectedDb),
+  'freed': ('释放后的缩略图', '上限 300 MiB。可清，之后需联网加载，离线可能无预览。'),
+  'hd': ('高清预览', '上限 300 MiB。可清，再次查看需重新加载。'),
+  'playback': ('视频播放缓存', '上限 128 MiB。可清，重播可能消耗流量。'),
+  'original': ('Drive 原件缓存', '上限 300 MiB。空闲时可清，查看或恢复需重新下载。'),
+  'cloud': ('云端缩略图', '上限 200 MiB。可清，需联网重新加载。'),
+  'preview': ('列表预览', '上限 64 MiB，单项 10 MiB。可清，需重新加载。'),
+  'video': ('本机视频封面', '上限 32 MiB。可清，需重新生成。'),
+  'transfers': ('下载与云恢复断点', '无总量上限。仅废弃断点可清，误清会导致重新下载。'),
+  'downloads': ('下载临时文件', '仅废弃文件可清，正在使用的文件关系到断点续传。'),
+  'temporary': ('分享与处理暂存', '仅任务结束后可清，否则可能中断分享或处理。'),
+  'parser': ('解析器与版本文件', '无总量上限。暂不可清，当前版和回退版用于解析链接。'),
+  'webCache': ('网页缓存', '可通过系统清缓存，网页资源需重新下载。'),
+  'sites': ('网页站点数据', '不可直接清理，可能丢失登录状态。'),
+  'code': ('代码缓存', '由系统管理，清后首次运行可能变慢。'),
+  'cache': ('其他缓存', '由系统管理，清后可能重新生成或下载。'),
+  'prefs': ('设置与任务快照', '不可清理，涉及账号、偏好和任务状态。'),
+  'plugin': ('下载插件记录', '不可直接清理，暂停和续传需要这些记录。'),
+  'backup': ('本机自动备份', '保留 1 份正式备份。不可清理，供系统恢复使用。'),
+  'restore': ('恢复前安全备份', '保留 3 份。不可直接清理，用于恢复失败时回退。'),
+  'logs': ('运行与崩溃日志', '运行日志约 1 MiB × 2。可清，会丢失诊断记录。'),
+  'failures': ('失败快照', '最多 10 份。可清，会丢失故障现场。'),
+  'exports': ('外部私有文件与导出', '不可批量清理，可能包含用户保留的诊断副本。'),
+  'texts': ('已保存帖子文本', '不可清理，属于已保存内容。'),
+  'unknown': ('未归类', '尚未识别用途，不建议清理。'),
+};
+
+String _size(int bytes) {
+  if (bytes < 0) return '−${_size(-bytes)}';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1048576) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
+  if (bytes < 1073741824) return '${(bytes / 1048576).toStringAsFixed(2)} MiB';
+  return '${(bytes / 1073741824).toStringAsFixed(2)} GiB';
+}
+
+class StorageUsagePage extends StatefulWidget {
+  const StorageUsagePage({super.key});
+  @override
+  State<StorageUsagePage> createState() => _StorageUsagePageState();
+}
+
+class _StorageUsagePageState extends State<StorageUsagePage> {
+  static const _channel = MethodChannel('easysave/storage_usage');
+  bool _busy = false;
+  Map<String, int>? _bytes;
+  Map<String, int> _counts = {};
+  int? _data, _cache;
+  int _available = 0, _skipped = 0;
+  DateTime? _at;
+
+  @override
+  void initState() {
+    super.initState();
+    _scan();
+  }
+
+  @override
+  void dispose() {
+    if (_busy) _channel.invokeMethod<void>('cancel').catchError((_) {});
+    super.dispose();
+  }
+
+  Future<void> _scan() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final result = await _channel.invokeMapMethod<String, dynamic>('scan');
+      if (!mounted || result == null) return;
+      final bytes = Map<String, int>.from(result['bytes'] as Map);
+      _counts = Map<String, int>.from(result['counts'] as Map);
+      _bytes = bytes;
+      _data = result['data'] as int?;
+      _cache = result['cache'] as int?;
+      _available = result['available'] as int;
+      _skipped = result['skipped'] as int;
+      _at = DateTime.now();
+      DevLog.write(
+        'STORAGE_USAGE',
+        [
+          for (final key in _categories.keys) '$key=${bytes[key] ?? 0}',
+          'data=${_data ?? -1}',
+          'system_cache=${_cache ?? -1}',
+          'skipped=$_skipped',
+        ].join(' '),
+      );
+    } catch (_) {
+      _bytes = null;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('存储占用明细'),
+      actions: [
+        IconButton(
+          tooltip: '重新统计',
+          onPressed: _busy ? null : _scan,
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+    ),
+    body: _busy
+        ? const Center(child: CircularProgressIndicator())
+        : _bytes == null
+        ? const Center(child: Text('统计失败，请点右上角重试'))
+        : _details(context, _bytes!),
+  );
+
+  Widget _details(BuildContext context, Map<String, int> bytes) {
+    final total = bytes.values.fold(0, (a, b) => a + b);
+    final keys =
+        _categories.keys
+            .where((key) => key == 'unknown' || _counts.containsKey(key))
+            .toList()
+          ..sort((a, b) => (bytes[b] ?? 0).compareTo(bytes[a] ?? 0));
+    final theme = Theme.of(context);
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      itemCount: keys.length + 1,
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Card(
+                color: theme.colorScheme.primaryContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('私有文件合计 · ${_at.toString().substring(0, 16)}'),
+                      Text(_size(total), style: theme.textTheme.headlineMedium),
+                      Text('手机可用 ${_size(_available)}'),
+                      const Divider(),
+                      if (_data case final data?) ...[
+                        Text('系统应用数据 ${_size(data)}（含缓存 ${_size(_cache!)}）'),
+                        Text('差值（系统 − 文件） ${_size(data - total)}'),
+                      ] else
+                        const Text('系统统计不可用，无法计算差值'),
+                      if (_skipped > 0) Text('有 $_skipped 项无法读取，合计可能偏小'),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '只统计，不清理。数据库含 WAL、SHM 和回滚日志。系统按占用空间统计，卷、分配方式和统计时间可能造成差异。未计入安装包、公共相册和自选目录备份。',
+                style: theme.textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+            ],
+          );
+        }
+        final key = keys[index - 1];
+        final (title, hint) = _categories[key]!;
+        final value = bytes[key] ?? 0;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(title, style: theme.textTheme.titleMedium),
+                  ),
+                  Text(_size(value), style: theme.textTheme.titleMedium),
+                ],
+              ),
+              const SizedBox(height: 6),
+              LinearProgressIndicator(
+                value: total == 0 ? 0 : value / total,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '${_counts[key] ?? 0} 个文件 · $hint',
+                style: theme.textTheme.bodyMedium,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

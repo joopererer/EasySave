@@ -1534,6 +1534,7 @@ class FreeSpaceService {
   /// Scans local records for backed-up items eligible for freeing space
   /// (no network calls). Applies [criteria] and sorts by [sortOrder].
   Future<FreeSpaceCandidateScanResult> scanCandidates({
+    int? savedBeforeOrAt,
     FreeSpaceFilterCriteria criteria = const FreeSpaceFilterCriteria(),
     FreeSpaceSortOrder sortOrder = FreeSpaceSortOrder.sizeDesc,
     HistoryDb? db,
@@ -1619,6 +1620,10 @@ class FreeSpaceService {
       for (final entry in byItem.entries) {
         final itemIndex = entry.key;
         final groupFiles = entry.value;
+        if (savedBeforeOrAt != null &&
+            groupFiles.any((f) => f.savedAt <= 0 || f.savedAt > savedBeforeOrAt)) {
+          continue;
+        }
         final nonCloudFiles =
             groupFiles.where((f) => f.status != FileStatus.cloudOnly).toList();
         if (nonCloudFiles.isEmpty) continue;

@@ -2,9 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../services/auto_free_service.dart';
-
-const _testClockEnabled =
-    kDebugMode || bool.fromEnvironment('EASYSAVE_AUTO_FREE_TEST_CLOCK');
+import 'history_cards.dart';
 
 class AutoFreeSettings extends StatefulWidget {
   const AutoFreeSettings({
@@ -12,8 +10,12 @@ class AutoFreeSettings extends StatefulWidget {
     required this.accountKey,
     required this.connected,
     required this.autoBackup,
+    this.service,
+    this.showDebugClock = true,
   });
 
+  final AutoFreeService? service;
+  final bool showDebugClock;
   final String? accountKey;
   final bool connected;
   final bool autoBackup;
@@ -24,9 +26,12 @@ class AutoFreeSettings extends StatefulWidget {
 
 class _AutoFreeSettingsState extends State<AutoFreeSettings>
     with AutomaticKeepAliveClientMixin<AutoFreeSettings> {
+  AutoFreeService get _service => widget.service ?? AutoFreeService.instance;
+  int _done = 0, _total = 0;
   AutoFreeRule _rule = const AutoFreeRule();
   AutoFreeScanResult? _result;
   bool _loading = true, _saving = false, _scanning = false;
+  bool _rescan = false;
   String? _error;
   int _loadGeneration = 0;
   int _clockDays = 0;
@@ -58,6 +63,8 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
     final generation = ++_loadGeneration;
     setState(() {
       _loading = true;
+      _rescan = false;
+      _clockDays = 0;
       _result = null;
       _lastScanAt = null;
       _error = null;
@@ -67,10 +74,10 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
       final account = widget.accountKey;
       final rule = account == null || !widget.connected
           ? const AutoFreeRule()
-          : await AutoFreeService.instance.loadRule(account);
+          : await _service.loadRule(account);
       final lastScan = account == null || !widget.connected
           ? null
-          : await AutoFreeService.instance.lastScanAt(account);
+          : await _service.lastScanAt(account);
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _rule = rule;
@@ -97,13 +104,18 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
       _result = null;
     });
     try {
-      await AutoFreeService.instance.saveRule(account, rule);
+      await _service.saveRule(account, rule);
       if (!mounted || generation != _loadGeneration) return;
-      setState(() => _rule = rule);
+      setState(() {
+        _rule = rule;
+        _result = null;
+        _rescan = _scanning && rule.enabled;
+      });
     } catch (_) {
       if (mounted && generation == _loadGeneration) {
         setState(() => _error = '保存失败，请重试');
       }
+      return;
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -119,13 +131,26 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
     if (!_ready || !_rule.enabled || _scanning) return;
     final generation = _loadGeneration;
     setState(() {
+      _done = _total = 0;
       _scanning = true;
       _error = null;
       _result = null;
     });
     try {
-      final result = await AutoFreeService.instance.scan(
-        nowMs: _testClockEnabled && _clockDays != 0
+      final result = await _service.scan(
+        onProgress: (done, total) {
+          if (!mounted ||
+              generation != _loadGeneration ||
+              !_rule.enabled ||
+              _rescan) {
+            return;
+          }
+          setState(() {
+            _done = done;
+            _total = total;
+          });
+        },
+        nowMs: kDebugMode && _clockDays != 0
             ? DateTime.now()
                   .add(Duration(days: _clockDays))
                   .millisecondsSinceEpoch
@@ -134,8 +159,11 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
       final account = widget.accountKey;
       final lastScan = account == null
           ? null
-          : await AutoFreeService.instance.lastScanAt(account);
-      if (mounted && generation == _loadGeneration && _rule.enabled) {
+          : await _service.lastScanAt(account);
+      if (mounted &&
+          generation == _loadGeneration &&
+          _rule.enabled &&
+          !_rescan) {
         setState(() {
           _result = result;
           _lastScanAt = lastScan;
@@ -146,58 +174,140 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
         setState(() => _error = '扫描失败，请检查网络和备份状态后重试');
       }
     } finally {
-      if (mounted) setState(() => _scanning = false);
+      if (mounted) {
+        setState(() => _scanning = false);
+        if (_rescan) {
+          _rescan = false;
+          await _scan();
+        }
+      }
     }
   }
 
-  Future<void> _number({required bool backupDays}) async {
-    var input = backupDays
-        ? _rule.backupDays.toString()
-        : _rule.thresholdValue.toString();
-    final value = await showDialog<double>(
+  Future<void> _threshold() async {
+    final generation = _loadGeneration;
+    var input = _number(_rule.thresholdValue);
+    var unit = _rule.thresholdUnit;
+    final next = await showDialog<AutoFreeRule>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(backupDays ? '完整备份天数（0–365）' : '剩余空间阈值'),
-        content: TextFormField(
-          initialValue: input,
-          onChanged: (value) => input = value,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, double.tryParse(input)),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) {
+          final rule = _rule.copyWith(
+            thresholdUnit: unit,
+            thresholdValue: double.tryParse(input) ?? 0,
+          );
+          return AlertDialog(
+            title: const Text('剩余空间阈值'),
+            content: Row(
+              children: [
+                Expanded(
+                  child: TextFormField(
+                    initialValue: input,
+                    autofocus: true,
+                    decoration: InputDecoration(
+                      helperText: unit == 'percent' ? '1–50' : '1–100',
+                    ),
+                    onChanged: (v) => update(() => input = v),
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                DropdownButton<String>(
+                  value: unit,
+                  items: const [
+                    DropdownMenuItem(value: 'percent', child: Text('%')),
+                    DropdownMenuItem(value: 'gb', child: Text('GB')),
+                  ],
+                  onChanged: (v) => update(() => unit = v ?? unit),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: rule.valid
+                    ? () => Navigator.pop(context, rule)
+                    : null,
+                child: const Text('确定'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (value == null || !mounted) return;
-    final next = backupDays
-        ? _rule.copyWith(
-            backupDays:
-                value.isFinite &&
-                    value >= 0 &&
-                    value <= 365 &&
-                    value == value.roundToDouble()
-                ? value.toInt()
-                : -1,
-          )
-        : _rule.copyWith(thresholdValue: value);
-    if (!next.valid) {
-      setState(() => _error = '请输入有效范围内的数值');
-      return;
+    if (mounted && generation == _loadGeneration && next != null) {
+      await _save(next);
     }
-    await _save(next);
+  }
+
+  String _number(double value) =>
+      value.toString().replaceFirst(RegExp(r'\.0$'), '');
+  String get _low =>
+      '剩余空间低于 ${_number(_rule.thresholdValue)}${_rule.thresholdUnit == 'percent' ? '%' : ' GB'}';
+
+  String get _summary {
+    final triggers = [
+      if (_rule.weekly) '每周',
+      if (_rule.lowSpace) '$_low 时',
+      if (_rule.chargingWifi) '充电且连接非计费 Wi-Fi 时',
+    ];
+    if (triggers.isEmpty) return '未选择检查条件，目前只能手动扫描。';
+    final last = triggers.removeLast();
+    final when = triggers.isEmpty ? last : '${triggers.join('、')}或$last';
+    final wait = _rule.backupDays == 0
+        ? '云端备份已确认'
+        : '云端备份满 ${_rule.backupDays} 天';
+    return 'EasySave 会在$when检查，提醒你释放保存满 ${_rule.savedDays} 天且$wait的内容。';
   }
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final editable = _ready && !_loading && !_saving && _rule.enabled;
+    final available = _ready && !_loading && !_saving;
+    final editable = available && _rule.enabled;
+    final theme = Theme.of(context);
+    Widget heading(String title, String hint) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Wrap(
+        spacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            title,
+            style: theme.textTheme.titleMedium?.copyWith(
+              color: theme.colorScheme.primary,
+            ),
+          ),
+          Text(hint, style: theme.textTheme.bodySmall),
+        ],
+      ),
+    );
+    Widget days(
+      String label,
+      int value,
+      List<int> choices,
+      AutoFreeRule Function(int) change,
+    ) => ListTile(
+      title: Text(label),
+      trailing: DropdownButton<int>(
+        value: value,
+        // Keep custom values from 188 visible until the user chooses a preset.
+        items: [
+          for (final day in {...choices, value})
+            DropdownMenuItem(value: day, child: Text('$day 天')),
+        ],
+        onChanged: editable
+            ? (v) {
+                if (v != null) _save(change(v));
+              }
+            : null,
+      ),
+    );
     return Card(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -209,21 +319,24 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                   ? '已暂停：请连接 Google Drive'
                   : !widget.autoBackup
                   ? '已暂停：请开启自动备份'
-                  : '已备份的内容可以从手机上移除，需要时可联网查看或恢复。云端备份会保留。',
+                  : '仅移除手机上的内容，云端备份会保留，可联网查看或恢复。',
             ),
             value: _ready && _rule.enabled,
-            onChanged: _ready && !_loading && !_saving
-                ? (value) => _save(_rule.copyWith(enabled: value))
+            onChanged: available && (!_scanning || _rule.enabled)
+                ? (v) => _save(_rule.copyWith(enabled: v))
                 : null,
           ),
           if (_rule.enabled && _ready) ...[
-            if (_lastScanAt case final at?)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Text(
-                  '上次扫描 ${DateTime.fromMillisecondsSinceEpoch(at).toLocal().toString().substring(0, 16)}',
-                ),
+            Container(
+              margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(12),
               ),
+              child: Text(_summary),
+            ),
+            heading('何时检查', '满足任一即可'),
             SwitchListTile(
               title: const Text('每周一次'),
               value: _rule.weekly,
@@ -231,35 +344,19 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                   ? (v) => _save(_rule.copyWith(weekly: v))
                   : null,
             ),
-            SwitchListTile(
-              title: const Text('剩余空间低于阈值'),
-              value: _rule.lowSpace,
-              onChanged: editable
-                  ? (v) => _save(_rule.copyWith(lowSpace: v))
-                  : null,
-            ),
             ListTile(
-              title: Text(
-                '阈值 ${_rule.thresholdValue.toStringAsFixed(1)} ${_rule.thresholdUnit == 'percent' ? '%' : 'GB'}',
-              ),
-              onTap: editable ? () => _number(backupDays: false) : null,
-              trailing: DropdownButton<String>(
-                value: _rule.thresholdUnit,
-                items: const [
-                  DropdownMenuItem(value: 'percent', child: Text('%')),
-                  DropdownMenuItem(value: 'gb', child: Text('GB')),
+              title: Row(
+                children: [
+                  Flexible(child: Text(_low)),
+                  const SizedBox(width: 6),
+                  const Icon(Icons.edit_outlined, size: 16),
                 ],
+              ),
+              onTap: editable ? _threshold : null,
+              trailing: Switch(
+                value: _rule.lowSpace,
                 onChanged: editable
-                    ? (v) {
-                        if (v != null) {
-                          _save(
-                            _rule.copyWith(
-                              thresholdUnit: v,
-                              thresholdValue: 10,
-                            ),
-                          );
-                        }
-                      }
+                    ? (v) => _save(_rule.copyWith(lowSpace: v))
                     : null,
               ),
             ),
@@ -270,36 +367,30 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                   ? (v) => _save(_rule.copyWith(chargingWifi: v))
                   : null,
             ),
-            ListTile(
-              title: const Text('保存时间'),
-              trailing: DropdownButton<int>(
-                value: _rule.savedDays,
-                items: [
-                  for (final day in [30, 90, 180])
-                    DropdownMenuItem(value: day, child: Text('$day 天')),
-                ],
-                onChanged: editable
-                    ? (v) {
-                        if (v != null) _save(_rule.copyWith(savedDays: v));
-                      }
-                    : null,
-              ),
-            ),
-            ListTile(
-              title: const Text('完整备份满'),
-              trailing: Text('${_rule.backupDays} 天'),
-              onTap: editable ? () => _number(backupDays: true) : null,
-            ),
-            if (_testClockEnabled)
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            heading('哪些内容可以释放', '需同时满足'),
+            days('保存时间', _rule.savedDays, [
+              30,
+              90,
+              180,
+            ], (v) => _rule.copyWith(savedDays: v)),
+            days('云端备份满', _rule.backupDays, [
+              0,
+              3,
+              7,
+              14,
+              30,
+            ], (v) => _rule.copyWith(backupDays: v)),
+            if (kDebugMode && widget.showDebugClock)
               ListTile(
                 title: const Text('测试时钟（仅调试）'),
                 trailing: DropdownButton<int>(
                   value: _clockDays,
                   items: [
-                    for (final day in [0, 7, 30, 90, 180])
+                    for (final day in [0, 3, 7, 14, 30, 90, 180])
                       DropdownMenuItem(value: day, child: Text('+$day 天')),
                   ],
-                  onChanged: editable && !_scanning
+                  onChanged: editable
                       ? (v) {
                           if (v != null) setState(() => _clockDays = v);
                         }
@@ -307,36 +398,114 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                 ),
               ),
             Padding(
-              padding: const EdgeInsets.all(12),
-              child: OutlinedButton(
-                onPressed: editable && !_scanning ? _scan : null,
-                child: Text(_scanning ? '正在核验…' : '扫描候选'),
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_scanning) ...[
+                    Text(
+                      '正在确认云端备份…${_total == 0 ? '' : ' $_done / $_total 组'}',
+                    ),
+                    const SizedBox(height: 8),
+                    LinearProgressIndicator(
+                      value: _total == 0 ? null : _done / _total,
+                    ),
+                  ] else ...[
+                    if (_lastScanAt case final at?)
+                      Text(
+                        '上次扫描 ${DateTime.fromMillisecondsSinceEpoch(at).toLocal().toString().substring(0, 16)}',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    if (_result case final result?) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        '已确认云端备份 ${result.confirmed} 组，其中 ${result.groups} 组满足全部条件，可以释放。',
+                      ),
+                      Text(
+                        '${result.files} 个文件 · 约 ${(result.bytes / 1e9).toStringAsFixed(2)} GB',
+                        style: theme.textTheme.titleMedium,
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: editable ? _scan : null,
+                      child: const Text('扫描候选'),
+                    ),
+                  ],
+                ],
               ),
             ),
-            if (_result case final result?)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '符合条件 ${result.groups} 组、${result.files} 个文件，约 ${(result.bytes / 1e9).toStringAsFixed(2)} GB\n'
-                      '本次首次核验 ${result.newlyVerified} 组',
-                    ),
-                    for (final entry in result.items.take(3))
-                      Text(
-                        '${entry.item.coverFile.filename} · ${entry.item.files.length} 个文件',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                  ],
-                ),
-              ),
+            if (_result case final result?) _Posts(result),
           ],
           if (_error case final error?)
             Padding(padding: const EdgeInsets.all(12), child: Text(error)),
         ],
       ),
+    );
+  }
+}
+
+class _Posts extends StatelessWidget {
+  const _Posts(this.result);
+  final AutoFreeScanResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    final counts = <String, int>{};
+    final seen = <String>{};
+    final posts = [
+      for (final entry in result.items)
+        if (seen.add(entry.record.postKey)) entry,
+    ];
+    for (final entry in result.items) {
+      counts.update(
+        entry.record.postKey,
+        (n) => n + entry.item.files.length,
+        ifAbsent: () => entry.item.files.length,
+      );
+    }
+    Widget row(int i) {
+      final entry = posts[i];
+      final record = entry.record;
+      final title = record.title?.trim() ?? '';
+      return ListTile(
+        leading: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: SizedBox.square(
+            dimension: 48,
+            child: HistoryThumb(
+              record: record,
+              itemIndex: entry.item.itemIndex,
+            ),
+          ),
+        ),
+        title: Text(
+          title.isEmpty ? '无标题帖子' : title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: Text('${counts[record.postKey]} 个文件'),
+      );
+    }
+
+    return Column(
+      children: [
+        for (var i = 0; i < posts.length && i < 3; i++) row(i),
+        if (posts.length > 3)
+          TextButton(
+            onPressed: () => showModalBottomSheet<void>(
+              context: context,
+              showDragHandle: true,
+              builder: (_) => SafeArea(
+                child: ListView.builder(
+                  itemCount: posts.length,
+                  itemBuilder: (_, i) => row(i),
+                ),
+              ),
+            ),
+            child: Text('查看全部 ${posts.length} 篇帖子'),
+          ),
+      ],
     );
   }
 }

@@ -233,6 +233,30 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        val scanId = java.util.concurrent.atomic.AtomicLong()
+        val app = applicationContext
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "easysave/storage_usage")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "cancel" -> {
+                        scanId.incrementAndGet()
+                        result.success(null)
+                    }
+                    "scan" -> {
+                        val id = scanId.incrementAndGet()
+                        kotlin.concurrent.thread(name = "storage-usage") {
+                            try {
+                                val totals = StorageUsage.scan(app) { id != scanId.get() }
+                                result.success(if (id == scanId.get()) totals else null)
+                            } catch (_: Exception) {
+                                result.error("scan_failed", "Storage scan failed", null)
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
         val mediaStore = MediaStoreBridge(applicationContext)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_CHANNEL,
             io.flutter.plugin.common.StandardMethodCodec.INSTANCE,

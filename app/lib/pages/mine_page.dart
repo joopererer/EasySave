@@ -35,6 +35,7 @@ import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
 import 'cloud_backup_page.dart';
+import 'storage_usage_page.dart';
 import 'tag_management_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
@@ -1196,6 +1197,13 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   title: const Text('为旧文件补写来源信息'),
                   subtitle: const Text('为已保存但没有来源信息的文件写入元数据'),
                   onTap: _backfillMetadata,
+                ),
+                ListTile(
+                  title: const Text('存储占用明细'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const StorageUsagePage()),
+                  ),
                 ),
                 ListTile(title: const Text('清除缓存'), onTap: _clearCache),
                 ListTile(
