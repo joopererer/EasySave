@@ -1314,6 +1314,29 @@ var EasySaveParser = (() => {
   function calculateToken(id) {
     return (Number(id) / 1e15 * Math.PI).toString(36).replace(/(0+|\.)/g, "");
   }
+  function calculateSignature(id) {
+    let seed = 9;
+    for (const char of id) {
+      seed = Math.imul(seed ^ char.charCodeAt(0), 9 ** 9);
+    }
+    seed ^= seed >>> 9;
+    const random = () => {
+      let value = seed += 1831565813;
+      value = Math.imul(value ^ value >>> 15, value | 1);
+      value ^= value + Math.imul(value ^ value >>> 7, value | 61);
+      return ((value ^ value >>> 14) >>> 0) / 2 ** 32;
+    };
+    const byte = () => Math.floor(random() * 256);
+    const range = (low, high) => Number((byte() * (high - low) / 255 + low).toFixed(2));
+    const params = {};
+    for (let i = 0; i < range(4, 10); i++) {
+      const name = random().toString(36).slice(2, 8);
+      const digits = String(Number(id) * byte()).slice(-range(7, 15)).split("e")[0] || "-1";
+      const reversed = [...digits].reverse().join("").replace(/0/g, "");
+      params[name] = (Number(reversed) * Math.PI).toString(36).replace(".", "8");
+    }
+    return params;
+  }
   function parseX(input, pageUrl) {
     let root;
     if (typeof input === "string") {
@@ -1345,6 +1368,12 @@ var EasySaveParser = (() => {
     if (unavailable) return unavailable;
     if (Array.isArray(root["errors"]) && root["errors"].length > 0) {
       return xFailure("PRIVATE_OR_UNAVAILABLE");
+    }
+    if (Object.hasOwn(root, "error")) {
+      return {
+        ok: false,
+        error: { code: "INVALID_PAGE", message: "X syndication returned an error." }
+      };
     }
     const idStr = typeof root["id_str"] === "string" ? root["id_str"] : typeof root["id"] === "number" || typeof root["id"] === "string" ? String(root["id"]) : extractTweetId(pageUrl);
     if (!idStr) {
@@ -1983,8 +2012,13 @@ var EasySaveParser = (() => {
         const id = extractTweetId(c.url);
         if (!id) throw new Error("UNSUPPORTED_URL");
         const template = c.site.load.endpointTemplate;
+        let url = template.replaceAll("{id}", id).replaceAll("{token}", calculateToken(id));
+        if (url.includes("{signature}")) {
+          const query = new URLSearchParams(calculateSignature(id)).toString();
+          url = url.replaceAll("{signature}", query);
+        }
         return {
-          url: template.replaceAll("{id}", id).replaceAll("{token}", calculateToken(id)),
+          url,
           headers: c.site.load.headers || {}
         };
       },

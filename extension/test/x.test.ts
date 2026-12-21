@@ -2,7 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { parseX, calculateToken, extractTweetId } from "../src/x";
+import { parseX, calculateToken, calculateSignature, extractTweetId } from "../src/x";
+import signatureVectors from "../../spec/test-vectors/x-syndication-signature.json";
 
 const fixtureDir = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -80,6 +81,14 @@ describe("calculateToken", () => {
     expect(calculateToken("2110932947121668283")).toBe("547ow3ru3rw");
     expect(calculateToken("2111043031700844656")).toBe("5481cbbr5b3");
   });
+});
+
+describe("calculateSignature", () => {
+  for (const [id, expected] of Object.entries(signatureVectors)) {
+    it(`matches the anonymous request signature for ${id}`, () => {
+      expect(calculateSignature(id)).toEqual(expected);
+    });
+  }
 });
 
 describe("extractTweetId", () => {
