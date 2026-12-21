@@ -993,6 +993,11 @@ class HistoryDb {
       '${SiteRegistry.current.canonicalId(platform)}:$postId';
   void _remember(HistoryRecord record) =>
       _knownRecords[_postKey(record.platform, record.postId)] = record;
+  static HistoryRecord? knownPost(String platform, String postId) {
+    final record = _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
+    return record == null || record.isDeleted ? null : record;
+  }
+
   static List<HistoryFile> knownSavedFiles(String platform, String postId) {
     final record =
         _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];

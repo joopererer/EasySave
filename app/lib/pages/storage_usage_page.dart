@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/dev_log.dart';
+import '../services/unfinished_downloads.dart';
+import '../services/transfer_client.dart';
+import 'download_queue_page.dart';
 
 const _protectedDb = '不可清理，包含业务记录和数据库日志。';
 const _categories = {
@@ -59,6 +62,7 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
   int? _data, _cache;
   int _available = 0, _skipped = 0;
   DateTime? _at;
+  UnfinishedDownloads? _downloads;
 
   @override
   void initState() {
@@ -86,6 +90,14 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
       _available = result['available'] as int;
       _skipped = result['skipped'] as int;
       _at = DateTime.now();
+      try {
+        final jobs = await TransferClient().snapshot().timeout(
+          const Duration(seconds: 5),
+        );
+        _downloads = UnfinishedDownloads.match(const [], jobs);
+      } catch (_) {
+        _downloads = null;
+      }
       DevLog.write(
         'STORAGE_USAGE',
         [
@@ -193,6 +205,30 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
                 '${_counts[key] ?? 0} 个文件 · $hint',
                 style: theme.textTheme.bodyMedium,
               ),
+              if (key == 'transfers' && _downloads == null)
+                const Text('暂时无法读取任务状态')
+              else if (key == 'transfers' && _downloads!.paused.isNotEmpty)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${_downloads!.paused.length} 个暂停的下载占用 ${downloadSize(_downloads!.bytes)}',
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () async {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => const DownloadQueuePage(),
+                          ),
+                        );
+                        if (mounted) await _scan();
+                      },
+                      child: const Text('去处理'),
+                    ),
+                  ],
+                ),
             ],
           ),
         );

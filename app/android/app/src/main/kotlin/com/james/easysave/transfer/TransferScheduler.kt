@@ -81,6 +81,8 @@ sealed class SchedulerEvent {
     data class Pause(val jobId: String) : SchedulerEvent()
     data class Resume(val jobId: String) : SchedulerEvent()
     data class Cancel(val jobId: String) : SchedulerEvent()
+    class Discard(val id: String, val created: Long, val updated: Long,
+                  val callback: (Boolean) -> Unit) : SchedulerEvent()
     data class Retry(val jobId: String) : SchedulerEvent()
     data class MarkFailed(val jobId: String, val reason: String = "reresolve_failed") : SchedulerEvent()
     data class NetworkChanged(val isAvailable: Boolean, val wasOffline: Boolean = true) : SchedulerEvent()
@@ -262,6 +264,7 @@ class TransferScheduler(
             is SchedulerEvent.Pause -> handlePause(event.jobId)
             is SchedulerEvent.Resume -> handleResume(event.jobId)
             is SchedulerEvent.Cancel -> handleCancel(event.jobId)
+            is SchedulerEvent.Discard -> event.callback(runCatching { discard(event) }.getOrDefault(false))
             is SchedulerEvent.Retry -> handleRetry(event.jobId)
             is SchedulerEvent.MarkFailed -> handleMarkFailed(event.jobId, event.reason)
             is SchedulerEvent.NetworkChanged -> handleNetworkChanged(event.isAvailable, event.wasOffline)
@@ -294,6 +297,22 @@ class TransferScheduler(
         // 入库
         store.insertOrReplace(newJob)
         jobs[newJob.jobId] = newJob
+        // A new candidate URL supersedes just the preceding failed attempt
+        // for this exact file. Never discard a parked job or its live partner.
+        if (newJob.jobId.startsWith("xfer_") && newJob.batchId != null) {
+            val index = newJob.jobId.substringAfterLast("_c", "").toIntOrNull() ?: 0
+            if (index > 0) {
+                val base = newJob.jobId.substringBeforeLast("_c")
+                val prior = jobs[if (index == 1) base else "${base}_c${index - 1}"]
+                if (prior != null && prior.state == JobState.FAILED && prior.batchId == newJob.batchId &&
+                    prior.itemIndex == newJob.itemIndex && prior.postId == newJob.postId &&
+                    removeParts(prior.jobId)) {
+                    store.deleteJob(prior.jobId)
+                    jobs.remove(prior.jobId)
+                    TransferParamsRegistry.remove(prior.jobId)
+                }
+            }
+        }
 
         TransferLog.i("job=${TransferLog.shortId(newJob.jobId)} enqueued category=${newJob.category.value}")
         emitStateChange(newJob.jobId, JobState.QUEUED, JobState.QUEUED, "enqueue", newJob.retryCount)
@@ -335,6 +354,39 @@ class TransferScheduler(
         }
     }
 
+    // Actor-only: never discard a replacement or a job which resumed while
+    // the confirmation dialog was open. Failed jobs have no cancel transition.
+    private fun discard(request: SchedulerEvent.Discard): Boolean {
+        val job = jobs[request.id] ?: return false
+        if (!job.jobId.startsWith("xfer_") || job.createdAt != request.created ||
+            job.updatedAt != request.updated || job.state in setOf(JobState.FINISHING, JobState.DONE)) return false
+        val group = listOf(job) + findPairPartners(job)
+        if (group.any { it.state == JobState.FINISHING || it.batchId != job.batchId }) return false
+        if (!job.state.isTerminal) handleCancel(job.jobId) else cancelPairPartners(job, "pair_partner_canceled")
+        for (member in group) {
+            if (member.state == JobState.DONE) continue
+            if (member.state != JobState.CANCELED && member.state != JobState.FAILED) return false
+            if (!removeParts(member.jobId)) return false
+            if (member.state == JobState.FAILED) {
+                store.deleteJob(member.jobId)
+                jobs.remove(member.jobId)
+                TransferParamsRegistry.remove(member.jobId)
+            }
+        }
+        return true
+    }
+
+    private fun removeParts(id: String): Boolean {
+        val dir = transfersDir ?: return false
+        if (id.isBlank() || id.contains('/') || id.contains('\\')) return false
+        var ok = true
+        for (ext in listOf("part", "meta", "final")) {
+            val file = java.io.File(dir, "$id.$ext")
+            if (file.exists() && !file.delete()) ok = false
+        }
+        return ok
+    }
+
     private fun handleCancel(jobId: String) {
         val job = jobs[jobId] ?: return
         val fromState = job.state
@@ -352,11 +404,6 @@ class TransferScheduler(
                 job.updatedAt = clock.currentTimeMillis()
                 store.updateJobState(jobId, JobState.CANCELED, job.retryCount, job.updatedAt)
                 emitStateChange(jobId, fromState, JobState.CANCELED, "user_cancel", job.retryCount)
-                // 仅用户取消才删除 .part 与 .meta
-                transfersDir?.let { dir ->
-                    java.io.File(dir, "$jobId.part").delete()
-                    java.io.File(dir, "$jobId.meta").delete()
-                }
                 TransferParamsRegistry.remove(jobId)
                 if (!job.pairId.isNullOrBlank()) {
                     cancelPairPartners(job, "pair_partner_canceled")
@@ -373,8 +420,9 @@ class TransferScheduler(
         } else listOf(job)
         if (isRestore(job) && group.any { partner ->
                 partner.state == JobState.FAILED &&
-                    transfersDir?.let { TransferMeta.read(java.io.File(it, "${partner.jobId}.meta")) }
-                        ?.restoreFailure == "cloud_missing"
+                    (store.missingAsset(partner.jobId) != null ||
+                     transfersDir?.let { TransferMeta.read(java.io.File(it, "${partner.jobId}.meta")) }
+                        ?.restoreFailure == "cloud_missing")
             }
         ) return
         group.forEach(::requeueFailedJob)
@@ -651,6 +699,15 @@ class TransferScheduler(
             store.updateJobState(jobId, JobState.FAILED, job.retryCount, job.updatedAt)
             emitStateChange(jobId, JobState.RUNNING, JobState.FAILED, reason, job.retryCount)
             failPairPartners(job, "pair_partner_failed")
+            if (reason == "cloud_missing") {
+                for (member in listOf(job) + findPairPartners(job)) {
+                    if (member.state != JobState.FAILED) continue
+                    val dir = transfersDir ?: continue
+                    val asset = TransferMeta.read(java.io.File(dir, "${member.jobId}.meta"))
+                        ?.driveRestore?.optString("assetId") ?: continue
+                    if (store.rememberMissing(member.jobId, asset)) removeParts(member.jobId)
+                }
+            }
             return
         }
         if (reason != "cloud_missing" && reason != "md5_mismatch" && job.retryCount < MAX_RETRIES) {
@@ -770,7 +827,12 @@ class TransferScheduler(
 
     private fun findPairPartners(job: TransferJob): List<TransferJob> {
         val pId = job.pairId ?: return emptyList()
-        return jobs.values.filter { it.pairId == pId && it.jobId != job.jobId }
+        // A new download of the same post reuses the provenance pair id.
+        // Discarding the old pair must not cancel the fresh batch.
+        return jobs.values.filter {
+            it.pairId == pId && it.jobId != job.jobId &&
+                (!job.jobId.startsWith("xfer_") || it.batchId == job.batchId)
+        }
     }
 
     private fun failPairPartners(sourceJob: TransferJob, reason: String) {
@@ -804,10 +866,6 @@ class TransferScheduler(
                     partner.updatedAt = now
                     store.updateJobState(partner.jobId, JobState.CANCELED, partner.retryCount, now)
                     emitStateChange(partner.jobId, from, JobState.CANCELED, reason, partner.retryCount)
-                    transfersDir?.let { dir ->
-                        java.io.File(dir, "${partner.jobId}.part").delete()
-                        java.io.File(dir, "${partner.jobId}.meta").delete()
-                    }
                     TransferParamsRegistry.remove(partner.jobId)
                 }
             }
@@ -1088,7 +1146,14 @@ class TransferScheduler(
     }
 
     private fun cancelWorker(jobId: String) {
-        runningWorkers.remove(jobId)?.cancel(CancellationException("cancelled_by_scheduler"))
+        val worker = runningWorkers.remove(jobId) ?: return
+        val original = jobs[jobId]
+        worker.invokeOnCompletion {
+            send(SchedulerEvent.GetSnapshot {
+                if (jobs[jobId] === original && original?.state == JobState.CANCELED) removeParts(jobId)
+            })
+        }
+        worker.cancel(CancellationException("cancelled_by_scheduler"))
     }
 
     private fun publishSnapshots() {
@@ -1154,6 +1219,11 @@ class TransferScheduler(
         }
         // The overlay can read jobsSnapshot synchronously. A terminal event may
         // be the last one, so publish before notifying, without deferring enqueue.
+        // Only app downloads own xfer_ checkpoints. Restore metadata remains
+        // until history ACK, and self-check transfers have their own lifecycle.
+        if (to == JobState.CANCELED || (to == JobState.DONE && jobId.startsWith("xfer_"))) {
+            removeParts(jobId)
+        }
         if (to.isTerminal) publishJobSnapshot()
         eventListener?.invoke(TransferEvent.StateChanged(jobId, from, to, reason, retryCount))
     }

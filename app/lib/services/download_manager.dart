@@ -8,7 +8,7 @@ import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart' show MethodChannel, MissingPluginException;
 import 'package:http/http.dart' as http;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:gal/gal.dart';
@@ -59,6 +59,7 @@ import 'media_request_policy.dart';
 import 'site_registry.dart';
 import 'settings.dart';
 import 'transfer_client.dart';
+import 'unfinished_downloads.dart';
 
 /// Max download attempts per file, first try included. The plugin's native
 /// retries stay at 0 so this counter is the single source of truth.
@@ -1901,6 +1902,7 @@ class DownloadManager extends ChangeNotifier {
       if (batch.postId != postId || !batch.isTerminal) continue;
       final local = _batches[batch.batchId];
       if (local != null && !local.isTerminal) continue;
+      if (!await canDropDownloadBatch(batch)) continue;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('$_dismissedPrefix${batch.batchId}', true);
       _batches.remove(batch.batchId);
@@ -6943,6 +6945,7 @@ class DownloadManager extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     final removed = <DownloadBatch>[];
     for (final id in ids) {
+      if (!await _safeToRemove(id, prefs)) continue;
       await prefs.setBool('$_dismissedPrefix$id', true);
       final local = _batches.remove(id);
       _lastShownPercent.remove(id);
@@ -7183,12 +7186,13 @@ class DownloadManager extends ChangeNotifier {
     if (batch.usesNewTransferPipeline) {
       for (final job in batch.jobs) {
         if (!job.isTerminal) {
+          if (job.transferJobId != null &&
+              !await _transferClient.cancel(job.transferJobId!)) {
+            continue; // Finalization won the race.
+          }
           job.userCancelRequested = true;
           job.state = JobState.canceled;
           job.transferState = 'canceled';
-          if (job.transferJobId != null) {
-            await _transferClient.cancel(job.transferJobId!);
-          }
         }
       }
       await _persist(batch);
@@ -7276,6 +7280,14 @@ class DownloadManager extends ChangeNotifier {
     String source = 'history_delete',
   }) async {
     await DownloadClaims.cancelPost(platform, postId);
+    // Include native jobs whose Flutter snapshot is missing or already settled.
+    final native = await _downloadSnapshot();
+    for (final task in native ?? const <TransferJobSnapshot>[]) {
+      if (task.unfinished && task.postId == postId && task.platform != null &&
+          SiteRegistry.current.sameSite(task.platform!, platform)) {
+        await _transferClient.discardDownload(task);
+      }
+    }
     final ids = <String>[];
     for (final batch in await liveBatches()) {
       if (batch.platform != platform ||
@@ -7297,6 +7309,9 @@ class DownloadManager extends ChangeNotifier {
           ),
         );
         job.state = JobState.canceled;
+        if (job.transferJobId case final id?) {
+          await _transferClient.cancel(id);
+        }
         if (job.currentTaskId != null) ids.add(job.currentTaskId!);
         final transfer = _sessionTransfers[job.key];
         if (transfer != null) await transfer.cancel();
@@ -7680,6 +7695,10 @@ class DownloadManager extends ChangeNotifier {
       return; // The album write won the race; keep it completed.
     }
     if (job.isTerminal) return;
+    if (batch.usesNewTransferPipeline && job.transferJobId != null) {
+      if (!await _transferClient.cancel(job.transferJobId!)) return;
+      job.transferState = 'canceled';
+    }
     job.userCancelRequested = true;
     _inFlightResumes.remove(job.key);
     _autoResumeTimers.remove(job.key)?.cancel();
@@ -7701,7 +7720,7 @@ class DownloadManager extends ChangeNotifier {
     await ResumableDownloadStore.instance.cleanForJob(job.key);
     await _persist(batch);
     notifyListeners();
-    await _afterTerminal(batch, recovered: false);
+    await _afterTerminal(batch, recovered: false, fromTransferPipeline: batch.usesNewTransferPipeline);
   }
 
   /// Cancel a batch and drop it from the queue, including its snapshot. An
@@ -7715,6 +7734,9 @@ class DownloadManager extends ChangeNotifier {
         ? (_batches[batch.batchId] ?? batch)
         : await _ownedOrAdopt(batch);
     if (!owned.isTerminal) await cancelBatch(owned, source: source);
+    if (!await canDropDownloadBatch(owned)) {
+      throw StateError('仍有未完成的下载，请先在下载队列处理');
+    }
     for (final job in owned.jobs) {
       job.userCancelRequested = true;
       _inFlightResumes.remove(job.key);
@@ -7823,6 +7845,68 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  Future<List<TransferJobSnapshot>?> _downloadSnapshot() async {
+    try {
+      return await _transferClient.snapshot().timeout(const Duration(seconds: 4));
+    } on MissingPluginException {
+      // Only Android hosts the native transfer scheduler. A missing channel
+      // there is an unavailable snapshot, never proof that the queue is empty.
+      return Platform.isAndroid ? null : const [];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> canDropDownloadBatch(
+    DownloadBatch batch, {
+    Future<List<TransferJobSnapshot>?> Function()? read,
+  }) async {
+    if (!batch.isTerminal) return false;
+    if (!batch.usesNewTransferPipeline &&
+        batch.jobs.every((j) => j.transferJobId == null)) {
+      return true;
+    }
+    final snapshot = await (read ?? _downloadSnapshot)();
+    return snapshot != null &&
+        !snapshot.any((j) => j.batchId == batch.batchId && j.unfinished);
+  }
+
+  Future<void> discardFailedDownloads(DownloadBatch batch) async {
+    final snapshot = await _downloadSnapshot();
+    if (snapshot == null) throw StateError('暂时无法确认下载状态');
+    final tasks = snapshot.where((j) => j.batchId == batch.batchId && j.unfinished);
+    if (tasks.any((j) => j.state != 'failed')) {
+      throw StateError('仍有未完成的下载，请先处理或取消');
+    }
+    final pairs = <String>{};
+    for (final task in tasks) {
+      if (task.pairId != null && !pairs.add(task.pairId!)) continue;
+      if (!await _transferClient.discardDownload(task)) {
+        throw StateError('任务已变化，请刷新后重试');
+      }
+    }
+  }
+
+  Future<bool> _safeToRemove(String id, SharedPreferences prefs, {
+    Future<List<TransferJobSnapshot>?> Function()? read,
+  }) async {
+    final raw = prefs.getString(_batchKey(id));
+    final local = _batches[id];
+    if (local != null && !await canDropDownloadBatch(local, read: read)) return false;
+    if (raw != null) {
+      try {
+        final b = DownloadBatch.fromJson(
+          (jsonDecode(raw) as Map).cast<String, Object?>(),
+        );
+        return await canDropDownloadBatch(b, read: read);
+      } catch (_) {
+        return false;
+      }
+    }
+    return local != null ||
+        (await (read ?? _downloadSnapshot)())?.any((j) => j.batchId == id && j.unfinished) == false;
+  }
+
   Future<void> _removeSnapshot(String batchId) async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -7909,6 +7993,10 @@ class DownloadManager extends ChangeNotifier {
           continue;
         }
         toRemove.add(batchId);
+      }
+      late final snapshot = _downloadSnapshot();
+      for (final id in toRemove.toList()) {
+        if (!await _safeToRemove(id, prefs, read: () => snapshot)) toRemove.remove(id);
       }
       removed = toRemove.length;
       if (!dryRun && toRemove.isNotEmpty) {
@@ -8341,11 +8429,26 @@ class DownloadManager extends ChangeNotifier {
       final index = prefs.getStringList(_batchIndexKey) ?? [];
       if (!index.contains(batch.batchId)) {
         index.add(batch.batchId);
-        while (index.length > 10) {
-          final dropped = index.removeAt(0);
-          await prefs.remove(_batchKey(dropped));
-        }
         await prefs.setStringList(_batchIndexKey, index);
+        // A recent-history limit must never evict a resumable transfer.
+        if (index.length <= 10) return;
+        late final snapshot = _downloadSnapshot();
+        for (final id in index.take(index.length - 10)) {
+          final raw = prefs.getString(_batchKey(id));
+          if (raw == null) continue;
+          try {
+            final old = DownloadBatch.fromJson(
+              (jsonDecode(raw) as Map).cast<String, Object?>(),
+            );
+            if (!old.isTerminal || old.failedCount > 0 || old.settledAt == null ||
+                !await _safeToRemove(id, prefs, read: () => snapshot)) {
+              continue;
+            }
+            if (prefs.getString(_batchKey(id)) == raw) await _removeSnapshot(id);
+          } catch (_) {
+            continue;
+          }
+        }
       }
     } catch (_) {
       // Snapshots are best effort; in-memory state still drives the UI.
@@ -8797,6 +8900,11 @@ class DownloadManager extends ChangeNotifier {
         schedulerHasPairPartner: schedulerHasPairPartner,
         initialBytesRead: initialBytesRead,
       );
+      // Cancellation may have arrived while authorization or enqueue was in flight.
+      if ((batch.cancelledByDeletion || job.userCancelRequested) &&
+          job.transferJobId != null) {
+        await _transferClient.cancel(job.transferJobId!);
+      }
     } finally {
       if (addedByMe) {
         _enqueuingTransferJobs.remove(job.key);
@@ -9057,6 +9165,13 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> _handleTransferEvent(TransferEvent event) async {
+    if (event is TransferStateChangeEvent &&
+        event.jobId.startsWith('xfer_') &&
+        (const {'paused', 'storage_full', 'interrupted'}.contains(event.to) ||
+            unfinishedDownloads.value.paused.any((j) => j.jobId == event.jobId) ||
+            unfinishedDownloads.value.detached.any((j) => j.jobId == event.jobId))) {
+      unawaited(_refreshDriveRestoreState());
+    }
     if (event.jobId.startsWith('drive-restore-')) {
       if (event is TransferCompletedEvent)
         await reconcileTransferHistoryPending();
@@ -9905,9 +10020,12 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  final unfinishedDownloads = ValueNotifier<UnfinishedDownloads>(UnfinishedDownloads.empty);
+
   Future<void> _refreshDriveRestoreState() async {
     try {
       final snapshots = await _transferClient.snapshot();
+      unfinishedDownloads.value = UnfinishedDownloads.match(_batches.values, snapshots);
       DriveBackupCoordinator.instance.updateRestoringAssets(
         {
           for (final job in snapshots)

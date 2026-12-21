@@ -46,6 +46,7 @@ import '../services/parse_service.dart';
 import '../services/perf_trace.dart';
 import '../services/settings.dart';
 import '../services/site_registry.dart';
+import '../services/unfinished_downloads.dart';
 import '../services/local_thumbnail_queue.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/transfer_client.dart';
@@ -3399,6 +3400,24 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       children: [
                         if (_searchOpen) _searchField(),
                         _viewSwitcher(),
+                        if (!_searchOpen)
+                          ValueListenableBuilder<UnfinishedDownloads>(
+                            valueListenable: DownloadManager.instance.unfinishedDownloads,
+                            builder: (context, downloads, _) {
+                              final hint = downloads.reminder(DateTime.now().millisecondsSinceEpoch);
+                              if (hint == null) return const SizedBox.shrink();
+                              return TextButton.icon(
+                                icon: const Icon(Icons.pause_circle_outline),
+                                label: Text('$hint · 去处理'),
+                                onPressed: () async {
+                                  await Navigator.push(context, MaterialPageRoute<void>(
+                                    builder: (_) => const DownloadQueuePage(),
+                                  ));
+                                  if (mounted) unawaited(_refreshDownloads());
+                                },
+                              );
+                            },
+                          ),
                         _activeFilterBar(),
                       ],
                     ),
@@ -3557,12 +3576,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _queueButton() {
-    return ValueListenableBuilder<int>(
+    return ValueListenableBuilder<UnfinishedDownloads>(
+      valueListenable: DownloadManager.instance.unfinishedDownloads,
+      builder: (context, downloads, _) => ValueListenableBuilder<int>(
       valueListenable: DriveBackupCoordinator.instance.activeRestoreCount,
       builder: (context, restoring, _) => ValueListenableBuilder<int>(
         valueListenable: _unfinishedCount,
         builder: (context, unfinished, _) {
-          final count = unfinished + restoring;
+          final count = unfinished + restoring + downloads.detached.length;
           return _queueCircleButton(
             key: const Key('download_queue_button'),
             icon: Icons.download_for_offline_outlined,
@@ -3584,6 +3605,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             count: count,
           );
         },
+      ),
       ),
     );
   }
