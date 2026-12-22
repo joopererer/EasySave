@@ -87,6 +87,9 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.isReturnDefaultValues = true
+        // The whole suite shares one JVM, and Robolectric keeps what each test
+        // loaded: it outgrew the default of 512 MB. Unit tests only.
+        unitTests.all { it.maxHeapSize = "1g" }
     }
 
     defaultConfig {

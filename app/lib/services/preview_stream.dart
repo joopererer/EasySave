@@ -66,11 +66,11 @@ Future<Map<String, Object?>> previewStreamRequest(
 
 /// Cache identity of a preview, without any part of its address. The native
 /// cache adds the content length. Empty: do not cache.
-String previewStreamKey(String platform, MediaItem item) {
-  final post = item.cachePostId ?? '';
-  final index = item.cacheItemIndex;
-  return post.isEmpty || index == null ? '' : '$platform|$post|$index';
-}
+String previewStreamKey(String platform, MediaItem item) =>
+    previewStreamKeyOf(platform, item.cachePostId ?? '', item.cacheItemIndex);
+
+String previewStreamKeyOf(String platform, String post, int? index) =>
+    post.isEmpty || index == null ? '' : '$platform|$post|$index';
 
 typedef PreviewStreamOpener =
     Future<StreamPreviewController> Function(

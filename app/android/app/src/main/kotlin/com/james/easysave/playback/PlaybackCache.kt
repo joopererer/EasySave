@@ -12,11 +12,12 @@ import java.security.MessageDigest
 // The index is reconstructed from immutable, self-checking spans after restart.
 internal class PlaybackCache(
     private val root: File,
-    private val limit: Long = 128L * 1024 * 1024,
+    private val limit: Long = LIMIT,
     private val log: (String) -> Unit = {},
 ) {
     companion object {
         const val BLOCK = 512 * 1024
+        const val LIMIT = 128L * 1024 * 1024
         private const val CONTENT_PREFIX = "c1-"
         private var instance: PlaybackCache? = null
         private var previews: PlaybackCache? = null

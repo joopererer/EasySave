@@ -188,6 +188,11 @@ class DriveUploadJobStatus {
   /// but not shown in the upload-queue page.
   final bool queueHidden;
 
+  /// A missing backup the user took off the queue. It counts nowhere in the
+  /// queue, while its post keeps the "云端缺失" state.
+  bool get removedMissing =>
+      queueHidden && state == DriveBackupState.cloudMissing;
+
   /// `media` or `post` (the `posts/<platform>_<postId>.json` task, build 110).
   final String kind;
 

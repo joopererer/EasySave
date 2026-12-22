@@ -22,7 +22,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowNetworkCapabilities
 
-/** The overlay downloads a whole video before it plays: mobile data needs a yes. */
+/** The overlay plays videos online: mobile data needs a yes. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h640dp-xxhdpi")
 class MeteredPreviewTest {
@@ -81,12 +81,19 @@ class MeteredPreviewTest {
         preview { panel, prompt ->
             waitFor { prompt.visibility == View.VISIBLE }
             assertTrue(prompt.text.startsWith("使用移动数据播放？"))
-            // Lifting the finger that opened the peek must not close the question.
+            assertTrue(prompt.text.contains("仅本次播放"))
+            // Not pinned by the question itself: only the slide onto it is a yes.
+            assertEquals(false, field(panel, "pinnedPreview"))
+            ShadowLooper.shadowMainLooper().idle()
             val now = SystemClock.uptimeMillis()
-            panel.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, 5f, 5f, 0))
+            val x = prompt.x + prompt.width / 2
+            val y = prompt.y + prompt.height / 2
+            panel.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_MOVE, x, y, 0))
             assertEquals(View.VISIBLE, (field(panel, "previewOverlay") as View).visibility)
-            prompt.performClick()
+            panel.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, x, y, 0))
             assertNull(field(panel, "meteredPrompt"))
+            assertEquals(true, field(panel, "pinnedPreview"))
+            assertEquals(View.VISIBLE, (field(panel, "previewOverlay") as View).visibility)
             // The refused address now fails like any other; it does not ask again.
             waitFor { (field(panel, "previewTitle") as TextView).text == "该资源地址不在允许范围内" }
             assertEquals(View.GONE, prompt.visibility)

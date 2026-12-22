@@ -39,7 +39,15 @@ internal class PreviewStream(
 ) {
     companion object {
         const val PRELOAD = 2L * 1024 * 1024
+        /**
+         * One request on a metered network. A server keeps sending what was asked
+         * for while the player rests: up to 16 MB with HTTP/2.
+         */
+        const val METERED_REQUEST = 2L * 1024 * 1024
         private const val MAX_REDIRECTS = 5
+
+        /** For players outside an activity, which come and go with the overlay. */
+        val shared: OkHttpClient by lazy { client() }
 
         fun client(): OkHttpClient = OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -56,6 +64,10 @@ internal class PreviewStream(
         private set
     @Volatile var networkBytes = 0L
         private set
+    /** Asks for no more than [METERED_REQUEST] at a time. */
+    @Volatile var economical = false
+    /** Whether playing it again needs no network. */
+    val replayable get() = disk != null && size in 1L..PlaybackCache.LIMIT
 
     private val lock = Object()
     private val active = mutableSetOf<Call>()
@@ -281,7 +293,7 @@ internal class PreviewStream(
             while (true) {
                 synchronized(lock) {
                     if (epoch != generation) throw IOException()
-                    if (!limited) return wanted
+                    if (!limited) return if (economical) minOf(wanted, METERED_REQUEST) else wanted
                     val left = PRELOAD - preloaded
                     if (left > 0) return minOf(wanted, left, PlaybackCache.BLOCK.toLong())
                     if (told) lock.wait()
@@ -293,6 +305,8 @@ internal class PreviewStream(
         }
 
         private fun request(offset: Long, wanted: Long) {
+            // First, because it also decides whether the request has to be small.
+            admit()
             val length = allowance(wanted)
             rangeLeft = exchange(offset, offset + (length - 1), { c, r ->
                 call = c

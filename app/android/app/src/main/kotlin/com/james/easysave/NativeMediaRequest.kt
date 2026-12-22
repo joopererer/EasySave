@@ -32,6 +32,8 @@ internal class NativeMediaRequest(
         }
     }
     val requiresAppPreview: Boolean = sharedImageKey == null && localImagePath == null && (raw == null || raw["requiresAppPreview"] == true)
+    /** Identity of a video in the preview cache, shared with the viewer of the App. */
+    val streamKey = (raw?.get("streamKey") as? String)?.takeIf { it.length in 1..300 }
     val url: String = raw?.get("url") as? String ?: ""
     private val headers = raw?.get("headers") as? Map<*, *> ?: emptyMap<Any, Any>()
     private val hosts = raw?.get("mediaHosts") as? List<*> ?: emptyList<Any>()

@@ -441,14 +441,16 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
         }
 
         fun start() {
-            DriveLog.d("$tag event=start")
+            DriveLog.d("$tag event=start cellular=${scope.cellular} cacheOnly=$cacheOnly")
             if (muted || scope.live) player.volume = 0f
             surface.setSize(1, 1)
             surface.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                 override fun onSurfaceAvailable() {
+                    DriveLog.d("$tag event=surface state=available current=${current === this@Session}")
                     if (current === this@Session) player.setVideoSurface(surface.surface)
                 }
                 override fun onSurfaceCleanup() {
+                    DriveLog.d("$tag event=surface state=cleanup current=${current === this@Session}")
                     if (current === this@Session) player.clearVideoSurface()
                 }
             })
@@ -470,6 +472,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                             })
                         player.setMediaSource(factory.createMediaSource(MediaItem.fromUri("playback:///clip.mp4")),
                             initialPosition)
+                        DriveLog.d("$tag event=prepare elapsedMs=${SystemClock.elapsedRealtime() - started}")
                         player.prepare()
                         if (!paused) player.play()
                     }
@@ -571,6 +574,7 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
 
         override fun onVideoSizeChanged(size: VideoSize) {
             if (current !== this || size.width <= 0 || size.height <= 0) return
+            if (scope.live) DriveLog.d("$tag event=size width=${size.width} height=${size.height} first=$first")
             surface.setSize(size.width, size.height)
             ratio = size.width.toDouble() * size.pixelWidthHeightRatio / size.height
             emit()

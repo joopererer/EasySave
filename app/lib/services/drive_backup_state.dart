@@ -940,6 +940,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
       (j) =>
           j.state != DriveBackupState.cancelled &&
           j.state != DriveBackupState.skipped &&
+          !j.removedMissing &&
           !(j.state == DriveBackupState.done && j.reason == 'existing'),
     );
     var active = 0;

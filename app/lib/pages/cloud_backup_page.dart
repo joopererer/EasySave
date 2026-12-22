@@ -720,6 +720,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       (j) =>
           j.state != DriveBackupState.cancelled &&
           j.state != DriveBackupState.skipped &&
+          !j.removedMissing &&
           !(j.state == DriveBackupState.done && j.reason == 'existing'),
     );
     final activeCount = relevantJobs.where((j) => !j.state.isTerminal).length;

@@ -116,7 +116,28 @@ class PlayerLiveMotion implements LiveMotion {
     await _controller.setVolume(0);
     await _controller.play();
     final controller = _controller;
-    if (controller is StreamPreviewController) await controller.shown;
+    if (controller is StreamPreviewController) {
+      await controller.shown;
+    } else {
+      await _moving(controller);
+    }
+  }
+
+  /// A local player says that it is ready, not that a picture is on screen: its
+  /// texture stays empty until the clip moves.
+  static Future<void> _moving(VideoPlayerController controller) async {
+    final moved = Completer<void>();
+    void check() {
+      final value = controller.value;
+      if (!moved.isCompleted && (value.position > Duration.zero || value.hasError)) {
+        moved.complete();
+      }
+    }
+
+    controller.addListener(check);
+    check();
+    await moved.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+    controller.removeListener(check);
   }
 
   @override
@@ -3868,20 +3889,40 @@ final GalleryNetworkPreview _defaultGalleryNetworkPreview =
 @visibleForTesting
 GalleryNetworkPreview galleryNetworkPreview = _defaultGalleryNetworkPreview;
 
+typedef GalleryPreviewLoader = Future<VideoPlayerController> Function(
+  String url,
+  String platform, {
+  MediaItem? item,
+  PreviewTransfer? transfer,
+  PreviewAsk? ask,
+  void Function(PreviewTransferProgress)? onProgress,
+});
+
 /// The policy-checked loader with its progress and network questions.
-@visibleForTesting
-var galleryPreviewLoader = networkPreviewController;
+GalleryPreviewLoader _previewLoader = networkPreviewController;
 
 /// The online player. The loader above is used only where it cannot work.
-@visibleForTesting
-var galleryPreviewStream = openPreviewStream;
+PreviewStreamOpener _previewStream = openPreviewStream;
 
-/// A test that only replaces the loader is about downloads.
-PreviewStreamOpener get _previewStream =>
-    identical(galleryPreviewStream, openPreviewStream) &&
-        !identical(galleryPreviewLoader, networkPreviewController)
-    ? noPreviewStream
-    : galleryPreviewStream;
+@visibleForTesting
+GalleryPreviewLoader get galleryPreviewLoader => _previewLoader;
+
+/// Replacing the loader makes a test about downloads: it also takes the online
+/// player away, until [galleryPreviewStream] is set. The viewer itself never
+/// looks at what has been replaced.
+@visibleForTesting
+set galleryPreviewLoader(GalleryPreviewLoader loader) {
+  _previewLoader = loader;
+  _previewStream = identical(loader, networkPreviewController)
+      ? openPreviewStream
+      : noPreviewStream;
+}
+
+@visibleForTesting
+PreviewStreamOpener get galleryPreviewStream => _previewStream;
+
+@visibleForTesting
+set galleryPreviewStream(PreviewStreamOpener opener) => _previewStream = opener;
 
 const _downloadToPlay = '下载到本机后可播放';
 
@@ -4110,7 +4151,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         await _awaitTap(generation, metered: metered);
       }
     }
-    return galleryPreviewLoader(
+    return _previewLoader(
       url,
       widget.platform,
       item: item,
@@ -4191,6 +4232,25 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   /// A pressed clip is still being prepared: the LIVE badge says so.
   bool _liveLoading = false;
+
+  /// The clip has a picture: until then the still stays under it.
+  bool _liveShown = false;
+  final _livePress = Stopwatch();
+
+  /// One line for every stage of a press. Fixed tokens only.
+  void _logLive(String event, [String details = '']) {
+    final item = widget.item;
+    final source = item.liveVideoAsset != null ? 'local' : 'preview';
+    unawaited(
+      DevLog.write(
+        'PreviewPlayer',
+        'event=$event source=$source '
+            'post=${DevLog.shortHash(item.cachePostId ?? '-')} '
+            'index=${item.index} elapsedMs=${_livePress.elapsedMilliseconds}'
+            '${details.isEmpty ? '' : ' $details'}',
+      ),
+    );
+  }
 
   /// Invalidates a prepared clip when the page is left: whatever the load
   /// returns afterwards is released instead of kept.
@@ -4708,7 +4768,12 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     setState(() {
       _isLiveHolding = true;
       _liveLoading = prepared == null;
+      _liveShown = false;
     });
+    _livePress
+      ..reset()
+      ..start();
+    _logLive('live_press', 'prepared=${prepared != null}');
     liveMotionStartsForTesting++;
 
     final clip = prepared ?? await _ensureLiveClip();
@@ -4717,6 +4782,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       return;
     }
     if (clip == null) {
+      _logLive('live_unavailable');
       if (widget.item.localPlaybackOnly) {
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           const SnackBar(content: Text(_downloadToPlay)),
@@ -4731,6 +4797,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     if (!_isLiveHolding) {
       // Released while it was still being prepared: keep the clip ready for the
       // next press instead of throwing the work away.
+      _logLive('live_ready', 'released=true');
       _liveClip = clip;
       setState(() => _liveLoading = false);
       return;
@@ -4739,8 +4806,20 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       _livePlaying = clip;
       _liveLoading = !clip.ready;
     });
-    await clip.play();
-    if (mounted) setState(() => _liveLoading = false);
+    _logLive('live_ready', 'released=false ratio=${clip.aspectRatio.toStringAsFixed(3)}');
+    try {
+      await clip.play();
+    } catch (error) {
+      _logLive('live_failed', 'type=${playbackFailureType(error)}');
+      if (mounted && identical(_livePlaying, clip)) await _stopLiveMotion();
+      return;
+    }
+    if (!mounted || !identical(_livePlaying, clip)) return;
+    _logLive('live_first_frame');
+    setState(() {
+      _liveLoading = false;
+      _liveShown = true;
+    });
   }
 
   Future<VideoPlayerController> _createPlayerController(String target) async {
@@ -4759,7 +4838,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       }
       final transfer = _liveTransfer = PreviewTransfer();
       try {
-        return await galleryPreviewLoader(
+        return await _previewLoader(
           target,
           widget.platform,
           item: item,
@@ -4844,9 +4923,12 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     if (!mounted || !_isLiveHolding || !widget.isCurrentPage || _background) {
       throw const PreviewDeclined();
     }
+    _logLive('live_consent', 'metered=${hold.metered}');
     if (!hold.metered || !await _consent.ask(context, hold) || !mounted) {
+      if (mounted) _logLive('live_consent_result', 'accepted=false');
       throw const PreviewDeclined();
     }
+    _logLive('live_consent_result', 'accepted=true');
     ScaffoldMessenger.maybeOf(
       context,
     )?.showSnackBar(const SnackBar(content: Text('再次长按播放')));
@@ -4860,6 +4942,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     if (!_isLiveHolding && !_liveLoading && _livePlaying == null) return;
     final playing = _livePlaying;
     _livePlaying = null;
+    _logLive('live_end', 'shown=$_liveShown');
     setState(() {
       _isLiveHolding = false;
       _liveLoading = false;
@@ -5381,14 +5464,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         child: Stack(
           alignment: Alignment.center,
           children: [
-            if (showVideo)
-              Center(
-                child: AspectRatio(
-                  aspectRatio: playing.aspectRatio,
-                  child: playing.buildView(),
-                ),
-              )
-            else
+            if (!showVideo || !_liveShown)
               ViewerZoom(
                 onZoomChanged: widget.onZoomChanged,
                 child: Center(
@@ -5410,6 +5486,14 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                       onFailed: _trace.failed,
                     ),
                   ),
+                ),
+              ),
+
+            if (showVideo)
+              Center(
+                child: AspectRatio(
+                  aspectRatio: playing.aspectRatio,
+                  child: playing.buildView(),
                 ),
               ),
 

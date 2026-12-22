@@ -33,14 +33,48 @@ import io.flutter.view.TextureRegistry
 import okhttp3.OkHttpClient
 import java.util.concurrent.Executors
 
-/** Stops reading ahead after three seconds of video while nobody asked to play. */
-internal class PreviewLoadControl : DefaultLoadControl() {
-    companion object { const val PRELOAD_US = 3_000_000L }
-    @Volatile var limited = true
+/**
+ * Stops reading ahead after three seconds of video while nobody asked to play.
+ *
+ * On a metered network a playing video is loaded at most [METERED_MAX_US] ahead,
+ * and again once less than [METERED_MIN_US] is left. Fifteen seconds outlast a
+ * short loss of mobile signal, and are all that is wasted when the user leaves.
+ * The gap lets the radio rest instead of trickling. A free network keeps the
+ * fifty seconds of Media3.
+ */
+internal class PreviewLoadControl(@Volatile var limited: Boolean = true) : DefaultLoadControl() {
+    companion object {
+        const val PRELOAD_US = 3_000_000L
+        const val METERED_MAX_US = 15_000_000L
+        const val METERED_MIN_US = 10_000_000L
+    }
+    @Volatile var metered = false
+    private var resting = false
 
-    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
-        !(limited && parameters.bufferedDurationUs >= PRELOAD_US) && super.shouldContinueLoading(parameters)
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+        val ahead = parameters.bufferedDurationUs
+        if (limited && ahead >= PRELOAD_US) return false
+        resting = metered && ahead >= if (resting) METERED_MIN_US else METERED_MAX_US
+        return !resting && super.shouldContinueLoading(parameters)
+    }
 }
+
+/** The stream behind a constant address, asked often enough for [PreviewLoadControl]. */
+internal fun previewMediaSource(stream: PreviewStream) =
+    ProgressiveMediaSource.Factory(DataSource.Factory { PreviewDataSource(stream) })
+        // The default asks the load control once per megabyte: far more
+        // than three seconds of a small video.
+        .setContinueLoadingCheckIntervalBytes(64 * 1024)
+        .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val reason = previewFailureOf(info.exception)?.reason
+                return if (reason == "io" && info.errorCount <= 2) 1000L * info.errorCount else C.TIME_UNSET
+            }
+        })
+        .createMediaSource(MediaItem.fromUri("preview:///clip.mp4"))
+
+internal fun previewFailureOf(error: Throwable) =
+    generateSequence(error) { it.cause }.take(12).filterIsInstance<PlaybackFailure>().firstOrNull()
 
 /** Whether a preview may read from the network now. */
 internal fun previewNeedsConsent(metered: String?, approved: String?, received: Long, total: Long?) =
@@ -321,6 +355,11 @@ internal class PreviewPlaybackChannel(
             }
         }
 
+        private fun economize(source: PreviewStream?, metered: Boolean) {
+            control.metered = metered
+            source?.economical = metered
+        }
+
         private fun stop(source: PreviewStream) {
             source.pause()
             player.pause()
@@ -330,20 +369,11 @@ internal class PreviewPlaybackChannel(
             held = null
             idle = false
             control.limited = !wanted
+            economize(source, checked != null)
             if (wanted) source.play() else source.preload()
             if (!prepared) {
                 prepared = true
-                val factory = ProgressiveMediaSource.Factory(DataSource.Factory { PreviewDataSource(source) })
-                    // The default asks the load control once per megabyte: far more
-                    // than three seconds of a small video.
-                    .setContinueLoadingCheckIntervalBytes(64 * 1024)
-                    .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy() {
-                        override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-                            val reason = causeOf(info.exception)?.reason
-                            return if (reason == "io" && info.errorCount <= 2) 1000L * info.errorCount else C.TIME_UNSET
-                        }
-                    })
-                player.setMediaSource(factory.createMediaSource(MediaItem.fromUri("preview:///clip.mp4")), startAt)
+                player.setMediaSource(previewMediaSource(source), startAt)
                 player.prepare()
             } else if (player.playbackState == Player.STATE_IDLE) {
                 player.prepare()
@@ -360,6 +390,7 @@ internal class PreviewPlaybackChannel(
         private fun admit() {
             val metered = NetworkStatusChannel.meteredId(activity)
             if (metered != null && metered != approved) throw PlaybackFailure("metered")
+            economize(stream, metered != null)
         }
 
         fun networkChanged() {
@@ -371,6 +402,7 @@ internal class PreviewPlaybackChannel(
                 main.post {
                     if (!live || waiting != held) return@post
                     val foreign = metered != null && metered != approved
+                    if (online) economize(stream, metered != null)
                     when {
                         // [admit] keeps guarding a network that was decided on already.
                         foreign && (metered != checked || waiting == OFFLINE) -> {
@@ -425,12 +457,9 @@ internal class PreviewPlaybackChannel(
             release("error")
         }
 
-        private fun causeOf(error: Throwable) =
-            generateSequence(error) { it.cause }.take(12).filterIsInstance<PlaybackFailure>().firstOrNull()
-
         override fun onPlayerError(error: PlaybackException) {
             if (!live) return
-            val cause = causeOf(error)
+            val cause = previewFailureOf(error)
             when (cause?.reason) {
                 "cancelled" -> Unit
                 "metered" -> proceed()
