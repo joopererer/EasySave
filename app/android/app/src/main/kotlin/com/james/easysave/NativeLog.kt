@@ -19,6 +19,11 @@ internal object NativeLog {
         appContext = context.applicationContext
     }
 
+    /** Waits until every line logged so far is in the file. Not for the main thread. */
+    fun flush() {
+        runCatching { disk.submit {}.get() }
+    }
+
     fun register(context: Context, messenger: BinaryMessenger) {
         init(context)
         MethodChannel(messenger, "easysave/dev_log",

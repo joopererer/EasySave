@@ -190,8 +190,16 @@ internal class NativeMediaRequest(
         }
     }
 
-    fun writeVideo(file: File, maxBytes: Long = 250L * 1024 * 1024) = execute { connection ->
+    /** [reserve] claims storage before the bytes are written; it throws when there is none. */
+    fun writeVideo(
+        file: File,
+        maxBytes: Long = 250L * 1024 * 1024,
+        reserve: (Long) -> Unit = {},
+    ) = execute { connection ->
         var total = 0L
+        var reserved = connection.contentLengthLong.coerceAtLeast(0L)
+        if (reserved > maxBytes) throw IOException("VIDEO_TOO_LARGE")
+        reserve(reserved)
         file.outputStream().use { output ->
             connection.inputStream.use { input ->
                 val buffer = ByteArray(64 * 1024)
@@ -200,6 +208,10 @@ internal class NativeMediaRequest(
                     if (count < 0) break
                     total += count
                     if (total > maxBytes) throw IOException("VIDEO_TOO_LARGE")
+                    if (total > reserved) {
+                        reserved = minOf(maxBytes, total + 1024 * 1024)
+                        reserve(reserved)
+                    }
                     output.write(buffer, 0, count)
                 }
             }

@@ -671,19 +671,49 @@ class ErrorCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final copy = errorCopyFor(code);
     final displayMessage = displayErrorMessage(code, message);
+    final actions = <Widget>[
+      if (copy.action != ErrorAction.backHome &&
+          (copy.action != ErrorAction.goLogin || canLogin))
+        FilledButton(
+          onPressed: () => onAction(copy.action),
+          child: Text(_actionLabel(copy.action)),
+        ),
+      if (showLoginAction && copy.action != ErrorAction.goLogin && canLogin)
+        OutlinedButton(
+          onPressed: () => onAction(ErrorAction.goLogin),
+          child: const Text('去登录'),
+        ),
+      if (code == ParseErrorCode.invalidPage && diagnostics != null)
+        OutlinedButton(
+          onPressed: () async {
+            await Clipboard.setData(
+              ClipboardData(text: diagnostics!()),
+            );
+          },
+          child: const Text('复制诊断信息'),
+        ),
+    ];
     return Card(
       color: SecondaryBg.pink(context),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 4,
+          bottom: actions.isEmpty ? 0 : 8,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
             Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
-                  child: Text(displayMessage, style: const TextStyle(fontSize: 14)),
+                  child: Text(
+                    displayMessage,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 14),
+                  ),
                 ),
                 IconButton(
                   key: const Key('parse_error_close'),
@@ -693,32 +723,8 @@ class ErrorCard extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              children: [
-                if (copy.action != ErrorAction.backHome &&
-                    (copy.action != ErrorAction.goLogin || canLogin))
-                  FilledButton(
-                    onPressed: () => onAction(copy.action),
-                    child: Text(_actionLabel(copy.action)),
-                  ),
-                if (showLoginAction && copy.action != ErrorAction.goLogin && canLogin)
-                  OutlinedButton(
-                    onPressed: () => onAction(ErrorAction.goLogin),
-                    child: const Text('去登录'),
-                  ),
-                if (code == ParseErrorCode.invalidPage && diagnostics != null)
-                  OutlinedButton(
-                    onPressed: () async {
-                      await Clipboard.setData(
-                        ClipboardData(text: diagnostics!()),
-                      );
-                    },
-                    child: const Text('复制诊断信息'),
-                  ),
-              ],
-            ),
+            if (actions.isNotEmpty)
+              Wrap(spacing: 8, children: actions),
           ],
         ),
       ),

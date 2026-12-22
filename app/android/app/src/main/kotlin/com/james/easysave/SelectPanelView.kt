@@ -1566,13 +1566,16 @@ class SelectPanelView(
 
     private fun playVideo(cell: Cell, generation: Int) {
         pool.execute {
-            val file = java.io.File(context.cacheDir, "policy_preview_${System.nanoTime()}.mp4")
+            val file = try { PreviewPool.files.acquire(true) } catch (_: Exception) {
+                main.post { if (previewCurrent(generation)) showLiveStill(cell, generation, failed = true) }
+                return@execute
+            }
             try {
                 // All HTTPS headers and every redirect remain policy checked here.
                 // ExoPlayer receives only a private local file, never cookies.
-                cell.videoRequest.writeVideo(file)
+                cell.videoRequest.writeVideo(file) { PreviewPool.files.reserve(file, it) }
             } catch (error: Exception) {
-                file.delete()
+                PreviewPool.files.release(file)
                 main.post {
                     if (!previewCurrent(generation)) return@post
                     NativeLog.i("PreviewPlayer", "event=error errorCode=SOURCE_DOWNLOAD_FAILED")
@@ -1581,7 +1584,7 @@ class SelectPanelView(
                 return@execute
             }
             main.post {
-                if (!previewCurrent(generation)) { file.delete(); return@post }
+                if (!previewCurrent(generation)) { PreviewPool.files.release(file); return@post }
                 previewVideoFile = file
                 var mime = "unknown"
                 var decoder = "unknown"
@@ -1775,7 +1778,7 @@ class SelectPanelView(
         previewImage?.scaleType = ImageView.ScaleType.FIT_CENTER
         previewImage?.imageMatrix = Matrix()
         previewImage?.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER)
-        previewVideoFile?.delete()
+        previewVideoFile?.let(PreviewPool.files::release)
         previewVideoFile = null
     }
 

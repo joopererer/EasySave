@@ -566,6 +566,11 @@ class ParserManager {
     ).whenComplete(() => _updating = null);
   }
 
+  ParserCheckOutcome? _lastOutcome;
+
+  /// The most recent check of this run, for the developer entry.
+  ParserCheckOutcome? get lastOutcome => _lastOutcome;
+
   Future<bool> _runCheck({required bool force, required String trigger}) async {
     ParserCheckOutcome outcome;
     var stage = 'state_recovery';
@@ -583,6 +588,7 @@ class ParserManager {
         code: parserUpdateErrorCode(stage, error),
       );
     }
+    _lastOutcome = outcome;
     _logCheck(trigger, outcome);
     return outcome.activated;
   }

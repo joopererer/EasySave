@@ -29,6 +29,7 @@ import '../services/history_db.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
 import '../services/media_delete_service.dart';
+import '../services/preview_files.dart';
 import '../services/preview_hd_cache.dart';
 import '../services/preview_video.dart';
 import '../services/media_request_policy.dart' show MediaPolicyException;
@@ -40,6 +41,7 @@ import 'shared.dart';
 import 'decoded_image_keeper.dart';
 import 'staged_photo.dart';
 import 'verified_asset_image.dart';
+import 'viewer_gestures.dart';
 import 'ai_label_badge.dart';
 import 'drive_backup_badge.dart';
 import 'cloud_thumbnail.dart';
@@ -1082,6 +1084,7 @@ class GalleryBrowserPage extends StatefulWidget {
     super.key,
     required this.items,
     this.initialIndex = 0,
+    this.playInitialVideo = false,
     required this.authorName,
     required this.title,
     required this.platform,
@@ -1118,6 +1121,7 @@ class GalleryBrowserPage extends StatefulWidget {
 
   final List<GalleryBrowserItem> items;
   final int initialIndex;
+  final bool playInitialVideo;
   final String authorName;
   final String title;
   final String platform;
@@ -1727,6 +1731,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   late List<GalleryBrowserItem> _items = List<GalleryBrowserItem>.of(
     widget.items,
   );
+  late bool _playInitial = widget.playInitialVideo;
   late int _currentIndex = widget.initialIndex;
   late final PageController _pageController = PageController(
     initialPage: widget.initialIndex,
@@ -2129,8 +2134,27 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   double _dragOffset = 0.0;
-  bool _isZoomed = false;
-  int _pointerCount = 0;
+
+  /// Pages whose picture is zoomed in. Only the page in view matters, but a page
+  /// turn that springs back must find its picture's state again.
+  final _zoomedPages = <int>{};
+  bool get _isZoomed => _zoomedPages.contains(_currentIndex);
+  late final ViewerPaging _paging = ViewerPaging(_pageController)
+    ..isZoomed = (() => _isZoomed)
+    ..isPullingDown = (() => _isPullDownActive);
+
+  String _previewKeyAt(int index) {
+    final item = _items[index];
+    return PreviewFiles.keyOf(widget.platform, item.videoUrl ?? item.url);
+  }
+
+  /// The item in view changed for good: other videos' files are not needed.
+  void _dropOtherPreviews() => PreviewFiles.instance.keepOnly(
+    _items.isEmpty
+        ? null
+        : _previewKeyAt(_currentIndex.clamp(0, _items.length - 1)),
+  );
+
   Offset? _dragStart;
   bool _isPullDownActive = false;
 
@@ -2299,6 +2323,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   @override
   void initState() {
     super.initState();
+    PreviewFiles.instance.openSession();
+    _dropOtherPreviews();
     unawaited(_refreshTagCount());
     if (widget.onRestoreRefresh != null) {
       HostBridge.historyRevision.addListener(_refreshRestoredItems);
@@ -2339,6 +2365,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     }
     _hdCancelTokens.clear();
     _decoded.dispose();
+    PreviewFiles.instance.closeSession();
     _pageController.dispose();
     _thumbController.dispose();
     super.dispose();
@@ -2499,8 +2526,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
       body: SafeArea(
         child: Listener(
           onPointerDown: (event) {
-            _pointerCount++;
-            if (_pointerCount == 1) {
+            _paging.pointerDown(event);
+            if (_paging.fingers == 1) {
               if (!_isZoomed) {
                 _dragStart = event.position;
                 _isPullDownActive = false;
@@ -2514,7 +2541,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             }
           },
           onPointerMove: (event) {
-            if (_pointerCount != 1 || _isZoomed || _dragStart == null) return;
+            _paging.pointerMove(event);
+            if (_paging.multiTouch || _isZoomed || _dragStart == null) return;
             final dy = event.position.dy - _dragStart!.dy;
             final dx = event.position.dx - _dragStart!.dx;
 
@@ -2537,8 +2565,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             }
           },
           onPointerUp: (event) {
-            _pointerCount = (_pointerCount - 1).clamp(0, 10);
-            if (_pointerCount == 0) {
+            _paging.pointerUp(event);
+            if (_paging.fingers == 0) {
               if (_isPullDownActive && _dragOffset > 150.0) {
                 Navigator.of(context).pop();
               } else if (_dragOffset > 0) {
@@ -2554,8 +2582,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             }
           },
           onPointerCancel: (event) {
-            _pointerCount = (_pointerCount - 1).clamp(0, 10);
-            if (_pointerCount == 0) {
+            _paging.pointerUp(event);
+            if (_paging.fingers == 0) {
               _isPullDownActive = false;
               _dragStart = null;
               if (_dragOffset > 0) {
@@ -2568,16 +2596,21 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
             child: Stack(
               children: [
                 // 1. Horizontal PageView
-                PageView.builder(
+                ViewerPageSwipe(
+                  paging: _paging,
+                  child: NotificationListener<ScrollEndNotification>(
+                  onNotification: (notification) {
+                    if (notification.depth == 0) _dropOtherPreviews();
+                    return false;
+                  },
+                  child: PageView.builder(
                   controller: _pageController,
-                  physics: (_isZoomed || _pointerCount > 1)
-                      ? const NeverScrollableScrollPhysics()
-                      : const BouncingScrollPhysics(),
+                  physics: const ViewerPagePhysics(),
                   itemCount: _items.length,
                   onPageChanged: (idx) {
                     setState(() {
+                      _playInitial = false;
                       _currentIndex = idx;
-                      _isZoomed = false;
                       _cloudPillCollapsed = false;
                     });
                     _keepDecodedAround(idx);
@@ -2609,9 +2642,14 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       item: item,
                       platform: widget.platform,
                       onZoomChanged: (zoomed) {
-                        if (_isZoomed != zoomed) {
-                          setState(() => _isZoomed = zoomed);
+                        if (!mounted || zoomed == _zoomedPages.contains(idx)) {
+                          return;
                         }
+                        setState(
+                          () => zoomed
+                              ? _zoomedPages.add(idx)
+                              : _zoomedPages.remove(idx),
+                        );
                       },
                       onRedownload:
                           widget.onRedownload != null ||
@@ -2640,6 +2678,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       // Only the page in view prepares a live photo's motion
                       // clip, so the viewer never fetches two clips at once
                       // (v1.11 build 57).
+                      playOnLoad: _playInitial && idx == widget.initialIndex,
                       isCurrentPage: idx == _currentIndex,
                       pageDistance: (idx - _currentIndex).abs(),
                       hasThumbStrip: _items.length > 1,
@@ -2677,6 +2716,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           _onCloudOriginalLoaded(item, path, bytes),
                     );
                   },
+                ),
+                ),
                 ),
 
                 // 2. Top Bar
@@ -3748,13 +3789,24 @@ class _GalleryPermissionHint extends StatelessWidget {
 }
 
 class _ThumbnailImage extends StatelessWidget {
-  const _ThumbnailImage({required this.item, required this.platform});
+  const _ThumbnailImage({
+    super.key,
+    required this.item,
+    required this.platform,
+    this.fullScreen = false,
+  });
   final GalleryBrowserItem item;
   final String platform;
 
+  /// The whole cover on black, behind a loading video, not a cropped tile.
+  final bool fullScreen;
+
   @override
   Widget build(BuildContext context) {
-    final placeholder = Container(
+    final fit = fullScreen ? BoxFit.contain : BoxFit.cover;
+    final Widget placeholder = fullScreen
+        ? const ColoredBox(color: Colors.black)
+        : Container(
       color: Colors.grey.shade800,
       child: Icon(
         item.type == 'video' ? Icons.videocam_outlined : Icons.photo_outlined,
@@ -3769,15 +3821,15 @@ class _ThumbnailImage extends StatelessWidget {
       return CloudThumbnail(
         assetId: item.cloudAssetId!,
         driveFileId: item.cloudDriveFileId!,
-        fit: BoxFit.cover,
+        fit: fit,
         placeholder: placeholder,
       );
     }
     final cover = CoverImage(
       item: item.toMediaItem(),
       platform: (platform),
-      fit: BoxFit.cover,
-      cacheWidth: 400,
+      fit: fit,
+      cacheWidth: fullScreen ? 1080 : 400,
       placeholder: placeholder,
       errorPlaceholder: placeholder,
     );
@@ -3787,7 +3839,7 @@ class _ThumbnailImage extends StatelessWidget {
         fallback: cover,
         isOriginal: false,
         thumbnailSize: LocalThumbnailTiers.small,
-        fit: BoxFit.cover,
+        fit: fit,
       );
     }
     return cover;
@@ -3810,6 +3862,7 @@ class _BrowserItemView extends StatefulWidget {
   const _BrowserItemView({
     super.key,
     required this.item,
+    required this.playOnLoad,
     required this.platform,
     this.onZoomChanged,
     this.onRedownload,
@@ -3843,6 +3896,7 @@ class _BrowserItemView extends StatefulWidget {
 
   final GalleryBrowserItem item;
   final String platform;
+  final bool playOnLoad;
   final ValueChanged<bool>? onZoomChanged;
   final Future<void> Function()? onRedownload;
   final VoidCallback? onToggleSelect;
@@ -3887,7 +3941,26 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   bool _redownloading = false;
   bool _isNotFound = false;
   String? _error;
+  late bool _playOnLoad = widget.playOnLoad;
+  PreviewTransfer? _transfer;
+  int _generation = 0;
   bool _videoLoading = false;
+
+  /// Leaving the page stops its download and frees its player.
+  void _leaveVideo() {
+    _generation++;
+    _transfer?.cancel();
+    _transfer = null;
+    _videoLoading = false;
+    _playOnLoad = false;
+    _transferProgress = null;
+    _error = null;
+    _canRetryVideo = false;
+    final controller = _videoController;
+    _videoController = null;
+    controller?.removeListener(_onVideoValue);
+    unawaited(controller?.dispose());
+  }
   bool _canRetryVideo = false;
   PreviewTransferProgress? _transferProgress;
 
@@ -3945,7 +4018,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
     if (widget.item.status == FileStatus.found ||
         widget.item.url.startsWith('http')) {
-      if ((widget.item.isGif || widget.item.type == 'video') &&
+      if (widget.isCurrentPage && (widget.item.isGif || widget.item.type == 'video') &&
           (!widget.item.localPlaybackOnly || widget.item.asset != null)) {
         _initVideo();
       }
@@ -3993,7 +4066,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _livePlaying = null;
     if (prepared != null) unawaited(prepared.dispose());
     if (playing != null) unawaited(playing.dispose());
-    _videoController?.dispose();
+    _leaveVideo();
     super.dispose();
   }
 
@@ -4004,6 +4077,13 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         oldWidget.item.index != widget.item.index ||
         oldWidget.item.asset?.id != widget.item.asset?.id;
     if (replaced || oldWidget.isCurrentPage != widget.isCurrentPage) {
+      _leaveVideo();
+      final it = widget.item;
+      if (widget.isCurrentPage && (it.isGif || it.type == 'video') &&
+          (it.status == FileStatus.found || it.url.startsWith('http')) &&
+          (!it.localPlaybackOnly || it.asset != null)) {
+        unawaited(_initVideo());
+      }
       _dropLiveClip();
       _scheduleLivePreload();
     }
@@ -4134,7 +4214,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   }
 
   Future<void> _initVideo({bool retried = false}) async {
-    if (_videoLoading) return;
+    if (_videoLoading || _videoController != null) return;
+    final generation = ++_generation;
+    bool current() => mounted && generation == _generation && widget.isCurrentPage;
     _videoLoading = true;
     if (_error != null) {
       setState(() {
@@ -4158,6 +4240,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           ? it.asset
           : null;
       final file = await playableAsset?.file;
+      if (!current()) return;
       if (file != null && await file.exists()) {
         controller = VideoPlayerController.file(file);
       } else {
@@ -4172,16 +4255,26 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                 targetUrl,
                 widget.platform,
                 item: item,
+                transfer: _transfer = PreviewTransfer(),
                 onProgress: (progress) {
-                  if (mounted) setState(() => _transferProgress = progress);
+                  if (current()) setState(() => _transferProgress = progress);
                 },
               )
             : await galleryNetworkPreview(targetUrl, widget.platform, item: item);
       }
 
       loadingController = controller;
+      if (!current()) {
+        await controller.dispose();
+        return;
+      }
+      if (networkAttempt) {
+        unawaited(
+          DevLog.write('PreviewPlayer', 'event=prepare source=preview_file'),
+        );
+      }
       await controller.initialize();
-      if (!mounted) {
+      if (!current()) {
         await controller.dispose();
         return;
       }
@@ -4191,21 +4284,33 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         await controller.setVolume(0);
         await controller.play();
         _isPlaying = true;
+      } else if (_playOnLoad && ModalRoute.of(context)?.isCurrent != false) {
+        await controller.play();
       } else {
-        // Don't autoplay: leave the first frame up with a play button so the
-        // user starts playback (and audio) on purpose.
         await controller.pause();
-        _isPlaying = false;
       }
-
+      if (!current()) {
+        await controller.dispose();
+        return;
+      }
+      _isPlaying = controller.value.isPlaying;
       setState(() => _videoController = controller);
       _attachVideoListener(controller);
+      if (networkAttempt) {
+        unawaited(
+          DevLog.write(
+            'PreviewPlayer',
+            'event=ready source=preview_file playing=$_isPlaying',
+          ),
+        );
+      }
     } catch (e) {
       if (loadingController != null && loadingController != _videoController) {
         try {
           await loadingController.dispose();
         } catch (_) {}
       }
+      if (!current()) return;
       final hasMediaId = it.mediaId != null && it.mediaId!.isNotEmpty;
       final hasUri = (it.videoUrl ?? it.url).isNotEmpty;
       unawaited(
@@ -4227,7 +4332,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           if (f != null && await f.exists()) {
             final retryController = VideoPlayerController.file(f);
             await retryController.initialize();
-            if (!mounted) {
+            if (!current()) {
               await retryController.dispose();
               return;
             }
@@ -4254,7 +4359,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
               'item_kind=${it.type} type=${playbackFailureType(e)}',
         ),
       );
-      if (mounted) {
+      if (current()) {
         setState(() {
           if (it.localPlaybackOnly && e is FileSystemException) {
             _isNotFound = true;
@@ -4267,16 +4372,47 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         });
       }
     } finally {
-      _videoLoading = false;
+      if (current()) {
+        _transfer = null;
+        _videoLoading = false;
+      }
     }
   }
 
   Widget _videoPending() {
     final error = _error;
-    return PreviewVideoLoadStatus(
-      progress: _transferProgress,
-      error: error == null || _canRetryVideo ? error : '播放失败：$error',
-      onRetry: _canRetryVideo ? () => _initVideo() : null,
+    final item = widget.item;
+    final cover = item.asset != null || (item.thumbnailUrl?.isNotEmpty ?? false) ||
+        (item.videoUrl != null && item.url != item.videoUrl && item.url.isNotEmpty);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (cover) ...[
+          _ThumbnailImage(
+            key: const Key('viewer_video_cover'),
+            item: item,
+            platform: widget.platform,
+            fullScreen: true,
+          ),
+          const ColoredBox(color: Colors.black54),
+        ] else
+          const ColoredBox(color: Colors.black),
+        PreviewVideoLoadStatus(
+          progress: _transferProgress,
+          error: error == null || _canRetryVideo ? error : '播放失败：$error',
+          onRetry: _canRetryVideo ? () => _initVideo() : null,
+        ),
+        if (error == null && item.type == 'video' && !item.isGif)
+          Align(
+            alignment: const Alignment(0, .48),
+            child: IconButton(
+              tooltip: _playOnLoad ? '取消自动播放' : '加载后播放',
+              color: Colors.white,
+              icon: Icon(_playOnLoad ? Icons.pause : Icons.play_arrow),
+              onPressed: () => setState(() => _playOnLoad = !_playOnLoad),
+            ),
+          ),
+      ],
     );
   }
 
@@ -4567,6 +4703,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_playOnLoad &&
+        (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused)) {
+      setState(() => _playOnLoad = false);
+    }
     if (state == AppLifecycleState.resumed &&
         widget.isCurrentPage &&
         _deletedSourceReason == '需要登录' &&
@@ -4583,9 +4724,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         asset: it.cloudMotionAsset!,
         file: it.cloudMotionFile ?? '',
         ambiguous: it.ambiguousMotion,
-        liveCover: InteractiveViewer(
-          minScale: 1,
-          maxScale: 4,
+        liveCover: ViewerZoom(
+          onZoomChanged: widget.onZoomChanged,
           child: Center(
             child: StagedPhoto(
               aspectRatio: stillAspectOf(it),
@@ -4860,9 +5000,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                 ),
               )
             else
-              InteractiveViewer(
-                minScale: 1.0,
-                maxScale: 4.0,
+              ViewerZoom(
+                onZoomChanged: widget.onZoomChanged,
                 child: Center(
                   child: StagedPhoto(
                     aspectRatio: stillAspectOf(it),
@@ -5337,21 +5476,14 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
       vsync: this,
       duration: const Duration(milliseconds: 250),
     );
-    _transformationController.addListener(_handleTransform);
   }
 
   @override
   void dispose() {
     _trace.dispose();
-    _transformationController.removeListener(_handleTransform);
     _transformationController.dispose();
     _animController.dispose();
     super.dispose();
-  }
-
-  void _handleTransform() {
-    final scale = _transformationController.value.getMaxScaleOnAxis();
-    widget.onZoomChanged?.call(scale > 1.05);
   }
 
   void _onDoubleTap() {
@@ -5393,10 +5525,10 @@ class _ZoomableImageViewState extends State<_ZoomableImageView>
       onDoubleTapDown: (details) => _doubleTapDetails = details,
       onDoubleTap: _onDoubleTap,
       onLongPress: widget.onLongPress,
-      child: InteractiveViewer(
-        transformationController: _transformationController,
-        minScale: 1.0,
-        maxScale: 5.0,
+      child: ViewerZoom(
+        controller: _transformationController,
+        onZoomChanged: widget.onZoomChanged,
+        maxScale: 5,
         clipBehavior: Clip.none,
         child: Center(
           child: StagedPhoto(
@@ -5489,7 +5621,6 @@ class _CloudOnlyDriveView extends StatefulWidget {
 
 class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
   final TransformationController _transform = TransformationController();
-  bool _zoomed = false;
   int _loadEpoch = 0;
   bool _loadingOriginal = false;
   bool _waitingWifi = false;
@@ -5617,15 +5748,6 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
     }
   }
 
-  void _handleInteractionEnd(ScaleEndDetails details) {
-    final scale = _transform.value.getMaxScaleOnAxis();
-    final nowZoomed = scale > 1.01;
-    if (nowZoomed != _zoomed) {
-      _zoomed = nowZoomed;
-      widget.onZoomChanged?.call(nowZoomed);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final it = widget.item;
@@ -5654,12 +5776,10 @@ class _CloudOnlyDriveViewState extends State<_CloudOnlyDriveView> {
       ],
     );
 
-    final cover = InteractiveViewer(
-      transformationController: _transform,
-      minScale: 1.0,
-      maxScale: 4.0,
-      onInteractionStart: (_) => widget.onInteractionStarted?.call(),
-      onInteractionEnd: _handleInteractionEnd,
+    final cover = ViewerZoom(
+      controller: _transform,
+      onZoomChanged: widget.onZoomChanged,
+      onInteractionStart: widget.onInteractionStarted,
       child: mediaContent,
     );
     if (it.type == 'live' && it.status == FileStatus.cloudOnly &&

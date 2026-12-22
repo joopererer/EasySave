@@ -34,6 +34,7 @@ internal object NativeChannels {
         background: Boolean = false,
     ) {
         NativeLog.register(context, messenger)
+        PreviewPool.register(messenger, background = background)
         // Rebuilt engine: the previous engine's callback must not make this
         // one skip its own registration.
         NetworkStatusChannel.register(context, messenger)

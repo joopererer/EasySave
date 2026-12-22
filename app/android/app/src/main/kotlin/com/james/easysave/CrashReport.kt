@@ -11,6 +11,8 @@ import java.io.File
 class EasySaveApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        NativeLog.init(this)
+        PreviewPool.init(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {

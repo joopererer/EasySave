@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import '../core/dev_log.dart';
@@ -11,6 +10,7 @@ import '../core/media_request.dart';
 import '../core/models.dart';
 import 'authorized_media_http.dart';
 import 'media_request_policy.dart';
+import 'preview_files.dart';
 import 'site_registry.dart';
 
 class PreviewTransferProgress {
@@ -22,7 +22,48 @@ class PreviewTransferProgress {
       : (receivedBytes * 100 ~/ totalBytes!).clamp(0, 100).toInt();
 }
 
+/// All preview files together, enforced by the native `PreviewFiles`.
+const previewStorageLimit = 300 * 1000 * 1000;
+
 const largePreviewFailureMessage = '视频较大，加载失败，可直接保存后观看';
+
+/// Plays a preview file and gives it back when the player is disposed.
+class _FilePreview extends VideoPlayerController {
+  _FilePreview(super.file, this._lease) : super.file();
+  final PreviewLease _lease;
+  bool _broken = false;
+
+  @override
+  Future<void> initialize() async {
+    try {
+      await super.initialize();
+    } catch (_) {
+      // Retrying must fetch the video again, not replay a bad file.
+      _broken = true;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> dispose() async {
+    try {
+      await super.dispose();
+    } finally {
+      _lease.release(discard: _broken);
+    }
+  }
+}
+
+/// Lets a page that is left stop the download it started.
+class PreviewTransfer {
+  PreviewLease? _lease;
+  bool _cancelled = false;
+
+  void cancel() {
+    _cancelled = true;
+    _lease?.release();
+  }
+}
 
 /// A player cannot expose its redirect hops. Fetch through the policy first,
 /// then play a local cache file so no player request can bypass authorization.
@@ -30,6 +71,7 @@ Future<VideoPlayerController> networkPreviewController(
   String url,
   String platform, {
   MediaItem? item,
+  PreviewTransfer? transfer,
   void Function(PreviewTransferProgress)? onProgress,
 }) async {
   final site = SiteRegistry.current.byId(platform);
@@ -43,22 +85,28 @@ Future<VideoPlayerController> networkPreviewController(
   if (resource == null) {
     policy.rejectResource(url);
   }
-  final dir = await getTemporaryDirectory();
-  final file = File(
-    '${dir.path}/policy_preview_${DateTime.now().microsecondsSinceEpoch}.mp4',
-  );
-  final client = http.Client();
-  try {
-    await fetchPreviewFile(
+  final files = PreviewFiles.instance;
+  final lease = files.lease<PreviewTransferProgress>(
+    PreviewFiles.keyOf(platform, url),
+    (file, client, report) => fetchPreviewFile(
       client,
       policy,
       resource,
       file,
-      onProgress: onProgress,
-    );
-    return VideoPlayerController.file(file);
-  } finally {
-    client.close();
+      onProgress: report,
+      reserve: (bytes) => files.storage.reserve(file, bytes),
+    ),
+    onProgress: onProgress,
+  );
+  transfer?._lease = lease;
+  if (transfer?._cancelled ?? false) lease.release();
+  try {
+    final file = await lease.file;
+    if (lease.released) throw const PreviewCancelled();
+    return _FilePreview(file, lease);
+  } catch (_) {
+    lease.release();
+    rethrow;
   }
 }
 
@@ -68,6 +116,7 @@ Future<void> fetchPreviewFile(
   MediaRequestPolicy policy,
   MediaRequestResource resource,
   File file, {
+  Future<void> Function(int)? reserve,
   Duration idleTimeout = const Duration(seconds: 30),
   void Function(PreviewTransferProgress)? onProgress,
 }) async {
@@ -92,6 +141,8 @@ Future<void> fetchPreviewFile(
     }
     stage = 'transfer';
     final total = response.contentLength;
+    var reserved = total ?? 0;
+    if (reserved > 0) await reserve?.call(reserved);
     var lastReported = -1;
     void reportProgress() {
       final progress = PreviewTransferProgress(bytes, total);
@@ -108,8 +159,12 @@ Future<void> fetchPreviewFile(
       // This bounds inactivity, not the total duration of a large transfer.
       await for (final chunk in response.stream.timeout(idleTimeout)) {
         bytes += chunk.length;
-        if (bytes > 512 * 1024 * 1024) {
+        if (bytes > previewStorageLimit) {
           throw const FileSystemException('PREVIEW_TOO_LARGE');
+        }
+        if (bytes > reserved) {
+          reserved = (bytes + 1024 * 1024).clamp(bytes, previewStorageLimit);
+          await reserve?.call(reserved);
         }
         sink.add(chunk);
         reportProgress();

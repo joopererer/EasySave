@@ -4,6 +4,8 @@ import 'dart:async';
 
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show kDebugMode, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -81,6 +83,32 @@ class MinePage extends StatefulWidget {
   State<MinePage> createState() => _MinePageState();
 }
 
+/// Debug builds and `-dev` packages can check for a parser update on demand.
+/// [version] is `versionName+buildNumber`.
+@visibleForTesting
+bool showParserCheckEntry(String version, {bool debug = kDebugMode}) =>
+    debug || version.split('+').first.endsWith('-dev');
+
+/// The result line of a check: the same words the log uses.
+@visibleForTesting
+String parserCheckSummary(ParserCheckOutcome? outcome) {
+  if (outcome == null) return '未执行检查';
+  final label = switch (outcome.result) {
+    'newer' => '已更新到新版本',
+    'same' => '已是当前版本',
+    'older' => '远端较旧，保留本地版本',
+    'skipped' => '未到检查间隔',
+    _ => '检查失败',
+  };
+  final code = outcome.code ?? outcome.reason;
+  return [
+    label,
+    'result=${outcome.result}',
+    if (outcome.remoteManifest != null) 'remote=${outcome.remoteManifest}',
+    ?code,
+  ].join(' · ');
+}
+
 class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   final Map<String, bool> _loggedIn = {for (final p in loginSiteIds) p: false};
   SessionStatus? _xhsStatus;
@@ -97,6 +125,26 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   /// IndexedStack before its async load finishes, and the first cold start
   /// after an update makes that window long).
   bool _settingsLoaded = false;
+  bool _checkingParser = false;
+
+  Future<void> _checkParserNow() async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _checkingParser = true);
+    try {
+      await ParserManager.instance.checkForUpdates(
+        force: true,
+        trigger: 'developer',
+      );
+    } finally {
+      if (mounted) setState(() => _checkingParser = false);
+    }
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(parserCheckSummary(ParserManager.instance.lastOutcome)),
+      ),
+    );
+  }
+
   String _version = '';
   final _nicknames = <String, String>{};
   Set<String> _lastExpired = const {};
@@ -1280,6 +1328,14 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     subtitle: const Text('连点版本号七次可隐藏此分组'),
                     dense: true,
                   ),
+                  if (showParserCheckEntry(_version))
+                    ListTile(
+                      key: const Key('dev_parser_check'),
+                      title: const Text('立即检查解析器更新'),
+                      subtitle: const Text('跳过 6 小时间隔，仅开发包可见'),
+                      enabled: !_checkingParser,
+                      onTap: _checkParserNow,
+                    ),
                   SwitchListTile(
                     title: const Text('记录帧耗时'),
                     value: _settings.recordFrameTiming,

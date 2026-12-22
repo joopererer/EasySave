@@ -16,6 +16,7 @@ import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/drive_backup_state.dart' show DriveBackupCoordinator;
 import '../services/host_bridge.dart';
+import '../services/preview_files.dart';
 import '../services/media_request_policy.dart';
 import '../services/preview_route_observer.dart';
 import '../theme/app_theme.dart';
@@ -255,12 +256,15 @@ class _PreviewPageState extends State<PreviewPage> {
     GalleryLocatorService.instance.removeListener(_checkDownloaded);
     _batchPoll?.cancel();
     DownloadManager.instance.removeListener(_refreshBatch);
+    PreviewFiles.instance.closeSession();
     super.dispose();
   }
 
   @override
   void initState() {
     super.initState();
+    // Reopening the same video from this page reuses its file.
+    PreviewFiles.instance.openSession();
     unawaited(_loadTags());
     DownloadManager.instance.addListener(_refreshBatch);
     _batchPoll = Timer.periodic(
@@ -369,6 +373,7 @@ class _PreviewPageState extends State<PreviewPage> {
               ),
           ],
           initialIndex: index,
+          playInitialVideo: _post.items[index].type == 'video',
           authorName: _post.author.name ?? '',
           title: _post.title ?? _post.id,
           platform: _post.platform,
