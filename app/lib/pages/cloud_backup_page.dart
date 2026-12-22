@@ -15,7 +15,8 @@ import '../services/history_db.dart';
 import '../services/settings.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
-import '../widgets/auto_free_settings.dart';
+import '../services/auto_free_scheduler.dart';
+import 'auto_free_settings_page.dart';
 import 'cloud_restore_page.dart';
 import 'free_space_page.dart';
 import 'upload_queue_page.dart';
@@ -145,8 +146,6 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   bool _freeSpaceEstimating = false;
   int? _freeSpaceEstimateBytes;
   String? _notice;
-  final _autoFreeKey = GlobalKey();
-  final _scrollController = ScrollController();
   StreamSubscription<DriveUploadEvent>? _eventSub;
 
   @override
@@ -223,7 +222,10 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   @override
   void dispose() {
     _eventSub?.cancel();
-    _scrollController.dispose();
+    // The connection or auto backup may have changed here.
+    if (widget.gateway is DefaultCloudBackupGateway) {
+      unawaited(AutoFreeScheduler.sync());
+    }
     super.dispose();
   }
 
@@ -744,7 +746,6 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
-              controller: _scrollController,
               padding: const EdgeInsets.all(16),
               children: [
                 if (!isSignedIn) ...[
@@ -1109,23 +1110,13 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                             await Navigator.of(context).push<void>(
                               MaterialPageRoute<void>(
                                 builder: (pageContext) => FreeSpacePage(
-                                  onConfigureAutoFree: () {
-                                    Navigator.of(pageContext).pop();
-                                    WidgetsBinding.instance.addPostFrameCallback((_) async {
-                                      if (!mounted || !_scrollController.hasClients) return;
-                                      if (_autoFreeKey.currentContext == null) {
-                                        await _scrollController.animateTo(
-                                          _scrollController.position.maxScrollExtent,
-                                          duration: const Duration(milliseconds: 250),
-                                          curve: Curves.easeOut,
-                                        );
-                                      }
-                                      final target = _autoFreeKey.currentContext;
-                                      if (mounted && target != null && target.mounted) {
-                                        await Scrollable.ensureVisible(target);
-                                      }
-                                    });
-                                  },
+                                  onConfigureAutoFree: () =>
+                                      Navigator.of(pageContext).push<void>(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) =>
+                                              const AutoFreeSettingsPage(),
+                                        ),
+                                      ),
                                 ),
                               ),
                             );
@@ -1137,11 +1128,23 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                 ),
                 const SizedBox(height: 12),
                 if (widget.gateway is DefaultCloudBackupGateway)
-                  AutoFreeSettings(
-                    key: _autoFreeKey,
-                    accountKey: auth?.accountKey,
-                    connected: canUpload,
-                    autoBackup: _settings?.driveAutoBackup ?? false,
+                  Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: ListTile(
+                      key: const Key('cloud_auto_free_entry'),
+                      contentPadding: entryPadding,
+                      horizontalTitleGap: entryTitleGap,
+                      minLeadingWidth: entryIconWidth,
+                      leading: const Icon(Icons.notifications_active_outlined),
+                      title: const Text('自动释放提醒'),
+                      subtitle: const Text('设置提醒条件，查看待释放内容'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const AutoFreeSettingsPage(),
+                        ),
+                      ),
+                    ),
                   ),
                 Card(
                   child: ListTile(

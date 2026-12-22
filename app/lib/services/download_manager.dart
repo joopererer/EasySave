@@ -1739,7 +1739,8 @@ class DownloadManager extends ChangeNotifier {
   /// Every batch this engine knows about merged with the snapshots of the
   /// other engine (SharedPreferences are shared), newest first. A batch that
   /// the other engine is running only exists as a snapshot here.
-  Future<List<DownloadBatch>> liveBatches() async {
+  /// [readOnly] leaves the stored snapshots alone.
+  Future<List<DownloadBatch>> liveBatches({bool readOnly = false}) async {
     final snapshots = <DownloadBatch>[];
     final dismissed = <String>{};
     try {
@@ -1805,7 +1806,7 @@ class DownloadManager extends ChangeNotifier {
           ..error = null;
         changed = true;
       }
-      if (changed) unawaited(_persist(b));
+      if (changed && !readOnly) unawaited(_persist(b));
     }
     return merged;
   }

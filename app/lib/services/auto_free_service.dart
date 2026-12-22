@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 
@@ -11,6 +12,7 @@ import 'free_space_service.dart';
 import 'gallery_locator_service.dart';
 import 'history_db.dart';
 import 'settings.dart';
+import 'auto_free_scheduler.dart';
 
 class AutoFreeRule {
   const AutoFreeRule({
@@ -91,14 +93,74 @@ class AutoFreeScanResult {
     this.bytes,
     this.newlyVerified, {
     this.confirmed = 0,
+    this.unverified = 0,
     this.items = const [],
+    this.runId,
+    this.completed = true,
   });
+
+  /// The account, the rule or the backup switch changed: nothing was checked.
+  const AutoFreeScanResult.invalidated()
+    : groups = 0,
+      files = 0,
+      bytes = 0,
+      newlyVerified = 0,
+      confirmed = 0,
+      unverified = 0,
+      items = const [],
+      runId = null,
+      completed = false;
+
   final int groups, files, bytes, newlyVerified;
   final int confirmed;
+
+  /// Old posts left for a later check, because this one could not verify them.
+  final int unverified;
+  final String? runId;
+  final bool completed;
+  int get posts => {for (final entry in items) entry.record.postKey}.length;
   final List<({HistoryRecord record, FreeSpaceCandidateItem item})> items;
 }
 
-/// Read-only media scan. The only writes are local backup evidence.
+/// What the app shows about the reminder without scanning.
+class AutoFreeStatus {
+  const AutoFreeStatus({
+    this.connected = false,
+    this.autoBackup = false,
+    this.rule = const AutoFreeRule(),
+    this.accountKey,
+    this.lastScanAt,
+    this.posts = 0,
+    this.files = 0,
+    this.bytes = 0,
+  });
+
+  final bool connected, autoBackup;
+  final AutoFreeRule rule;
+  final String? accountKey;
+  final int? lastScanAt;
+  final int posts, files, bytes;
+
+  String? get pausedReason => autoFreePausedReason(connected, autoBackup);
+  bool get active => rule.enabled && pausedReason == null;
+}
+
+String? autoFreePausedReason(bool connected, bool autoBackup) => !connected
+    ? '已暂停：请连接 Google Drive'
+    : !autoBackup
+    ? '已暂停：请开启自动备份'
+    : null;
+
+String autoFreeCount(int posts, int files) => '$posts 篇帖子 / $files 个文件';
+
+String autoFreeSize(int bytes) => bytes >= 1e9
+    ? '约 ${(bytes / 1e9).toStringAsFixed(1)} GB'
+    : bytes >= 1e6
+    ? '约 ${(bytes / 1e6).round()} MB'
+    : '不到 1 MB';
+
+/// Read-only media scan. The only writes are local backup evidence and the
+/// list of candidates found.
 class AutoFreeService {
   AutoFreeService({
     Future<DriveAuthState> Function()? authLoader,
@@ -172,8 +234,31 @@ class AutoFreeService {
     }
     await (await HistoryDb.instance()).saveAutoFreeRule(account, rule.toRow());
     DevLog.write(
-      'AUTO_FREE',
-      'rule_changed account_hash=${DevLog.shortHash(account)}',
+      'FREE',
+      'rule_changed account_hash=${DevLog.shortHash(account)} enabled=${rule.enabled}',
+    );
+    // The reminder on screen, if any, described the old rule.
+    await AutoFreeScheduler.apply(enabled: rule.enabled, dismiss: true);
+  }
+
+  /// Reads stored results only: no scan, no request.
+  Future<AutoFreeStatus> status() async {
+    final auth = await _authLoader();
+    if (!connected(auth)) return const AutoFreeStatus();
+    final account = auth.accountKey!;
+    final db = await HistoryDb.instance();
+    await db.deactivateOtherAutoFreeAccounts(account);
+    final rule = AutoFreeRule.fromRow(await db.loadAutoFreeRule(account));
+    final found = rule.enabled ? await db.autoFreeCandidates(account) : null;
+    return AutoFreeStatus(
+      connected: true,
+      autoBackup: await _backupEnabled(),
+      rule: rule,
+      accountKey: account,
+      lastScanAt: await db.autoFreeLastScan(account),
+      posts: found?.posts ?? 0,
+      files: found?.files ?? 0,
+      bytes: found?.bytes ?? 0,
     );
   }
 
@@ -182,6 +267,12 @@ class AutoFreeService {
     if (!connected(auth) || auth.accountKey != account) return null;
     return (await HistoryDb.instance()).autoFreeLastScan(account);
   }
+
+  Future<DriveAuthState> authState() => _authLoader();
+  Future<bool> autoBackupEnabled() => _backupEnabled();
+
+  Future<bool> isCurrent(String account, int revision, HistoryDb db) =>
+      _current(account, revision, db);
 
   Future<bool> _current(String account, int revision, HistoryDb db) async {
     final auth = await _authLoader();
@@ -197,17 +288,29 @@ class AutoFreeService {
     int? nowMs,
     HistoryDb? historyDb,
     void Function(int done, int total)? onProgress,
+  }) => check(nowMs: nowMs, historyDb: historyDb, onProgress: onProgress);
+
+  /// [mayVerify] is asked before each old post that needs Drive and a local
+  /// MD5; when it says no the post waits for a later check. Without it every
+  /// old post is verified (the user asked for the scan).
+  Future<AutoFreeScanResult> check({
+    int? nowMs,
+    HistoryDb? historyDb,
+    void Function(int done, int total)? onProgress,
+    Future<bool> Function()? mayVerify,
+    bool Function()? cancelled,
+    int triggers = 0,
   }) async {
     if (_scanning) throw StateError('scan already running');
     _scanning = true;
     try {
       final db = historyDb ?? await HistoryDb.instance();
       final auth = await _authLoader();
-      if (!connected(auth)) return const AutoFreeScanResult(0, 0, 0, 0);
+      if (!connected(auth)) return const AutoFreeScanResult.invalidated();
       final account = auth.accountKey!;
       final rule = AutoFreeRule.fromRow(await db.loadAutoFreeRule(account));
       if (!rule.valid || !await _current(account, rule.revision, db)) {
-        return const AutoFreeScanResult(0, 0, 0, 0);
+        return const AutoFreeScanResult.invalidated();
       }
       final now = nowMs ?? _clock();
       final jobs = await _snapshotLoader();
@@ -230,9 +333,19 @@ class AutoFreeService {
         loadActiveDownloadKeys: () async => {},
       );
       var groups = 0, files = 0, bytes = 0, verified = 0;
-      var confirmed = 0, processed = 0;
+      var confirmed = 0, processed = 0, unverified = 0;
       final items = <({HistoryRecord record, FreeSpaceCandidateItem item})>[];
-      for (final post in candidates.posts) {
+      final found = <Map<String, Object?>>[];
+      // A limited check starts somewhere else each time, so posts that keep
+      // failing cannot use up every run.
+      final posts = candidates.posts;
+      final first = mayVerify == null || posts.isEmpty
+          ? 0
+          : Random().nextInt(posts.length);
+      for (final post in posts.skip(first).followedBy(posts.take(first))) {
+        if (cancelled?.call() ?? false) {
+          return const AutoFreeScanResult.invalidated();
+        }
         final record = post.record;
         if (activePosts.contains(record.postKey) ||
             record.files.any(
@@ -258,7 +371,7 @@ class AutoFreeService {
           onProgress?.call(processed, candidates.totalItems);
           processed++;
           if (!await _current(account, rule.revision, db)) {
-            return const AutoFreeScanResult(0, 0, 0, 0);
+            return const AutoFreeScanResult.invalidated();
           }
           final groupKey = '${record.postKey}#${item.itemIndex}';
           if (await db.autoFreeRestoreProtected(account, groupKey, now)) {
@@ -287,7 +400,7 @@ class AutoFreeService {
             continue;
           }
           final evidence = <Map<String, Object?>>[];
-          var allKnown = true;
+          var allKnown = true, waiting = false;
           for (final job in dependencies) {
             final file = media[job.assetId];
             if (job.uploadSuccessAccount != null &&
@@ -299,6 +412,23 @@ class AutoFreeService {
                 job.md5?.trim().toLowerCase() ??
                 file?.md5?.trim().toLowerCase();
             var size = _size(job, file);
+            final cached = await db.autoFreeEvidence(account, job.assetId);
+            if (file != null &&
+                mayVerify != null &&
+                ((hash?.isEmpty ?? true) || size <= 0)) {
+              // Reuse the fingerprint of an earlier check instead of reading
+              // the file again. It counts only if the version still matches.
+              final known = cached
+                  .where((r) => r['drive_file_id'] == job.driveFileId)
+                  .firstOrNull;
+              if (known != null) {
+                if (hash?.isEmpty ?? true) hash = known['md5'] as String;
+                if (size <= 0) size = known['size'] as int;
+              } else if (!await mayVerify()) {
+                waiting = true;
+                break;
+              }
+            }
             if (file != null && ((hash?.isEmpty ?? true) || size <= 0)) {
               try {
                 final local = await _md5Loader(file.mediaId!);
@@ -332,8 +462,7 @@ class AutoFreeService {
                   ),
                 )
                 .toString();
-            final cached = await db.autoFreeEvidence(account, job.assetId);
-            final found = cached
+            final earlier = cached
                 .where((r) => r['content_version'] == version)
                 .firstOrNull;
             final receiptAt = job.uploadSuccessAt;
@@ -353,17 +482,25 @@ class AutoFreeService {
               'drive_file_id': job.driveFileId,
               'verified_success_at': authentic
                   ? receiptAt
-                  : found?['verified_success_at'],
+                  : earlier?['verified_success_at'],
               'size': size,
               'md5': hash,
               'dependency_kind': job.role,
               'source': authentic
                   ? 'upload_success'
-                  : found?['source'] ?? 'legacy_verified',
+                  : earlier?['source'] ?? 'legacy_verified',
             });
+          }
+          if (waiting) {
+            unverified++;
+            continue;
           }
           if (!allKnown) continue;
           if (evidence.any((row) => row['verified_success_at'] == null)) {
+            if (mayVerify != null && !await mayVerify()) {
+              unverified++;
+              continue;
+            }
             if (!await _verify(
               dependencies,
               media,
@@ -373,7 +510,7 @@ class AutoFreeService {
               continue;
             }
             if (!await _current(account, rule.revision, db)) {
-              return const AutoFreeScanResult(0, 0, 0, 0);
+              return const AutoFreeScanResult.invalidated();
             }
             final verifiedAt = _clock();
             // Legacy evidence is committed only once every dependency passed.
@@ -387,7 +524,7 @@ class AutoFreeService {
             rule.revision,
             evidence,
           )) {
-            return const AutoFreeScanResult(0, 0, 0, 0);
+            return const AutoFreeScanResult.invalidated();
           }
           confirmed++;
           final savedCutoff = now - rule.savedDays * day;
@@ -404,17 +541,46 @@ class AutoFreeService {
           files += item.files.length;
           bytes += item.totalBytes;
           items.add((record: record, item: item));
+          for (final row in evidence) {
+            final file = media[row['asset_id']];
+            if (file == null) continue;
+            found.add({
+              'group_key': groupKey,
+              'record_id': record.id,
+              'item_index': item.itemIndex,
+              'asset_id': row['asset_id'],
+              'media_id': file.mediaId,
+              'drive_file_id': row['drive_file_id'],
+              'md5': row['md5'],
+              'size': row['size'],
+              'backup_success_at': row['verified_success_at'],
+              'content_version': row['content_version'],
+            });
+          }
         }
       }
       if (!await _current(account, rule.revision, db)) {
-        return const AutoFreeScanResult(0, 0, 0, 0);
+        return const AutoFreeScanResult.invalidated();
       }
       await db.recordAutoFreeScan(account, rule.revision, _clock());
+      // A simulated clock must not leave candidates that are not due.
+      final runId = nowMs != null
+          ? null
+          : await db.saveAutoFreeCandidates(
+              account,
+              rule.revision,
+              ruleSnapshot: jsonEncode(rule.toRow()),
+              triggers: triggers,
+              at: _clock(),
+              groups: groups,
+              bytes: bytes,
+              items: found,
+            );
       onProgress?.call(processed, candidates.totalItems);
       DevLog.write(
-        'AUTO_FREE',
+        'FREE',
         'scan_end account_hash=${DevLog.shortHash(account)} '
-            'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified',
+            'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified unverified=$unverified',
       );
       return AutoFreeScanResult(
         groups,
@@ -422,7 +588,9 @@ class AutoFreeService {
         bytes,
         verified,
         confirmed: confirmed,
+        unverified: unverified,
         items: List.unmodifiable(items),
+        runId: runId,
       );
     } finally {
       _scanning = false;

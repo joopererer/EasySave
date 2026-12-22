@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:characters/characters.dart';
 import 'package:flutter/foundation.dart';
@@ -1005,6 +1006,18 @@ class HistoryDb {
   }
 
   static String engine = 'main';
+
+  /// Set by an engine that lives only for one check. Opening the shared
+  /// connection again rolls back whatever transaction the app is in.
+  static bool ownConnection = false;
+
+  static Future<void> closeOwnConnection() async {
+    if (!ownConnection) return;
+    final opening = _instances.remove(_defaultKey);
+    _readyInstances.remove(_defaultKey);
+    if (opening != null) await (await opening)._db.close();
+  }
+
   Future<T> _writeTransaction<T>(Future<T> Function(Transaction) action) async {
     final watch = Stopwatch()..start();
     var waitMs = 0;
@@ -1427,6 +1440,7 @@ class HistoryDb {
     final db = await openDatabase(
       path,
       version: 12,
+      singleInstance: !ownConnection,
       // Two engines (main UI isolate + background isolate) can hold a
       // connection to the same file. WAL lets readers work while a writer is
       // active, and busy_timeout makes a writer wait for the lock instead of

@@ -2,7 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../services/auto_free_service.dart';
-import 'history_cards.dart';
+import '../pages/auto_free_preview_page.dart';
+import '../services/auto_free_scheduler.dart';
 
 class AutoFreeSettings extends StatefulWidget {
   const AutoFreeSettings({
@@ -25,7 +26,7 @@ class AutoFreeSettings extends StatefulWidget {
 }
 
 class _AutoFreeSettingsState extends State<AutoFreeSettings>
-    with AutomaticKeepAliveClientMixin<AutoFreeSettings> {
+    with AutomaticKeepAliveClientMixin<AutoFreeSettings>, WidgetsBindingObserver {
   AutoFreeService get _service => widget.service ?? AutoFreeService.instance;
   int _done = 0, _total = 0;
   AutoFreeRule _rule = const AutoFreeRule();
@@ -36,6 +37,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
   int _loadGeneration = 0;
   int _clockDays = 0;
   int? _lastScanAt;
+  bool _notifications = true;
 
   bool get _ready =>
       widget.connected && widget.accountKey != null && widget.autoBackup;
@@ -46,7 +48,26 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
+    _checkNotifications();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Back from the system's notification settings.
+    if (state == AppLifecycleState.resumed) _checkNotifications();
+  }
+
+  Future<void> _checkNotifications() async {
+    final enabled = await AutoFreeScheduler.notificationsEnabled();
+    if (mounted) setState(() => _notifications = enabled);
   }
 
   @override
@@ -171,7 +192,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
       }
     } catch (_) {
       if (mounted && generation == _loadGeneration) {
-        setState(() => _error = '扫描失败，请检查网络和备份状态后重试');
+        setState(() => _error = '检查失败，请检查网络和备份状态后重试');
       }
     } finally {
       if (mounted) {
@@ -256,7 +277,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
       if (_rule.lowSpace) '$_low 时',
       if (_rule.chargingWifi) '充电且连接非计费 Wi-Fi 时',
     ];
-    if (triggers.isEmpty) return '未选择检查条件，目前只能手动扫描。';
+    if (triggers.isEmpty) return '未选择检查条件，目前只能手动检查。';
     final last = triggers.removeLast();
     final when = triggers.isEmpty ? last : '${triggers.join('、')}或$last';
     final wait = _rule.backupDays == 0
@@ -315,11 +336,11 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
           SwitchListTile(
             title: const Text('自动释放提醒'),
             subtitle: Text(
-              !widget.connected || widget.accountKey == null
-                  ? '已暂停：请连接 Google Drive'
-                  : !widget.autoBackup
-                  ? '已暂停：请开启自动备份'
-                  : '仅移除手机上的内容，云端备份会保留，可联网查看或恢复。',
+              autoFreePausedReason(
+                    widget.connected && widget.accountKey != null,
+                    widget.autoBackup,
+                  ) ??
+                  '只提醒，不会自动删除。释放后云端备份会保留，可联网查看或恢复。',
             ),
             value: _ready && _rule.enabled,
             onChanged: available && (!_scanning || _rule.enabled)
@@ -327,6 +348,17 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                 : null,
           ),
           if (_rule.enabled && _ready) ...[
+            if (!_notifications)
+              ListTile(
+                key: const Key('auto_free_notification_hint'),
+                leading: Icon(
+                  Icons.notifications_off_outlined,
+                  color: theme.colorScheme.error,
+                ),
+                title: const Text('开启通知后才能收到释放提醒'),
+                trailing: const Text('去开启'),
+                onTap: AutoFreeScheduler.openNotificationSettings,
+              ),
             Container(
               margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               padding: const EdgeInsets.all(12),
@@ -369,7 +401,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
             ),
             const Divider(height: 1, indent: 16, endIndent: 16),
             heading('哪些内容可以释放', '需同时满足'),
-            days('保存时间', _rule.savedDays, [
+            days('保存满', _rule.savedDays, [
               30,
               90,
               180,
@@ -404,7 +436,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                 children: [
                   if (_scanning) ...[
                     Text(
-                      '正在确认云端备份…${_total == 0 ? '' : ' $_done / $_total 组'}',
+                      '正在确认云端备份…${_total == 0 ? '' : ' $_done / $_total 项'}',
                     ),
                     const SizedBox(height: 8),
                     LinearProgressIndicator(
@@ -413,99 +445,43 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
                   ] else ...[
                     if (_lastScanAt case final at?)
                       Text(
-                        '上次扫描 ${DateTime.fromMillisecondsSinceEpoch(at).toLocal().toString().substring(0, 16)}',
+                        '上次检查 ${DateTime.fromMillisecondsSinceEpoch(at).toLocal().toString().substring(0, 16)}',
                         style: theme.textTheme.bodySmall,
                       ),
                     if (_result case final result?) ...[
                       const SizedBox(height: 8),
                       Text(
-                        '已确认云端备份 ${result.confirmed} 组，其中 ${result.groups} 组满足全部条件，可以释放。',
-                      ),
-                      Text(
-                        '${result.files} 个文件 · 约 ${(result.bytes / 1e9).toStringAsFixed(2)} GB',
+                        result.posts == 0
+                            ? '暂无可释放内容'
+                            : '可释放 ${autoFreeCount(result.posts, result.files)}，${autoFreeSize(result.bytes)}',
                         style: theme.textTheme.titleMedium,
                       ),
                     ],
                     const SizedBox(height: 8),
                     OutlinedButton(
                       onPressed: editable ? _scan : null,
-                      child: const Text('扫描候选'),
+                      child: const Text('立即检查'),
                     ),
                   ],
                 ],
               ),
             ),
-            if (_result case final result?) _Posts(result),
+            ListTile(
+              key: const Key('auto_free_preview_entry'),
+              title: const Text('待释放内容'),
+              subtitle: const Text('查看已满足条件的帖子'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => AutoFreePreviewPage(initial: _result),
+                ),
+              ),
+            ),
           ],
           if (_error case final error?)
             Padding(padding: const EdgeInsets.all(12), child: Text(error)),
         ],
       ),
-    );
-  }
-}
-
-class _Posts extends StatelessWidget {
-  const _Posts(this.result);
-  final AutoFreeScanResult result;
-
-  @override
-  Widget build(BuildContext context) {
-    final counts = <String, int>{};
-    final seen = <String>{};
-    final posts = [
-      for (final entry in result.items)
-        if (seen.add(entry.record.postKey)) entry,
-    ];
-    for (final entry in result.items) {
-      counts.update(
-        entry.record.postKey,
-        (n) => n + entry.item.files.length,
-        ifAbsent: () => entry.item.files.length,
-      );
-    }
-    Widget row(int i) {
-      final entry = posts[i];
-      final record = entry.record;
-      final title = record.title?.trim() ?? '';
-      return ListTile(
-        leading: ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: SizedBox.square(
-            dimension: 48,
-            child: HistoryThumb(
-              record: record,
-              itemIndex: entry.item.itemIndex,
-            ),
-          ),
-        ),
-        title: Text(
-          title.isEmpty ? '无标题帖子' : title,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-        ),
-        subtitle: Text('${counts[record.postKey]} 个文件'),
-      );
-    }
-
-    return Column(
-      children: [
-        for (var i = 0; i < posts.length && i < 3; i++) row(i),
-        if (posts.length > 3)
-          TextButton(
-            onPressed: () => showModalBottomSheet<void>(
-              context: context,
-              showDragHandle: true,
-              builder: (_) => SafeArea(
-                child: ListView.builder(
-                  itemCount: posts.length,
-                  itemBuilder: (_, i) => row(i),
-                ),
-              ),
-            ),
-            child: Text('查看全部 ${posts.length} 篇帖子'),
-          ),
-      ],
     );
   }
 }

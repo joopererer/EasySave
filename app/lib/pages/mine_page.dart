@@ -13,11 +13,13 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
+import '../services/auto_free_scheduler.dart';
 import '../services/badge_style.dart';
 import '../services/drive_restore_catalog_service.dart';
 import '../services/drive_restore_dry_run.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
+import '../widgets/auto_free_summary_tile.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/shared.dart';
@@ -141,6 +143,16 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     messenger.showSnackBar(
       SnackBar(
         content: Text(parserCheckSummary(ParserManager.instance.lastOutcome)),
+      ),
+    );
+  }
+
+  Future<void> _runAutoFree({required bool simulateLow}) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final started = await AutoFreeScheduler.runNow(simulateLow: simulateLow);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(started ? '后台检查已开始，结果见通知或日志 [FREE]' : '无法启动后台检查'),
       ),
     );
   }
@@ -1218,6 +1230,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     await _load();
                   },
                 ),
+                AutoFreeSummaryTile(active: widget.isActive),
                 ListTile(
                   leading: const Icon(Icons.import_export),
                   title: const Text('本地备份与恢复'),
@@ -1336,6 +1349,20 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       enabled: !_checkingParser,
                       onTap: _checkParserNow,
                     ),
+                  if (showParserCheckEntry(_version)) ...[
+                    ListTile(
+                      key: const Key('dev_auto_free_run'),
+                      title: const Text('立即运行后台检查'),
+                      subtitle: const Text('自动释放提醒：跳过调度和冷却，仅开发包可见'),
+                      onTap: () => _runAutoFree(simulateLow: false),
+                    ),
+                    ListTile(
+                      key: const Key('dev_auto_free_low'),
+                      title: const Text('模拟低空间触发'),
+                      subtitle: const Text('自动释放提醒：假定空间不足，遵守 24 小时冷却，仅开发包可见'),
+                      onTap: () => _runAutoFree(simulateLow: true),
+                    ),
+                  ],
                   SwitchListTile(
                     title: const Text('记录帧耗时'),
                     value: _settings.recordFrameTiming,

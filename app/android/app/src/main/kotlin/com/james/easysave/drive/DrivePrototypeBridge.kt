@@ -92,6 +92,24 @@ object DrivePrototypeBridge {
         })
     }
 
+    /** Stored connection state only, for an engine without an Activity. */
+    fun registerAuthState(context: Context, messenger: BinaryMessenger) {
+        val auth = DriveAuthManager.getInstance(context.applicationContext)
+        MethodChannel(messenger, METHOD_CHANNEL_NAME).setMethodCallHandler { call, result ->
+            if (call.method == "getAuthState") result.success(authState(auth))
+            else result.notImplemented()
+        }
+    }
+
+    private fun authState(auth: DriveAuthManager): Map<String, Any?> = mapOf(
+        "signedIn" to auth.isSignedIn(),
+        "accountKey" to auth.thumbnailAccountKey(),
+        "maskedEmail" to auth.getMaskedEmail(),
+        "displayName" to auth.getDisplayName(),
+        "hasDriveScope" to auth.hasDriveScopeCached(),
+        "needsReauth" to auth.needsReauth(),
+    )
+
     fun onActivityResult(context: Context, requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != AUTH_REQUEST_CODE) return false
         val pending = pendingAuthResult
@@ -147,16 +165,7 @@ object DrivePrototypeBridge {
         val auth = DriveAuthManager.getInstance(appContext)
         when (call.method) {
             "getAuthState" -> {
-                result.success(
-                    mapOf(
-                        "signedIn" to auth.isSignedIn(),
-                        "accountKey" to auth.thumbnailAccountKey(),
-                        "maskedEmail" to auth.getMaskedEmail(),
-                        "displayName" to auth.getDisplayName(),
-                        "hasDriveScope" to auth.hasDriveScopeCached(),
-                        "needsReauth" to auth.needsReauth(),
-                    ),
-                )
+                result.success(authState(auth))
             }
             "connectDrive" -> {
                 scope.launch {

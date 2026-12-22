@@ -221,4 +221,183 @@ extension HistoryDbAutoFree on HistoryDb {
       );
     });
   }
+
+  Future<Map<String, Object?>?> autoFreeSchedule(String account) async =>
+      (await _db.query(
+        'auto_free_schedule',
+        where: 'account_key = ?',
+        whereArgs: [account],
+      )).firstOrNull;
+
+  /// Writes only while [revision] is still the enabled rule.
+  Future<bool> updateAutoFreeSchedule(
+    String account,
+    int revision,
+    Map<String, Object?> values,
+  ) => _db.transaction((txn) async {
+    if (!await _autoFreeRuleIs(txn, account, revision)) return false;
+    await txn.insert('auto_free_schedule', {
+      'account_key': account,
+      'revision': revision,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await txn.update(
+      'auto_free_schedule',
+      {...values, 'revision': revision},
+      where: 'account_key = ?',
+      whereArgs: [account],
+    );
+    return true;
+  });
+
+  Future<bool> _autoFreeRuleIs(
+    DatabaseExecutor db,
+    String account,
+    int revision,
+  ) async => (await db.query(
+    'auto_free_rule',
+    columns: ['revision'],
+    where: 'account_key = ? AND revision = ? AND enabled = 1',
+    whereArgs: [account, revision],
+  )).isNotEmpty;
+
+  /// Replaces the waiting candidates. The run behind the last reminder stays:
+  /// the next reminder compares its counts with it.
+  Future<String?> saveAutoFreeCandidates(
+    String account,
+    int revision, {
+    required String ruleSnapshot,
+    required int triggers,
+    required int at,
+    required int groups,
+    required int bytes,
+    required List<Map<String, Object?>> items,
+  }) => _db.transaction((txn) async {
+    if (!await _autoFreeRuleIs(txn, account, revision)) return null;
+    await _deleteAutoFreeRuns(
+      txn,
+      'account_key = ? AND notified_at IS NULL AND started_at IS NULL',
+      [account],
+    );
+    final id = '$at-${Random.secure().nextInt(1 << 32).toRadixString(16)}';
+    await txn.insert('auto_free_run', {
+      'run_id': id,
+      'account_key': account,
+      'rule_revision': revision,
+      'rule_snapshot': ruleSnapshot,
+      'trigger_mask': triggers,
+      'status': 'pending',
+      'created_at': at,
+      'estimated_bytes': bytes,
+      'group_count': groups,
+      'file_count': items.length,
+    });
+    final batch = txn.batch();
+    for (final item in items) {
+      batch.insert('auto_free_run_item', {...item, 'run_id': id});
+    }
+    await batch.commit(noResult: true);
+    await txn.update(
+      'auto_free_schedule',
+      {'pending_run_id': id},
+      where: 'account_key = ?',
+      whereArgs: [account],
+    );
+    return id;
+  });
+
+  Future<void> _deleteAutoFreeRuns(
+    DatabaseExecutor db,
+    String where,
+    List<Object?> args,
+  ) async {
+    await db.rawDelete(
+      'DELETE FROM auto_free_run_item WHERE run_id IN '
+      '(SELECT run_id FROM auto_free_run WHERE $where)',
+      args,
+    );
+    await db.delete('auto_free_run', where: where, whereArgs: args);
+  }
+
+  /// The waiting candidates that are still on the phone.
+  Future<({int posts, int files, int bytes})?> autoFreeCandidates(
+    String account,
+  ) async {
+    final items = await _db.rawQuery(
+      'SELECT i.record_id, i.media_id, i.size FROM auto_free_run_item i '
+      'JOIN auto_free_schedule s ON s.pending_run_id = i.run_id '
+      'WHERE s.account_key = ?',
+      [account],
+    );
+    if (items.isEmpty) return null;
+    final ids = {for (final item in items) item['record_id'] as int}.toList();
+    final present = <int, Set<String>>{};
+    for (var i = 0; i < ids.length; i += 500) {
+      final part = ids.skip(i).take(500).toList();
+      for (final row in await _db.query(
+        'history_records',
+        where:
+            'is_deleted = 0 AND id IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      )) {
+        final record = HistoryRecord.fromMap(row);
+        present[record.id!] = {
+          for (final file in record.files)
+            if (file.status == FileStatus.found && file.mediaId != null)
+              file.mediaId!,
+        };
+      }
+    }
+    final posts = <Object?>{};
+    var files = 0, bytes = 0;
+    for (final item in items) {
+      if (!(present[item['record_id']]?.contains(item['media_id']) ?? false)) {
+        continue;
+      }
+      posts.add(item['record_id']);
+      files++;
+      bytes += item['size'] as int? ?? 0;
+    }
+    return (posts: posts.length, files: files, bytes: bytes);
+  }
+
+  Future<({int at, int posts, int files})?> autoFreeLastNotice(
+    String account,
+  ) async {
+    final row = (await _db.rawQuery(
+      'SELECT notified_at, file_count, '
+      '(SELECT COUNT(DISTINCT record_id) FROM auto_free_run_item i '
+      'WHERE i.run_id = r.run_id) AS posts FROM auto_free_run r '
+      'WHERE account_key = ? AND notified_at IS NOT NULL '
+      'ORDER BY notified_at DESC LIMIT 1',
+      [account],
+    )).firstOrNull;
+    if (row == null) return null;
+    return (
+      at: row['notified_at'] as int,
+      posts: row['posts'] as int,
+      files: row['file_count'] as int? ?? 0,
+    );
+  }
+
+  /// Starts the cooldown and drops the runs no reminder needs any more.
+  Future<void> markAutoFreeNotified(String account, String runId, int at) =>
+      _db.transaction((txn) async {
+        await txn.update(
+          'auto_free_run',
+          {'notified_at': at},
+          where: 'run_id = ? AND account_key = ?',
+          whereArgs: [runId, account],
+        );
+        await txn.update(
+          'auto_free_schedule',
+          {'last_notified_at': at},
+          where: 'account_key = ?',
+          whereArgs: [account],
+        );
+        await _deleteAutoFreeRuns(
+          txn,
+          'account_key = ? AND run_id != ? AND started_at IS NULL',
+          [account, runId],
+        );
+      });
 }

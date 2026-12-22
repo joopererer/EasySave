@@ -68,6 +68,9 @@ android {
         // Match video_player_android 2.9.5; never ship a second Media3 version.
         implementation("androidx.media3:media3-exoplayer:1.9.2")
         implementation("com.squareup.okhttp3:okhttp:5.5.1")
+        // Background check of the auto-free reminder. Same version the
+        // downloader plugin already brings in.
+        implementation("androidx.work:work-runtime:2.11.2")
         // P1-0 Google Drive prototype (Credential Manager + GIS AuthorizationClient)
         implementation("androidx.credentials:credentials:1.5.0")
         implementation("androidx.credentials:credentials-play-services-auth:1.5.0")

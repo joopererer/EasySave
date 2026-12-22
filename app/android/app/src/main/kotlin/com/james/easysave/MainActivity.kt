@@ -264,6 +264,8 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        AutoFree.register(this, flutterEngine.dartExecutor.binaryMessenger)
+
         val mediaStore = MediaStoreBridge(applicationContext)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_CHANNEL,
             io.flutter.plugin.common.StandardMethodCodec.INSTANCE,

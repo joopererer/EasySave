@@ -243,7 +243,7 @@ void main() {
     await show(
       tester,
       Scaffold(
-        appBar: AppBar(title: const Text('云备份与释放')),
+        appBar: AppBar(title: const Text('自动释放提醒')),
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -269,7 +269,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pump();
-    expect(find.textContaining('1 / 2 组'), findsOneWidget);
+    expect(find.textContaining('1 / 2 项'), findsOneWidget);
     await tester.drag(find.byType(ListView), const Offset(0, -700));
     await tester.pump(const Duration(milliseconds: 400));
     await capture(tester, 'progress');
@@ -286,11 +286,19 @@ void main() {
       );
     }
     await tester.pumpAndSettle();
-    expect(find.textContaining('已确认云端备份 3 组'), findsOneWidget);
+    expect(find.textContaining('1 篇帖子 / 2 个文件'), findsOneWidget);
+    await capture(tester, 'result');
+    // The posts moved to their own page in 197.
+    await tester.ensureVisible(find.text('待释放内容'));
+    await tester.tap(find.text('待释放内容'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 篇帖子 / 2 个文件'), findsOneWidget);
     expect(find.text('EasySave 图标设计手稿'), findsOneWidget);
     expect(find.text('2 个文件'), findsOneWidget);
     expect(find.textContaining('private.jpg'), findsNothing);
-    await capture(tester, 'result');
+    await capture(tester, 'preview');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('每周一次'));
     await tester.tap(find.text('每周一次'));
     await tester.pumpAndSettle();
