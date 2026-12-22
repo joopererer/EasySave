@@ -39,6 +39,7 @@ internal object NetworkStatusChannel {
             when (call.method) {
                 "isOnline" -> result.success(isOnline(cm))
                 "networkType" -> result.success(getNetworkType(cm))
+                "active" -> result.success(mapOf("online" to isOnline(cm), "metered" to meteredId(cm)))
                 else -> result.notImplemented()
             }
         }
@@ -105,15 +106,37 @@ internal object NetworkStatusChannel {
     private fun push(cm: ConnectivityManager) {
         val online = isOnline(cm)
         val type = getNetworkType(cm)
+        val metered = meteredId(cm)
         main.post {
             val targets = synchronized(channels) { channels.values.toList() }
             for (ch in targets) {
                 try {
                     ch.invokeMethod("online", online)
                     ch.invokeMethod("networkType", type)
+                    ch.invokeMethod("metered", metered)
                 } catch (_: Exception) {}
             }
         }
+    }
+
+    fun meteredId(context: Context): String? = meteredId(
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    )
+
+    /**
+     * Id of the active network when it is metered, or null. A network whose
+     * state cannot be read counts as metered; no network at all does not.
+     */
+    private fun meteredId(cm: ConnectivityManager?): String? = try {
+        val network = cm?.activeNetwork
+        val caps = network?.let(cm::getNetworkCapabilities)
+        when {
+            network == null -> null
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true -> null
+            else -> network.toString()
+        }
+    } catch (_: Exception) {
+        "unknown"
     }
 
     private fun getNetworkType(cm: ConnectivityManager?): String {

@@ -18,6 +18,7 @@ import '../core/models.dart';
 import '../core/dev_log.dart';
 import 'cloud_video.dart';
 import 'gallery_video_controls.dart';
+import 'metered_preview.dart';
 import '../core/media_request.dart';
 import '../models/history_selection_model.dart';
 import '../pages/login_page.dart';
@@ -33,6 +34,7 @@ import '../services/preview_files.dart';
 import '../services/preview_hd_cache.dart';
 import '../services/preview_video.dart';
 import '../services/media_request_policy.dart' show MediaPolicyException;
+import '../services/network_status.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/perf_trace.dart';
 import '../theme/app_theme.dart';
@@ -3071,9 +3073,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                   // The strip is the fastest way to build a
                                   // selection: long-press ticks an item, and a
                                   // second long-press unticks it.
-                                  onLongPress: widget.showSave
-                                      ? null
-                                      : () => _toggleSelect(it.index),
+                                  onLongPress: () => _toggleSelect(it.index),
                                   child: Container(
                                     width: 44,
                                     height: 44,
@@ -3098,34 +3098,21 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                           item: it,
                                           platform: widget.platform,
                                         ),
-                                        if (isSel || widget.showSave)
+                                        if (isSel)
                                           Positioned(
                                             top: 2,
                                             right: 2,
-                                            child: GestureDetector(
-                                              key: widget.showSave
-                                                  ? ValueKey('preview_thumb_select_${it.index}')
-                                                  : null,
-                                              onTap: widget.showSave
-                                                  ? () => _toggleSelect(it.index)
-                                                  : null,
-                                              child: Container(
-                                                width: widget.showSave ? 20 : 12,
-                                                height: widget.showSave ? 20 : 12,
-                                                decoration: BoxDecoration(
-                                                  color: isSel
-                                                      ? const Color(0xFFFF2442)
-                                                      : Colors.black54,
-                                                  shape: BoxShape.circle,
-                                                  border: widget.showSave && !isSel
-                                                      ? Border.all(color: Colors.white70)
-                                                      : null,
-                                                ),
-                                                child: isSel ? Icon(
-                                                  Icons.check,
-                                                  color: Colors.white,
-                                                  size: widget.showSave ? 14 : 9,
-                                                ) : null,
+                                            child: Container(
+                                              width: 12,
+                                              height: 12,
+                                              decoration: const BoxDecoration(
+                                                color: Color(0xFFFF2442),
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const Icon(
+                                                Icons.check,
+                                                color: Colors.white,
+                                                size: 9,
                                               ),
                                             ),
                                           ),
@@ -3825,14 +3812,36 @@ class _ThumbnailImage extends StatelessWidget {
         placeholder: placeholder,
       );
     }
-    final cover = CoverImage(
-      item: item.toMediaItem(),
+    final media = item.toMediaItem();
+    final shown = fullScreen
+        ? CdnImage.lastShown(
+            CdnImage(media, platform: platform, cacheWidth: 1080),
+          )
+        : null;
+    Widget cover = CoverImage(
+      item: media,
       platform: (platform),
       fit: fit,
       cacheWidth: fullScreen ? 1080 : 400,
-      placeholder: placeholder,
-      errorPlaceholder: placeholder,
+      placeholder: shown == null ? placeholder : const SizedBox.shrink(),
+      errorPlaceholder: shown == null ? placeholder : const SizedBox.shrink(),
     );
+    if (shown != null) {
+      // The grid's own picture is there at once, and stays if the sharper one
+      // cannot be loaded.
+      cover = Stack(
+        fit: StackFit.expand,
+        children: [
+          Image(
+            image: shown,
+            fit: fit,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+          ),
+          cover,
+        ],
+      );
+    }
     if (item.asset != null) {
       return VerifiedAssetImage(
         item.asset!,
@@ -3855,6 +3864,10 @@ final GalleryNetworkPreview _defaultGalleryNetworkPreview =
     networkPreviewController;
 @visibleForTesting
 GalleryNetworkPreview galleryNetworkPreview = _defaultGalleryNetworkPreview;
+
+/// The policy-checked loader with its progress and network questions.
+@visibleForTesting
+var galleryPreviewLoader = networkPreviewController;
 
 const _downloadToPlay = '下载到本机后可播放';
 
@@ -3956,6 +3969,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _transferProgress = null;
     _error = null;
     _canRetryVideo = false;
+    _hold = null;
+    final answer = _holdAnswer;
+    _holdAnswer = null;
+    answer?.completeError(const PreviewCancelled());
+    _consent.dismiss();
     final controller = _videoController;
     _videoController = null;
     controller?.removeListener(_onVideoValue);
@@ -3963,6 +3981,57 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   }
   bool _canRetryVideo = false;
   PreviewTransferProgress? _transferProgress;
+
+  /// The download waits for the user: mobile data, or a lost connection.
+  PreviewHold? _hold;
+  Completer<void>? _holdAnswer;
+  final _consent = MeteredPreviewConsent();
+  bool _background = false;
+
+  Future<void> _awaitConsent(int generation, PreviewHold hold) {
+    if (!mounted || generation != _generation || !widget.isCurrentPage) {
+      return Future.error(const PreviewCancelled());
+    }
+    final answer = _holdAnswer = Completer<void>();
+    setState(() => _hold = hold);
+    // Swiping to a video is not a request to spend data on it: the question
+    // waits for a tap. Playing, or a download cut short, asks at once.
+    if (hold.metered && (_playOnLoad || hold.receivedBytes > 0)) {
+      unawaited(_askConsent());
+    }
+    return answer.future;
+  }
+
+  Future<void> _continueHold() async {
+    final hold = _hold;
+    if (hold == null) return;
+    // Wi-Fi may have come back while the page was waiting.
+    final free =
+        !hold.metered || (await NetworkStatus.instance.query()).metered == null;
+    if (!mounted || !identical(hold, _hold)) return;
+    if (free) {
+      _goOn();
+    } else {
+      await _askConsent();
+    }
+  }
+
+  Future<void> _askConsent() async {
+    final hold = _hold;
+    if (hold == null || _background) return;
+    final accepted = await _consent.ask(context, hold);
+    if (!accepted || !mounted || !identical(hold, _hold)) return;
+    // "仅本次播放" is a request to play.
+    if (!widget.item.isGif) _playOnLoad = true;
+    _goOn();
+  }
+
+  void _goOn() {
+    final answer = _holdAnswer;
+    _holdAnswer = null;
+    setState(() => _hold = null);
+    answer?.complete();
+  }
 
   /// A motion clip prepared while this page rested (v1.11 build 57).
   LiveMotion? _liveClip;
@@ -4058,6 +4127,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     if (widget.item.type == 'live') _trace.dispose();
     _livePreloadTimer?.cancel();
     _liveClipGeneration++;
+    _liveTransfer?.cancel();
     // Leaving the page releases whatever was prepared for it: a clip is only
     // ever kept for the photo in view (v1.11 build 57).
     final prepared = _liveClip;
@@ -4118,6 +4188,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _livePreloadTimer?.cancel();
     _livePreloadTimer = null;
     _liveClipGeneration++;
+    _liveTransfer?.cancel();
+    _liveTransfer = null;
     _liveClipLoad = null;
     final prepared = _liveClip;
     _liveClip = null;
@@ -4142,6 +4214,10 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       clip = loader != null
           ? await loader(widget.item, widget.platform)
           : await _prepareLiveClip(widget.item);
+    } on PreviewDeclined {
+      return null;
+    } on PreviewCancelled {
+      return null;
     } catch (error) {
       // A clip that cannot be prepared leaves the long press to the still, as
       // before: nothing is reported as a download failure here.
@@ -4251,11 +4327,12 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         networkAttempt = true;
         final item = it.toMediaItem();
         controller = identical(galleryNetworkPreview, _defaultGalleryNetworkPreview)
-            ? await networkPreviewController(
+            ? await galleryPreviewLoader(
                 targetUrl,
                 widget.platform,
                 item: item,
                 transfer: _transfer = PreviewTransfer(),
+                ask: (hold) => _awaitConsent(generation, hold),
                 onProgress: (progress) {
                   if (current()) setState(() => _transferProgress = progress);
                 },
@@ -4382,8 +4459,13 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   Widget _videoPending() {
     final error = _error;
     final item = widget.item;
-    final cover = item.asset != null || (item.thumbnailUrl?.isNotEmpty ?? false) ||
-        (item.videoUrl != null && item.url != item.videoUrl && item.url.isNotEmpty);
+    // Exactly the rule of the grid: whatever has a thumbnail there has a cover
+    // here, whichever field its parser declared it in.
+    final cover =
+        item.asset != null ||
+        (item.thumbnailUrl?.isNotEmpty ?? false) ||
+        urlsFor(item.toMediaItem()).any((url) => url.isNotEmpty);
+    final hold = _hold;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -4397,12 +4479,15 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           const ColoredBox(color: Colors.black54),
         ] else
           const ColoredBox(color: Colors.black),
-        PreviewVideoLoadStatus(
-          progress: _transferProgress,
-          error: error == null || _canRetryVideo ? error : '播放失败：$error',
-          onRetry: _canRetryVideo ? () => _initVideo() : null,
-        ),
-        if (error == null && item.type == 'video' && !item.isGif)
+        if (hold != null)
+          MeteredPreviewHold(hold: hold, onContinue: _continueHold)
+        else
+          PreviewVideoLoadStatus(
+            progress: _transferProgress,
+            error: error == null || _canRetryVideo ? error : '播放失败：$error',
+            onRetry: _canRetryVideo ? () => _initVideo() : null,
+          ),
+        if (hold == null && error == null && item.type == 'video' && !item.isGif)
           Align(
             alignment: const Alignment(0, .48),
             child: IconButton(
@@ -4471,16 +4556,43 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   Future<VideoPlayerController> _createPlayerController(String target) async {
     if (target.startsWith('http://') || target.startsWith('https://')) {
-      return await galleryNetworkPreview(
-        target,
-        widget.platform,
-        item: widget.item.toMediaItem(),
-      );
+      final item = widget.item.toMediaItem();
+      if (!identical(galleryNetworkPreview, _defaultGalleryNetworkPreview)) {
+        return await galleryNetworkPreview(target, widget.platform, item: item);
+      }
+      final transfer = _liveTransfer = PreviewTransfer();
+      try {
+        return await galleryPreviewLoader(
+          target,
+          widget.platform,
+          item: item,
+          transfer: transfer,
+          ask: _askLiveConsent,
+        );
+      } finally {
+        if (identical(_liveTransfer, transfer)) _liveTransfer = null;
+      }
     } else if (target.startsWith('content://')) {
       return VideoPlayerController.contentUri(Uri.parse(target));
     } else {
       return VideoPlayerController.file(File(target));
     }
+  }
+
+  PreviewTransfer? _liveTransfer;
+
+  /// Preparing a clip ahead of a press never uses mobile data. A press asks,
+  /// and the clip then waits for the next press, as with cloud playback.
+  Future<void> _askLiveConsent(PreviewHold hold) async {
+    if (!mounted || !_isLiveHolding || !widget.isCurrentPage || _background) {
+      throw const PreviewDeclined();
+    }
+    if (!hold.metered || !await _consent.ask(context, hold) || !mounted) {
+      throw const PreviewDeclined();
+    }
+    ScaffoldMessenger.maybeOf(
+      context,
+    )?.showSnackBar(const SnackBar(content: Text('再次长按播放')));
   }
 
   /// The finger lifted: playback stops and the clip is released, and the page
@@ -4703,6 +4815,13 @@ class _BrowserItemViewState extends State<_BrowserItemView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _background = false;
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _background = true;
+      _consent.dismiss();
+    }
     if (_playOnLoad &&
         (state == AppLifecycleState.hidden ||
             state == AppLifecycleState.paused)) {

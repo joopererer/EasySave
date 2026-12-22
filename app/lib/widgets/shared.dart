@@ -241,19 +241,23 @@ class _CoverImageState extends State<CoverImage>
                               : MediaQuery.sizeOf(context).width) *
                           MediaQuery.devicePixelRatioOf(context))
                       .ceil();
+        final image = CdnImage(
+          widget.item,
+          platform: widget.platform,
+          cacheWidth: width,
+        );
         return Image(
           key: ValueKey(_retry),
-          image: CdnImage(
-            widget.item,
-            platform: widget.platform,
-            cacheWidth: width,
-          ),
+          image: image,
           fit: widget.fit,
           width: widget.width,
           height: widget.height,
           gaplessPlayback: true,
           frameBuilder: (context, child, frame, wasSync) {
-            if (frame != null) _reportFrame();
+            if (frame != null) {
+              image.markShown();
+              _reportFrame();
+            }
             return child;
           },
           errorBuilder: (context, error, _) {
@@ -339,6 +343,19 @@ class CdnImage extends ImageProvider<CdnImage> {
         ? 'image'
         : 'thumb',
   );
+
+  /// The picture each cover last painted with, most recent last. A larger view
+  /// of the same cover shows it at once, from the decoded image cache.
+  static final _shown = <String, CdnImage>{};
+  static const _shownLimit = 200;
+
+  static CdnImage? lastShown(CdnImage image) => _shown[image.cacheIdentity];
+
+  void markShown() {
+    _shown.remove(cacheIdentity);
+    _shown[cacheIdentity] = this;
+    if (_shown.length > _shownLimit) _shown.remove(_shown.keys.first);
+  }
 
   /// One [PreviewPoster] line per (reason, host) keeps a grid of identical
   /// failing tiles from filling the log.

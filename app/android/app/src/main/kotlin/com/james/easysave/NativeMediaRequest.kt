@@ -190,13 +190,35 @@ internal class NativeMediaRequest(
         }
     }
 
-    /** [reserve] claims storage before the bytes are written; it throws when there is none. */
+    /** Size from a one-byte request, or null when the server does not tell. */
+    fun videoSize(): Long? {
+        pendingRange = "bytes=0-0"
+        return try {
+            execute { connection ->
+                if (connection.responseCode == 206) {
+                    connection.getHeaderField("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                } else {
+                    connection.contentLengthLong.takeIf { it > 0 }
+                }
+            }
+        } finally {
+            pendingRange = null
+        }
+    }
+
+    /**
+     * [admit] throws when the transfer may not go on over the current network.
+     * [reserve] claims storage before the bytes are written; it throws when there is none.
+     */
     fun writeVideo(
         file: File,
         maxBytes: Long = 250L * 1024 * 1024,
+        admit: () -> Unit = {},
         reserve: (Long) -> Unit = {},
     ) = execute { connection ->
         var total = 0L
+        var checked = 0L
+        admit()
         var reserved = connection.contentLengthLong.coerceAtLeast(0L)
         if (reserved > maxBytes) throw IOException("VIDEO_TOO_LARGE")
         reserve(reserved)
@@ -207,6 +229,10 @@ internal class NativeMediaRequest(
                     val count = input.read(buffer)
                     if (count < 0) break
                     total += count
+                    if (total - checked >= 1024 * 1024) {
+                        checked = total
+                        admit()
+                    }
                     if (total > maxBytes) throw IOException("VIDEO_TOO_LARGE")
                     if (total > reserved) {
                         reserved = minOf(maxBytes, total + 1024 * 1024)

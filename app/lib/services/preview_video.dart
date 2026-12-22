@@ -10,6 +10,7 @@ import '../core/media_request.dart';
 import '../core/models.dart';
 import 'authorized_media_http.dart';
 import 'media_request_policy.dart';
+import 'network_status.dart';
 import 'preview_files.dart';
 import 'site_registry.dart';
 
@@ -54,10 +55,46 @@ class _FilePreview extends VideoPlayerController {
   }
 }
 
+/// Why a preview download is waiting for the user.
+class PreviewHold {
+  const PreviewHold({
+    required this.metered,
+    required this.receivedBytes,
+    this.totalBytes,
+  });
+
+  /// True: going on would use mobile data. False: the connection was lost.
+  final bool metered;
+  final int receivedBytes;
+  final int? totalBytes;
+}
+
+/// Completes when the user wants to go on, and throws when the page was left.
+/// It is asked again for every download and every metered network.
+typedef PreviewAsk = Future<void> Function(PreviewHold hold);
+
+/// Nobody could be asked about using mobile data.
+class PreviewDeclined implements Exception {
+  const PreviewDeclined();
+}
+
+/// The transfer stopped because the device moved to a metered network.
+class PreviewInterrupted implements Exception {
+  const PreviewInterrupted();
+}
+
+/// What is on disk already, so that a paused download can go on from there.
+class PreviewPart {
+  int received = 0;
+  int? total;
+  String? validator;
+}
+
 /// Lets a page that is left stop the download it started.
 class PreviewTransfer {
   PreviewLease? _lease;
   bool _cancelled = false;
+  bool get cancelled => _cancelled;
 
   void cancel() {
     _cancelled = true;
@@ -72,6 +109,7 @@ Future<VideoPlayerController> networkPreviewController(
   String platform, {
   MediaItem? item,
   PreviewTransfer? transfer,
+  PreviewAsk? ask,
   void Function(PreviewTransferProgress)? onProgress,
 }) async {
   final site = SiteRegistry.current.byId(platform);
@@ -88,13 +126,15 @@ Future<VideoPlayerController> networkPreviewController(
   final files = PreviewFiles.instance;
   final lease = files.lease<PreviewTransferProgress>(
     PreviewFiles.keyOf(platform, url),
-    (file, client, report) => fetchPreviewFile(
+    (file, client, report) => downloadPreviewFile(
       client,
       policy,
       resource,
       file,
       onProgress: report,
       reserve: (bytes) => files.storage.reserve(file, bytes),
+      ask: ask,
+      cancelled: () => transfer?.cancelled ?? false,
     ),
     onProgress: onProgress,
   );
@@ -110,6 +150,193 @@ Future<VideoPlayerController> networkPreviewController(
   }
 }
 
+bool _isConnectionFailure(Object error) =>
+    error is PreviewInterrupted ||
+    error is http.ClientException ||
+    error is SocketException ||
+    error is HttpException ||
+    error is TimeoutException;
+
+/// Size of the video from a one-byte request, null when the server hides it.
+Future<int?> _probeSize(
+  http.Client client,
+  MediaRequestPolicy policy,
+  MediaRequestResource resource,
+) async {
+  try {
+    final response = await sendAuthorizedMediaGet(
+      client,
+      policy,
+      resource,
+      timeout: const Duration(seconds: 5),
+      extraHeaders: const {'Range': 'bytes=0-0'},
+    );
+    unawaited(response.stream.listen(null, onError: (_) {}).cancel());
+    if (response.statusCode == 200) return response.contentLength;
+    return _contentRange(response)?.total;
+  } on MediaPolicyException {
+    rethrow;
+  } catch (_) {
+    return null;
+  }
+}
+
+({int start, int total})? _contentRange(http.StreamedResponse response) {
+  if (response.statusCode != 206) return null;
+  final match = RegExp(
+    r'^bytes (\d+)-\d+/(\d+)$',
+  ).firstMatch(response.headers['content-range'] ?? '');
+  return match == null
+      ? null
+      : (start: int.parse(match[1]!), total: int.parse(match[2]!));
+}
+
+/// Downloads a preview, and never over a metered network without consent.
+///
+/// Consent holds for this download on that one network. When the device moves
+/// to a metered network midway, or loses its connection, the bytes on disk stay
+/// and the download waits for [ask].
+Future<void> downloadPreviewFile(
+  http.Client client,
+  MediaRequestPolicy policy,
+  MediaRequestResource resource,
+  File file, {
+  Future<void> Function(int)? reserve,
+  PreviewAsk? ask,
+  bool Function()? cancelled,
+  NetworkStatus? network,
+  Duration settle = const Duration(seconds: 1),
+  void Function(PreviewTransferProgress)? onProgress,
+}) async {
+  final status = network ?? NetworkStatus.instance;
+  final part = PreviewPart();
+  void log(String event) => unawaited(
+    DevLog.write(
+      'PreviewPlayer',
+      '$event bytes=${part.received} total=${part.total ?? -1}',
+    ),
+  );
+  void stopIfLeft() {
+    if (cancelled?.call() ?? false) throw const PreviewCancelled();
+  }
+
+  while (true) {
+    String? approved;
+    final before = (await status.query()).metered;
+    stopIfLeft();
+    if (before != null) {
+      part.total ??= await _probeSize(client, policy, resource);
+      stopIfLeft();
+      if ((part.total ?? 0) > previewStorageLimit) {
+        throw const FileSystemException('PREVIEW_TOO_LARGE');
+      }
+      if (ask == null) throw const PreviewDeclined();
+      log('event=hold reason=metered');
+      await ask(
+        PreviewHold(
+          metered: true,
+          receivedBytes: part.received,
+          totalBytes: part.total,
+        ),
+      );
+      final now = (await status.query()).metered;
+      stopIfLeft();
+      if (now != null && now != before) continue;
+      approved = now;
+      log('event=resume metered=${approved != null}');
+    }
+
+    final switched = Completer<void>();
+    void watch() {
+      final now = status.metered.value;
+      if (now != null && now != approved && !switched.isCompleted) {
+        switched.complete();
+      }
+    }
+
+    status.metered.addListener(watch);
+    try {
+      await fetchPreviewFile(
+        client,
+        policy,
+        resource,
+        file,
+        reserve: reserve,
+        onProgress: onProgress,
+        part: part,
+        interrupted: switched.future,
+        admit: () async {
+          final now = (await status.query()).metered;
+          if (now != null && now != approved) throw const PreviewInterrupted();
+        },
+      );
+      return;
+    } catch (error) {
+      stopIfLeft();
+      if (!_isConnectionFailure(error)) rethrow;
+      var now = await status.query();
+      if (part.received > 0 && now.online && now.metered == approved) {
+        // A socket often breaks before the system reports the lost network.
+        await Future<void>.delayed(settle);
+        now = await status.query();
+      }
+      stopIfLeft();
+      if (now.metered != null && now.metered != approved) continue;
+      // Back on a free network: nothing to ask, go on from the same byte.
+      if (approved != null && now.online && now.metered == null) continue;
+      if (now.online || part.received == 0 || ask == null) rethrow;
+    } finally {
+      status.metered.removeListener(watch);
+    }
+
+    log('event=hold reason=offline');
+    final cellular = Completer<void>();
+    void appeared() {
+      if (status.metered.value != null && !cellular.isCompleted) {
+        cellular.complete();
+      }
+    }
+
+    status.metered.addListener(appeared);
+    try {
+      appeared();
+      // Mobile data turns this wait into the question at the top of the loop.
+      await Future.any([
+        ask(
+          PreviewHold(
+            metered: false,
+            receivedBytes: part.received,
+            totalBytes: part.total,
+          ),
+        ),
+        cellular.future,
+      ]);
+    } finally {
+      status.metered.removeListener(appeared);
+    }
+  }
+}
+
+/// Ends [source] with [PreviewInterrupted] as soon as [stop] completes.
+Stream<List<int>> _until(Stream<List<int>> source, Future<void>? stop) {
+  if (stop == null) return source;
+  late final StreamController<List<int>> out;
+  StreamSubscription<List<int>>? input;
+  out = StreamController(
+    onListen: () {
+      input = source.listen(out.add, onError: out.addError, onDone: out.close);
+      stop.then((_) {
+        if (out.isClosed) return;
+        out.addError(const PreviewInterrupted());
+      });
+    },
+    onPause: () => input?.pause(),
+    onResume: () => input?.resume(),
+    onCancel: () => input?.cancel(),
+  );
+  return out.stream;
+}
+
 /// Stage diagnostics contain only timing, status and byte counts, never URLs.
 Future<void> fetchPreviewFile(
   http.Client client,
@@ -119,15 +346,29 @@ Future<void> fetchPreviewFile(
   Future<void> Function(int)? reserve,
   Duration idleTimeout = const Duration(seconds: 30),
   void Function(PreviewTransferProgress)? onProgress,
+  PreviewPart? part,
+  Future<void>? interrupted,
+  Future<void> Function()? admit,
 }) async {
   var stage = 'connect';
-  var bytes = 0;
+  var bytes = part?.received ?? 0;
+  final resuming = bytes > 0;
   final watch = Stopwatch()..start();
   unawaited(
     DevLog.write('PreviewPlayer', 'event=start source=network stage=connect'),
   );
   try {
-    final response = await sendAuthorizedMediaGet(client, policy, resource);
+    final response = await sendAuthorizedMediaGet(
+      client,
+      policy,
+      resource,
+      extraHeaders: {
+        if (resuming) ...{
+          'Range': 'bytes=$bytes-',
+          'If-Range': ?part!.validator,
+        },
+      },
+    );
     stage = 'response_headers';
     unawaited(
       DevLog.write(
@@ -136,11 +377,35 @@ Future<void> fetchPreviewFile(
             'contentBytes=${response.contentLength ?? -1} elapsedMs=${watch.elapsedMilliseconds}',
       ),
     );
-    if (response.statusCode != 200) {
-      throw const FileSystemException('PREVIEW_HTTP_FAILED');
+    try {
+      // The device may have changed networks since the request was allowed.
+      await admit?.call();
+      final range = _contentRange(response);
+      if (response.statusCode == 200) {
+        // A server that ignores the range sends the video from the start.
+        bytes = 0;
+        part?.received = 0;
+      } else if (!resuming ||
+          range == null ||
+          range.start != bytes ||
+          range.total != part!.total) {
+        throw const FileSystemException('PREVIEW_HTTP_FAILED');
+      }
+    } catch (_) {
+      unawaited(response.stream.listen(null, onError: (_) {}).cancel());
+      rethrow;
     }
     stage = 'transfer';
-    final total = response.contentLength;
+    final total = bytes > 0 ? part!.total : response.contentLength;
+    if (bytes == 0) {
+      final etag = response.headers['etag'];
+      part
+        ?..total = total
+        ..validator = etag != null && !etag.startsWith('W/') ? etag : null;
+    }
+    final canResume =
+        total != null &&
+        (bytes > 0 || response.headers['accept-ranges'] == 'bytes');
     var reserved = total ?? 0;
     if (reserved > 0) await reserve?.call(reserved);
     var lastReported = -1;
@@ -154,10 +419,15 @@ Future<void> fetchPreviewFile(
     }
 
     reportProgress();
-    final sink = file.openWrite();
+    final sink = file.openWrite(
+      mode: bytes > 0 ? FileMode.append : FileMode.write,
+    );
     try {
       // This bounds inactivity, not the total duration of a large transfer.
-      await for (final chunk in response.stream.timeout(idleTimeout)) {
+      await for (final chunk in _until(
+        response.stream.timeout(idleTimeout),
+        interrupted,
+      )) {
         bytes += chunk.length;
         if (bytes > previewStorageLimit) {
           throw const FileSystemException('PREVIEW_TOO_LARGE');
@@ -171,6 +441,7 @@ Future<void> fetchPreviewFile(
       }
     } finally {
       await sink.close();
+      if (part != null) part.received = canResume ? bytes : 0;
     }
     if (bytes == 0) throw const FileSystemException('PREVIEW_EMPTY');
     unawaited(
@@ -180,7 +451,8 @@ Future<void> fetchPreviewFile(
       ),
     );
   } catch (error) {
-    if (await file.exists()) await file.delete();
+    // With a [part] the caller decides whether the bytes are still useful.
+    if (part == null && await file.exists()) await file.delete();
     unawaited(
       DevLog.write(
         'PreviewPlayer',

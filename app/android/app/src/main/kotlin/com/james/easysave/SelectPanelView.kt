@@ -444,8 +444,14 @@ class SelectPanelView(
     private var videoTimeText: TextView? = null
     private var isTrackingTouch = false
 
+    /** Set while the preview asks about mobile data; a click accepts. */
+    private var meteredPrompt: (() -> Unit)? = null
+
+    /** A question needs the finger that opened a peek, so the peek stays open. */
+    private var pinnedPreview = false
+
     private val isStickyPreview: Boolean
-        get() = try {
+        get() = pinnedPreview || try {
             val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             if (prefs.contains("flutter.bubblePreviewSticky")) {
                 prefs.getBoolean("flutter.bubblePreviewSticky", false)
@@ -988,7 +994,10 @@ class SelectPanelView(
                 cornerRadius = dp(24).toFloat()
             }
             setOnClickListener {
-                if (isStickyPreview && stillState == StillState.FAILED) {
+                val accept = meteredPrompt
+                if (accept != null) {
+                    accept()
+                } else if (isStickyPreview && stillState == StillState.FAILED) {
                     requestStillHd(previewIndex, previewGeneration)
                 }
             }
@@ -1440,6 +1449,7 @@ class SelectPanelView(
         stillAttempt++
         stillState = StillState.IDLE
         stillFrame = null
+        meteredPrompt = null
         previewFailure.visibility = View.GONE
     }
 
@@ -1564,8 +1574,43 @@ class SelectPanelView(
         }
     }
 
-    private fun playVideo(cell: Cell, generation: Int) {
+    private class MeteredNetwork : java.io.IOException("METERED_NETWORK")
+
+    /**
+     * The whole video is fetched before it plays, so mobile data needs consent
+     * each time, for this video on this network.
+     */
+    private fun askMetered(cell: Cell, generation: Int, network: String, size: Long?) {
+        if (!previewCurrent(generation)) return
+        NativeLog.i("PreviewPlayer", "event=hold reason=metered total=${size ?: -1}")
+        pinnedPreview = true
+        previewCloseBtn?.visibility = View.VISIBLE
+        previewProgress?.visibility = View.GONE
+        videoControlBar?.visibility = View.GONE
+        meteredPrompt = {
+            meteredPrompt = null
+            previewFailure.visibility = View.GONE
+            previewProgress?.visibility = View.VISIBLE
+            videoControlBar?.visibility = View.VISIBLE
+            playVideo(cell, generation, approved = network)
+        }
+        previewFailure.apply {
+            text = meteredPreviewText(size)
+            isClickable = true
+            isFocusable = true
+            visibility = View.VISIBLE
+            bringToFront()
+        }
+    }
+
+    private fun playVideo(cell: Cell, generation: Int, approved: String? = null) {
         pool.execute {
+            fun unapproved() = NetworkStatusChannel.meteredId(context)?.takeIf { it != approved }
+            fun ask(network: String) {
+                val size = runCatching { cell.videoRequest.videoSize() }.getOrNull()
+                main.post { askMetered(cell, generation, network, size) }
+            }
+            unapproved()?.let { ask(it); return@execute }
             val file = try { PreviewPool.files.acquire(true) } catch (_: Exception) {
                 main.post { if (previewCurrent(generation)) showLiveStill(cell, generation, failed = true) }
                 return@execute
@@ -1573,9 +1618,15 @@ class SelectPanelView(
             try {
                 // All HTTPS headers and every redirect remain policy checked here.
                 // ExoPlayer receives only a private local file, never cookies.
-                cell.videoRequest.writeVideo(file) { PreviewPool.files.reserve(file, it) }
+                cell.videoRequest.writeVideo(
+                    file,
+                    admit = { if (unapproved() != null) throw MeteredNetwork() },
+                ) { PreviewPool.files.reserve(file, it) }
             } catch (error: Exception) {
                 PreviewPool.files.release(file)
+                if (error !is NativeMediaRequest.Rejected) {
+                    unapproved()?.let { ask(it); return@execute }
+                }
                 main.post {
                     if (!previewCurrent(generation)) return@post
                     NativeLog.i("PreviewPlayer", "event=error errorCode=SOURCE_DOWNLOAD_FAILED")
@@ -1730,6 +1781,7 @@ class SelectPanelView(
         cancelHoldPreview()
         previewIndex = -1
         previewGeneration++
+        pinnedPreview = false
         resetStill()
         releasePlayer()
         previewOverlay?.visibility = View.GONE
@@ -1959,6 +2011,15 @@ class SelectPanelView(
  * it out of shape.
  */
 internal data class VideoFit(val scaleX: Float, val scaleY: Float)
+
+internal fun meteredPreviewText(size: Long?): String {
+    val cost = when {
+        size == null -> "视频大小未知"
+        size >= 100L * 1024 * 1024 -> "视频大小 ${size / (1024 * 1024)} MB"
+        else -> String.format(Locale.US, "视频大小 %.1f MB", size / (1024.0 * 1024))
+    }
+    return "使用移动数据播放？\n$cost，加载会消耗流量\n点按此处仅本次播放"
+}
 
 internal fun previewUsesVideo(video: Boolean, live: Boolean) = video || live
 
