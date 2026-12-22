@@ -35,6 +35,10 @@
               "includeSubdomains": false
             },
             {
+              "domain": "r.rednote.com",
+              "includeSubdomains": false
+            },
+            {
               "domain": "xhslink.cn",
               "includeSubdomains": false
             },
@@ -50,6 +54,16 @@
       ]
     },
     "shortLinks": [
+      {
+        "host": {
+          "domain": "r.rednote.com",
+          "includeSubdomains": false
+        },
+        "strategy": "http",
+        "fallbackStrategy": "webview",
+        "maxRedirects": 5,
+        "stopAtPost": true
+      },
       {
         "host": {
           "domain": "xhslink.com",

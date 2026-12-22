@@ -40,6 +40,7 @@ data class PresentMediaInfo(
     val mimeType: String,
     val displayName: String,
     val sidecarRequired: Boolean? = null,
+    val modifiedAt: Long? = null,
 )
 
 class MediaStoreBridge(private val context: Context) {
@@ -56,6 +57,7 @@ class MediaStoreBridge(private val context: Context) {
                 add(MediaStore.Files.FileColumns.MEDIA_TYPE)
                 add(MediaStore.MediaColumns.MIME_TYPE)
                 add(MediaStore.MediaColumns.DISPLAY_NAME)
+                add(MediaStore.MediaColumns.DATE_MODIFIED)
                 if (modern) {
                     add(MediaStore.MediaColumns.RELATIVE_PATH)
                 }
@@ -75,6 +77,7 @@ class MediaStoreBridge(private val context: Context) {
             var mimeType = "application/octet-stream"
             var displayName = ""
             var relPath: String? = null
+            var modifiedAt: Long? = null
             var rowFound = false
             try {
                 context.contentResolver.query(
@@ -89,7 +92,8 @@ class MediaStoreBridge(private val context: Context) {
                         mediaType = cursor.getInt(2)
                         mimeType = cursor.getString(3) ?: "application/octet-stream"
                         displayName = cursor.getString(4) ?: ""
-                        relPath = if (modern) cursor.getString(5) else null
+                        modifiedAt = cursor.getLong(5).takeIf { it > 0 }?.times(1000)
+                        relPath = if (modern) cursor.getString(6) else null
                         if (size > 0L) rowFound = true
                     }
                 }
@@ -120,6 +124,7 @@ class MediaStoreBridge(private val context: Context) {
                     sidecarRequired = relPath?.takeIf { it.isNotBlank() }?.let {
                         it.trim('/').equals(C2paStoragePolicy.RELATIVE_PATH.trim('/'), ignoreCase = true)
                     },
+                    modifiedAt = modifiedAt,
                 )
             } catch (_: Exception) {
                 null

@@ -149,12 +149,13 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
 
   Future<void> _runAutoFree({required bool simulateLow}) async {
     final messenger = ScaffoldMessenger.of(context);
-    final started = await AutoFreeScheduler.runNow(simulateLow: simulateLow);
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(started ? '后台检查已开始，结果见通知或日志 [FREE]' : '无法启动后台检查'),
-      ),
-    );
+    messenger.showSnackBar(const SnackBar(content: Text('正在后台检查…')));
+    final outcome = await AutoFreeScheduler.runNow(simulateLow: simulateLow);
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(AutoFreeScheduler.outcomeText(outcome))),
+      );
   }
 
   String _version = '';

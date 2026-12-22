@@ -16,6 +16,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -55,6 +56,8 @@ internal object AutoFree {
     const val ROUTE = "auto_free_preview"
     const val CHANNEL_ID = "auto_free_reminder"
     const val NOTIFICATION_ID = 7101
+    const val RESULT_CHANNEL_ID = "auto_free_result"
+    const val RESULT_NOTIFICATION_ID = 7102
     private const val TAG = "AutoFree"
     private const val REFRESH_GAP_MS = 6 * 60 * 60 * 1000L
 
@@ -78,15 +81,60 @@ internal object AutoFree {
                         context.startActivity(notificationSettings(app))
                         result.success(true)
                     }
-                    "runNow" -> result.success(
-                        runNow(app, call.argument<Boolean>("simulateLow") == true)
+                    "isDevelopment" -> result.success(isDevelopment(app))
+                    "foregroundCheck" -> {
+                        foregroundCheck(call.argument<Boolean>("active") == true)
+                        result.success(true)
+                    }
+                    "notifyResult" -> result.success(
+                        notifyResult(app, call.argument<String>("body").orEmpty())
                     )
+                    "runNow" -> {
+                        // Answers when the check ends, or null when refused.
+                        val main = Handler(Looper.getMainLooper())
+                        developerResult?.invoke("cancelled")
+                        val answer = OnceResult { main.post { result.success(it) } }
+                        developerResult = answer::send
+                        if (!runNow(app, call.argument<Boolean>("simulateLow") == true)) {
+                            developerResult = null
+                            answer.send(null)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             } catch (e: Exception) {
                 result.error("AUTO_FREE", e.javaClass.simpleName, null)
             }
         }
+    }
+
+    /** What the last check reported; read when its worker ends. */
+    @Volatile var lastOutcome: String? = null
+    @Volatile var developerResult: ((String?) -> Unit)? = null
+
+    private class OnceResult(private val deliver: (String?) -> Unit) {
+        private var sent = false
+        @Synchronized fun send(value: String?) {
+            if (sent) return
+            sent = true
+            deliver(value)
+        }
+    }
+
+    private var foregroundChecks = 0
+    private var foregroundSince = 0L
+
+    /** Checks running in the app itself. A lost end expires after ten minutes. */
+    @Synchronized
+    fun foregroundCheck(active: Boolean, now: Long = SystemClock.elapsedRealtime()) {
+        foregroundChecks = if (active) foregroundChecks + 1 else maxOf(0, foregroundChecks - 1)
+        if (active) foregroundSince = now
+    }
+
+    @Synchronized
+    fun foregroundBusy(now: Long = SystemClock.elapsedRealtime()): Boolean {
+        if (now - foregroundSince > 10 * 60 * 1000) foregroundChecks = 0
+        return foregroundChecks > 0
     }
 
     /** Idempotent: jobs that exist keep their timing, across restarts too. */
@@ -193,11 +241,11 @@ internal object AutoFree {
             }.distinct()
     }
 
-    fun notificationsEnabled(context: Context): Boolean {
+    fun notificationsEnabled(context: Context, id: String = CHANNEL_ID): Boolean {
         val manager = NotificationManagerCompat.from(context)
         if (!manager.areNotificationsEnabled()) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
-        val channel = manager.getNotificationChannel(CHANNEL_ID) ?: return true
+        val channel = manager.getNotificationChannel(id) ?: return true
         return channel.importance != NotificationManager.IMPORTANCE_NONE
     }
 
@@ -212,10 +260,24 @@ internal object AutoFree {
     /** One reminder at a time; its only action is opening the list. */
     fun notify(context: Context, title: String, body: String): Boolean {
         if (!notificationsEnabled(context)) return false
+        post(context, CHANNEL_ID, "空间释放提醒", NOTIFICATION_ID, title, body)
+        return true
+    }
+
+    /** Counts of a release the user confirmed in the app. */
+    fun notifyResult(context: Context, body: String): Boolean {
+        if (!notificationsEnabled(context, RESULT_CHANNEL_ID)) return false
+        // The reminder was about the posts just dealt with.
+        dismiss(context)
+        post(context, RESULT_CHANNEL_ID, "空间释放结果", RESULT_NOTIFICATION_ID, "释放结果", body)
+        return true
+    }
+
+    private fun post(context: Context, channel: String, name: String, id: Int, title: String, body: String) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "空间释放提醒", NotificationManager.IMPORTANCE_DEFAULT)
+                NotificationChannel(channel, name, NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
         val open = Intent(context, MainActivity::class.java)
@@ -225,15 +287,15 @@ internal object AutoFree {
             )
             .putExtra("open_route", ROUTE)
         manager.notify(
-            NOTIFICATION_ID,
-            NotificationCompat.Builder(context, CHANNEL_ID)
+            id,
+            NotificationCompat.Builder(context, channel)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setSmallIcon(R.drawable.ic_stat_easysave)
                 .setContentIntent(
                     PendingIntent.getActivity(
-                        context, NOTIFICATION_ID, open,
+                        context, id, open,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                     )
                 )
@@ -241,7 +303,6 @@ internal object AutoFree {
                 .setAutoCancel(true)
                 .build(),
         )
-        return true
     }
 
     fun dismiss(context: Context) = NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
@@ -291,6 +352,8 @@ private class FlutterCheckEngine(
             try {
                 when (call.method) {
                     "conditions" -> result.success(AutoFree.conditions(context, source))
+                    "isDevelopment" -> result.success(AutoFree.isDevelopment(context))
+                    "foregroundBusy" -> result.success(AutoFree.foregroundBusy())
                     "activePosts" -> result.success(AutoFree.activePosts(context))
                     "notify" -> result.success(
                         AutoFree.notify(
@@ -305,7 +368,8 @@ private class FlutterCheckEngine(
                     }
                     "done" -> {
                         result.success(null)
-                        done(call.arguments == true)
+                        AutoFree.lastOutcome = call.argument<String>("outcome")
+                        done(call.argument<Boolean>("ok") == true)
                     }
                     else -> result.notImplemented()
                 }
@@ -338,6 +402,7 @@ class AutoFreeWorker(context: Context, params: WorkerParameters) : Worker(contex
         AutoFree.running.lock()
         try {
             if (isStopped) return Result.success()
+            AutoFree.lastOutcome = null
             AutoFree.log("worker_start source=$source attempt=$runAttemptCount")
             main.post {
                 try {
@@ -366,6 +431,11 @@ class AutoFreeWorker(context: Context, params: WorkerParameters) : Worker(contex
             }
             destroyed.await(10, TimeUnit.SECONDS)
             AutoFree.log("worker_end source=$source ok=$succeeded")
+            // A stopped run was replaced: the newer one answers.
+            if (developer && !isStopped) {
+                AutoFree.developerResult?.invoke(AutoFree.lastOutcome ?: "error:engine")
+                AutoFree.developerResult = null
+            }
         } finally {
             AutoFree.running.unlock()
         }

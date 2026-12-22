@@ -1,7 +1,10 @@
 import 'dart:math';
 
+import 'package:sqflite/sqflite.dart' show DatabaseException;
+
 import '../core/dev_log.dart';
 import 'auto_free_service.dart';
+import 'busy_retry_database.dart';
 import 'history_db.dart';
 
 /// What the phone is like when a check starts.
@@ -85,6 +88,7 @@ class AutoFreeChecker {
     required this.notify,
     required this.dismiss,
     Future<bool> Function()? mayVerify,
+    this.waitForForeground,
     int Function()? clock,
   }) : _mayVerify = mayVerify,
        _clock = clock ?? (() => DateTime.now().millisecondsSinceEpoch);
@@ -97,13 +101,45 @@ class AutoFreeChecker {
   final Future<bool> Function(AutoFreeNotice notice) notify;
   final Future<void> Function() dismiss;
   final Future<bool> Function()? _mayVerify;
+
+  /// Waits for a check in the app itself; true when there was one.
+  final Future<bool> Function()? waitForForeground;
+  String _stage = 'precondition';
+
+  /// Where a failure happened, for the log.
+  String get stage => _stage == 'scan' ? 'scan_${service.stage}' : _stage;
   final int Function() _clock;
 
-  /// Returns what happened to the reminder, as logged.
+  /// Returns what happened to the reminder, as logged. Lets a check in the app
+  /// finish first, and starts over once when something changed or the database
+  /// was busy meanwhile.
   Future<String> run(
     AutoFreeConditions phone, {
     bool Function()? cancelled,
   }) async {
+    await waitForForeground?.call();
+    String? reason;
+    try {
+      final outcome = await _run(phone, cancelled: cancelled);
+      if (outcome != 'changed' || (cancelled?.call() ?? false)) return outcome;
+      reason = outcome;
+    } on DatabaseException catch (error) {
+      if (!databaseBusy(error)) rethrow;
+      reason = 'busy';
+    }
+    DevLog.write(
+      'FREE',
+      'check_retry source=${phone.source} reason=$reason stage=$stage',
+    );
+    await waitForForeground?.call();
+    return _run(phone, cancelled: cancelled);
+  }
+
+  Future<String> _run(
+    AutoFreeConditions phone, {
+    bool Function()? cancelled,
+  }) async {
+    _stage = 'precondition';
     String done(String outcome, [String detail = '']) {
       DevLog.write(
         'FREE',
@@ -129,6 +165,7 @@ class AutoFreeChecker {
       return done('auto_backup_off', 'precondition=failed');
     }
 
+    _stage = 'schedule';
     final now = _clock();
     final schedule = await db.autoFreeSchedule(account);
     // A stamp from the future means the clock was set back: do not wait for it.
@@ -170,7 +207,11 @@ class AutoFreeChecker {
     final facts =
         'precondition=ok trigger=${names.isEmpty ? 'none' : names.join('+')} '
         'low=$isLow free_bytes=${phone.freeBytes} total_bytes=${phone.totalBytes} '
-        'verify=${phone.canVerify ? 'allowed' : phone.unmetered ? 'battery_low' : 'metered'}';
+        'verify=${phone.canVerify
+            ? 'allowed'
+            : phone.unmetered
+            ? 'battery_low'
+            : 'metered'}';
     if (names.isEmpty) {
       await db.updateAutoFreeSchedule(account, rule.revision, {
         'low_latched': measuredLow ? 1 : 0,
@@ -178,6 +219,7 @@ class AutoFreeChecker {
       return done('not_due', facts);
     }
 
+    _stage = 'scan';
     final result = await service.check(
       historyDb: db,
       cancelled: cancelled,
@@ -185,18 +227,23 @@ class AutoFreeChecker {
       mayVerify: () async =>
           phone.canVerify && (await _mayVerify?.call() ?? true),
     );
-    if (!result.completed) return done('changed', facts);
+    if (!result.completed) {
+      return done('changed', '$facts cause=${result.cause}');
+    }
+    _stage = 'schedule';
     await db.updateAutoFreeSchedule(account, rule.revision, {
       'low_latched': measuredLow ? 1 : 0,
       if (!phone.forced) ...{
         if (triggers & weekly != 0) 'last_weekly_scan_at': now,
-        if (triggers & low != 0 && !phone.simulatesLow) 'last_low_check_at': now,
+        if (triggers & low != 0 && !phone.simulatesLow)
+          'last_low_check_at': now,
         if (triggers & charging != 0) 'last_charging_scan_at': now,
       },
     });
+    _stage = 'cooldown';
     final counts =
         '$facts posts=${result.posts} files=${result.files} bytes=${result.bytes} '
-        'verified=${result.newlyVerified} unverified=${result.unverified}';
+        'verified=${result.newlyVerified} unverified=${result.unverified} blocked=${result.blocked.length}';
     if (result.posts == 0) {
       await dismiss();
       return done('no_candidates', counts);
@@ -217,15 +264,30 @@ class AutoFreeChecker {
         !await service.isCurrent(account, rule.revision, db)) {
       return done('changed', counts);
     }
+    _stage = 'notify';
     if (!await notify(
       AutoFreeNotice.of(result, backupDays: rule.backupDays, low: isLow),
     )) {
       return done('failed', counts);
     }
+    _stage = 'mark_notified';
     // A developer run must not hold back the real reminders.
     if (!phone.forced) {
       await db.markAutoFreeNotified(account, runId, _clock());
     }
     return done('sent', counts);
   }
+}
+
+/// ` code=5 table=auto_free_run`: no values, paths or statements.
+String autoFreeErrorDetail(Object error) {
+  if (error is! DatabaseException) return '';
+  final text = '$error';
+  final table = RegExp(
+    r'(?:INTO|UPDATE|FROM|TABLE)\s+"?([a-z_]+)',
+    caseSensitive: false,
+  ).firstMatch(text)?.group(1);
+  final code =
+      error.getResultCode() ?? (text.contains('database is locked') ? 5 : null);
+  return ' code=${code ?? 'unknown'} table=${table ?? 'none'}';
 }

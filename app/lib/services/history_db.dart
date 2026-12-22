@@ -12,6 +12,7 @@ import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../core/monotonic_clock.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
+import 'busy_retry_database.dart';
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
 import 'drive_upload_service.dart' show DriveUploadJobStatus, DriveUploadService;
@@ -1437,148 +1438,153 @@ class HistoryDb {
 
   static Future<HistoryDb> _open(String? dbPath) async {
     final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
-    final db = await openDatabase(
-      path,
-      version: 12,
-      singleInstance: !ownConnection,
-      // Two engines (main UI isolate + background isolate) can hold a
-      // connection to the same file. WAL lets readers work while a writer is
-      // active, and busy_timeout makes a writer wait for the lock instead of
-      // failing with SQLITE_BUSY.
-      onConfigure: (db) => _applyPragmas(db),
-      onOpen: (db) async {
-        await _applyPragmas(db);
-        // Operational barrier, separate from backed-up history schema/data.
-        await db.execute(
-          'CREATE TABLE IF NOT EXISTS download_delete_barriers('
-          'platform TEXT NOT NULL, post_id TEXT NOT NULL, deleted_at INTEGER NOT NULL,'
-          'PRIMARY KEY(platform, post_id))',
-        );
-        await db.execute(
-          'CREATE TABLE IF NOT EXISTS removed_posts('
-          'platform TEXT NOT NULL, post_id TEXT NOT NULL, PRIMARY KEY(platform, post_id))',
-        );
-        await db.execute(
-          'CREATE TABLE IF NOT EXISTS resolved_post_links('
-          'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
-        );
-        await db.execute(_createFreeSpaceJournalSql);
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS history_visible_recent '
-          'ON history_records(is_deleted, created_at DESC, id DESC)',
-        );
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS history_post_id_folded '
-          'ON history_records(LOWER(post_id))',
-        );
-        await _deleteOrphanPostTags(db);
-      },
-      onCreate: (db, version) async {
-        await db.execute(
-          'CREATE TABLE history_records('
-          'id INTEGER PRIMARY KEY AUTOINCREMENT,'
-          'platform TEXT NOT NULL,'
-          'platform_display_name TEXT,'
-          'post_id TEXT NOT NULL,'
-          'author_name TEXT,'
-          'title TEXT,'
-          'caption TEXT,'
-          'ai_label TEXT,'
-          'ai_label_source TEXT,'
-          'thumbnail_url TEXT,'
-          'post_url TEXT NOT NULL UNIQUE,'
-          'file_count INTEGER NOT NULL,'
-          'created_at INTEGER NOT NULL,'
-          'items_json TEXT,'
-          'files_json TEXT,'
-          'is_deleted INTEGER DEFAULT 0,'
-          'download_error TEXT,'
-          'tags_updated_at INTEGER)',
-        );
-        await db.execute(_createFreeSpaceJournalSql);
-        await _createHistoryTagTables(db);
-        await createAutoFreeSchema(db);
-      },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 2) {
+    final opened = await retryWhileBusy(
+      () => openDatabase(
+        path,
+        version: 12,
+        singleInstance: !ownConnection,
+        // Two engines (main UI isolate + background isolate) can hold a
+        // connection to the same file. WAL lets readers work while a writer is
+        // active; [BusyRetryDatabase] lets a writer wait for the lock.
+        onConfigure: (db) => _applyPragmas(db),
+        onOpen: (db) async {
+          await _applyPragmas(db);
+          // Operational barrier, separate from backed-up history schema/data.
           await db.execute(
-            'ALTER TABLE history_records ADD COLUMN files_json TEXT',
+            'CREATE TABLE IF NOT EXISTS download_delete_barriers('
+            'platform TEXT NOT NULL, post_id TEXT NOT NULL, deleted_at INTEGER NOT NULL,'
+            'PRIMARY KEY(platform, post_id))',
           );
-          final rows = await db.query('history_records');
-          for (final row in rows) {
-            final id = row['id'] as int;
-            final postId = row['post_id'] as String;
-            final authorName = row['author_name'] as String? ?? '';
-            final createdAt = DateTime.fromMillisecondsSinceEpoch(
-              (row['created_at'] as num).toInt(),
+          await db.execute(
+            'CREATE TABLE IF NOT EXISTS removed_posts('
+            'platform TEXT NOT NULL, post_id TEXT NOT NULL, PRIMARY KEY(platform, post_id))',
+          );
+          await db.execute(
+            'CREATE TABLE IF NOT EXISTS resolved_post_links('
+            'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
+          );
+          await db.execute(_createFreeSpaceJournalSql);
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS history_visible_recent '
+            'ON history_records(is_deleted, created_at DESC, id DESC)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS history_post_id_folded '
+            'ON history_records(LOWER(post_id))',
+          );
+          await _deleteOrphanPostTags(db);
+        },
+        onCreate: (db, version) async {
+          await db.execute(
+            'CREATE TABLE history_records('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT,'
+            'platform TEXT NOT NULL,'
+            'platform_display_name TEXT,'
+            'post_id TEXT NOT NULL,'
+            'author_name TEXT,'
+            'title TEXT,'
+            'caption TEXT,'
+            'ai_label TEXT,'
+            'ai_label_source TEXT,'
+            'thumbnail_url TEXT,'
+            'post_url TEXT NOT NULL UNIQUE,'
+            'file_count INTEGER NOT NULL,'
+            'created_at INTEGER NOT NULL,'
+            'items_json TEXT,'
+            'files_json TEXT,'
+            'is_deleted INTEGER DEFAULT 0,'
+            'download_error TEXT,'
+            'tags_updated_at INTEGER)',
+          );
+          await db.execute(_createFreeSpaceJournalSql);
+          await _createHistoryTagTables(db);
+          await createAutoFreeSchema(db);
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN files_json TEXT',
             );
-            final itemsJson = row['items_json'] as String?;
-            final inferred = inferHistoryFiles(
-              postId: postId,
-              authorName: authorName,
-              createdAt: createdAt,
-              itemsJson: itemsJson,
-            );
-            await db.update(
-              'history_records',
-              {
-                'files_json': jsonEncode([for (final f in inferred) f.toMap()]),
-              },
-              where: 'id = ?',
-              whereArgs: [id],
-            );
-            DevLog.write(
-              'HIST',
-              'file rows written source=migration post=${DevLog.shortHash(postId)} count=${inferred.length}',
+            final rows = await db.query('history_records');
+            for (final row in rows) {
+              final id = row['id'] as int;
+              final postId = row['post_id'] as String;
+              final authorName = row['author_name'] as String? ?? '';
+              final createdAt = DateTime.fromMillisecondsSinceEpoch(
+                (row['created_at'] as num).toInt(),
+              );
+              final itemsJson = row['items_json'] as String?;
+              final inferred = inferHistoryFiles(
+                postId: postId,
+                authorName: authorName,
+                createdAt: createdAt,
+                itemsJson: itemsJson,
+              );
+              await db.update(
+                'history_records',
+                {
+                  'files_json': jsonEncode([
+                    for (final f in inferred) f.toMap(),
+                  ]),
+                },
+                where: 'id = ?',
+                whereArgs: [id],
+              );
+              DevLog.write(
+                'HIST',
+                'file rows written source=migration post=${DevLog.shortHash(postId)} count=${inferred.length}',
+              );
+            }
+          }
+          if (oldVersion < 3) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN is_deleted INTEGER DEFAULT 0',
             );
           }
-        }
-        if (oldVersion < 3) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN is_deleted INTEGER DEFAULT 0',
-          );
-        }
-        if (oldVersion < 5) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN platform_display_name TEXT',
-          );
-        }
-        if (oldVersion < 4) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN ai_label TEXT',
-          );
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN ai_label_source TEXT',
-          );
-        }
-        if (oldVersion < 6) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN download_error TEXT',
-          );
-        }
-        if (oldVersion < 7) {
-          await _cleanResidualFileRows(db);
-        }
-        if (oldVersion < 8) {
-          await _ensureFilesJsonMd5SchemaV8(db);
-        }
-        if (oldVersion < 9) {
-          await _ensureFilesJsonCloudOnlySchemaV9(db);
-        }
-        if (oldVersion < 10) {
-          await db.execute(_createFreeSpaceJournalSql);
-        }
-        if (oldVersion < 11) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
-          );
-          await _createHistoryTagTables(db);
-        }
-        if (oldVersion < 12) {
-          await createAutoFreeSchema(db);
-        }
-      },
+          if (oldVersion < 5) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN platform_display_name TEXT',
+            );
+          }
+          if (oldVersion < 4) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN ai_label TEXT',
+            );
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN ai_label_source TEXT',
+            );
+          }
+          if (oldVersion < 6) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN download_error TEXT',
+            );
+          }
+          if (oldVersion < 7) {
+            await _cleanResidualFileRows(db);
+          }
+          if (oldVersion < 8) {
+            await _ensureFilesJsonMd5SchemaV8(db);
+          }
+          if (oldVersion < 9) {
+            await _ensureFilesJsonCloudOnlySchemaV9(db);
+          }
+          if (oldVersion < 10) {
+            await db.execute(_createFreeSpaceJournalSql);
+          }
+          if (oldVersion < 11) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
+            );
+            await _createHistoryTagTables(db);
+          }
+          if (oldVersion < 12) {
+            await createAutoFreeSchema(db);
+          }
+        },
+      ),
     );
+    // Every write from here on, in every engine, waits for the lock.
+    final db = BusyRetryDatabase(opened);
     // Save names while a site is known, so later removal keeps records legible.
     for (final site in SiteRegistry.current.sites) {
       await db.update(
@@ -1605,7 +1611,7 @@ class HistoryDb {
 
   /// Insert or merge a history record. The whole read-merge-write runs in one
   /// transaction so two engines writing at the same time cannot lose files
-  /// (the second writer waits for the lock thanks to busy_timeout).
+  /// (the second writer waits for the lock, see [BusyRetryDatabase]).
   /// Apply the concurrency pragmas. Every `PRAGMA` that returns a value must
   /// go through [Database.rawQuery] — sqflite's `execute` rejects statements
   /// with a result set ("Queries can be performed using ... rawQuery only").
@@ -1621,10 +1627,12 @@ class HistoryDb {
       DevLog.write('V16DB', 'WAL not enabled ($e)');
     }
     try {
-      final rows = await db.rawQuery('PRAGMA busy_timeout=5000');
+      final rows = await db.rawQuery(
+        'PRAGMA busy_timeout=${BusyRetryDatabase.waitMs}',
+      );
       final value = rows.isEmpty ? '' : '${rows.first.values.first}';
-      if (value != '5000') {
-        DevLog.write('V16DB', 'busy_timeout is "$value" (expected 5000)');
+      if (value != '${BusyRetryDatabase.waitMs}') {
+        DevLog.write('V16DB', 'busy_timeout is "$value"');
       }
     } catch (e) {
       DevLog.write('V16DB', 'busy_timeout not set ($e)');
@@ -3321,6 +3329,14 @@ class HistoryDb {
           e.toMap(),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+        if (e.runId != null) {
+          batch.update(
+            'auto_free_run_item',
+            {'outcome': 'requested', 'batch_no': e.batchNo},
+            where: 'run_id = ? AND asset_id = ?',
+            whereArgs: [e.runId, e.assetId],
+          );
+        }
       }
       await batch.commit(noResult: true);
     });
@@ -3331,12 +3347,25 @@ class HistoryDb {
     return rows.map(FreeSpaceJournalEntry.fromMap).toList();
   }
 
-  Future<void> deleteFreeSpaceJournalEntries(Iterable<String> assetIds) async {
+  /// [runOutcomes] settles the run items of the same files in the same
+  /// transaction, so a crash cannot clear one without the other.
+  Future<void> deleteFreeSpaceJournalEntries(
+    Iterable<String> assetIds, {
+    Map<String, String> runOutcomes = const {},
+  }) async {
     final ids = assetIds.where((id) => id.isNotEmpty).toList();
     if (ids.isEmpty) return;
     await _writeTransaction((txn) async {
       final batch = txn.batch();
       for (final id in ids) {
+        final outcome = runOutcomes[id];
+        if (outcome != null) {
+          batch.rawUpdate(
+            'UPDATE auto_free_run_item SET outcome = ? WHERE asset_id = ? AND '
+            'run_id = (SELECT run_id FROM free_space_journal WHERE asset_id = ?)',
+            [outcome, id, id],
+          );
+        }
         batch.delete(
           'free_space_journal',
           where: 'asset_id = ?',
@@ -3493,6 +3522,10 @@ class FreeSpaceJournalEntry {
     required this.recordId,
     required this.fileKey,
     required this.freedAt,
+    this.runId,
+    this.groupKey,
+    this.source,
+    this.batchNo,
   });
 
   final String assetId;
@@ -3504,7 +3537,16 @@ class FreeSpaceJournalEntry {
   final String fileKey;
   final int freedAt;
 
+  /// Set for a release confirmed from the auto-free reminder.
+  final String? runId, groupKey, source;
+
+  /// Only for the run item; the journal has no such column.
+  final int? batchNo;
+
   Map<String, Object?> toMap() => {
+    if (runId != null) 'run_id': runId,
+    if (groupKey != null) 'group_key': groupKey,
+    if (source != null) 'source': source,
     'asset_id': assetId,
     'media_id': mediaId,
     'drive_file_id': driveFileId,
@@ -3525,6 +3567,9 @@ class FreeSpaceJournalEntry {
       recordId: (map['record_id'] as num?)?.toInt() ?? 0,
       fileKey: map['file_key'] as String? ?? '',
       freedAt: (map['freed_at'] as num?)?.toInt() ?? 0,
+      runId: map['run_id'] as String?,
+      groupKey: map['group_key'] as String?,
+      source: map['source'] as String?,
     );
   }
 }

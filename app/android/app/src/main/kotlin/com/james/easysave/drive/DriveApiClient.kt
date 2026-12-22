@@ -124,6 +124,8 @@ data class DriveFileMetadataResult(
     val size: Long? = null,
     val md5Checksum: String? = null,
     val httpCode: Int? = null,
+    val createdTime: String? = null,
+    val modifiedTime: String? = null,
 )
 
 class DriveApiClient(
@@ -272,7 +274,7 @@ class DriveApiClient(
     }
 
     /**
-     * Fetches lightweight metadata for a single Drive file by [fileId] (`fields=id,trashed,size,md5Checksum`).
+     * Fetches lightweight metadata for a single Drive file by [fileId] (state, size, MD5 and times).
      * Used by free-space preflight to confirm the cloud copy is intact and not trashed.
      */
     suspend fun getFileMetadata(
@@ -286,7 +288,7 @@ class DriveApiClient(
         val url = apiBaseUrl.newBuilder()
             .addPathSegments("drive/v3/files")
             .addPathSegment(trimmed)
-            .addQueryParameter("fields", "id,trashed,size,md5Checksum")
+            .addQueryParameter("fields", "id,trashed,size,md5Checksum,createdTime,modifiedTime")
             .build()
         return try {
             executeWithAuthRetry("free_verify", tokenProvider) { token ->
@@ -326,6 +328,8 @@ class DriveApiClient(
                     size = size,
                     md5Checksum = md5,
                     httpCode = resp.code,
+                    createdTime = obj.optString("createdTime").takeIf { it.isNotBlank() },
+                    modifiedTime = obj.optString("modifiedTime").takeIf { it.isNotBlank() },
                 )
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {

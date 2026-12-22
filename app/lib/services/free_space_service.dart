@@ -10,6 +10,91 @@ import 'gallery_locator_service.dart';
 import 'history_db.dart';
 import 'media_delete_service.dart';
 
+/// Frozen backup record of one file, as shown when the user confirmed.
+typedef FreeSpaceExpectation = ({
+  String driveFileId,
+  String mediaId,
+  String md5,
+  int size,
+});
+
+/// Where a batch belongs when it comes from the auto-free reminder.
+class FreeSpaceRun {
+  const FreeSpaceRun({
+    required this.id,
+    required this.batchNo,
+    required this.expected,
+  });
+
+  final String id;
+  final int batchNo;
+  final Map<String, FreeSpaceExpectation> expected;
+}
+
+/// The one lock shared by manual release, the reminder and its recovery. It is
+/// stored, so it also holds across engines and restarts.
+class FreeSpaceLock {
+  FreeSpaceLock._(this._db, this._owner, this.takenOver, this._clock) {
+    _timer = Timer.periodic(
+      const Duration(seconds: 20),
+      (_) => unawaited(_renew()),
+    );
+  }
+
+  static const leaseMs = 60 * 1000;
+  static final _instance = Random.secure().nextInt(1 << 32).toRadixString(16);
+
+  final HistoryDb _db;
+  final String _owner;
+  final bool takenOver;
+  final int Function() _clock;
+  late final Timer _timer;
+
+  /// Read only, so a release that finds nothing to do writes nothing.
+  static Future<bool> isHeld(HistoryDb db) =>
+      db.freeSpaceLocked(DateTime.now().millisecondsSinceEpoch, leaseMs);
+
+  /// Null while another release holds it.
+  static Future<FreeSpaceLock?> acquire(
+    HistoryDb db,
+    String source, {
+    int Function()? clock,
+  }) async {
+    final now = clock ?? () => DateTime.now().millisecondsSinceEpoch;
+    final owner = Random.secure().nextInt(1 << 32).toRadixString(16);
+    final got = await db.lockFreeSpace(
+      owner: owner,
+      source: source,
+      instance: _instance,
+      now: now(),
+      leaseMs: leaseMs,
+    );
+    DevLog.write(
+      'FREE',
+      'lock source=$source '
+          'result=${got.acquired
+              ? got.takenOver
+                    ? 'taken_over'
+                    : 'acquired'
+              : 'busy'}',
+    );
+    return got.acquired ? FreeSpaceLock._(db, owner, got.takenOver, now) : null;
+  }
+
+  Future<void> _renew() async {
+    try {
+      await _db.renewFreeSpaceLock(_owner, _clock(), leaseMs);
+    } catch (_) {
+      // The next beat tries again, well within the lease.
+    }
+  }
+
+  Future<void> release() async {
+    _timer.cancel();
+    await _db.unlockFreeSpace(_owner);
+  }
+}
+
 /// Machine-readable skip reasons for P3-2 free-space verification and deletion.
 class FreeSpaceSkipReason {
   static const albumUnknown = 'album_unknown';
@@ -28,6 +113,7 @@ class FreeSpaceSkipReason {
   static const thumbFailed = 'thumb_failed';
   static const stillPresent = 'still_present';
   static const userCancelled = 'user_cancelled';
+  static const backupChanged = 'backup_changed';
 }
 
 enum FreeSpacePhase {
@@ -385,7 +471,12 @@ class FreeSpaceService {
 
   static const int maxUrisPerBatch = 200;
 
+  static const _busy = FreeSpaceResult(
+    unsupportedPlatform: true,
+    message: '另一项释放正在进行，请稍后再试',
+  );
   bool _journalRecoveredThisLaunch = false;
+  int _releasing = 0;
   Future<FreeSpaceJournalRecoveryResult>? _journalRecoveryInFlight;
 
   void resetJournalRecoveryForTesting() {
@@ -566,6 +657,14 @@ class FreeSpaceService {
     bool? canVerifyPresence,
     bool onlyOnce = false,
   }) async {
+    // The entries of a release under way are not left-overs.
+    if (_releasing > 0) {
+      return const FreeSpaceJournalRecoveryResult(
+        checked: 0,
+        freed: 0,
+        discarded: 0,
+      );
+    }
     if (onlyOnce) {
       if (_journalRecoveredThisLaunch) {
         return const FreeSpaceJournalRecoveryResult(
@@ -632,6 +731,7 @@ class FreeSpaceService {
     final byRecord = <int, Map<String, String>>{};
     final freedAtByRecord = <int, int>{};
     final toDeleteAssetIds = <String>[];
+    final outcomes = <String, String>{};
 
     for (final entry in entries) {
       final ReleasePresence presence;
@@ -645,6 +745,11 @@ class FreeSpaceService {
       }
       if (presence == ReleasePresence.unknown) continue;
       toDeleteAssetIds.add(entry.assetId);
+      if (entry.runId != null) {
+        outcomes[entry.assetId] = presence == ReleasePresence.absent
+            ? 'freed'
+            : 'still_present';
+      }
       if (presence == ReleasePresence.absent) {
         byRecord.putIfAbsent(entry.recordId, () => {})[entry.fileKey] =
             entry.driveFileId;
@@ -665,7 +770,13 @@ class FreeSpaceService {
         freedAtMs: freedAtByRecord[e.key],
       );
     }
-    await historyDb.deleteFreeSpaceJournalEntries(toDeleteAssetIds);
+    await historyDb.deleteFreeSpaceJournalEntries(
+      toDeleteAssetIds,
+      runOutcomes: outcomes,
+    );
+    await historyDb.closeStaleAutoFreeRuns(
+      DateTime.now().millisecondsSinceEpoch,
+    );
     if (markDoneOnSuccess && toDeleteAssetIds.length == entries.length) {
       _journalRecoveredThisLaunch = true;
     }
@@ -712,10 +823,19 @@ class FreeSpaceService {
         handleCloudMissing,
     Future<void> Function()? refreshDriveBackupState,
     int? nowMs,
+    // A batch of the auto-free reminder, whose caller holds the lock.
+    FreeSpaceRun? autoRun,
   }) async {
     final outcomes = <FreeSpaceFileOutcome>[];
-    final run = Random.secure().nextInt(1 << 32).toRadixString(16);
+    final run = autoRun == null
+        ? Random.secure().nextInt(1 << 32).toRadixString(16)
+        : shortHash(autoRun.id);
     FreeSpaceResult? result;
+    if (autoRun == null &&
+        await FreeSpaceLock.isHeld(db ?? await HistoryDb.instance())) {
+      return _busy;
+    }
+    _releasing++;
     try {
       result = await _executeRelease(
         records,
@@ -740,13 +860,20 @@ class FreeSpaceService {
         handleCloudMissing: handleCloudMissing,
         refreshDriveBackupState: refreshDriveBackupState,
         nowMs: nowMs,
+        autoRun: autoRun,
       );
       return result;
     } finally {
-      final state = result == null ? 'error'
-          : result.unsupportedPlatform ? 'unsupported'
-          : result.cancelled || result.userCancelled ? 'cancelled'
-          : result.totalCandidates == 0 ? 'empty' : 'done';
+      _releasing--;
+      final state = result == null
+          ? 'error'
+          : result.unsupportedPlatform
+          ? 'unsupported'
+          : result.cancelled || result.userCancelled
+          ? 'cancelled'
+          : result.totalCandidates == 0
+          ? 'empty'
+          : 'done';
       _logResult(state, outcomes);
     }
   }
@@ -792,6 +919,7 @@ class FreeSpaceService {
         handleCloudMissing,
     Future<void> Function()? refreshDriveBackupState,
     int? nowMs,
+    FreeSpaceRun? autoRun,
   }) async {
     onProgress?.call(const FreeSpaceProgress(phase: FreeSpacePhase.checkingSupport));
     final deleteSvc = MediaDeleteService.instance;
@@ -1155,12 +1283,37 @@ class FreeSpaceService {
       final localSize = md5Res.size ?? c.file.size ?? 0;
       c.resolvedBytes = localSize > 0 ? localSize : (meta.size ?? 0);
       if (meta.size != null && localSize > 0 && meta.size != localSize) {
-        failedCandidates[c] = FreeSpaceSkipReason.sizeMismatch;
+        failedCandidates[c] = autoRun == null
+            ? FreeSpaceSkipReason.sizeMismatch
+            : localSize < meta.size!
+            ? 'local_smaller'
+            : 'local_larger';
         continue;
       }
       if (md5Res.md5!.trim().toLowerCase() != cloudMd5) {
-        failedCandidates[c] = FreeSpaceSkipReason.md5Mismatch;
+        failedCandidates[c] = autoRun == null
+            ? FreeSpaceSkipReason.md5Mismatch
+            : 'local_md5';
         continue;
+      }
+      if (autoRun != null) {
+        final expected = autoRun.expected[c.assetId];
+        if (expected == null ||
+            expected.driveFileId != c.driveFileId ||
+            expected.mediaId != c.file.mediaId ||
+            meta.size == null ||
+            localSize <= 0) {
+          failedCandidates[c] = FreeSpaceSkipReason.backupChanged;
+          continue;
+        }
+        if (expected.size != localSize) {
+          failedCandidates[c] = 'record_size';
+          continue;
+        }
+        if (expected.md5 != cloudMd5) {
+          failedCandidates[c] = 'record_md5';
+          continue;
+        }
       }
 
       onProgress?.call(
@@ -1174,8 +1327,9 @@ class FreeSpaceService {
 
     // Immediately hand off cloud_trashed / cloud_not_found assets to the
     // Drive backup coordinator so badges update and auto-backup re-queues
-    // them without waiting for the next reconcile pass.
-    if (cloudMissingAssets.isNotEmpty) {
+    // them without waiting for the next reconcile pass. A release by the
+    // reminder only reports: it never starts an upload.
+    if (autoRun == null && cloudMissingAssets.isNotEmpty) {
       final handoffFn =
           handleCloudMissing ?? DriveUploadService.handleCloudMissing;
       Map<String, String> handoffActions;
@@ -1342,161 +1496,213 @@ class FreeSpaceService {
     var cancelled = false;
     final freedAtTimestamp = nowMs ?? DateTime.now().millisecondsSinceEpoch;
 
-    for (var bIdx = 0; bIdx < batches.length; bIdx++) {
-      if (cancelToken?.isCancelled == true) {
-        cancelled = true;
-        break;
-      }
-      final batch = batches[bIdx];
-      final batchNum = bIdx + 1;
-
-      onProgress?.call(
-        FreeSpaceProgress(
-          phase: FreeSpacePhase.deletingBatch,
-          currentBatch: batchNum,
-          totalBatches: totalBatches,
-          completedBatches: completedBatches,
-        ),
-      );
-
-      // Album metadata is no longer available once the OS removes the file.
-      for (final c in batch) {
-        if (c.file.isImage || c.isLiveGroup) continue;
-        try {
-          final asset = await GalleryLocatorService.instance.getAssetByIdAsync(c.file.mediaId);
-          if (asset != null && asset.id == c.file.mediaId) {
-            await historyDb.saveVideoDuration(c.record, c.file, asset.videoDuration.inMilliseconds);
-          }
-        } catch (_) {
-          // A missing duration can be recovered later from Drive metadata.
-        }
-      }
-      if (cancelToken?.isCancelled == true) {
-        cancelled = true;
-        break;
-      }
-      // Write journal entries BEFORE initiating OS delete confirmation.
-      final journalEntries = <FreeSpaceJournalEntry>[
-        for (final c in batch)
-          FreeSpaceJournalEntry(
-            assetId: c.assetId,
-            mediaId: c.file.mediaId!,
-            driveFileId: c.driveFileId,
-            platform: c.record.platform,
-            postId: c.record.postId,
-            recordId: c.record.id!,
-            fileKey: c.fileKey,
-            freedAt: freedAtTimestamp,
-          ),
-      ];
-      await historyDb.insertFreeSpaceJournalEntries(journalEntries);
-
-      DevLog.write(
-        'FREE',
-        'delete_request batch=$batchNum/$totalBatches uris=${batch.length}',
-      );
-
-      final refs = <MediaRef>[
-        for (final c in batch)
-          MediaRef(mediaId: c.file.mediaId!, isImage: c.file.isImage),
-      ];
-      MediaDeleteOutcome deleteOutcome;
-      try {
-        deleteOutcome = await deleteFn(refs);
-      } catch (_) {
-        deleteOutcome = MediaDeleteOutcome(
-          approved: false,
-          requested: refs.length,
+    // From here on files can go. A batch of the reminder runs under the lock
+    // its caller holds.
+    FreeSpaceLock? lock;
+    if (autoRun == null) {
+      lock = await FreeSpaceLock.acquire(historyDb, 'manual');
+      if (lock == null) return _busy;
+    }
+    try {
+      if (lock?.takenOver ?? false) {
+        await _runRecoverJournal(
+          db: historyDb,
+          isMediaPresent: isMediaPresent,
+          markDoneOnSuccess: false,
         );
-      }
-
-      if (!deleteOutcome.approved) {
-        await historyDb.deleteFreeSpaceJournalEntries(
-          batch.map((c) => c.assetId),
-        );
-        for (final c in batch) {
-          addSkip(
-            c.record,
-            c.file,
-            c.assetId,
-            FreeSpaceSkipReason.userCancelled,
+        if ((await historyDb.listFreeSpaceJournalEntries()).isNotEmpty) {
+          return const FreeSpaceResult(
+            unsupportedPlatform: true,
+            message: '上次释放还有文件待核对，请稍后再试',
           );
         }
-        DevLog.write(
-          'FREE',
-          'delete_result batch=$batchNum/$totalBatches approved=false freed=0 still_present=0',
-        );
-        userCancelled = true;
-        break;
       }
-
-      completedBatches++;
-      onProgress?.call(
-        FreeSpaceProgress(
-          phase: FreeSpacePhase.rescanning,
-          currentBatch: batchNum,
-          totalBatches: totalBatches,
-          completedBatches: completedBatches,
-        ),
-      );
-
-      try {
-        await rescanFn();
-      } catch (_) {}
-
-      final freedByRecord = <int, Map<String, String>>{};
-      var batchFreed = 0;
-      var batchStillPresent = 0;
-      final confirmed = <String>[];
-
-      for (final c in batch) {
-        final presence = await probe(c.file.mediaId!, afterDelete: true);
-        if (presence == ReleasePresence.unknown) {
-          addSkip(c.record, c.file, c.assetId, FreeSpaceSkipReason.albumUnknown);
-          continue;
+      for (var bIdx = 0; bIdx < batches.length; bIdx++) {
+        if (cancelToken?.isCancelled == true) {
+          cancelled = true;
+          break;
         }
-        confirmed.add(c.assetId);
-        if (presence == ReleasePresence.absent) {
-          freedByRecord.putIfAbsent(c.record.id!, () => {})[c.fileKey] =
-              c.driveFileId;
-          batchFreed++;
-          freedCount++;
-          freedBytes += c.resolvedBytes;
-          outcomes.add(
-            FreeSpaceFileOutcome(
+        final batch = batches[bIdx];
+        final batchNum = bIdx + 1;
+
+        onProgress?.call(
+          FreeSpaceProgress(
+            phase: FreeSpacePhase.deletingBatch,
+            currentBatch: batchNum,
+            totalBatches: totalBatches,
+            completedBatches: completedBatches,
+          ),
+        );
+
+        // Album metadata is no longer available once the OS removes the file.
+        for (final c in batch) {
+          if (c.file.isImage || c.isLiveGroup) continue;
+          try {
+            final asset = await GalleryLocatorService.instance
+                .getAssetByIdAsync(c.file.mediaId);
+            if (asset != null && asset.id == c.file.mediaId) {
+              await historyDb.saveVideoDuration(
+                c.record,
+                c.file,
+                asset.videoDuration.inMilliseconds,
+              );
+            }
+          } catch (_) {
+            // A missing duration can be recovered later from Drive metadata.
+          }
+        }
+        if (cancelToken?.isCancelled == true) {
+          cancelled = true;
+          break;
+        }
+        // Write journal entries BEFORE initiating OS delete confirmation.
+        final journalEntries = <FreeSpaceJournalEntry>[
+          for (final c in batch)
+            FreeSpaceJournalEntry(
               assetId: c.assetId,
-              postKey: c.record.postKey,
+              mediaId: c.file.mediaId!,
+              driveFileId: c.driveFileId,
+              platform: c.record.platform,
+              postId: c.record.postId,
               recordId: c.record.id!,
               fileKey: c.fileKey,
-              freed: true,
-              bytes: c.resolvedBytes,
+              freedAt: freedAtTimestamp,
+              runId: autoRun?.id,
+              groupKey: autoRun == null ? null : c.groupKey,
+              source: autoRun == null ? null : 'auto',
+              batchNo: autoRun?.batchNo,
             ),
-          );
-        } else {
-          batchStillPresent++;
-          addSkip(
-            c.record,
-            c.file,
-            c.assetId,
-            FreeSpaceSkipReason.stillPresent,
+        ];
+        await historyDb.insertFreeSpaceJournalEntries(journalEntries);
+
+        DevLog.write(
+          'FREE',
+          'delete_request run=$run batch=${autoRun?.batchNo ?? batchNum}${autoRun == null ? '/$totalBatches' : ''} uris=${batch.length}',
+        );
+
+        final refs = <MediaRef>[
+          for (final c in batch)
+            MediaRef(mediaId: c.file.mediaId!, isImage: c.file.isImage),
+        ];
+        MediaDeleteOutcome deleteOutcome;
+        try {
+          deleteOutcome = await deleteFn(refs);
+        } catch (_) {
+          deleteOutcome = MediaDeleteOutcome(
+            approved: false,
+            requested: refs.length,
           );
         }
-      }
 
-      // Update history_db first, then remove journal entries.
-      for (final entry in freedByRecord.entries) {
-        await historyDb.markFilesFreed(
-          entry.key,
-          driveFileIdsByFileKey: entry.value,
-          freedAtMs: freedAtTimestamp,
+        if (!deleteOutcome.approved) {
+          await historyDb.deleteFreeSpaceJournalEntries(
+            batch.map((c) => c.assetId),
+            runOutcomes: {
+              if (autoRun != null)
+                for (final c in batch) c.assetId: 'user_cancelled',
+            },
+          );
+          for (final c in batch) {
+            addSkip(
+              c.record,
+              c.file,
+              c.assetId,
+              FreeSpaceSkipReason.userCancelled,
+            );
+          }
+          DevLog.write(
+            'FREE',
+            'delete_result batch=$batchNum/$totalBatches approved=false freed=0 still_present=0',
+          );
+          userCancelled = true;
+          break;
+        }
+
+        completedBatches++;
+        onProgress?.call(
+          FreeSpaceProgress(
+            phase: FreeSpacePhase.rescanning,
+            currentBatch: batchNum,
+            totalBatches: totalBatches,
+            completedBatches: completedBatches,
+          ),
+        );
+
+        try {
+          await rescanFn();
+        } catch (_) {}
+
+        final freedByRecord = <int, Map<String, String>>{};
+        var batchFreed = 0;
+        var batchStillPresent = 0;
+        final confirmed = <String>[];
+
+        for (final c in batch) {
+          final presence = await probe(c.file.mediaId!, afterDelete: true);
+          if (presence == ReleasePresence.unknown) {
+            addSkip(
+              c.record,
+              c.file,
+              c.assetId,
+              FreeSpaceSkipReason.albumUnknown,
+            );
+            continue;
+          }
+          confirmed.add(c.assetId);
+          if (presence == ReleasePresence.absent) {
+            freedByRecord.putIfAbsent(c.record.id!, () => {})[c.fileKey] =
+                c.driveFileId;
+            batchFreed++;
+            freedCount++;
+            freedBytes += c.resolvedBytes;
+            outcomes.add(
+              FreeSpaceFileOutcome(
+                assetId: c.assetId,
+                postKey: c.record.postKey,
+                recordId: c.record.id!,
+                fileKey: c.fileKey,
+                freed: true,
+                bytes: c.resolvedBytes,
+              ),
+            );
+          } else {
+            batchStillPresent++;
+            addSkip(
+              c.record,
+              c.file,
+              c.assetId,
+              FreeSpaceSkipReason.stillPresent,
+            );
+          }
+        }
+
+        // Update history_db first, then remove journal entries.
+        for (final entry in freedByRecord.entries) {
+          await historyDb.markFilesFreed(
+            entry.key,
+            driveFileIdsByFileKey: entry.value,
+            freedAtMs: freedAtTimestamp,
+          );
+        }
+        await historyDb.deleteFreeSpaceJournalEntries(
+          confirmed,
+          runOutcomes: {
+            if (autoRun != null)
+              for (final c in batch)
+                c.assetId:
+                    freedByRecord[c.record.id!]?.containsKey(c.fileKey) ?? false
+                    ? 'freed'
+                    : 'still_present',
+          },
+        );
+
+        DevLog.write(
+          'FREE',
+          'delete_result batch=$batchNum/$totalBatches approved=true freed=$batchFreed still_present=$batchStillPresent',
         );
       }
-      await historyDb.deleteFreeSpaceJournalEntries(confirmed);
-
-      DevLog.write(
-        'FREE',
-        'delete_result batch=$batchNum/$totalBatches approved=true freed=$batchFreed still_present=$batchStillPresent',
-      );
+    } finally {
+      await lock?.release();
     }
 
     onProgress?.call(
@@ -1543,6 +1749,7 @@ class FreeSpaceService {
     bool Function(String assetId)? isRestoringAsset,
     Future<Set<String>> Function()? loadActiveDownloadKeys,
     int? nowMs,
+    Set<int>? onlyRecordIds,
   }) async {
     final sw = Stopwatch()..start();
     final historyDb = db ?? await HistoryDb.instance();
@@ -1597,6 +1804,7 @@ class FreeSpaceService {
       }
       final record = records[idx];
       if (record.id == null || record.isDeleted) continue;
+      if (onlyRecordIds != null && !onlyRecordIds.contains(record.id)) continue;
 
       for (final f in record.files) {
         if (f.freedAt != null) {

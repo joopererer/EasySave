@@ -927,6 +927,8 @@ object DriveUploadChannels {
                                         "size" to meta.size,
                                         "md5Checksum" to meta.md5Checksum,
                                         "httpCode" to meta.httpCode,
+                                        "createdTime" to meta.createdTime,
+                                        "modifiedTime" to meta.modifiedTime,
                                     )
                                 }
                             }
@@ -957,14 +959,21 @@ object DriveUploadChannels {
                             val digest = MessageDigest.getInstance("MD5")
                             val buf = ByteArray(64 * 1024)
                             var totalBytes = 0L
+                            val marker = ProvenanceMarker()
                             while (true) {
                                 val n = stream.read(buf)
                                 if (n <= 0) break
                                 digest.update(buf, 0, n)
+                                marker.read(buf, n)
                                 totalBytes += n
                             }
                             val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes, "sidecarRequired" to info.sidecarRequired)
+                            mapOf(
+                                "ok" to true, "md5" to hex, "size" to totalBytes,
+                                "sidecarRequired" to info.sidecarRequired,
+                                "modifiedAt" to info.modifiedAt,
+                                "hasProvenance" to marker.found(),
+                            )
                         } ?: mapOf("ok" to false, "reason" to "open_failed")
                     } catch (_: Throwable) {
                         mapOf("ok" to false, "reason" to "read_failed")

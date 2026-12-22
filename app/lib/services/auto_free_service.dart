@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 
 import '../core/dev_log.dart';
 import 'download_manager.dart';
@@ -27,6 +28,12 @@ class AutoFreeRule {
     this.revision = 0,
   });
 
+  /// Debug builds and `-dev` packages. Only they offer 0 saved days, so test
+  /// posts can be released at once; elsewhere a stored 0 reads as 90.
+  static bool development = kDebugMode;
+
+  static List<int> get savedDayChoices => [if (development) 0, 30, 90, 180];
+
   final bool enabled, weekly, lowSpace, chargingWifi;
   final String thresholdUnit;
   final double thresholdValue;
@@ -39,7 +46,11 @@ class AutoFreeRule {
     chargingWifi: row?['charging_wifi_enabled'] != 0,
     thresholdUnit: row?['threshold_unit'] as String? ?? 'percent',
     thresholdValue: (row?['threshold_value'] as num?)?.toDouble() ?? 10,
-    savedDays: row?['saved_days'] as int? ?? 90,
+    savedDays: switch (row?['saved_days']) {
+      0 when !development => 90,
+      final int days => days,
+      _ => 90,
+    },
     backupDays: row?['backup_days'] as int? ?? 7,
     revision: row?['revision'] as int? ?? 0,
   );
@@ -77,7 +88,7 @@ class AutoFreeRule {
   );
 
   bool get valid =>
-      [30, 90, 180].contains(savedDays) &&
+      savedDayChoices.contains(savedDays) &&
       backupDays >= 0 &&
       backupDays <= 365 &&
       thresholdValue.isFinite &&
@@ -97,11 +108,21 @@ class AutoFreeScanResult {
     this.items = const [],
     this.runId,
     this.completed = true,
-  });
+    this.blocked = const [],
+    this.assets = const [],
+    this.dependencies = const [],
+    this.accountKey,
+    this.revision = 0,
+  }) : cause = null;
 
   /// The account, the rule or the backup switch changed: nothing was checked.
-  const AutoFreeScanResult.invalidated()
-    : groups = 0,
+  const AutoFreeScanResult.invalidated(this.cause)
+    : blocked = const [],
+      assets = const [],
+      dependencies = const [],
+      accountKey = null,
+      revision = 0,
+      groups = 0,
       files = 0,
       bytes = 0,
       newlyVerified = 0,
@@ -118,9 +139,40 @@ class AutoFreeScanResult {
   final int unverified;
   final String? runId;
   final bool completed;
+
+  /// Why nothing was checked: `disconnected`, `account_changed`,
+  /// `backup_off`, `rule_changed` or `cancelled`.
+  final String? cause;
+
+  /// Items whose files differ from their backup. Never released.
+  final List<AutoFreeBlockedItem> blocked;
+
+  /// The backup record of every file in [items], and of what restoring them
+  /// needs besides (post data, live-photo sidecar).
+  final List<Map<String, Object?>> assets, dependencies;
+  final String? accountKey;
+  final int revision;
   int get posts => {for (final entry in items) entry.record.postKey}.length;
   final List<({HistoryRecord record, FreeSpaceCandidateItem item})> items;
 }
+
+typedef AutoFreeBlockedItem = ({
+  HistoryRecord record,
+  FreeSpaceCandidateItem item,
+  String reason,
+});
+
+/// Codes of [AutoFreeScanResult.blocked] in words.
+String autoFreeBlockedReason(String code) => switch (code) {
+  'local_smaller' => '本地文件比云端备份小，可能被相册的“优化存储空间”替换成了压缩版',
+  'local_larger' => '本地文件比云端备份大，可能在备份后被修改过',
+  'local_md5' || 'size_mismatch' || 'md5_mismatch' => '本地文件已被修改，与云端备份不一致',
+  'record_size' || 'record_md5' || 'backup_changed' => '云端备份与备份记录不一致',
+  'cloud_not_found' => '云端备份不存在',
+  'cloud_trashed' => '云端备份已移入回收站',
+  'sidecar_missing' || 'live_pair_incomplete' => '实况照片的部分文件尚未备份',
+  _ => '无法读取本地文件',
+};
 
 /// What the app shows about the reminder without scanning.
 class AutoFreeStatus {
@@ -193,6 +245,9 @@ class AutoFreeService {
   final Future<MediaMd5Result> Function(String) _md5Loader;
   final int Function() _clock;
   bool _scanning = false;
+
+  /// How far the current check got, for the failure log.
+  String stage = 'idle';
 
   static Future<bool> _defaultBackupEnabled() async =>
       (await AppSettings.load()).driveAutoBackup;
@@ -274,14 +329,16 @@ class AutoFreeService {
   Future<bool> isCurrent(String account, int revision, HistoryDb db) =>
       _current(account, revision, db);
 
-  Future<bool> _current(String account, int revision, HistoryDb db) async {
+  Future<bool> _current(String account, int revision, HistoryDb db) async =>
+      await _changed(account, revision, db) == null;
+
+  Future<String?> _changed(String account, int revision, HistoryDb db) async {
     final auth = await _authLoader();
+    if (!connected(auth)) return 'disconnected';
+    if (auth.accountKey != account) return 'account_changed';
+    if (!await _backupEnabled()) return 'backup_off';
     final rule = AutoFreeRule.fromRow(await db.loadAutoFreeRule(account));
-    return connected(auth) &&
-        auth.accountKey == account &&
-        await _backupEnabled() &&
-        rule.enabled &&
-        rule.revision == revision;
+    return rule.enabled && rule.revision == revision ? null : 'rule_changed';
   }
 
   Future<AutoFreeScanResult> scan({
@@ -300,19 +357,36 @@ class AutoFreeService {
     Future<bool> Function()? mayVerify,
     bool Function()? cancelled,
     int triggers = 0,
+    // A release looks at its own groups again, without replacing the
+    // stored candidates.
+    Map<int, Set<String>>? only,
   }) async {
     if (_scanning) throw StateError('scan already running');
     _scanning = true;
+    final foreground = HistoryDb.engine != 'auto_free' && only == null;
+    if (foreground) await AutoFreeScheduler.foregroundCheck(true);
     try {
+      stage = 'precondition';
+      _mismatches.clear();
       final db = historyDb ?? await HistoryDb.instance();
       final auth = await _authLoader();
-      if (!connected(auth)) return const AutoFreeScanResult.invalidated();
+      if (!connected(auth)) {
+        return const AutoFreeScanResult.invalidated('disconnected');
+      }
       final account = auth.accountKey!;
       final rule = AutoFreeRule.fromRow(await db.loadAutoFreeRule(account));
-      if (!rule.valid || !await _current(account, rule.revision, db)) {
-        return const AutoFreeScanResult.invalidated();
+      Future<AutoFreeScanResult?> invalid() async {
+        final cause = await _changed(account, rule.revision, db);
+        return cause == null ? null : AutoFreeScanResult.invalidated(cause);
       }
+
+      if (!rule.valid) {
+        return const AutoFreeScanResult.invalidated('rule_changed');
+      }
+      if (await invalid() case final result?) return result;
       final now = nowMs ?? _clock();
+      stage = 'candidates';
+      final marks = await db.autoFreeBlocked(account);
       final jobs = await _snapshotLoader();
       final byAsset = {for (final job in jobs) job.assetId: job};
       final activePosts = await _activePostLoader();
@@ -331,11 +405,16 @@ class AutoFreeService {
         isMediaPresent: _presenceProbe,
         isRestoringAsset: restoring,
         loadActiveDownloadKeys: () async => {},
+        onlyRecordIds: only?.keys.toSet(),
       );
+      stage = 'evidence';
       var groups = 0, files = 0, bytes = 0, verified = 0;
       var confirmed = 0, processed = 0, unverified = 0;
       final items = <({HistoryRecord record, FreeSpaceCandidateItem item})>[];
-      final found = <Map<String, Object?>>[];
+      final found = <Map<String, Object?>>[], needed = <Map<String, Object?>>[];
+      final blocked = <AutoFreeBlockedItem>[];
+      final blockedRows = <Map<String, Object?>>[];
+      final cleared = <String>{};
       // A limited check starts somewhere else each time, so posts that keep
       // failing cannot use up every run.
       final posts = candidates.posts;
@@ -344,7 +423,7 @@ class AutoFreeService {
           : Random().nextInt(posts.length);
       for (final post in posts.skip(first).followedBy(posts.take(first))) {
         if (cancelled?.call() ?? false) {
-          return const AutoFreeScanResult.invalidated();
+          return const AutoFreeScanResult.invalidated('cancelled');
         }
         final record = post.record;
         if (activePosts.contains(record.postKey) ||
@@ -368,12 +447,11 @@ class AutoFreeService {
           continue;
         }
         for (final item in post.items) {
+          final groupKey = '${record.postKey}#${item.itemIndex}';
+          if (only != null && !only[record.id]!.contains(groupKey)) continue;
           onProgress?.call(processed, candidates.totalItems);
           processed++;
-          if (!await _current(account, rule.revision, db)) {
-            return const AutoFreeScanResult.invalidated();
-          }
-          final groupKey = '${record.postKey}#${item.itemIndex}';
+          if (await invalid() case final result?) return result;
           if (await db.autoFreeRestoreProtected(account, groupKey, now)) {
             continue;
           }
@@ -397,6 +475,40 @@ class AutoFreeService {
                     j.state != DriveBackupState.done ||
                     (j.driveFileId?.isEmpty ?? true),
               )) {
+            continue;
+          }
+          void block(String reason) {
+            blocked.add((record: record, item: item, reason: reason));
+            for (final entry in media.entries) {
+              blockedRows.add({
+                'group_key': groupKey,
+                'record_id': record.id,
+                'item_index': item.itemIndex,
+                'asset_id': entry.key,
+                'media_id': entry.value.mediaId,
+                'drive_file_id': byAsset[entry.key]!.driveFileId,
+                'selected': 0,
+                'outcome': 'skipped',
+                'reason_code': reason,
+              });
+            }
+          }
+
+          // Differed from the backup the last time both were read.
+          final mark = media.entries
+              .map((e) {
+                final row = marks[e.key];
+                return row != null &&
+                        row['media_id'] == e.value.mediaId &&
+                        row['drive_file_id'] == byAsset[e.key]!.driveFileId
+                    ? row['reason_code'] as String
+                    : null;
+              })
+              .nonNulls
+              .firstOrNull;
+          if (mark != null && mayVerify != null && !await mayVerify()) {
+            unverified++;
+            block(mark);
             continue;
           }
           final evidence = <Map<String, Object?>>[];
@@ -496,22 +608,31 @@ class AutoFreeService {
             continue;
           }
           if (!allKnown) continue;
-          if (evidence.any((row) => row['verified_success_at'] == null)) {
+          if (mark != null ||
+              evidence.any((row) => row['verified_success_at'] == null)) {
             if (mayVerify != null && !await mayVerify()) {
               unverified++;
               continue;
             }
-            if (!await _verify(
+            final problem = await _verify(
               dependencies,
               media,
               evidence,
               isLive: item.isLive,
-            )) {
+            );
+            if (problem != null) {
+              // Offline says nothing about the files: keep what was known.
+              if (problem != 'cloud_error') {
+                block(problem);
+              } else if (mark != null) {
+                block(mark);
+              } else {
+                unverified++;
+              }
               continue;
             }
-            if (!await _current(account, rule.revision, db)) {
-              return const AutoFreeScanResult.invalidated();
-            }
+            if (mark != null) cleared.add(groupKey);
+            if (await invalid() case final result?) return result;
             final verifiedAt = _clock();
             // Legacy evidence is committed only once every dependency passed.
             for (final row in evidence) {
@@ -524,7 +645,7 @@ class AutoFreeService {
             rule.revision,
             evidence,
           )) {
-            return const AutoFreeScanResult.invalidated();
+            return const AutoFreeScanResult.invalidated('rule_changed');
           }
           confirmed++;
           final savedCutoff = now - rule.savedDays * day;
@@ -543,7 +664,10 @@ class AutoFreeService {
           items.add((record: record, item: item));
           for (final row in evidence) {
             final file = media[row['asset_id']];
-            if (file == null) continue;
+            if (file == null) {
+              needed.add({...row, 'group_key': groupKey});
+              continue;
+            }
             found.add({
               'group_key': groupKey,
               'record_id': record.id,
@@ -559,12 +683,14 @@ class AutoFreeService {
           }
         }
       }
-      if (!await _current(account, rule.revision, db)) {
-        return const AutoFreeScanResult.invalidated();
+      if (await invalid() case final result?) return result;
+      stage = 'save';
+      if (only == null) {
+        await db.recordAutoFreeScan(account, rule.revision, _clock());
+        await db.clearAutoFreeBlocked(account, cleared);
       }
-      await db.recordAutoFreeScan(account, rule.revision, _clock());
       // A simulated clock must not leave candidates that are not due.
-      final runId = nowMs != null
+      final runId = nowMs != null || only != null
           ? null
           : await db.saveAutoFreeCandidates(
               account,
@@ -574,13 +700,15 @@ class AutoFreeService {
               at: _clock(),
               groups: groups,
               bytes: bytes,
-              items: found,
+              items: [...found, ...blockedRows],
             );
       onProgress?.call(processed, candidates.totalItems);
       DevLog.write(
         'FREE',
         'scan_end account_hash=${DevLog.shortHash(account)} '
-            'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified unverified=$unverified',
+            'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified unverified=$unverified'
+            '${_reasonCounts(blocked)}'
+            '${_mismatches.isEmpty ? '' : ' mismatch=${_mismatches.entries.map((e) => '${e.key}:${e.value}').join(',')}'}',
       );
       return AutoFreeScanResult(
         groups,
@@ -591,9 +719,15 @@ class AutoFreeService {
         unverified: unverified,
         items: List.unmodifiable(items),
         runId: runId,
+        blocked: List.unmodifiable(blocked),
+        assets: List.unmodifiable(found),
+        dependencies: List.unmodifiable(needed),
+        accountKey: account,
+        revision: rule.revision,
       );
     } finally {
       _scanning = false;
+      if (foreground) await AutoFreeScheduler.foregroundCheck(false);
     }
   }
 
@@ -601,7 +735,45 @@ class AutoFreeService {
       file?.size ??
       (job.expectedSize > 0 ? job.expectedSize : job.uploadedBytes);
 
-  Future<bool> _verify(
+  /// Files that differ from their backup, by kind, for the log of a check.
+  final _mismatches = <String, int>{};
+
+  /// Was the file changed after it was uploaded?
+  static String _modified(MediaMd5Result local, DriveFileMetadata cloud) {
+    final at = local.modifiedAt;
+    if (at == null || cloud.createdAt == null) return 'time_unknown';
+    if (at <= cloud.createdAt!) return 'before_upload';
+    return at > (cloud.modifiedAt ?? cloud.createdAt!)
+        ? 'after_upload'
+        : 'time_unclear';
+  }
+
+  /// Adding source information to old files leaves no record of its own. It
+  /// shows as such information in a file that changed well after it was saved.
+  static String _provenance(MediaMd5Result local, HistoryFile file) {
+    if (local.hasProvenance == null) return 'source_unknown';
+    if (!local.hasProvenance!) return 'source_none';
+    final at = local.modifiedAt;
+    if (at == null || file.savedAt <= 0) return 'source_unknown';
+    return at > file.savedAt + 10 * Duration.millisecondsPerMinute
+        ? 'source_added_later'
+        : 'source_at_save';
+  }
+
+  /// ` blocked=local_smaller:9,record_md5:2`, or nothing.
+  static String _reasonCounts(List<AutoFreeBlockedItem> blocked) {
+    final counts = <String, int>{};
+    for (final entry in blocked) {
+      counts.update(entry.reason, (n) => n + 1, ifAbsent: () => 1);
+    }
+    return counts.isEmpty
+        ? ''
+        : ' blocked=${counts.entries.map((e) => '${e.key}:${e.value}').join(',')}';
+  }
+
+  /// Compares phone, Drive and backup record. Null when all agree, otherwise
+  /// what differs.
+  Future<String?> _verify(
     List<DriveUploadJobStatus> dependencies,
     Map<String, HistoryFile> media,
     List<Map<String, Object?>> evidence, {
@@ -618,30 +790,48 @@ class AutoFreeService {
         final expected = evidence.firstWhere(
           (row) => row['asset_id'] == job.assetId,
         );
-        if (meta == null ||
-            !meta.ok ||
-            meta.trashed ||
-            meta.size != expected['size'] ||
-            meta.md5Checksum?.toLowerCase() != expected['md5']) {
-          return false;
+        if (meta == null) return 'cloud_error';
+        if (meta.trashed || meta.status == 'cloud_trashed') {
+          return 'cloud_trashed';
         }
+        if (!meta.ok) {
+          return meta.status == 'cloud_not_found'
+              ? 'cloud_not_found'
+              : 'cloud_error';
+        }
+        final cloudMd5 = meta.md5Checksum?.toLowerCase();
         if (file != null) {
           final local = await _md5Loader(file.mediaId!);
-          if (!local.ok ||
-              local.size != meta.size ||
-              local.md5?.toLowerCase() != meta.md5Checksum?.toLowerCase() ||
-              ((local.sidecarRequired == true ||
-                      (isLive &&
-                          file.isImage &&
-                          local.sidecarRequired != false)) &&
-                  !dependencies.any((d) => d.role == 'xmp'))) {
-            return false;
+          if (!local.ok) return 'local_unreadable';
+          final size = local.size, cloudSize = meta.size;
+          if (size == null || cloudSize == null) return 'local_unreadable';
+          final differs = size < cloudSize
+              ? 'local_smaller'
+              : size > cloudSize
+              ? 'local_larger'
+              : local.md5?.toLowerCase() != cloudMd5
+              ? 'local_md5'
+              : null;
+          if (differs != null) {
+            _mismatches.update(
+              '$differs/${_modified(local, meta)}/${_provenance(local, file)}',
+              (n) => n + 1,
+              ifAbsent: () => 1,
+            );
+            return differs;
+          }
+          if ((local.sidecarRequired == true ||
+                  (isLive && file.isImage && local.sidecarRequired != false)) &&
+              !dependencies.any((d) => d.role == 'xmp')) {
+            return 'sidecar_missing';
           }
         }
+        if (meta.size != expected['size']) return 'record_size';
+        if (cloudMd5 != expected['md5']) return 'record_md5';
       }
-      return true;
+      return null;
     } catch (_) {
-      return false;
+      return 'cloud_error';
     }
   }
 }

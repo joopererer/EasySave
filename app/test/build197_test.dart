@@ -455,8 +455,15 @@ void main() {
       expect(find.textContaining('约 1.2 GB'), findsOneWidget);
       expect(find.text('标题'), findsOneWidget);
       expect(find.text('小林 · 小红书'), findsOneWidget);
-      expect(find.byType(FilledButton), findsNothing);
-      expect(find.byType(Checkbox), findsNothing);
+      // Releasing is possible since 198, but nothing is selected at first.
+      expect(
+        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull,
+      );
+      expect(
+        tester.widgetList<Checkbox>(find.byType(Checkbox)).map((c) => c.value),
+        [false, false],
+      );
     });
 
     testWidgets('summary row: state, last check and candidates', (

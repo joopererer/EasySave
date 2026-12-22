@@ -791,6 +791,8 @@ class DriveFileMetadata {
     this.size,
     this.md5Checksum,
     this.httpCode,
+    this.createdAt,
+    this.modifiedAt,
   });
 
   final String fileId;
@@ -801,6 +803,10 @@ class DriveFileMetadata {
   final String? md5Checksum;
   final int? httpCode;
 
+  /// When Drive got the file, and when it last changed there (epoch ms). An
+  /// upload can replace the content in place, so the last upload was between.
+  final int? createdAt, modifiedAt;
+
   factory DriveFileMetadata.fromMap(Map<Object?, Object?> map) {
     return DriveFileMetadata(
       fileId: map['fileId'] as String? ?? '',
@@ -810,9 +816,14 @@ class DriveFileMetadata {
       size: (map['size'] as num?)?.toInt(),
       md5Checksum: map['md5Checksum'] as String?,
       httpCode: (map['httpCode'] as num?)?.toInt(),
+      createdAt: _epoch(map['createdTime']),
+      modifiedAt: _epoch(map['modifiedTime']),
     );
   }
 }
+
+int? _epoch(Object? time) =>
+    DateTime.tryParse(time as String? ?? '')?.millisecondsSinceEpoch;
 
 class MediaMd5Result {
   const MediaMd5Result({
@@ -821,8 +832,15 @@ class MediaMd5Result {
     this.md5,
     this.size,
     this.reason,
+    this.modifiedAt,
+    this.hasProvenance,
   });
 
+  /// The file's own modification time (epoch ms).
+  final int? modifiedAt;
+
+  /// Whether source information written by this app is in the file.
+  final bool? hasProvenance;
   final bool ok;
   final String? md5;
   final int? size;
@@ -837,6 +855,8 @@ class MediaMd5Result {
       md5: map['md5'] as String?,
       size: (map['size'] as num?)?.toInt(),
       reason: map['reason'] as String?,
+      modifiedAt: (map['modifiedAt'] as num?)?.toInt(),
+      hasProvenance: map['hasProvenance'] as bool?,
     );
   }
 }

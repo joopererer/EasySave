@@ -289,7 +289,7 @@ extension HistoryDbAutoFree on HistoryDb {
       'created_at': at,
       'estimated_bytes': bytes,
       'group_count': groups,
-      'file_count': items.length,
+      'file_count': items.where((i) => i['outcome'] != 'skipped').length,
     });
     final batch = txn.batch();
     for (final item in items) {
@@ -325,7 +325,7 @@ extension HistoryDbAutoFree on HistoryDb {
     final items = await _db.rawQuery(
       'SELECT i.record_id, i.media_id, i.size FROM auto_free_run_item i '
       'JOIN auto_free_schedule s ON s.pending_run_id = i.run_id '
-      'WHERE s.account_key = ?',
+      "WHERE s.account_key = ? AND COALESCE(i.outcome, '') != 'skipped'",
       [account],
     );
     if (items.isEmpty) return null;
@@ -366,7 +366,8 @@ extension HistoryDbAutoFree on HistoryDb {
     final row = (await _db.rawQuery(
       'SELECT notified_at, file_count, '
       '(SELECT COUNT(DISTINCT record_id) FROM auto_free_run_item i '
-      'WHERE i.run_id = r.run_id) AS posts FROM auto_free_run r '
+      "WHERE i.run_id = r.run_id AND COALESCE(i.outcome, '') != 'skipped') "
+      'AS posts FROM auto_free_run r '
       'WHERE account_key = ? AND notified_at IS NOT NULL '
       'ORDER BY notified_at DESC LIMIT 1',
       [account],
@@ -400,4 +401,211 @@ extension HistoryDbAutoFree on HistoryDb {
           [account, runId],
         );
       });
+
+  /// Files that failed a comparison with their backup, by asset. A row counts
+  /// only while the media and Drive ids are still the ones that were compared.
+  Future<Map<String, Map<String, Object?>>> autoFreeBlocked(
+    String account,
+  ) async => {
+    for (final row in await _db.rawQuery(
+      'SELECT i.asset_id, i.media_id, i.drive_file_id, i.reason_code '
+      'FROM auto_free_run_item i JOIN auto_free_run r ON r.run_id = i.run_id '
+      "WHERE r.account_key = ? AND i.outcome = 'skipped' "
+      "AND i.reason_code IN ('local_smaller', 'local_larger', 'local_md5', 'size_mismatch', "
+      "'md5_mismatch', 'record_size', 'record_md5', 'cloud_not_found', "
+      "'cloud_trashed', 'sidecar_missing', 'live_pair_incomplete', "
+      "'local_unreadable', 'md5_unavailable') ORDER BY r.created_at",
+      [account],
+    ))
+      row['asset_id'] as String: row,
+  };
+
+  /// A check compared these groups again: older reasons no longer apply.
+  Future<void> clearAutoFreeBlocked(String account, Set<String> groups) async {
+    if (groups.isEmpty) return;
+    await _db.transaction((txn) async {
+      for (final group in groups) {
+        await txn.rawUpdate(
+          'UPDATE auto_free_run_item SET reason_code = NULL '
+          "WHERE group_key = ? AND outcome = 'skipped' AND run_id IN "
+          '(SELECT run_id FROM auto_free_run WHERE account_key = ?)',
+          [group, account],
+        );
+      }
+    });
+  }
+
+  /// The selection the user confirmed. It never grows afterwards.
+  Future<String?> startAutoFreeRun(
+    String account,
+    int revision, {
+    required String ruleSnapshot,
+    required int at,
+    required int bytes,
+    required List<Map<String, Object?>> items,
+  }) => _db.transaction((txn) async {
+    if (!await _autoFreeRuleIs(txn, account, revision)) return null;
+    // Settled runs are history; the latest one is always kept.
+    await _deleteAutoFreeRuns(
+      txn,
+      'account_key = ? AND started_at IS NOT NULL AND finished_at < ? AND '
+      "status IN ('completed', 'partial', 'cancelled', 'failed')",
+      [account, at - 90 * Duration.millisecondsPerDay],
+    );
+    final id = '$at-${Random.secure().nextInt(1 << 32).toRadixString(16)}';
+    await txn.insert('auto_free_run', {
+      'run_id': id,
+      'account_key': account,
+      'rule_revision': revision,
+      'rule_snapshot': ruleSnapshot,
+      'trigger_mask': 0,
+      'status': 'running',
+      'created_at': at,
+      'started_at': at,
+      'estimated_bytes': bytes,
+      'group_count': {for (final item in items) item['group_key']}.length,
+      'file_count': items.length,
+    });
+    final batch = txn.batch();
+    for (final item in items) {
+      batch.insert('auto_free_run_item', {
+        ...item,
+        'run_id': id,
+        'selected': 1,
+      });
+    }
+    await batch.commit(noResult: true);
+    return id;
+  });
+
+  Future<void> settleAutoFreeItems(
+    String runId,
+    Map<String, ({String outcome, String? reason})> items,
+  ) => _db.transaction((txn) async {
+    final batch = txn.batch();
+    for (final entry in items.entries) {
+      batch.update(
+        'auto_free_run_item',
+        {'outcome': entry.value.outcome, 'reason_code': entry.value.reason},
+        where: 'run_id = ? AND asset_id = ?',
+        whereArgs: [runId, entry.key],
+      );
+    }
+    await batch.commit(noResult: true);
+  });
+
+  Future<List<Map<String, Object?>>> autoFreeRunItems(String runId) =>
+      _db.query('auto_free_run_item', where: 'run_id = ?', whereArgs: [runId]);
+
+  /// Counts the outcomes of [runId] and closes it. Items still waiting for the
+  /// journal keep it in `reconciling`.
+  Future<void> finishAutoFreeRun(String runId, int at, {String? stopped}) =>
+      _db.transaction((txn) async {
+        final items = await txn.query(
+          'auto_free_run_item',
+          where: 'run_id = ?',
+          whereArgs: [runId],
+        );
+        int count(Set<String?> outcomes) =>
+            items.where((i) => outcomes.contains(i['outcome'])).length;
+        final freed = count({'freed'});
+        final unknown = count({'requested', 'unknown'});
+        final skipped = count({
+          'skipped',
+          'user_cancelled',
+          'not_attempted',
+          null,
+        });
+        final failed = count({'still_present'});
+        await txn.update(
+          'auto_free_run',
+          {
+            'status': unknown > 0
+                ? 'reconciling'
+                : freed == items.length
+                ? 'completed'
+                : freed > 0
+                ? 'partial'
+                : stopped ?? 'failed',
+            'finished_at': at,
+            'freed_bytes': items
+                .where((i) => i['outcome'] == 'freed')
+                .fold<int>(0, (sum, i) => sum + (i['size'] as int? ?? 0)),
+            'skip_count': skipped,
+            'failure_count': failed,
+            'unknown_count': unknown,
+          },
+          where: 'run_id = ?',
+          whereArgs: [runId],
+        );
+      });
+
+  /// Runs a dead process left behind.
+  Future<void> closeStaleAutoFreeRuns(int at) async {
+    for (final row in await _db.query(
+      'auto_free_run',
+      columns: ['run_id'],
+      where: "status IN ('running', 'reconciling')",
+    )) {
+      final id = row['run_id'] as String;
+      final open = await _db.query(
+        'free_space_journal',
+        where: 'run_id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (open.isEmpty) await finishAutoFreeRun(id, at);
+    }
+  }
+
+  /// Takes the one lock every release shares. [takenOver] means its owner is
+  /// gone (another process whose lease ran out): settle the journal first.
+  Future<({bool acquired, bool takenOver})> lockFreeSpace({
+    required String owner,
+    required String source,
+    required String instance,
+    required int now,
+    required int leaseMs,
+  }) => _db.transaction((txn) async {
+    final row = (await txn.query('free_space_execution_lock')).firstOrNull;
+    if (row != null && _leased(row, now, leaseMs)) {
+      return (acquired: false, takenOver: false);
+    }
+    await txn.insert('free_space_execution_lock', {
+      'singleton': 1,
+      'owner_run_id': owner,
+      'source': source,
+      'owner_instance': instance,
+      'lease_until': now + leaseMs,
+      'heartbeat': now,
+      'phase': row == null ? 'running' : 'reconciling',
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    return (acquired: true, takenOver: row != null);
+  });
+
+  // A lease far in the future means the clock was set back.
+  bool _leased(Map<String, Object?> row, int now, int leaseMs) {
+    final until = row['lease_until'] as int;
+    return until > now && until <= now + 10 * leaseMs;
+  }
+
+  Future<bool> freeSpaceLocked(int now, int leaseMs) async {
+    final row = (await _db.query('free_space_execution_lock')).firstOrNull;
+    return row != null && _leased(row, now, leaseMs);
+  }
+
+  Future<bool> renewFreeSpaceLock(String owner, int now, int leaseMs) async =>
+      await _db.update(
+        'free_space_execution_lock',
+        {'lease_until': now + leaseMs, 'heartbeat': now, 'phase': 'running'},
+        where: 'owner_run_id = ?',
+        whereArgs: [owner],
+      ) ==
+      1;
+
+  Future<void> unlockFreeSpace(String owner) => _db.delete(
+    'free_space_execution_lock',
+    where: 'owner_run_id = ?',
+    whereArgs: [owner],
+  );
 }

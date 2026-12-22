@@ -1,0 +1,17 @@
+{
+  "description": "Redirects of r.rednote.com share links, read on 2026-12-22. Tokens and share identifiers are replaced.",
+  "cases": [
+    {
+      "input": "https://r.rednote.com/o/7dGMCYjZmoo",
+      "status": 302,
+      "location": "https://www.xiaohongshu.com/discovery/item/6b210dc1000000001003dc7a?app_platform=android&xsec_source=app_share&type=normal&xsec_token=example",
+      "canonical": "https://www.xiaohongshu.com/explore/6b210dc1000000001003dc7a"
+    },
+    {
+      "input": "https://r.rednote.com/o/5Lg7Q5bSFix",
+      "status": 302,
+      "location": "https://www.xiaohongshu.com/discovery/item/69e746430000000023006e3e?app_platform=android&xsec_source=app_share&type=normal&xsec_token=example",
+      "canonical": "https://www.xiaohongshu.com/explore/69e746430000000023006e3e"
+    }
+  ]
+}

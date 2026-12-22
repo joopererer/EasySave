@@ -401,11 +401,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
             ),
             const Divider(height: 1, indent: 16, endIndent: 16),
             heading('哪些内容可以释放', '需同时满足'),
-            days('保存满', _rule.savedDays, [
-              30,
-              90,
-              180,
-            ], (v) => _rule.copyWith(savedDays: v)),
+            days('保存满', _rule.savedDays, AutoFreeRule.savedDayChoices, (v) => _rule.copyWith(savedDays: v)),
             days('云端备份满', _rule.backupDays, [
               0,
               3,
@@ -469,7 +465,7 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
             ListTile(
               key: const Key('auto_free_preview_entry'),
               title: const Text('待释放内容'),
-              subtitle: const Text('查看已满足条件的帖子'),
+              subtitle: const Text('选择要释放的帖子'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => Navigator.of(context).push<void>(
                 MaterialPageRoute(

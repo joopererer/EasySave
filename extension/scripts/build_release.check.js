@@ -25,9 +25,17 @@ test('191 signature-only manifest passes the v1.18.0 APK schema; Origin remains 
   });
   assert.equal(oldConfig.status, 0, oldConfig.stderr);
   const previous = JSON.parse(oldConfig.stdout);
-  for (const id of ['xhs', 'instagram']) {
-    assert.deepEqual(payload.sites.find(site => site.id === id), previous.sites.find(site => site.id === id));
-  }
+  // 198 added the r.rednote.com share links; the rest is as in v1.18.0.
+  const added = value => value?.host?.domain === 'r.rednote.com' || value?.domain === 'r.rednote.com';
+  const without = value => Array.isArray(value)
+    ? value.filter(entry => !added(entry)).map(without)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, without(entry)]))
+      : value;
+  const site = (manifest, id) => manifest.sites.find(entry => entry.id === id);
+  assert.deepEqual(site(payload, 'instagram'), site(previous, 'instagram'));
+  assert.notDeepEqual(site(payload, 'xhs'), site(previous, 'xhs'));
+  assert.deepEqual(without(site(payload, 'xhs')), site(previous, 'xhs'));
   const x = payload.sites.find(site => site.id === 'x');
   assert.ok(x.load.endpointTemplate.includes('&{signature}'));
   x.load.headers.Origin = 'https://platform.twitter.com';

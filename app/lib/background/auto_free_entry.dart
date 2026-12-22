@@ -25,15 +25,19 @@ Future<void> autoFreeEntry() async {
     return null;
   });
   var ok = false;
+  var outcome = 'failed', stage = 'conditions';
+  AutoFreeChecker? checker;
   try {
-    Future<AutoFreeConditions> conditions() async =>
-        AutoFreeConditions.fromMap(
-          await channel.invokeMapMethod<Object?, Object?>('conditions') ??
-              const {},
-        );
+    Future<AutoFreeConditions> conditions() async => AutoFreeConditions.fromMap(
+      await channel.invokeMapMethod<Object?, Object?>('conditions') ?? const {},
+    );
+    AutoFreeRule.development =
+        await channel.invokeMethod<bool>('isDevelopment') ?? false;
     final phone = await conditions();
+    stage = 'open_database';
+    final db = await HistoryDb.instance();
     final clock = Stopwatch()..start();
-    final checker = AutoFreeChecker(
+    checker = AutoFreeChecker(
       service: AutoFreeService(
         backupEnabled: () async {
           final prefs = await SharedPreferences.getInstance();
@@ -50,7 +54,17 @@ Future<void> autoFreeEntry() async {
             if (!batch.isTerminal) '${batch.platform}:${batch.postId}',
         },
       ),
-      db: await HistoryDb.instance(),
+      db: db,
+      waitForForeground: () async {
+        var waited = false;
+        // The app reports its checks; a lost report must not hold this one.
+        for (var i = 0; i < 120 && !cancelled; i++) {
+          if (await channel.invokeMethod<bool>('foregroundBusy') != true) break;
+          waited = true;
+          await Future<void>.delayed(const Duration(seconds: 1));
+        }
+        return waited;
+      },
       mayVerify: () async =>
           !cancelled &&
           clock.elapsed < _verifyBudget &&
@@ -63,13 +77,18 @@ Future<void> autoFreeEntry() async {
           false,
       dismiss: () => channel.invokeMethod<void>('dismiss'),
     );
-    await checker.run(phone, cancelled: () => cancelled);
+    outcome = await checker.run(phone, cancelled: () => cancelled);
     ok = true;
   } catch (error) {
-    await DevLog.write('FREE', 'check_failed type=${error.runtimeType}');
+    stage = checker?.stage ?? stage;
+    outcome = 'error:$stage';
+    await DevLog.write(
+      'FREE',
+      'check_failed stage=$stage type=${error.runtimeType}${autoFreeErrorDetail(error)}',
+    );
   }
   try {
     await HistoryDb.closeOwnConnection();
   } catch (_) {}
-  await channel.invokeMethod<void>('done', ok);
+  await channel.invokeMethod<void>('done', {'ok': ok, 'outcome': outcome});
 }
