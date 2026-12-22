@@ -306,7 +306,11 @@ class _PreviewPageState extends State<PreviewPage> {
       _localAssets = assets;
       _localMotions = motions;
       _downloaded = assets.keys.toSet();
-      if (widget.preferMissing && !_selectionEdited) {
+      if (_post.items.length == 1) {
+        _order
+          ..clear()
+          ..add(0);
+      } else if (widget.preferMissing && !_selectionEdited) {
         _order
           ..clear()
           ..addAll([
@@ -336,6 +340,7 @@ class _PreviewPageState extends State<PreviewPage> {
   }
 
   void _toggle(int index) {
+    if (_post.items.length == 1) return;
     setState(() {
       _selectionEdited = true;
       if (_order.contains(index)) {
@@ -373,6 +378,7 @@ class _PreviewPageState extends State<PreviewPage> {
           showSave: true,
           selectedIndices: _order.toSet(),
           onSelectionChanged: (set) {
+            if (_post.items.length == 1 || !mounted) return;
             setState(() {
               _selectionEdited = true;
               _order.removeWhere((i) => !set.contains(i));
@@ -592,7 +598,7 @@ class _PreviewPageState extends State<PreviewPage> {
           ],
         ),
         actions: [
-          if (post.items.isNotEmpty)
+          if (post.items.length > 1)
             TextButton(
               onPressed: () {
                 setState(() {
@@ -657,14 +663,15 @@ class _PreviewPageState extends State<PreviewPage> {
                 final badge = _badgeFor(item);
                 final selectedIndex = _order.indexOf(index);
                 final selected = selectedIndex >= 0;
-                return GestureDetector(
-                  onTap: () => _viewFullscreen(index),
-                  onLongPress: () => _toggle(index),
-                  child: RepaintBoundary(
+                return RepaintBoundary(
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        Container(
+                        GestureDetector(
+                          key: ValueKey('preview_item_$index'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _viewFullscreen(index),
+                          child: Container(
                           decoration: BoxDecoration(
                             border: Border.all(
                               color: selected
@@ -691,9 +698,10 @@ class _PreviewPageState extends State<PreviewPage> {
                                   )
                                 : const ColoredBox(color: Colors.black12),
                           ),
+                          ),
                         ),
                         if (item.type == 'video' || item.type == 'live')
-                          const Center(
+                          const IgnorePointer(child: Center(
                             child: DecoratedBox(
                               decoration: BoxDecoration(
                                 color: Colors.black45,
@@ -708,11 +716,13 @@ class _PreviewPageState extends State<PreviewPage> {
                                 ),
                               ),
                             ),
-                          ),
-                        Positioned(
+                          )),
+                        if (post.items.length > 1) Positioned(
                           top: 6,
                           right: 6,
                           child: GestureDetector(
+                            key: ValueKey('preview_select_$index'),
+                            behavior: HitTestBehavior.opaque,
                             onTap: () => _toggle(index),
                             child: Container(
                               width: 28,
@@ -796,7 +806,7 @@ class _PreviewPageState extends State<PreviewPage> {
                               ),
                             ),
                           ),
-                        if (selected)
+                        if (selected && post.items.length > 1)
                           Positioned(
                             right: 6,
                             bottom: 6,
@@ -820,7 +830,6 @@ class _PreviewPageState extends State<PreviewPage> {
                           ),
                       ],
                     ),
-                  ),
                 );
               },
             ),

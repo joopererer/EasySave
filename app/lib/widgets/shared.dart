@@ -679,12 +679,26 @@ class ErrorCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(displayMessage, style: const TextStyle(fontSize: 14)),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(displayMessage, style: const TextStyle(fontSize: 14)),
+                ),
+                IconButton(
+                  key: const Key('parse_error_close'),
+                  tooltip: '关闭',
+                  icon: const Icon(Icons.close, size: 20),
+                  onPressed: () => onAction(ErrorAction.backHome),
+                ),
+              ],
+            ),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               children: [
-                if (copy.action != ErrorAction.goLogin || canLogin)
+                if (copy.action != ErrorAction.backHome &&
+                    (copy.action != ErrorAction.goLogin || canLogin))
                   FilledButton(
                     onPressed: () => onAction(copy.action),
                     child: Text(_actionLabel(copy.action)),

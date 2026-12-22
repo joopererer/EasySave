@@ -107,13 +107,21 @@ class SignedParserManifest {
 
 int compareAppVersions(String first, String second) {
   List<int> parts(String value) {
-    final core = value.split('+').first;
-    if (!RegExp(
-      r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$',
-    ).hasMatch(core)) {
+    final match = RegExp(
+      r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+      r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+      r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$',
+    ).firstMatch(value);
+    if (match == null ||
+        match.end != value.length ||
+        (match.group(4)?.split('.').any(RegExp(r'^0[0-9]+$').hasMatch) ??
+            false)) {
       throw const FormatException('manifest_version');
     }
-    return core.split('.').map(int.parse).toList();
+    // App capability thresholds compare the release core, even on dev builds.
+    return [
+      for (var index = 1; index <= 3; index++) int.parse(match.group(index)!),
+    ];
   }
 
   final a = parts(first), b = parts(second);

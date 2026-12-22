@@ -1,6 +1,58 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../services/preview_video.dart';
+
+/// A network preview is still being downloaded, or has stopped with a failure.
+class PreviewVideoLoadStatus extends StatelessWidget {
+  const PreviewVideoLoadStatus({
+    super.key,
+    this.progress,
+    this.error,
+    this.onRetry,
+  });
+
+  final PreviewTransferProgress? progress;
+  final String? error;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final transfer = progress;
+    final percent = transfer?.percent;
+    final label = percent != null
+        ? '加载中 $percent%'
+        : transfer == null
+        ? '正在加载…'
+        : '已加载 ${(transfer.receivedBytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (error == null) ...[
+              CircularProgressIndicator(
+                value: percent == null ? null : percent / 100,
+                color: Colors.white,
+              ),
+              const SizedBox(height: 12),
+              Text(label, style: const TextStyle(color: Colors.white)),
+            ] else ...[
+              Text(
+                error!,
+                style: const TextStyle(color: Colors.white),
+                textAlign: TextAlign.center,
+              ),
+              if (onRetry != null)
+                TextButton(onPressed: onRetry, child: const Text('重试')),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Shared full-screen controls. Dragging previews locally and commits one seek.
 class GalleryVideoControls extends StatefulWidget {

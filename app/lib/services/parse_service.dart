@@ -770,7 +770,12 @@ ParseOutcome validateParserResult(dynamic value, SiteDefinition site) {
     final code = error is Map
         ? error['code']?.toString() ?? 'INVALID_PAGE'
         : 'INVALID_PAGE';
-    _logParseCheck('MODULE_ERROR', site, expected: 'ok', actual: code);
+    // A structured failure is part of the parser ABI, not a result mismatch.
+    if (value['ok'] != false || error is! Map ||
+        error['code'] is! String || error['message'] is! String) {
+      _logParseCheck('MODULE_ERROR', site,
+          expected: 'structured_failure', actual: code);
+    }
     throw ParseFailure(
       code,
       error is Map ? error['message']?.toString() ?? '解析失败' : '解析失败',
@@ -970,6 +975,13 @@ String? sessionEntryUrl(SiteDefinition site, String targetUrl, dynamic guest) {
   if (template is! String || guest is! Map || guest['ok'] == true) return null;
   final error = guest['error'];
   if (error is! Map || !_sessionRetryCodes.contains(error['code'])) return null;
+  // The parser emits this exact message only for a confirmed suspension.
+  // A generic or empty tombstone may still be resolved by a logged-in page.
+  if (site.id == 'x' &&
+      error['code'] == ParseErrorCode.privateOrUnavailable &&
+      error['message'] == '作者账号已被暂停') {
+    return null;
+  }
   final uri = Uri.tryParse(targetUrl);
   final id = uri == null ? null : site.sourceId(uri);
   if (id == null || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(id)) return null;

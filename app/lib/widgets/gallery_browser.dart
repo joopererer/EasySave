@@ -31,6 +31,7 @@ import '../services/live_pairs.dart';
 import '../services/media_delete_service.dart';
 import '../services/preview_hd_cache.dart';
 import '../services/preview_video.dart';
+import '../services/media_request_policy.dart' show MediaPolicyException;
 import '../services/local_thumbnail_tiers.dart';
 import '../services/perf_trace.dart';
 import '../theme/app_theme.dart';
@@ -1735,7 +1736,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   // index), never by list position. Viewers that do not drive a selection
   // (history) start with nothing selected.
   late final Set<int> _selected = initialGallerySelection(
-    widget.selectedIndices,
+    widget.showSave && widget.items.length == 1
+        ? {widget.items.single.index}
+        : widget.selectedIndices,
   );
 
   /// A re-download or a delete is running; the buttons stay disabled.
@@ -2342,6 +2345,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   void _toggleSelect(int index) {
+    if (widget.showSave && _items.length == 1) return;
     setState(() {
       if (_selected.contains(index)) {
         _selected.remove(index);
@@ -2378,6 +2382,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   void _clearSelection() {
+    if (widget.showSave && _items.length == 1) return;
     if (_selected.isEmpty) return;
     setState(_selected.clear);
     widget.onSelectionChanged?.call(_selected);
@@ -2613,7 +2618,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                               widget.onRedownloadItems != null
                           ? () => _redownload({item.index})
                           : null,
-                      onToggleSelect: () => _toggleSelect(item.index),
+                      onToggleSelect: widget.showSave
+                          ? null
+                          : () => _toggleSelect(item.index),
                       onCheckDeletedSource: widget.onCheckDeletedSource == null
                           ? null
                           : () => widget.onCheckDeletedSource!(item),
@@ -2629,7 +2636,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                       onRecover: widget.onRecoverItem == null
                           ? null
                           : () => _triggerRecover(idx, item),
-                      selectionMode: _selectionMode,
+                      selectionMode: !widget.showSave && _selectionMode,
                       // Only the page in view prepares a live photo's motion
                       // clip, so the viewer never fetches two clips at once
                       // (v1.11 build 57).
@@ -2865,7 +2872,8 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                         // Selection tools: 全选 and 取消选择 only make sense once
                         // something is selected, and they belong next to the
                         // circle that starts the selection.
-                        if (_selectionMode) ...[
+                        if (_selectionMode &&
+                            (!widget.showSave || _items.length > 1)) ...[
                           _topTool(
                             key: const Key('select_all'),
                             label: '全选',
@@ -2880,7 +2888,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           ),
                         ],
                         // Checkbox
-                        Tooltip(
+                        if (!widget.showSave || _items.length > 1) Tooltip(
                           message: isSelected ? '取消选中' : '选中',
                           child: Semantics(
                             button: true,
@@ -3022,7 +3030,9 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                   // The strip is the fastest way to build a
                                   // selection: long-press ticks an item, and a
                                   // second long-press unticks it.
-                                  onLongPress: () => _toggleSelect(it.index),
+                                  onLongPress: widget.showSave
+                                      ? null
+                                      : () => _toggleSelect(it.index),
                                   child: Container(
                                     width: 44,
                                     height: 44,
@@ -3047,21 +3057,34 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                                           item: it,
                                           platform: widget.platform,
                                         ),
-                                        if (isSel)
+                                        if (isSel || widget.showSave)
                                           Positioned(
                                             top: 2,
                                             right: 2,
-                                            child: Container(
-                                              width: 12,
-                                              height: 12,
-                                              decoration: const BoxDecoration(
-                                                color: Color(0xFFFF2442),
-                                                shape: BoxShape.circle,
-                                              ),
-                                              child: const Icon(
-                                                Icons.check,
-                                                color: Colors.white,
-                                                size: 9,
+                                            child: GestureDetector(
+                                              key: widget.showSave
+                                                  ? ValueKey('preview_thumb_select_${it.index}')
+                                                  : null,
+                                              onTap: widget.showSave
+                                                  ? () => _toggleSelect(it.index)
+                                                  : null,
+                                              child: Container(
+                                                width: widget.showSave ? 20 : 12,
+                                                height: widget.showSave ? 20 : 12,
+                                                decoration: BoxDecoration(
+                                                  color: isSel
+                                                      ? const Color(0xFFFF2442)
+                                                      : Colors.black54,
+                                                  shape: BoxShape.circle,
+                                                  border: widget.showSave && !isSel
+                                                      ? Border.all(color: Colors.white70)
+                                                      : null,
+                                                ),
+                                                child: isSel ? Icon(
+                                                  Icons.check,
+                                                  color: Colors.white,
+                                                  size: widget.showSave ? 14 : 9,
+                                                ) : null,
                                               ),
                                             ),
                                           ),
@@ -3771,8 +3794,15 @@ class _ThumbnailImage extends StatelessWidget {
   }
 }
 
+typedef GalleryNetworkPreview = Future<VideoPlayerController> Function(
+  String url,
+  String platform, {
+  MediaItem? item,
+});
+final GalleryNetworkPreview _defaultGalleryNetworkPreview =
+    networkPreviewController;
 @visibleForTesting
-var galleryNetworkPreview = networkPreviewController;
+GalleryNetworkPreview galleryNetworkPreview = _defaultGalleryNetworkPreview;
 
 const _downloadToPlay = '下载到本机后可播放';
 
@@ -3857,6 +3887,9 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   bool _redownloading = false;
   bool _isNotFound = false;
   String? _error;
+  bool _videoLoading = false;
+  bool _canRetryVideo = false;
+  PreviewTransferProgress? _transferProgress;
 
   /// A motion clip prepared while this page rested (v1.11 build 57).
   LiveMotion? _liveClip;
@@ -4101,7 +4134,18 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   }
 
   Future<void> _initVideo({bool retried = false}) async {
+    if (_videoLoading) return;
+    _videoLoading = true;
+    if (_error != null) {
+      setState(() {
+        _error = null;
+        _canRetryVideo = false;
+        _transferProgress = null;
+      });
+    }
     final it = widget.item;
+    var networkAttempt = false;
+    VideoPlayerController? loadingController;
     try {
       VideoPlayerController controller;
       // A still can never be played as a video. The row's asset must be a
@@ -4121,13 +4165,21 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           throw const FileSystemException('LOCAL_VIDEO_MISSING');
         }
         final targetUrl = it.videoUrl ?? it.url;
-        controller = await galleryNetworkPreview(
-          targetUrl,
-          widget.platform,
-          item: it.toMediaItem(),
-        );
+        networkAttempt = true;
+        final item = it.toMediaItem();
+        controller = identical(galleryNetworkPreview, _defaultGalleryNetworkPreview)
+            ? await networkPreviewController(
+                targetUrl,
+                widget.platform,
+                item: item,
+                onProgress: (progress) {
+                  if (mounted) setState(() => _transferProgress = progress);
+                },
+              )
+            : await galleryNetworkPreview(targetUrl, widget.platform, item: item);
       }
 
+      loadingController = controller;
       await controller.initialize();
       if (!mounted) {
         await controller.dispose();
@@ -4149,6 +4201,11 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       setState(() => _videoController = controller);
       _attachVideoListener(controller);
     } catch (e) {
+      if (loadingController != null && loadingController != _videoController) {
+        try {
+          await loadingController.dispose();
+        } catch (_) {}
+      }
       final hasMediaId = it.mediaId != null && it.mediaId!.isNotEmpty;
       final hasUri = (it.videoUrl ?? it.url).isNotEmpty;
       unawaited(
@@ -4202,11 +4259,25 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           if (it.localPlaybackOnly && e is FileSystemException) {
             _isNotFound = true;
           } else {
-            _error = previewFailureMessage(e, widget.platform);
+            _canRetryVideo = networkAttempt && e is! MediaPolicyException;
+            _error = _canRetryVideo
+                ? largePreviewFailureMessage
+                : previewFailureMessage(e, widget.platform);
           }
         });
       }
+    } finally {
+      _videoLoading = false;
     }
+  }
+
+  Widget _videoPending() {
+    final error = _error;
+    return PreviewVideoLoadStatus(
+      progress: _transferProgress,
+      error: error == null || _canRetryVideo ? error : '播放失败：$error',
+      onRetry: _canRetryVideo ? () => _initVideo() : null,
+    );
   }
 
   /// A long press on a live photo plays its motion clip (v1.11 batch 3).
@@ -4674,17 +4745,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
                     child: VideoPlayer(c),
                   ),
                 )
-              else if (_error != null)
-                Center(
-                  child: Text(
-                    '播放失败：$_error',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                )
               else
-                const Center(
-                  child: CircularProgressIndicator(color: Colors.white),
-                ),
+                _videoPending(),
 
               // "GIF" Badge top-left
               Positioned(
@@ -4738,11 +4800,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         return _withSelectionTap(
           GestureDetector(
             onLongPress: widget.onToggleSelect,
-            child: Center(
-              child: _error == null
-                  ? const CircularProgressIndicator(color: Colors.white)
-                  : Text('播放失败：$_error', style: const TextStyle(color: Colors.white)),
-            ),
+            child: _videoPending(),
           ),
         );
       }
