@@ -30,7 +30,7 @@ internal object StorageUsage {
         }
         if (root == "cache") return when {
             child in listOf("preview_hd_v2", "preview_hd") -> "hd"
-            child == "video_playback" -> "playback"
+            child == "video_playback" || child == "video_preview" -> "playback"
             child == "drive_view" -> "original"
             child == "cloud_thumbs" || child.startsWith("drive-thumb") -> "cloud"
             child == "easysave_thumbnails" -> "preview"

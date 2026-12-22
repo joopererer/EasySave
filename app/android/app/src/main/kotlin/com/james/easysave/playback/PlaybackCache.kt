@@ -1,6 +1,7 @@
 package com.james.easysave.playback
 
 import android.content.Context
+import com.james.easysave.NativeLog
 import com.james.easysave.drive.DriveLog
 import java.io.File
 import java.io.FileOutputStream
@@ -18,10 +19,16 @@ internal class PlaybackCache(
         const val BLOCK = 512 * 1024
         private const val CONTENT_PREFIX = "c1-"
         private var instance: PlaybackCache? = null
+        private var previews: PlaybackCache? = null
 
         @Synchronized fun get(context: Context): PlaybackCache =
             instance ?: PlaybackCache(File(context.applicationContext.cacheDir, "video_playback"),
                 log = { DriveLog.d("[PLAYBACK] event=cache $it") }).also { instance = it }
+
+        /** Anonymous platform previews. Never holds Drive bytes, and signing out keeps it. */
+        @Synchronized fun previews(context: Context): PlaybackCache =
+            previews ?: PlaybackCache(File(context.applicationContext.cacheDir, "video_preview"),
+                log = { NativeLog.i("PreviewPlayer", "event=cache $it") }).also { previews = it }
 
         private fun hash(key: String, data: ByteArray? = null): String {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -152,6 +159,14 @@ internal class PlaybackCache(
                 cursor = part.end
             }
             true
+        }
+
+        /** Bytes on disk, and the size of the whole file once its last span is there. */
+        fun coverage(): Pair<Long, Long?> = synchronized(this@PlaybackCache) {
+            load()
+            if (disabled || epoch != generation) return@synchronized 0L to null
+            val parts = spans.filter { it.key.startsWith("$owner.") }
+            parts.sumOf { it.end - it.start } to parts.firstOrNull { it.file.name.contains(".end.") }?.end
         }
 
         fun bind(rev: Revision) = synchronized(this@PlaybackCache) {

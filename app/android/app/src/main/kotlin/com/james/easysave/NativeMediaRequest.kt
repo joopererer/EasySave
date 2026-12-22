@@ -64,7 +64,7 @@ internal class NativeMediaRequest(
         throw Rejected(code, safeHost)
     }
 
-    private fun checkedUri(address: String): URI {
+    internal fun checkedUri(address: String): URI {
         val uri = runCatching { URI(address) }.getOrNull()
             ?: deny("REQUEST_URL_REJECTED", "", address)
         val host = uri.host?.lowercase(Locale.ROOT) ?: ""
@@ -83,7 +83,7 @@ internal class NativeMediaRequest(
         return uri
     }
 
-    private fun checkedHeaders(host: String): Map<String, String> {
+    internal fun checkedHeaders(host: String): Map<String, String> {
         val names = mapOf(
             "referer" to "Referer", "origin" to "Origin",
             "user-agent" to "User-Agent", "range" to "Range",

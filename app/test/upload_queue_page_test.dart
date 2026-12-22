@@ -342,5 +342,31 @@ void main() {
     expect(find.text('已完成'), findsNothing);
     expect(find.text('暂无上传任务'), findsOneWidget);
   });
+
+  testWidgets('a file missing in the cloud can be removed or backed up again', (tester) async {
+    final gateway = _FakeUploadQueueGateway(
+      jobs: [_job('gone', 1, DriveBackupState.cloudMissing)],
+    );
+    addTearDown(gateway.dispose);
+    await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gateway)));
+    await tester.pumpAndSettle();
+    // Nothing is running, so there is nothing to pause or to cancel.
+    expect(find.text('全部暂停'), findsNothing);
+    expect(find.byTooltip('取消'), findsNothing);
+    expect(find.byTooltip('取消整组'), findsNothing);
+
+    await tester.tap(find.byTooltip('重新备份'));
+    await tester.pumpAndSettle();
+    expect(gateway.rebackupCalls, ['xhs:gone']);
+    expect(find.text('已重新加入备份队列（1 个文件）'), findsOneWidget);
+    await tester.tap(find.text('云端缺失 · 点击重新备份'));
+    await tester.pumpAndSettle();
+    expect(gateway.rebackupCalls, hasLength(2));
+
+    await tester.tap(find.byTooltip('移除'));
+    await tester.pumpAndSettle();
+    expect(gateway.cancelCalls, ['xhs:gone#1:main']);
+    expect(find.text('暂无上传任务'), findsOneWidget);
+  });
 }
 

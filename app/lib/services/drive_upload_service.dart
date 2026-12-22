@@ -56,7 +56,10 @@ enum DriveBackupState {
     }
   }
 
+  /// The same rule as the native `DriveJobState.isTerminal`: a file missing in
+  /// the cloud waits for the user, nothing is running for it.
   bool get isTerminal =>
+      this == DriveBackupState.cloudMissing ||
       this == DriveBackupState.done ||
       this == DriveBackupState.failed ||
       this == DriveBackupState.skipped ||

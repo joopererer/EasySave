@@ -233,8 +233,13 @@ internal class PlaybackChannel(private val activity: Activity, private val engin
                     worker.execute {
                         try {
                             val cache = PlaybackCache.get(activity)
-                            if (call.method == "clearPlaybackCache" && !cache.clear()) throw IOException()
-                            val bytes = cache.size()
+                            // One entry in the settings covers both caches; they share nothing else.
+                            val previews = PlaybackCache.previews(activity)
+                            if (call.method == "clearPlaybackCache") {
+                                val cleared = listOf(cache.clear(), previews.clear())
+                                if (false in cleared) throw IOException()
+                            }
+                            val bytes = cache.size() + previews.size()
                             main.post { result.success(bytes) }
                         } catch (_: Exception) {
                             main.post { result.error("cache", null, null) }

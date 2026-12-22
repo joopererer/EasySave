@@ -1435,4 +1435,41 @@ class DriveUploadSchedulerTest {
         assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_hist_deleted#1:main")?.state)
         assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_keep#1:main")?.state)
     }
+
+    @Test
+    fun `removing a cloud missing job hides it and re-backup shows it again`() = runBlocking {
+        val sched = makeScheduler(
+            mapOf("13" to ResolvedDriveSource(ByteArraySource(ByteArray(3)), 3L, "image/jpeg", "c.jpg")),
+        )
+        val missing = mediaJob("xhs:gone#1:main", postId = "gone").copy(
+            mediaId = "13", state = DriveJobState.CLOUD_MISSING, reason = "cloud_missing",
+        )
+        val lost = mediaJob("xhs:lost#1:main", postId = "lost").copy(
+            mediaId = "99", state = DriveJobState.CLOUD_MISSING, reason = "cloud_missing",
+        )
+        jobStore.upsertJob(missing)
+        jobStore.upsertJob(lost)
+        sched.pauseQueue("user")
+        sched.send(DriveSchedulerEvent.Restore)
+        sched.awaitActorIdle()
+
+        sched.cancel(missing.assetId)
+        sched.awaitActorIdle()
+        val hidden = jobStore.getJob(missing.assetId)!!
+        assertTrue(hidden.queueHidden)
+        // Only the queue forgets it: the badge still says that the backup is missing.
+        assertEquals(DriveJobState.CLOUD_MISSING, hidden.state)
+
+        assertEquals(1, sched.rebackupMissing("xhs", "gone"))
+        val again = jobStore.getJob(missing.assetId)!!
+        assertEquals(DriveJobState.QUEUED, again.state)
+        assertEquals(false, again.queueHidden)
+
+        // Neither on the device nor in the cloud: it stays, and can be removed.
+        assertEquals(0, sched.rebackupMissing("xhs", "lost"))
+        assertEquals(1, sched.countCloudMissing("xhs", "lost"))
+        sched.cancel(lost.assetId)
+        sched.awaitActorIdle()
+        assertTrue(jobStore.getJob(lost.assetId)!!.queueHidden)
+    }
 }

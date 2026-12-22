@@ -268,9 +268,9 @@ void main() {
     tester,
   ) async {
     await open(tester, [_item(0)]);
-    var allowed = false;
-    unawaited(asks.single!(whole).then((_) => allowed = true));
     await settle(tester);
+    // Build 195: not even the size is asked for before the tap.
+    expect(asks, isEmpty);
     expect(find.text('使用移动数据播放？'), findsNothing);
     expect(find.byTooltip('使用移动数据播放'), findsOneWidget);
     // Back on Wi-Fi a tap simply goes on.
@@ -278,7 +278,7 @@ void main() {
     await tester.tap(find.byTooltip('使用移动数据播放'));
     await settle(tester);
     expect(find.text('使用移动数据播放？'), findsNothing);
-    expect(allowed, isTrue);
+    expect(asks, hasLength(1));
     await close(tester);
   });
 
@@ -338,17 +338,15 @@ void main() {
       ),
     ]);
     await tester.pump(const Duration(seconds: 1));
-    expect(asks, hasLength(1));
-    await expectLater(asks.single!(whole), throwsA(isA<PreviewDeclined>()));
-    loads.single.completeError(const PreviewDeclined());
-    await settle(tester);
+    // Build 195: preparing ahead of a press makes no request at all.
+    expect(asks, isEmpty);
     expect(find.text('使用移动数据播放？'), findsNothing);
 
     final finger = await tester.startGesture(
       tester.getCenter(find.byType(PageView)),
     );
     await tester.pump(const Duration(milliseconds: 700));
-    expect(asks, hasLength(2));
+    expect(asks, hasLength(1));
     var allowed = false;
     unawaited(asks.last!(whole).then((_) => allowed = true));
     await settle(tester);

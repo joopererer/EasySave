@@ -386,6 +386,10 @@ class DriveUploadScheduler(
                 enqueued++
             }
         }
+        DriveLog.d(
+            "[DRIVE] queue_rebackup post=${if (postId == null) "all" else DriveLog.shortHash("$platform:$postId")} " +
+                "targets=${targets.size} enqueued=$enqueued no_local=${targets.size - enqueued}"
+        )
         if (enqueued > 0) dispatchNextIfIdle()
         return enqueued
     }
@@ -493,6 +497,8 @@ class DriveUploadScheduler(
             completedAt = if (newState.isTerminal) cur.completedAt ?: updatedAt else null,
             md5 = md5,
             sessionUri = sessionUri,
+            // A removed entry that is backed up again is shown again.
+            queueHidden = cur.queueHidden && newState.isTerminal,
             uploadSuccessAt = successAt ?: cur.uploadSuccessAt.takeIf { preserveReceipt },
             uploadSuccessAccount = successAccount ?: cur.uploadSuccessAccount.takeIf { preserveReceipt },
             uploadSuccessFileId = if (successAt != null) driveFileId else cur.uploadSuccessFileId.takeIf { preserveReceipt },
@@ -571,8 +577,28 @@ class DriveUploadScheduler(
                 dispatchNextIfIdle()
             }
             is DriveSchedulerEvent.Cancel -> {
-                val cur = jobs[event.assetId] ?: return
-                if (cur.state.isTerminal && cur.state != DriveJobState.FAILED) return
+                val cur = jobs[event.assetId]
+                val outcome = when {
+                    cur == null -> "not_found"
+                    cur.state == DriveJobState.CLOUD_MISSING -> "hidden"
+                    cur.state.isTerminal && cur.state != DriveJobState.FAILED -> "ignored"
+                    else -> "cancelled"
+                }
+                DriveLog.d(
+                    "[DRIVE] queue_remove asset=${DriveLog.shortHash(event.assetId)} " +
+                        "state=${cur?.state?.value ?: "none"} result=$outcome"
+                )
+                if (cur == null || outcome == "ignored") return
+                if (outcome == "hidden") {
+                    // The backup record stays: the file is still missing in the
+                    // cloud, and its badge must keep saying so.
+                    if (cur.queueHidden) return
+                    val hidden = cur.copy(queueHidden = true)
+                    jobs[hidden.assetId] = hidden
+                    jobStore.upsertJob(hidden)
+                    emitState(hidden)
+                    return
+                }
                 if (activeAssetId == event.assetId) {
                     activeCoroutineJob?.cancel()
                     activeCoroutineJob = null

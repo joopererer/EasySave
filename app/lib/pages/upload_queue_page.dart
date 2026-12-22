@@ -426,6 +426,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     final stateColor = DriveBackupBadge.colorFor(group.worstState, context, onDark: false);
     final hasGroupActive = group.jobs.any((j) => !j.state.isTerminal);
     final hasGroupFailed = group.jobs.any((j) => j.state == DriveBackupState.failed);
+    final hasGroupMissing = group.jobs.any((j) => j.state == DriveBackupState.cloudMissing);
 
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -448,13 +449,13 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
                 style: TextStyle(fontSize: 12, color: stateColor, fontWeight: FontWeight.w500),
               ),
-              if (group.worstState == DriveBackupState.cloudMissing && !hasGroupActive)
+              if (hasGroupMissing)
                 IconButton(
                   tooltip: '重新备份',
                   icon: const Icon(Icons.cloud_upload_outlined, size: 18),
                   onPressed: () => _rebackupGroup(group),
                 ),
-              if (hasGroupFailed) ...[
+              if (hasGroupFailed)
                 IconButton(
                   tooltip: '重试整组',
                   icon: const Icon(Icons.refresh, size: 18),
@@ -467,19 +468,20 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                     await _load();
                   },
                 ),
+              if (hasGroupFailed || hasGroupMissing)
                 IconButton(
                   tooltip: '移除整组',
                   icon: const Icon(Icons.delete_outline, size: 18),
                   onPressed: () async {
                     for (final j in group.jobs) {
-                      if (j.state == DriveBackupState.failed) {
+                      if (j.state == DriveBackupState.failed ||
+                          j.state == DriveBackupState.cloudMissing) {
                         await widget.gateway.cancel(j.assetId);
                       }
                     }
                     await _load();
                   },
                 ),
-              ],
               if (hasGroupActive)
                 IconButton(
                   tooltip: '取消整组',
@@ -500,6 +502,9 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           const Divider(height: 1),
           ListTile(
             dense: true,
+            onTap: job.state == DriveBackupState.cloudMissing
+                ? () => _rebackupGroup(group)
+                : null,
             leading: Icon(
               job.isPostJson
                   ? Icons.description_outlined
@@ -541,6 +546,15 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 if (!job.state.isTerminal)
                   IconButton(
                     tooltip: '取消',
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () async {
+                      await widget.gateway.cancel(job.assetId);
+                      await _load();
+                    },
+                  )
+                else if (job.state == DriveBackupState.cloudMissing)
+                  IconButton(
+                    tooltip: '移除',
                     icon: const Icon(Icons.close, size: 18),
                     onPressed: () async {
                       await widget.gateway.cancel(job.assetId);

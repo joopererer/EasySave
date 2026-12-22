@@ -32,6 +32,7 @@ import '../services/live_pairs.dart';
 import '../services/media_delete_service.dart';
 import '../services/preview_files.dart';
 import '../services/preview_hd_cache.dart';
+import '../services/preview_stream.dart';
 import '../services/preview_video.dart';
 import '../services/media_request_policy.dart' show MediaPolicyException;
 import '../services/network_status.dart';
@@ -107,13 +108,15 @@ class PlayerLiveMotion implements LiveMotion {
   }
 
   @override
-  Widget buildView() => VideoPlayer(_controller);
+  Widget buildView() => previewVideoView(_controller);
 
   @override
   Future<void> play() async {
     await _controller.setLooping(true);
     await _controller.setVolume(0);
     await _controller.play();
+    final controller = _controller;
+    if (controller is StreamPreviewController) await controller.shown;
   }
 
   @override
@@ -3869,6 +3872,17 @@ GalleryNetworkPreview galleryNetworkPreview = _defaultGalleryNetworkPreview;
 @visibleForTesting
 var galleryPreviewLoader = networkPreviewController;
 
+/// The online player. The loader above is used only where it cannot work.
+@visibleForTesting
+var galleryPreviewStream = openPreviewStream;
+
+/// A test that only replaces the loader is about downloads.
+PreviewStreamOpener get _previewStream =>
+    identical(galleryPreviewStream, openPreviewStream) &&
+        !identical(galleryPreviewLoader, networkPreviewController)
+    ? noPreviewStream
+    : galleryPreviewStream;
+
 const _downloadToPlay = '下载到本机后可播放';
 
 class _BrowserItemView extends StatefulWidget {
@@ -3969,6 +3983,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _transferProgress = null;
     _error = null;
     _canRetryVideo = false;
+    _idle = null;
+    _resumeAt = Duration.zero;
     _hold = null;
     final answer = _holdAnswer;
     _holdAnswer = null;
@@ -3978,7 +3994,134 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _videoController = null;
     controller?.removeListener(_onVideoValue);
     unawaited(controller?.dispose());
+    // Still waiting for its first picture.
+    final stream = _stream;
+    _stream = null;
+    if (!identical(stream, controller)) unawaited(stream?.dispose());
   }
+
+  StreamPreviewController? _stream;
+
+  /// Nothing is loaded until a tap: true on mobile data.
+  bool? _idle;
+
+  /// Where a player that was given back goes on.
+  Duration _resumeAt = Duration.zero;
+  bool _resumeMuted = false;
+
+  Future<void> _awaitTap(int generation, {required bool metered}) {
+    if (!mounted || generation != _generation) {
+      return Future.error(const PreviewCancelled());
+    }
+    final answer = _holdAnswer = Completer<void>();
+    _consent.dismiss();
+    setState(() {
+      _hold = null;
+      _idle = metered;
+    });
+    return answer.future;
+  }
+
+  void _tapIdle() {
+    if (_idle == null) return;
+    _idle = null;
+    _playOnLoad = true;
+    _goOn();
+  }
+
+  /// Memory pressure or five minutes in the background took the player.
+  void _streamReleased(int generation) {
+    if (!mounted || generation != _generation) return;
+    final controller = _videoController;
+    final position = controller?.value.position ?? _resumeAt;
+    final muted = controller?.value.volume == 0;
+    _leaveVideo();
+    _resumeAt = position;
+    _resumeMuted = muted;
+    _awaitTap(_generation, metered: false).then((_) => _initVideo()).ignore();
+  }
+
+  Future<VideoPlayerController> _networkVideo(
+    int generation,
+    String url,
+    MediaItem item,
+  ) async {
+    if (!identical(galleryNetworkPreview, _defaultGalleryNetworkPreview)) {
+      return galleryNetworkPreview(url, widget.platform, item: item);
+    }
+    bool current() =>
+        mounted && generation == _generation && widget.isCurrentPage;
+    // A video nobody asked for may read ahead, but is never loaded whole.
+    var needsTap = false;
+    late final StreamPreviewController stream;
+    var opened = false;
+    try {
+      stream = await _previewStream(
+        url,
+        widget.platform,
+        item: item,
+        load: _playOnLoad,
+        position: _resumeAt,
+        muted: _resumeMuted,
+        ask: (hold) => _awaitConsent(generation, hold),
+        onIdle: (metered) {
+          // Asked for while it was only reading ahead.
+          if (_playOnLoad && !_background) return stream.load();
+          _awaitTap(
+            generation,
+            metered: metered,
+          ).then((_) => stream.load()).ignore();
+        },
+        onProceed: () {
+          if (!current()) return;
+          _consent.dismiss();
+          setState(() {
+            _hold = null;
+            _idle = null;
+          });
+        },
+        onReleased: () => _streamReleased(generation),
+      );
+      opened = true;
+      if (!current()) throw const PreviewCancelled();
+      _stream = stream;
+      await stream.initialize();
+      return stream;
+    } on PreviewStreamUnavailable catch (error) {
+      needsTap = error.needsCookie;
+    } on PreviewStreamFailure catch (error) {
+      if (opened) await stream.dispose();
+      if (!current()) throw const PreviewCancelled();
+      _stream = null;
+      needsTap = true;
+      unawaited(
+        DevLog.write(
+          'PreviewPlayer',
+          'event=fallback from=stream to=download reason=${error.reason}',
+        ),
+      );
+    } on PreviewCancelled {
+      if (opened) await stream.dispose();
+      rethrow;
+    }
+    if (!_playOnLoad) {
+      final metered = (await NetworkStatus.instance.query()).metered != null;
+      if (!_playOnLoad && (metered || (needsTap && !widget.item.isGif))) {
+        await _awaitTap(generation, metered: metered);
+      }
+    }
+    return galleryPreviewLoader(
+      url,
+      widget.platform,
+      item: item,
+      transfer: _transfer = PreviewTransfer(),
+      ask: (hold) => _awaitConsent(generation, hold),
+      onProgress: (progress) {
+        if (current()) setState(() => _transferProgress = progress);
+      },
+    );
+  }
+
   bool _canRetryVideo = false;
   PreviewTransferProgress? _transferProgress;
 
@@ -3996,7 +4139,8 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     setState(() => _hold = hold);
     // Swiping to a video is not a request to spend data on it: the question
     // waits for a tap. Playing, or a download cut short, asks at once.
-    if (hold.metered && (_playOnLoad || hold.receivedBytes > 0)) {
+    if (hold.metered &&
+        (_playOnLoad || hold.receivedBytes > 0 || _videoController != null)) {
       unawaited(_askConsent());
     }
     return answer.future;
@@ -4128,6 +4272,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _livePreloadTimer?.cancel();
     _liveClipGeneration++;
     _liveTransfer?.cancel();
+    unawaited(_liveStream?.dispose());
     // Leaving the page releases whatever was prepared for it: a clip is only
     // ever kept for the photo in view (v1.11 build 57).
     final prepared = _liveClip;
@@ -4190,6 +4335,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     _liveClipGeneration++;
     _liveTransfer?.cancel();
     _liveTransfer = null;
+    unawaited(_liveStream?.dispose());
     _liveClipLoad = null;
     final prepared = _liveClip;
     _liveClip = null;
@@ -4265,13 +4411,34 @@ class _BrowserItemViewState extends State<_BrowserItemView>
   /// Keep the play/pause icons and the controls bar in sync with the player,
   /// whatever triggered the change (tap, video end, app pause...).
   void _attachVideoListener(VideoPlayerController controller) {
+    _lastPosition = controller.value.position;
     controller.addListener(_onVideoValue);
   }
+
+  Duration _lastPosition = Duration.zero;
 
   void _onVideoValue() {
     final c = _videoController;
     if (c == null || !mounted) return;
     if (c.value.hasError) {
+      if (c is StreamPreviewController) {
+        final error = c.value.errorDescription;
+        unawaited(
+          DevLog.write(
+            'PreviewPlayer',
+            'event=failed source=stream item_kind=${widget.item.type} type=$error',
+          ),
+        );
+        final position = _lastPosition;
+        _leaveVideo();
+        _resumeAt = position;
+        _playOnLoad = true;
+        setState(() {
+          _canRetryVideo = true;
+          _error = previewPlaybackError(widget.platform);
+        });
+        return;
+      }
       if (_error == null) {
         unawaited(
           DevLog.write(
@@ -4284,6 +4451,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       setState(() => _error = previewPlaybackError(widget.platform));
       return;
     }
+    _lastPosition = c.value.position;
     if (c.value.isPlaying != _isPlaying) {
       setState(() => _isPlaying = c.value.isPlaying);
     }
@@ -4326,18 +4494,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         final targetUrl = it.videoUrl ?? it.url;
         networkAttempt = true;
         final item = it.toMediaItem();
-        controller = identical(galleryNetworkPreview, _defaultGalleryNetworkPreview)
-            ? await galleryPreviewLoader(
-                targetUrl,
-                widget.platform,
-                item: item,
-                transfer: _transfer = PreviewTransfer(),
-                ask: (hold) => _awaitConsent(generation, hold),
-                onProgress: (progress) {
-                  if (current()) setState(() => _transferProgress = progress);
-                },
-              )
-            : await galleryNetworkPreview(targetUrl, widget.platform, item: item);
+        controller = await _networkVideo(generation, targetUrl, item);
       }
 
       loadingController = controller;
@@ -4345,10 +4502,10 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         await controller.dispose();
         return;
       }
+      final streamed = controller is StreamPreviewController;
+      final source = streamed ? 'stream' : 'preview_file';
       if (networkAttempt) {
-        unawaited(
-          DevLog.write('PreviewPlayer', 'event=prepare source=preview_file'),
-        );
+        unawaited(DevLog.write('PreviewPlayer', 'event=prepare source=$source'));
       }
       await controller.initialize();
       if (!current()) {
@@ -4359,7 +4516,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       if (it.isGif) {
         await controller.setLooping(true);
         await controller.setVolume(0);
-        await controller.play();
+        if (!_background || !streamed) await controller.play();
         _isPlaying = true;
       } else if (_playOnLoad && ModalRoute.of(context)?.isCurrent != false) {
         await controller.play();
@@ -4377,7 +4534,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         unawaited(
           DevLog.write(
             'PreviewPlayer',
-            'event=ready source=preview_file playing=$_isPlaying',
+            'event=ready source=$source playing=$_isPlaying',
           ),
         );
       }
@@ -4456,6 +4613,16 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     }
   }
 
+  /// Playback stopped in the middle: the last picture stays under the question.
+  Widget _heldVideo(Widget picture) => Stack(
+    fit: StackFit.expand,
+    children: [
+      picture,
+      const ColoredBox(color: Colors.black54),
+      MeteredPreviewHold(hold: _hold!, onContinue: _continueHold),
+    ],
+  );
+
   Widget _videoPending() {
     final error = _error;
     final item = widget.item;
@@ -4466,6 +4633,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         (item.thumbnailUrl?.isNotEmpty ?? false) ||
         urlsFor(item.toMediaItem()).any((url) => url.isNotEmpty);
     final hold = _hold;
+    final idle = _idle;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -4481,20 +4649,41 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           const ColoredBox(color: Colors.black),
         if (hold != null)
           MeteredPreviewHold(hold: hold, onContinue: _continueHold)
+        else if (idle == true)
+          MeteredPreviewHold(
+            hold: const PreviewHold(metered: true, receivedBytes: 0),
+            onContinue: _tapIdle,
+          )
+        else if (idle == false)
+          Center(
+            child: IconButton(
+              tooltip: '播放',
+              iconSize: 56,
+              color: Colors.white,
+              icon: const Icon(Icons.play_circle_outline),
+              onPressed: _tapIdle,
+            ),
+          )
         else
           PreviewVideoLoadStatus(
             progress: _transferProgress,
             error: error == null || _canRetryVideo ? error : '播放失败：$error',
             onRetry: _canRetryVideo ? () => _initVideo() : null,
           ),
-        if (hold == null && error == null && item.type == 'video' && !item.isGif)
+        if (hold == null &&
+            idle == null &&
+            error == null &&
+            item.type == 'video' && !item.isGif)
           Align(
             alignment: const Alignment(0, .48),
             child: IconButton(
               tooltip: _playOnLoad ? '取消自动播放' : '加载后播放',
               color: Colors.white,
               icon: Icon(_playOnLoad ? Icons.pause : Icons.play_arrow),
-              onPressed: () => setState(() => _playOnLoad = !_playOnLoad),
+              onPressed: () {
+                setState(() => _playOnLoad = !_playOnLoad);
+                if (_playOnLoad) _stream?.load();
+              },
             ),
           ),
       ],
@@ -4548,10 +4737,10 @@ class _BrowserItemViewState extends State<_BrowserItemView>
     }
     setState(() {
       _livePlaying = clip;
-      _liveLoading = false;
+      _liveLoading = !clip.ready;
     });
     await clip.play();
-    if (mounted) setState(() {});
+    if (mounted) setState(() => _liveLoading = false);
   }
 
   Future<VideoPlayerController> _createPlayerController(String target) async {
@@ -4559,6 +4748,14 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       final item = widget.item.toMediaItem();
       if (!identical(galleryNetworkPreview, _defaultGalleryNetworkPreview)) {
         return await galleryNetworkPreview(target, widget.platform, item: item);
+      }
+      final stream = await _streamLiveClip(target, item);
+      if (stream != null) return stream;
+      // Preparing a clip by downloading it is not worth mobile data.
+      if (!_isLiveHolding &&
+          (await NetworkStatus.instance.query()).metered != null &&
+          !_isLiveHolding) {
+        throw const PreviewDeclined();
       }
       final transfer = _liveTransfer = PreviewTransfer();
       try {
@@ -4578,6 +4775,66 @@ class _BrowserItemViewState extends State<_BrowserItemView>
       return VideoPlayerController.file(File(target));
     }
   }
+
+  /// The clip's stream, or null when it has to be downloaded.
+  Future<StreamPreviewController?> _streamLiveClip(
+    String url,
+    MediaItem item,
+  ) async {
+    final generation = _liveClipGeneration;
+    late final StreamPreviewController stream;
+    var opened = false;
+    try {
+      stream = await _previewStream(
+        url,
+        widget.platform,
+        item: item,
+        load: _isLiveHolding,
+        muted: true,
+        ask: _askLiveConsent,
+        onIdle: (metered) {
+          if (_isLiveHolding) {
+            stream.load();
+          } else if (metered) {
+            stream.fail(const PreviewDeclined());
+          } else {
+            stream.settle();
+          }
+        },
+        onReleased: () {
+          if (mounted && generation == _liveClipGeneration) _dropLiveClip();
+        },
+      );
+      opened = true;
+      _liveStream = stream;
+      if (!mounted || generation != _liveClipGeneration) {
+        throw const PreviewCancelled();
+      }
+      await stream.initialize();
+      return stream;
+    } on PreviewStreamUnavailable catch (error) {
+      if (error.needsCookie && !_isLiveHolding) throw const PreviewDeclined();
+      return null;
+    } on PreviewStreamFailure catch (error) {
+      if (opened) await stream.dispose();
+      unawaited(
+        DevLog.write(
+          'PreviewPlayer',
+          'event=fallback from=stream to=download reason=${error.reason}',
+        ),
+      );
+      if (!_isLiveHolding) throw const PreviewDeclined();
+      return null;
+    } catch (_) {
+      if (opened) await stream.dispose();
+      rethrow;
+    } finally {
+      _liveStream = null;
+    }
+  }
+
+  /// A clip's stream that has no picture yet.
+  StreamPreviewController? _liveStream;
 
   PreviewTransfer? _liveTransfer;
 
@@ -4821,6 +5078,7 @@ class _BrowserItemViewState extends State<_BrowserItemView>
         state == AppLifecycleState.paused) {
       _background = true;
       _consent.dismiss();
+      _stream?.pauseForBackground();
     }
     if (_playOnLoad &&
         (state == AppLifecycleState.hidden ||
@@ -4997,11 +5255,20 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           child: Stack(
             alignment: Alignment.center,
             children: [
-              if (c != null && c.value.isInitialized)
+              if (c != null && c.value.isInitialized && _hold != null)
+                _heldVideo(
+                  Center(
+                    child: AspectRatio(
+                      aspectRatio: c.value.aspectRatio,
+                      child: previewVideoView(c),
+                    ),
+                  ),
+                )
+              else if (c != null && c.value.isInitialized)
                 Center(
                   child: AspectRatio(
                     aspectRatio: c.value.aspectRatio,
-                    child: VideoPlayer(c),
+                    child: previewVideoView(c),
                   ),
                 )
               else
@@ -5069,15 +5336,18 @@ class _BrowserItemViewState extends State<_BrowserItemView>
           child: Center(
             child: AspectRatio(
               aspectRatio: c.value.aspectRatio == 0 ? 16 / 9 : c.value.aspectRatio,
-              child: VideoPlayer(c),
+              child: previewVideoView(c),
             ),
           ),
-          builder: (context, value, child) => GalleryVideoControls(
+          builder: (context, value, child) => _hold != null
+              ? _heldVideo(child!)
+              : GalleryVideoControls(
             hasThumbStrip: widget.hasThumbStrip,
             playing: value.isPlaying,
             muted: value.volume == 0,
             position: value.position,
             duration: value.duration,
+            loading: c is StreamPreviewController && value.isBuffering,
             buffered: value.buffered.isEmpty
                 ? Duration.zero
                 : value.buffered.last.end,

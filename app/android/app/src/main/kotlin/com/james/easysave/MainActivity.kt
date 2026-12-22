@@ -23,6 +23,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var playback: com.james.easysave.playback.PlaybackChannel? = null
+    private var previews: com.james.easysave.playback.PreviewPlaybackChannel? = null
     companion object {
         private const val SEAL_CHANNEL = "easysave/seal"
         private const val SEAL_PACKAGE = "com.junkfood.seal"
@@ -152,15 +153,18 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         playback?.foreground()
+        previews?.foreground()
     }
 
     override fun onTrimMemory(level: Int) {
         playback?.trimMemory(level)
+        previews?.trimMemory(level)
         super.onTrimMemory(level)
     }
 
     override fun onStop() {
         playback?.background()
+        previews?.background()
         if (receiverRegistered) {
             try {
                 unregisterReceiver(historyReceiver)
@@ -178,6 +182,8 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         playback?.dispose()
         playback = null
+        previews?.dispose()
+        previews = null
         SharedPreviewBridge.detach(flutterEngine.dartExecutor.binaryMessenger)
         NetworkStatusChannel.detach(flutterEngine.dartExecutor.binaryMessenger)
         super.cleanUpFlutterEngine(flutterEngine)
@@ -189,6 +195,7 @@ class MainActivity : FlutterActivity() {
         NativeChannels.registerShared(this, flutterEngine.dartExecutor.binaryMessenger)
         super.configureFlutterEngine(flutterEngine)
         playback = com.james.easysave.playback.PlaybackChannel(this, flutterEngine)
+        previews = com.james.easysave.playback.PreviewPlaybackChannel(this, flutterEngine)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SEAL_CHANNEL)
             .setMethodCallHandler { call, result ->
