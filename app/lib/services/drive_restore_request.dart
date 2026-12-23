@@ -11,6 +11,8 @@ Future<List<String>?> enqueueRestoreGroups(
   List<RestoreRow> files, {
   required Future<List<String>> Function(List<Map<String, Object?>> rows) enqueue,
   required Future<bool> Function() confirmMissingXmp,
+  // Files still on the phone. They are checked with their pair, not fetched.
+  bool Function(HistoryRecord record, HistoryFile file)? isPresent,
 }) async {
   final groups = <String, List<Map<String, Object?>>>{};
   for (final (record, file) in files) {
@@ -33,6 +35,7 @@ Future<List<String>?> enqueueRestoreGroups(
           'role': DriveBackupCoordinator.roleForFile(member, record),
           'live': live,
           if (expectXmp) 'expectXmp': true,
+          if (isPresent?.call(record, member) ?? false) 'present': true,
           'filename': member.filename,
           'savedAt': member.savedAt,
           'mime': member.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(member),

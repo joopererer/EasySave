@@ -201,6 +201,10 @@ class DriveUploadJobStatus {
 
   bool get isPostJson => kind == 'post';
 
+  /// Drive has this file with other content, so it was not uploaded.
+  bool get differsFromCloud =>
+      state == DriveBackupState.skipped && driveDiffersText(reason) != null;
+
   factory DriveUploadJobStatus.fromMap(Map<Object?, Object?> map) {
     return DriveUploadJobStatus(
       assetId: map['assetId'] as String? ?? '',
@@ -768,6 +772,39 @@ class DriveUploadService {
         .toList();
   }
 
+  /// Developer diagnostic: counts Drive media with more than one version.
+  /// Reads lists only. The text is what the page shows.
+  static Future<String> scanRevisions() async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'scanRevisions',
+      );
+      final days = raw?['oldestDays'];
+      final failed = raw?['failed'] as int? ?? 0;
+      return '共 ${raw?['files'] ?? 0} 个文件，${raw?['multiple'] ?? 0} 个有多个历史版本'
+          '${days == null ? '' : '，最早的版本在 $days 天前'}'
+          '${failed == 0 ? '' : '，$failed 个未能读取'}';
+    } on PlatformException catch (error) {
+      return error.code == 'needs_auth' ? '检查失败：请重新授权 Google Drive' : '检查失败，请稍后重试';
+    } on MissingPluginException {
+      return '当前版本不支持此检查';
+    }
+  }
+
+  /// Pixel size of a local file, read from the file itself.
+  static Future<({int width, int height})?> mediaFrame(String mediaId) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'mediaFrame',
+        {'mediaId': mediaId},
+      );
+      if (raw == null) return null;
+      return (width: raw['width']! as int, height: raw['height']! as int);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Streams the local MediaStore file identified by [mediaId] to compute its
   /// lowercase hex MD5 and byte size.
   static Future<MediaMd5Result> computeMediaMd5(String mediaId) async {
@@ -782,6 +819,15 @@ class DriveUploadService {
   }
 }
 
+/// A local file that differs from the one on Drive is not uploaded. In words,
+/// or null for the other reasons of a skipped job.
+String? driveDiffersText(String? reason) => switch (reason) {
+  'local_smaller' => '与云端不一致：本地文件较小，云端原文件已保留',
+  'local_larger' => '与云端不一致：本地文件较大，云端原文件已保留',
+  'local_md5' => '与云端不一致：大小相同但内容不同，云端原文件已保留',
+  _ => null,
+};
+
 class DriveFileMetadata {
   const DriveFileMetadata({
     required this.fileId,
@@ -793,6 +839,8 @@ class DriveFileMetadata {
     this.httpCode,
     this.createdAt,
     this.modifiedAt,
+    this.width,
+    this.height,
   });
 
   final String fileId;
@@ -807,6 +855,9 @@ class DriveFileMetadata {
   /// upload can replace the content in place, so the last upload was between.
   final int? createdAt, modifiedAt;
 
+  /// Pixels, when Drive has read the image or video.
+  final int? width, height;
+
   factory DriveFileMetadata.fromMap(Map<Object?, Object?> map) {
     return DriveFileMetadata(
       fileId: map['fileId'] as String? ?? '',
@@ -818,6 +869,8 @@ class DriveFileMetadata {
       httpCode: (map['httpCode'] as num?)?.toInt(),
       createdAt: _epoch(map['createdTime']),
       modifiedAt: _epoch(map['modifiedTime']),
+      width: (map['width'] as num?)?.toInt(),
+      height: (map['height'] as num?)?.toInt(),
     );
   }
 }

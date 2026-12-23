@@ -17,7 +17,12 @@ class AutoFreeReleaseResult {
     this.freedBytes = 0,
     this.stopped,
     this.message,
+    this.groups = const {},
   });
+
+  /// Why each selected group is still on the phone, by group key; null for
+  /// the ones released.
+  final Map<String, String?> groups;
 
   /// [skipped] were never handed to the system or were declined there;
   /// [failed] are still in the album after an approval; [unknown] could not be
@@ -410,7 +415,17 @@ class AutoFreeRelease {
     );
     final counts = <String?, int>{};
     var bytes = 0;
+    final groups = <String, String?>{};
     for (final row in await db.autoFreeRunItems(runId)) {
+      final outcome = row['outcome'] as String?;
+      final key = row['group_key'] as String;
+      if (outcome == 'freed') {
+        groups.putIfAbsent(key, () => null);
+      } else {
+        groups[key] ??= outcome == 'skipped' || outcome == 'not_attempted'
+            ? row['reason_code'] as String? ?? 'not_attempted'
+            : outcome ?? 'not_attempted';
+      }
       counts.update(row['outcome'] as String?, (n) => n + 1, ifAbsent: () => 1);
       if (row['outcome'] == 'freed') bytes += row['size'] as int;
     }
@@ -424,6 +439,7 @@ class AutoFreeRelease {
       unknown: counts['requested'] ?? 0,
       freedBytes: bytes,
       stopped: stopped,
+      groups: groups,
     );
     DevLog.write(
       'FREE',

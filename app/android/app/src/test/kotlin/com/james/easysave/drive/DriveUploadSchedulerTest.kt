@@ -287,7 +287,7 @@ class DriveUploadSchedulerTest {
         server.enqueue(
             MockResponse.Builder()
                 .code(200)
-                .body("""{"files":[{"id":"drv_existing","size":"256","md5Checksum":"abc"}]}""")
+                .body("""{"files":[{"id":"drv_existing","size":"256","md5Checksum":"${md5Hex(bytes)}"}]}""")
                 .build(),
         )
 
@@ -316,28 +316,17 @@ class DriveUploadSchedulerTest {
     }
 
     @Test
-    fun `existing assetId with different size updates via PATCH files update`() = runBlocking {
+    fun `existing assetId with different size is never replaced`() = runBlocking {
         val bytes = ByteArray(512) { 2 }
-        val md5 = md5Hex(bytes)
-        val sessionUrl = server.url("/upload/session/update").toString()
         val sched = makeScheduler(
             mapOf("11" to ResolvedDriveSource(ByteArraySource(bytes), 512L, "image/jpeg", "b.jpg")),
         )
 
-        // 1. findByAssetId returns different size (256 != 512)
+        // findByAssetId returns different size (256 != 512)
         server.enqueue(
             MockResponse.Builder()
                 .code(200)
                 .body("""{"files":[{"id":"drv_old_ver","size":"256","md5Checksum":"old"}]}""")
-                .build(),
-        )
-        // 2. PATCH resumable session init
-        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
-        // 3. PUT chunk completes
-        server.enqueue(
-            MockResponse.Builder()
-                .code(200)
-                .body("""{"id":"drv_old_ver","md5Checksum":"$md5","size":"512"}""")
                 .build(),
         )
 
@@ -358,11 +347,11 @@ class DriveUploadSchedulerTest {
             ),
         )
 
-        waitUntil { jobStore.getJob("instagram:ig1#1:main")?.state == DriveJobState.DONE }
-        server.takeRequest() // findByAssetId
-        val initReq = server.takeRequest()
-        assertEquals("PATCH", initReq.method)
-        assertTrue(initReq.url.encodedPath.contains("drv_old_ver"))
+        waitUntil { jobStore.getJob("instagram:ig1#1:main")?.state == DriveJobState.SKIPPED }
+        assertEquals("local_larger", jobStore.getJob("instagram:ig1#1:main")?.reason)
+        // Only the lookup: no PATCH, no upload.
+        assertEquals(1, server.requestCount)
+        assertEquals("GET", server.takeRequest().method)
     }
 
     @Test

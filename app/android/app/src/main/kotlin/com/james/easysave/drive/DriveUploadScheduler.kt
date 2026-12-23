@@ -7,8 +7,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -66,6 +69,8 @@ sealed interface DriveSchedulerEvent {
         val md5: String? = null,
         val uploadSuccessAccount: String? = null,
         val uploadSuccessAt: Long? = null,
+        /** Size of the Drive file a skipped job differs from. */
+        val cloudSize: Long? = null,
     ) : DriveSchedulerEvent
     data class Sync(val ack: CompletableDeferred<Unit>) : DriveSchedulerEvent
 }
@@ -273,6 +278,19 @@ class DriveUploadScheduler(
     ): DriveUploadJob? {
         val cur = jobs[assetId] ?: jobStore.getJob(assetId) ?: return null
         return updateJobState(cur, state, reason = reason, driveFileId = driveFileId, sessionUri = sessionUri)
+    }
+
+    /** Not a queue transition: a finished backup turned out to have other content on Drive. */
+    override fun markDiffers(assetId: String, reason: String, remote: DriveApiClient.DriveRemoteMedia): DriveUploadJob? {
+        val cur = jobs[assetId] ?: jobStore.getJob(assetId) ?: return null
+        // An upload that started meanwhile compares on its own.
+        if (!cur.state.isTerminal) return null
+        val next = cur.differing(reason, remote).copy(updatedAt = System.currentTimeMillis())
+        DriveLog.jobTransition(assetId, cur.role, cur.state.value, next.state.value, reason)
+        jobs[assetId] = next
+        jobStore.upsertJob(next)
+        emitState(next)
+        return next
     }
 
     /**
@@ -766,7 +784,9 @@ class DriveUploadScheduler(
                     notifyIdleChanged()
                     return
                 }
-                val cur = jobs[event.assetId]
+                val cur = jobs[event.assetId]?.let { job ->
+                    event.cloudSize?.let { job.copy(expectedSize = it) } ?: job
+                }
                 if (cur != null && cur.reason != "cancelled") {
                     if (cur.kind == DriveUploadJob.KIND_DELETE && event.state == DriveJobState.DONE) {
                         val target = cur.mediaId
@@ -943,6 +963,46 @@ class DriveUploadScheduler(
         }
     }
 
+    /** Done when a copy on Drive is identical, otherwise skipped with the kind of difference. */
+    private suspend fun finishAgainstCloud(
+        job: DriveUploadJob,
+        local: ResolvedDriveSource,
+        copies: List<DriveExistingFile>,
+    ): DriveSchedulerEvent.WorkerFinished {
+        val sameSize = copies.filter { it.size == local.size }
+        val md5 = if (sameSize.any { !it.md5Checksum.isNullOrBlank() }) {
+            withContext(Dispatchers.IO) { driveSourceMd5(local.source) }
+        } else {
+            null
+        }
+        val same = sameSize.firstOrNull { it.md5Checksum.isNullOrBlank() || it.md5Checksum.equals(md5, ignoreCase = true) }
+        if (same != null) {
+            return DriveSchedulerEvent.WorkerFinished(
+                assetId = job.assetId,
+                state = DriveJobState.DONE,
+                reason = "existing",
+                driveFileId = same.id,
+                uploadedBytes = local.size,
+                md5 = same.md5Checksum,
+            )
+        }
+        val largest = copies.maxBy { it.size }
+        val reason = when {
+            sameSize.isNotEmpty() -> DriveUploadJob.LOCAL_MD5
+            local.size < largest.size -> DriveUploadJob.LOCAL_SMALLER
+            else -> DriveUploadJob.LOCAL_LARGER
+        }
+        DriveLog.d("[DRIVE] upload_blocked asset=${DriveLog.shortHash(job.assetId)} reason=$reason copies=${copies.size}")
+        return DriveSchedulerEvent.WorkerFinished(
+            assetId = job.assetId,
+            state = DriveJobState.SKIPPED,
+            reason = reason,
+            driveFileId = largest.id,
+            md5 = largest.md5Checksum,
+            cloudSize = largest.size,
+        )
+    }
+
     private suspend fun runWorker(job: DriveUploadJob) {
         val receiptAccount = uploadAccountKey()
         if (job.kind == DriveUploadJob.KIND_DELETE) {
@@ -969,31 +1029,20 @@ class DriveUploadScheduler(
                     return
                 }
 
-                val existing = apiClient.findByAssetId(job.assetId, tokenProvider)
-                if (existing != null && existing.size == resolved.size) {
-                    send(
-                        DriveSchedulerEvent.WorkerFinished(
-                            assetId = job.assetId,
-                            state = DriveJobState.DONE,
-                            reason = "existing",
-                            driveFileId = existing.id,
-                            uploadedBytes = resolved.size,
-                            md5 = existing.md5Checksum,
-                        ),
-                    )
+                val copies = apiClient.findCopies(job.assetId, tokenProvider)
+                if (copies.isNotEmpty()) {
+                    // Whatever is on Drive stays as it is: the local file may be
+                    // a compressed replacement of the original kept there.
+                    send(finishAgainstCloud(job, resolved, copies))
                     return
                 }
 
-                val folderId = if (existing == null) {
-                    apiClient.ensureMediaFolderPath(
-                        platform = job.platform,
-                        tokenProvider = tokenProvider,
-                        folderCache = folderCache,
-                        verifyCached = true,
-                    )
-                } else {
-                    job.folderId ?: ""
-                }
+                val folderId = apiClient.ensureMediaFolderPath(
+                    platform = job.platform,
+                    tokenProvider = tokenProvider,
+                    folderCache = folderCache,
+                    verifyCached = true,
+                )
 
                 val props = DriveApiClient.buildMediaAppProperties(
                     platform = job.platform,
@@ -1002,7 +1051,8 @@ class DriveUploadScheduler(
                     role = job.role,
                 )
                 val sessionJob = jobs[job.assetId] ?: job
-                val resumeSession = existing != null || sessionJob.folderId == folderId
+                val resumeSession = sessionJob.folderId == folderId &&
+                    !apiClient.updatesExistingFile(sessionJob.sessionUri)
 
                 val res = apiClient.uploadSourceResumable(
                     uploadId = job.assetId,
@@ -1014,20 +1064,15 @@ class DriveUploadScheduler(
                     assetId = job.assetId,
                     tokenProvider = tokenProvider,
                     appProperties = props,
-                    existingFileId = existing?.id,
                     initialSessionUri = sessionJob.sessionUri.takeIf { resumeSession },
-                    folderRecovery = if (existing == null) {
-                        {
-                            folderCache.clearAllFolders()
-                            apiClient.ensureMediaFolderPath(
-                                platform = job.platform,
-                                tokenProvider = tokenProvider,
-                                folderCache = folderCache,
-                                verifyCached = true,
-                            )
-                        }
-                    } else {
-                        null
+                    folderRecovery = {
+                        folderCache.clearAllFolders()
+                        apiClient.ensureMediaFolderPath(
+                            platform = job.platform,
+                            tokenProvider = tokenProvider,
+                            folderCache = folderCache,
+                            verifyCached = true,
+                        )
                     },
                     networkChecker = networkChecker,
                     waitForNetwork = { awaitNetworkConstraint(job) },
@@ -1406,4 +1451,18 @@ class DriveUploadScheduler(
         publishNotificationSnapshot()
         onIdleChanged?.invoke(notificationSnapshot.isIdle)
     }
+}
+
+internal suspend fun driveSourceMd5(source: DriveUploadSource): String {
+    val digest = java.security.MessageDigest.getInstance("MD5")
+    val buffer = ByteArray(64 * 1024)
+    source.openInputStream(0L).use { input ->
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val n = input.read(buffer)
+            if (n <= 0) break
+            digest.update(buffer, 0, n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
 }

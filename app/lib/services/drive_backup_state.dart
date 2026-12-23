@@ -425,8 +425,22 @@ class DriveBackupCoordinator extends ChangeNotifier {
     // the reason a post looks backed up.
     final mediaJobs = jobs.where((j) => !j.isPostJson).toList();
     if (mediaJobs.isEmpty) return DriveBackupState.none;
-    return aggregateStates(mediaJobs.map((j) => j.state));
+    return _exceptDiffering(
+      aggregateStates(mediaJobs.map((j) => j.state)),
+      mediaJobs,
+    );
   }
+
+  /// A post with a file that differs from Drive is not backed up, even when all
+  /// its other files are.
+  static DriveBackupState _exceptDiffering(
+    DriveBackupState state,
+    Iterable<DriveUploadJobStatus> jobs,
+  ) =>
+      (state == DriveBackupState.done || state == DriveBackupState.none) &&
+          jobs.any((job) => job.differsFromCloud)
+      ? DriveBackupState.skipped
+      : state;
 
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
     if (isRestoreWaitingWifi(assetIdForFile(record, file))) {
@@ -443,7 +457,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
         (job == null || job.state == DriveBackupState.done)) {
       return DriveBackupState.done;
     }
-    if (job != null) return job.state;
+    if (job != null &&
+        !(job.differsFromCloud && file.status == FileStatus.cloudOnly)) {
+      return job.state;
+    }
     if (file.status == FileStatus.cloudOnly) return DriveBackupState.cloudOnly;
     return DriveBackupState.none;
   }
@@ -606,7 +623,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
         fileStates.add(job.state);
       }
     }
-    return aggregateStates(fileStates);
+    return _exceptDiffering(
+      aggregateStates(fileStates),
+      postJobs.where((job) => !job.isPostJson),
+    );
   }
 
   /// True if ANY file or job belonging to [record] currently has a Drive backup

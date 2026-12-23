@@ -5909,7 +5909,8 @@ DriveBackupState resolveCardDriveState(
   if (visible.isNotEmpty &&
       visible.every(isCloudOnlyHistoryFile) &&
       (postDriveState == DriveBackupState.done ||
-          postDriveState == DriveBackupState.none)) {
+          postDriveState == DriveBackupState.none ||
+          postDriveState == DriveBackupState.skipped)) {
     return DriveBackupState.cloudOnly;
   }
   return postDriveState;

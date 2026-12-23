@@ -158,6 +158,14 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
       );
   }
 
+  Future<void> _scanRevisions() async {
+    setState(() => _revisionScan = _scanningRevisions);
+    final text = await DriveUploadService.scanRevisions();
+    if (mounted) setState(() => _revisionScan = text);
+  }
+
+  static const _scanningRevisions = '正在检查，文件较多时需要几分钟…';
+  String? _revisionScan;
   String _version = '';
   final _nicknames = <String, String>{};
   Set<String> _lastExpired = const {};
@@ -1362,6 +1370,13 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       title: const Text('模拟低空间触发'),
                       subtitle: const Text('自动释放提醒：假定空间不足，遵守 24 小时冷却，仅开发包可见'),
                       onTap: () => _runAutoFree(simulateLow: true),
+                    ),
+                    ListTile(
+                      key: const Key('dev_revision_scan'),
+                      title: const Text('检查云端文件历史版本'),
+                      subtitle: Text(_revisionScan ?? '只统计数量，不下载、不修改文件，仅开发包可见'),
+                      enabled: _revisionScan != _scanningRevisions,
+                      onTap: _scanRevisions,
                     ),
                   ],
                   SwitchListTile(

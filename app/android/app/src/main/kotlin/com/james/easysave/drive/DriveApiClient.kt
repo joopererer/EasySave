@@ -126,6 +126,8 @@ data class DriveFileMetadataResult(
     val httpCode: Int? = null,
     val createdTime: String? = null,
     val modifiedTime: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
 )
 
 class DriveApiClient(
@@ -137,6 +139,7 @@ class DriveApiClient(
     private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
 ) {
     companion object {
+        private const val OP_REVISIONS = "revisions"
         const val DEFAULT_CHUNK_SIZE_BYTES = 8L * 1024L * 1024L // 8 MiB (multiple of 256 KiB)
         const val SLOW_CHUNK_SIZE_BYTES = 256L * 1024L // 256 KiB
         const val FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -234,7 +237,14 @@ class DriveApiClient(
         assetId: String,
         tokenProvider: DriveTokenProvider,
         kind: String? = null,
-    ): DriveExistingFile? {
+    ): DriveExistingFile? = findCopies(assetId, tokenProvider, kind).firstOrNull()
+
+    /** Every file of [assetId] that is not in the trash. */
+    suspend fun findCopies(
+        assetId: String,
+        tokenProvider: DriveTokenProvider,
+        kind: String? = null,
+    ): List<DriveExistingFile> {
         val escaped = assetId.replace("\\", "\\\\").replace("'", "\\'")
         val kindQuery = if (kind == "thumb") {
             "appProperties has { key='kind' and value='thumb' }"
@@ -249,7 +259,7 @@ class DriveApiClient(
             )
             .addQueryParameter("fields", "files(id,size,md5Checksum,name)")
             .addQueryParameter("spaces", "drive")
-            .addQueryParameter("pageSize", "1")
+            .addQueryParameter("pageSize", "20")
             .build()
 
         executeWithAuthRetry("asset_query", tokenProvider) { token ->
@@ -263,13 +273,12 @@ class DriveApiClient(
                 throw DriveApiException("asset_query_failed", "HTTP ${resp.code}", resp.code)
             }
             val files = JSONObject(resp.body.string()).optJSONArray("files") ?: JSONArray()
-            if (files.length() == 0) return null
-            val obj = files.getJSONObject(0)
-            val id = obj.optString("id")
-            if (id.isBlank()) return null
-            val size = obj.optString("size", "0").toLongOrNull() ?: 0L
-            val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
-            return DriveExistingFile(id = id, size = size, md5Checksum = md5, name = obj.optString("name"))
+            return (0 until files.length()).map(files::getJSONObject).mapNotNull { obj ->
+                val id = obj.optString("id").ifBlank { return@mapNotNull null }
+                val size = obj.optString("size", "0").toLongOrNull() ?: 0L
+                val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
+                DriveExistingFile(id = id, size = size, md5Checksum = md5, name = obj.optString("name"))
+            }
         }
     }
 
@@ -288,7 +297,10 @@ class DriveApiClient(
         val url = apiBaseUrl.newBuilder()
             .addPathSegments("drive/v3/files")
             .addPathSegment(trimmed)
-            .addQueryParameter("fields", "id,trashed,size,md5Checksum,createdTime,modifiedTime")
+            .addQueryParameter("fields", 
+                "id,trashed,size,md5Checksum,createdTime,modifiedTime," +
+                    "imageMediaMetadata(width,height),videoMediaMetadata(width,height)",
+            )
             .build()
         return try {
             executeWithAuthRetry("free_verify", tokenProvider) { token ->
@@ -321,6 +333,7 @@ class DriveApiClient(
                     null
                 }
                 val md5 = obj.optString("md5Checksum", "").trim().takeIf { it.isNotEmpty() }
+                val frame = obj.optJSONObject("imageMediaMetadata") ?: obj.optJSONObject("videoMediaMetadata")
                 DriveFileMetadataResult(
                     status = "ok",
                     id = id ?: trimmed,
@@ -330,6 +343,8 @@ class DriveApiClient(
                     httpCode = resp.code,
                     createdTime = obj.optString("createdTime").takeIf { it.isNotBlank() },
                     modifiedTime = obj.optString("modifiedTime").takeIf { it.isNotBlank() },
+                    width = frame?.optInt("width")?.takeIf { it > 0 },
+                    height = frame?.optInt("height")?.takeIf { it > 0 },
                 )
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -483,6 +498,32 @@ class DriveApiClient(
      */
     suspend fun listPostFiles(tokenProvider: DriveTokenProvider): List<DriveRemoteMedia> =
         listFilesByKind(kind = "post", op = "post_baseline", tokenProvider = tokenProvider)
+
+    /** Modification times of every stored version of a file. Reads the list only, never content. */
+    suspend fun listRevisionTimes(fileId: String, tokenProvider: DriveTokenProvider): List<String> {
+        val out = mutableListOf<String>()
+        var pageToken: String? = null
+        do {
+            val builder = apiBaseUrl.newBuilder()
+                .addPathSegments("drive/v3/files")
+                .addPathSegment(fileId)
+                .addPathSegment("revisions")
+                .addQueryParameter("fields", "nextPageToken,revisions(modifiedTime)")
+                .addQueryParameter("pageSize", "1000")
+            if (pageToken != null) builder.addQueryParameter("pageToken", pageToken)
+            val url = builder.build()
+            executeWithAuthRetry(OP_REVISIONS, tokenProvider) { token ->
+                Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+            }.use { resp ->
+                if (!resp.isSuccessful) throw DriveApiException("revisions_failed", "HTTP ${resp.code}", resp.code)
+                val root = JSONObject(resp.body.string())
+                val list = root.optJSONArray("revisions")
+                for (i in 0 until (list?.length() ?: 0)) out.add(list!!.getJSONObject(i).optString("modifiedTime"))
+                pageToken = root.optString("nextPageToken").takeIf { it.isNotBlank() }
+            }
+        } while (pageToken != null)
+        return out
+    }
 
     private suspend fun listFilesByKind(
         kind: String,
@@ -1069,6 +1110,10 @@ class DriveApiClient(
         )
     }
 
+    /** An update session names its target: `.../files/<id>?uploadType=...`. */
+    internal fun updatesExistingFile(sessionUri: String?): Boolean =
+        sessionUri?.substringBefore('?')?.substringAfter("/drive/v3/files/", "")?.isNotBlank() == true
+
     /**
      * Uploads any [DriveUploadSource] (e.g. MediaStore content URI or File) using Drive resumable upload.
      * Computes local MD5 synchronously in a single pass during upload without re-reading the entire file.
@@ -1098,6 +1143,13 @@ class DriveApiClient(
         onSessionCreated: ((sessionUri: String) -> Unit)? = null,
         onVerifying: (() -> Unit)? = null,
     ): DriveUploadResult {
+        // Media on Drive may be the only original left: it is never replaced.
+        // Only the app's own post data is updated in place.
+        if (appProperties["kind"] == DriveUploadJob.KIND_MEDIA &&
+            (!existingFileId.isNullOrBlank() || updatesExistingFile(initialSessionUri))
+        ) {
+            throw DriveApiException("overwrite_blocked", "Media on Drive is never replaced")
+        }
         val effectiveChunkSize = (chunkSizeBytesOverride ?: chunkSizeBytes).coerceAtLeast(1L)
         val totalSize = source.totalSize
         val totalChunks = if (totalSize == 0L) 1 else ((totalSize + effectiveChunkSize - 1L) / effectiveChunkSize).toInt()
@@ -1691,7 +1743,10 @@ class DriveApiClient(
                 })
             }
             val elapsedMs = System.currentTimeMillis() - startMs
-            DriveLog.http(op, DriveLog.hostOf(req.url), resp.code, bytes, elapsedMs)
+            // One request per file would push everything else out of the log.
+            if (op != OP_REVISIONS || !resp.isSuccessful) {
+                DriveLog.http(op, DriveLog.hostOf(req.url), resp.code, bytes, elapsedMs)
+            }
 
             if (resp.code == 401 && authAttempt == 0) {
                 resp.close()

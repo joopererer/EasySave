@@ -508,7 +508,9 @@ extension HistoryDbAutoFree on HistoryDb {
         );
         int count(Set<String?> outcomes) =>
             items.where((i) => outcomes.contains(i['outcome'])).length;
-        final freed = count({'freed'});
+        // Restored since, but released by this run all the same.
+        const released = {'freed', 'restoring', 'restored', 'restore_failed'};
+        final freed = count(released);
         final unknown = count({'requested', 'unknown'});
         final skipped = count({
           'skipped',
@@ -529,7 +531,7 @@ extension HistoryDbAutoFree on HistoryDb {
                 : stopped ?? 'failed',
             'finished_at': at,
             'freed_bytes': items
-                .where((i) => i['outcome'] == 'freed')
+                .where((i) => released.contains(i['outcome']))
                 .fold<int>(0, (sum, i) => sum + (i['size'] as int? ?? 0)),
             'skip_count': skipped,
             'failure_count': failed,
@@ -539,6 +541,74 @@ extension HistoryDbAutoFree on HistoryDb {
           whereArgs: [runId],
         );
       });
+
+  Future<Map<String, Object?>?> autoFreeRun(String runId) async =>
+      (await _db.query(
+        'auto_free_run',
+        where: 'run_id = ?',
+        whereArgs: [runId],
+      )).firstOrNull;
+
+  /// The latest release that was carried out, or the latest that freed
+  /// something. A check or a preview is not one.
+  Future<Map<String, Object?>?> lastAutoFreeRun(
+    String? account, {
+    bool freed = false,
+  }) async => (await _db.query(
+    'auto_free_run',
+    where:
+        'started_at IS NOT NULL'
+        '${account == null ? '' : ' AND account_key = ?'}'
+        '${freed ? ' AND freed_bytes > 0' : ''}',
+    whereArgs: [?account],
+    orderBy: 'started_at DESC',
+    limit: 1,
+  )).firstOrNull;
+
+  /// Files of the group in the album again after a restore. The version is of
+  /// no interest later: the guard holds for the group.
+  Future<void> _settleAutoFreeRestore(
+    DatabaseExecutor txn,
+    String assetId,
+    String? md5,
+    int at,
+  ) async {
+    final rows = await txn.rawQuery(
+      'SELECT i.run_id, i.group_key, i.md5, i.content_version, r.account_key '
+      'FROM auto_free_run_item i JOIN auto_free_run r ON r.run_id = i.run_id '
+      'WHERE i.asset_id = ? AND r.started_at IS NOT NULL '
+      "AND i.outcome IN ('freed', 'restoring', 'restore_failed')",
+      [assetId],
+    );
+    for (final row in rows) {
+      final expected = row['md5'] as String?;
+      final same =
+          md5 == null ||
+          expected == null ||
+          md5.toLowerCase() == expected.toLowerCase();
+      await txn.update(
+        'auto_free_run_item',
+        same
+            ? {'outcome': 'restored', 'reason_code': null, 'restored_at': at}
+            : {'outcome': 'restore_failed', 'reason_code': 'restored_md5'},
+        where: 'run_id = ? AND asset_id = ?',
+        whereArgs: [row['run_id'], assetId],
+      );
+      if (!same) continue;
+      // Part of a group is enough: the user wants it on the phone.
+      await txn.insert('auto_free_restore_guard', {
+        'account_key': row['account_key'],
+        'group_key': row['group_key'],
+        'content_version': row['content_version'] ?? '',
+        'restored_at': at,
+        'source_run_id': row['run_id'],
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+  }
+
+  /// A released file that turned out to be on the phone still, or again.
+  Future<void> markAutoFreeRestored(String assetId, String? md5, int at) =>
+      _db.transaction((txn) => _settleAutoFreeRestore(txn, assetId, md5, at));
 
   /// Runs a dead process left behind.
   Future<void> closeStaleAutoFreeRuns(int at) async {

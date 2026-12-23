@@ -295,7 +295,7 @@ class DriveChangesReconcilerTest {
     }
 
     @Test
-    fun `baseline size change flips file to missing`() = runBlocking {
+    fun `baseline size change marks the file as different and never queues it`() = runBlocking {
         seedJob("xhs:p1#1:main", "101", expectedSize = 100L)
         localPresent.add("101")
         // Remote file present but size differs (200 vs 100).
@@ -306,9 +306,13 @@ class DriveChangesReconcilerTest {
 
         val res = reconciler().reconcile(force = true)
 
-        assertEquals(1, res.missing)
-        assertEquals(1, res.requeued)
-        assertEquals(DriveJobState.QUEUED, jobStore.getJob("xhs:p1#1:main")?.state)
+        assertEquals(0, res.missing)
+        assertEquals(0, res.requeued)
+        assertEquals(0, sink.kicks)
+        val job = jobStore.getJob("xhs:p1#1:main")!!
+        assertEquals(DriveJobState.SKIPPED, job.state)
+        assertEquals("local_smaller", job.reason)
+        assertEquals("drv1", job.driveFileId)
     }
 
     @Test

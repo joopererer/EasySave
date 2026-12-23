@@ -2079,6 +2079,12 @@ class HistoryDb {
         where: 'id = ?',
         whereArgs: [record.id],
       );
+      await _settleAutoFreeRestore(
+        txn,
+        assetId,
+        md5,
+        DateTime.now().millisecondsSinceEpoch,
+      );
       return (record: record, files: files);
     });
     if (result == null) return false;

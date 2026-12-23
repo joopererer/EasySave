@@ -249,6 +249,13 @@ class MainActivity : FlutterActivity() {
                         scanId.incrementAndGet()
                         result.success(null)
                     }
+                    "clear" -> {
+                        val key = call.argument<String>("category").orEmpty()
+                        kotlin.concurrent.thread(name = "storage-clear") {
+                            val removed = runCatching { StorageUsage.clear(app, key) }.getOrNull()
+                            if (removed == null) result.error("not_clearable", null, null) else result.success(removed)
+                        }
+                    }
                     "scan" -> {
                         val id = scanId.incrementAndGet()
                         kotlin.concurrent.thread(name = "storage-usage") {

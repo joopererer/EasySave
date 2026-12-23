@@ -136,9 +136,7 @@ object DriveUploadChannels {
         }
         val jobsByPost = (sched?.jobs?.values?.toList() ?: store.getAllJobs())
             .filter {
-                it.kind == DriveUploadJob.KIND_MEDIA &&
-                    it.state == DriveJobState.DONE &&
-                    !it.driveFileId.isNullOrBlank()
+                it.kind == DriveUploadJob.KIND_MEDIA && it.inCloud
             }
             .groupBy { "${it.platform.trim().lowercase()}:${it.postId.trim()}" }
         val authOk = checkAuth?.invoke() ?: run {
@@ -929,12 +927,46 @@ object DriveUploadChannels {
                                         "httpCode" to meta.httpCode,
                                         "createdTime" to meta.createdTime,
                                         "modifiedTime" to meta.modifiedTime,
+                                        "width" to meta.width,
+                                        "height" to meta.height,
                                     )
                                 }
                             }
                         }.awaitAll()
                     }
                     mainHandler.post { result.success(results) }
+                }
+            }
+            "scanRevisions" -> {
+                val appContext = context.applicationContext
+                if (!com.james.easysave.AutoFree.isDevelopment(appContext)) {
+                    result.notImplemented()
+                    return true
+                }
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val found = DriveRevisionScan(
+                            DriveApiClient(),
+                            DriveAuthManager.getInstance(appContext).tokenProvider(appContext),
+                        ).run()
+                        mainHandler.post { result.success(found.toMap()) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        val code = (e as? DriveApiException)?.code ?: "network"
+                        DriveLog.w("[DRIVE] revision_scan failed code=$code")
+                        mainHandler.post { result.error(code, null, null) }
+                    }
+                }
+            }
+            "mediaFrame" -> {
+                val appContext = context.applicationContext
+                val mediaId = call.argument<String>("mediaId").orEmpty()
+                scope.launch(Dispatchers.IO) {
+                    val frame = MediaFrame.read(appContext, mediaId)
+                    mainHandler.post {
+                        result.success(frame?.let { mapOf("width" to it.first, "height" to it.second) })
+                    }
                 }
             }
             "computeMediaMd5" -> {
@@ -1751,6 +1783,11 @@ object DriveUploadChannels {
                                 store.upsertJob(job)
                                 registered++
                             }
+                        } else if (existing.reason in DriveUploadJob.DIFFERS &&
+                            (job.mediaId.isEmpty() || job.mediaId == existing.mediaId)
+                        ) {
+                            // Still the local file that differs from Drive.
+                            continue
                         } else if (existing.state != DriveJobState.DONE || existing.driveFileId.isNullOrBlank()) {
                             val updated = existing.copy(
                                 state = DriveJobState.DONE,

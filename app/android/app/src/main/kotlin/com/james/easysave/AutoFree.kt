@@ -58,6 +58,7 @@ internal object AutoFree {
     const val NOTIFICATION_ID = 7101
     const val RESULT_CHANNEL_ID = "auto_free_result"
     const val RESULT_NOTIFICATION_ID = 7102
+    const val RESULT_ROUTE = "auto_free_result"
     private const val TAG = "AutoFree"
     private const val REFRESH_GAP_MS = 6 * 60 * 60 * 1000L
 
@@ -269,11 +270,19 @@ internal object AutoFree {
         if (!notificationsEnabled(context, RESULT_CHANNEL_ID)) return false
         // The reminder was about the posts just dealt with.
         dismiss(context)
-        post(context, RESULT_CHANNEL_ID, "空间释放结果", RESULT_NOTIFICATION_ID, "释放结果", body)
+        post(context, RESULT_CHANNEL_ID, "空间释放结果", RESULT_NOTIFICATION_ID, "释放结果", body, RESULT_ROUTE)
         return true
     }
 
-    private fun post(context: Context, channel: String, name: String, id: Int, title: String, body: String) {
+    private fun post(
+        context: Context,
+        channel: String,
+        name: String,
+        id: Int,
+        title: String,
+        body: String,
+        route: String = ROUTE,
+    ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
@@ -285,7 +294,7 @@ internal object AutoFree {
                 Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             )
-            .putExtra("open_route", ROUTE)
+            .putExtra("open_route", route)
         manager.notify(
             id,
             NotificationCompat.Builder(context, channel)

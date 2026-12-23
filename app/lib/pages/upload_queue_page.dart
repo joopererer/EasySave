@@ -81,7 +81,11 @@ int _bucketOrder(DriveBackupState state) {
     final first = list.first;
     final states = list.map((j) => j.state);
     final worst = DriveBackupCoordinator.aggregateStates(states);
-    final effectiveWorst = worst == DriveBackupState.none
+    final differs = list.any((job) => job.differsFromCloud);
+    final effectiveWorst =
+        differs && (worst == DriveBackupState.none || worst == DriveBackupState.done)
+        ? DriveBackupState.skipped
+        : worst == DriveBackupState.none
         ? (list.any((j) => j.state == DriveBackupState.done)
             ? DriveBackupState.done
             : list.first.state)
@@ -297,7 +301,8 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
             ? '已备份（云端已存在）'
             : '已备份 · ${_formatBytes(job.expectedSize)}';
       case DriveBackupState.skipped:
-        return '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
+        return driveDiffersText(job.reason) ??
+            '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
       case DriveBackupState.cloudMissing:
         return '云端缺失 · 点击重新备份';
       case DriveBackupState.cloudOnly:
@@ -423,7 +428,11 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
 
   Widget _buildGroupCard(UploadPostGroup group, {bool embedded = false}) {
     final cs = Theme.of(context).colorScheme;
-    final stateColor = DriveBackupBadge.colorFor(group.worstState, context, onDark: false);
+    final differs = group.worstState == DriveBackupState.skipped &&
+        group.jobs.any((job) => job.differsFromCloud);
+    final stateColor = differs
+        ? DriveBackupBadge.kFailedOrange
+        : DriveBackupBadge.colorFor(group.worstState, context, onDark: false);
     final hasGroupActive = group.jobs.any((j) => !j.state.isTerminal);
     final hasGroupFailed = group.jobs.any((j) => j.state == DriveBackupState.failed);
     final hasGroupMissing = group.jobs.any((j) => j.state == DriveBackupState.cloudMissing);
@@ -446,7 +455,9 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 ),
               ),
               Text(
-                DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
+                differs
+                    ? '与云端不一致'
+                    : DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
                 style: TextStyle(fontSize: 12, color: stateColor, fontWeight: FontWeight.w500),
               ),
               if (hasGroupMissing)

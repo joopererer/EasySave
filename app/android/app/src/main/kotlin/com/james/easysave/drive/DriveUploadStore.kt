@@ -112,7 +112,19 @@ data class DriveUploadJob(
     val uploadSuccessMd5: String? = null,
     val uploadSuccessSize: Long? = null,
 ) {
+    /** The cloud has this asset with other content than the phone. */
+    val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
+
+    /** A Drive file of this asset is known, whether or not its content is the local one. */
+    val inCloud: Boolean get() = !driveFileId.isNullOrBlank() && (state == DriveJobState.DONE || differs)
+
     companion object {
+        /** The cloud has another version of the file. Stored as the reason of a skipped job. */
+        const val LOCAL_SMALLER = "local_smaller"
+        const val LOCAL_LARGER = "local_larger"
+        const val LOCAL_MD5 = "local_md5"
+        val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5)
+
         const val KIND_MEDIA = "media"
         const val KIND_POST = "post"
         const val KIND_DELETE = "delete"

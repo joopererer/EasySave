@@ -30,7 +30,7 @@ class AutoFree198Test {
         assertNull(result.actions)
         val intent = shadowOf(result.contentIntent)
         assertTrue(intent.isImmutable)
-        assertEquals(AutoFree.ROUTE, intent.savedIntent.getStringExtra("open_route"))
+        assertEquals(AutoFree.RESULT_ROUTE, intent.savedIntent.getStringExtra("open_route"))
         shown.setNotificationsEnabled(false)
         assertFalse(AutoFree.notifyResult(context, "释放成功 1 个文件"))
     }

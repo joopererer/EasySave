@@ -1167,6 +1167,20 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     );
   }
 
+  /// Some phone keyboards leave Shift reported as held down. Flutter then takes
+  /// a tap for Shift+click and selects everything up to it.
+  void _placeCaret() {
+    final selection = _linkController.selection;
+    if (!selection.isValid || selection.isCollapsed) return;
+    DevLog.write(
+      'PARSE',
+      'input_tap_selected shift=${HardwareKeyboard.instance.isShiftPressed}',
+    );
+    _linkController.selection = TextSelection.collapsed(
+      offset: selection.extentOffset,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -1207,6 +1221,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
                     TextField(
                       controller: _linkController,
                       focusNode: _inputFocus,
+                      onTap: _placeCaret,
                       minLines: 1,
                       maxLines: 3,
                       decoration: InputDecoration(

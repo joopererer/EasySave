@@ -9,6 +9,7 @@ import android.os.storage.StorageManager
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import com.james.easysave.playback.PlaybackCache
 import java.io.File
 import java.util.ArrayDeque
 
@@ -96,6 +97,52 @@ internal object StorageUsage {
                 }
             }
         }
+    }
+
+    /** Everything here is made again when needed. Nothing else can be cleared. */
+    val CLEARABLE = setOf("preview", "hd", "playback", "original", "cloud", "video", "freed")
+
+    /** A file written this recently may still be in use. */
+    private const val IN_USE_MS = 60_000L
+
+    /** Returns the bytes removed, or null when [key] must not be cleared. */
+    fun clear(context: Context, key: String): Long? {
+        if (key !in CLEARABLE) return null
+        if (key == "playback") {
+            // These keep an index of their files.
+            return listOf(PlaybackCache.get(context), PlaybackCache.previews(context)).sumOf { cache ->
+                val size = runCatching { cache.size() }.getOrDefault(0L)
+                if (cache.clear()) size else 0L
+            }
+        }
+        return clear(context.dataDir, key)
+    }
+
+    internal fun clear(base: File, key: String, now: Long = System.currentTimeMillis()): Long {
+        if (key !in CLEARABLE || key == "playback") return 0L
+        var removed = 0L
+        for (root in listOf("cache", "files")) {
+            for (entry in File(base, root).listFiles().orEmpty()) {
+                if (category("$root/${entry.name}") != key) continue
+                val pending = ArrayDeque<File>().apply { add(entry) }
+                while (pending.isNotEmpty()) {
+                    val file = pending.removeLast()
+                    try {
+                        val stat = Os.lstat(file.path)
+                        if (OsConstants.S_ISDIR(stat.st_mode)) {
+                            pending.addAll(file.listFiles().orEmpty())
+                        } else if (OsConstants.S_ISREG(stat.st_mode)) {
+                            // Previews carry their expiry, a time to come, as the date.
+                            if (now - file.lastModified() in 0 until IN_USE_MS) continue
+                            if (file.delete()) removed += stat.st_size
+                        }
+                    } catch (_: ErrnoException) {
+                        // Gone already.
+                    }
+                }
+            }
+        }
+        return removed
     }
 
     @Suppress("DEPRECATION")

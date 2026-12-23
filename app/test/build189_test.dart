@@ -294,7 +294,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('1 篇帖子 / 2 个文件'), findsOneWidget);
     expect(find.text('EasySave 图标设计手稿'), findsOneWidget);
-    expect(find.text('2 个文件'), findsOneWidget);
+    expect(find.text('图片 2 · 约 23 MB'), findsOneWidget);
     expect(find.textContaining('private.jpg'), findsNothing);
     await capture(tester, 'preview');
     await tester.pageBack();
@@ -353,7 +353,10 @@ void main() {
     );
     expect(find.text('差值（系统 − 文件） 4.00 MiB'), findsOneWidget);
     expect(find.text('未归类'), findsOneWidget);
-    expect(find.byType(TextButton), findsNothing);
+    // Only the two caches in this result can be cleared.
+    expect(find.byType(TextButton), findsNWidgets(2));
+    expect(find.byKey(const Key('clear_hd')), findsOneWidget);
+    expect(find.byKey(const Key('clear_freed')), findsOneWidget);
     await capture(tester, 'storage');
   });
 }

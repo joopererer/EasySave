@@ -7,6 +7,7 @@ import 'auto_free_service.dart';
 /// the rule. The check itself is [AutoFreeChecker], in its own engine.
 abstract final class AutoFreeScheduler {
   static const route = 'auto_free_preview';
+  static const resultRoute = 'auto_free_result';
   static const _channel = MethodChannel('easysave/auto_free');
 
   static Future<bool> _call(String method, [Map<String, Object?>? args]) async {

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../services/auto_free_service.dart';
 import '../pages/auto_free_preview_page.dart';
+import '../pages/auto_free_run_page.dart';
 import '../services/auto_free_scheduler.dart';
 
 class AutoFreeSettings extends StatefulWidget {
@@ -474,6 +475,16 @@ class _AutoFreeSettingsState extends State<AutoFreeSettings>
               ),
             ),
           ],
+          // Also while the reminder is off: what it released can still be restored.
+          ListTile(
+            key: const Key('auto_free_run_entry'),
+            title: const Text('最近一次自动释放'),
+            subtitle: const Text('查看结果，或从 Drive 恢复'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push<void>(
+              MaterialPageRoute(builder: (_) => const AutoFreeRunPage()),
+            ),
+          ),
           if (_error case final error?)
             Padding(padding: const EdgeInsets.all(12), child: Text(error)),
         ],

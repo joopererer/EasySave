@@ -152,6 +152,38 @@ class AutoFreeScanResult {
   final List<Map<String, Object?>> assets, dependencies;
   final String? accountKey;
   final int revision;
+
+  /// The same check with fewer or reordered groups.
+  AutoFreeScanResult withItems(
+    List<({HistoryRecord record, FreeSpaceCandidateItem item})> items,
+  ) {
+    final groups = {
+      for (final (:record, :item) in items)
+        '${record.postKey}#${item.itemIndex}',
+    };
+    return AutoFreeScanResult(
+      groups.length,
+      items.fold(0, (sum, entry) => sum + entry.item.files.length),
+      items.fold(0, (sum, entry) => sum + entry.item.totalBytes),
+      newlyVerified,
+      confirmed: confirmed,
+      unverified: unverified,
+      items: List.unmodifiable(items),
+      runId: runId,
+      blocked: blocked,
+      assets: [
+        for (final row in assets)
+          if (groups.contains(row['group_key'])) row,
+      ],
+      dependencies: [
+        for (final row in dependencies)
+          if (groups.contains(row['group_key'])) row,
+      ],
+      accountKey: accountKey,
+      revision: revision,
+    );
+  }
+
   int get posts => {for (final entry in items) entry.record.postKey}.length;
   final List<({HistoryRecord record, FreeSpaceCandidateItem item})> items;
 }
@@ -170,8 +202,61 @@ String autoFreeBlockedReason(String code) => switch (code) {
   'record_size' || 'record_md5' || 'backup_changed' => '云端备份与备份记录不一致',
   'cloud_not_found' => '云端备份不存在',
   'cloud_trashed' => '云端备份已移入回收站',
+  'sidecar_differs' => '实况照片的来源信息文件与云端不一致',
   'sidecar_missing' || 'live_pair_incomplete' => '实况照片的部分文件尚未备份',
   _ => '无法读取本地文件',
+};
+
+/// `图片 3 · 视频 1 · 实况 1`. A live photo is one item, not two files.
+String autoFreeKinds(Iterable<({bool live, bool video})> items) {
+  var images = 0, videos = 0, lives = 0;
+  for (final item in items) {
+    item.live
+        ? lives++
+        : item.video
+        ? videos++
+        : images++;
+  }
+  return [
+    if (images > 0) '图片 $images',
+    if (videos > 0) '视频 $videos',
+    if (lives > 0) '实况 $lives',
+  ].join(' · ');
+}
+
+/// Why a release left a group on the phone.
+String autoFreeSkipText(String? code) => switch (code) {
+  'user_cancelled' => '你在系统确认中选择了取消',
+  'cancelled' || 'not_attempted' || 'group_blocked' => '未执行',
+  'still_present' => '系统未删除该文件',
+  'requested' || 'unknown' => '结果待核对',
+  'cloud_error' => '暂时无法连接 Google Drive',
+  'transfer_in_progress' => '文件正在上传或下载',
+  'thumb_failed' => '无法生成预览图',
+  'not_found_in_album' => '相册中未找到该文件',
+  'album_unknown' => '无法确认相册状态',
+  'not_backed_up' => '尚未备份到 Google Drive',
+  'backup_changed' => '内容或备份在确认后有变化',
+  'rule_changed' ||
+  'account_changed' ||
+  'disconnected' ||
+  'backup_off' => '提醒设置、账号或备份状态有变化',
+  'unsupported' => '当前系统不支持批量释放',
+  'local_smaller' ||
+  'local_larger' ||
+  'local_md5' ||
+  'size_mismatch' ||
+  'md5_mismatch' ||
+  'record_size' ||
+  'record_md5' ||
+  'cloud_not_found' ||
+  'cloud_trashed' ||
+  'sidecar_differs' ||
+  'sidecar_missing' ||
+  'live_pair_incomplete' ||
+  'local_unreadable' ||
+  'md5_unavailable' => autoFreeBlockedReason(code!),
+  _ => '释放时出错',
 };
 
 /// What the app shows about the reminder without scanning.
@@ -223,6 +308,7 @@ class AutoFreeService {
     bool Function(String)? restoringProbe,
     Future<List<DriveFileMetadata>> Function(List<String>)? metadataLoader,
     Future<MediaMd5Result> Function(String)? md5Loader,
+    Future<({int width, int height})?> Function(String)? frameLoader,
     int Function()? clock,
   }) : _authLoader = authLoader ?? DrivePrototypeService.getAuthState,
        _backupEnabled = backupEnabled ?? _defaultBackupEnabled,
@@ -232,6 +318,7 @@ class AutoFreeService {
        _restoringProbe = restoringProbe ?? _defaultRestoring,
        _metadataLoader = metadataLoader ?? DriveUploadService.verifyDriveFiles,
        _md5Loader = md5Loader ?? DriveUploadService.computeMediaMd5,
+       _frameLoader = frameLoader ?? DriveUploadService.mediaFrame,
        _clock = clock ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   static final instance = AutoFreeService();
@@ -243,6 +330,7 @@ class AutoFreeService {
   final bool Function(String) _restoringProbe;
   final Future<List<DriveFileMetadata>> Function(List<String>) _metadataLoader;
   final Future<MediaMd5Result> Function(String) _md5Loader;
+  final Future<({int width, int height})?> Function(String) _frameLoader;
   final int Function() _clock;
   bool _scanning = false;
 
@@ -368,6 +456,7 @@ class AutoFreeService {
     try {
       stage = 'precondition';
       _mismatches.clear();
+      _frames.clear();
       final db = historyDb ?? await HistoryDb.instance();
       final auth = await _authLoader();
       if (!connected(auth)) {
@@ -415,6 +504,8 @@ class AutoFreeService {
       final blocked = <AutoFreeBlockedItem>[];
       final blockedRows = <Map<String, Object?>>[];
       final cleared = <String>{};
+      // The uploader left these alone, because Drive has another version.
+      blocked.addAll(await _differing(db, jobs, only));
       // A limited check starts somewhere else each time, so posts that keep
       // failing cannot use up every run.
       final posts = candidates.posts;
@@ -708,7 +799,8 @@ class AutoFreeService {
         'scan_end account_hash=${DevLog.shortHash(account)} '
             'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified unverified=$unverified'
             '${_reasonCounts(blocked)}'
-            '${_mismatches.isEmpty ? '' : ' mismatch=${_mismatches.entries.map((e) => '${e.key}:${e.value}').join(',')}'}',
+            '${_mismatches.isEmpty ? '' : ' mismatch=${_mismatches.entries.map((e) => '${e.key}:${e.value}').join(',')}'}'
+            '${_frames.isEmpty ? '' : ' resolution=${_frames.entries.map((e) => '${e.key}:${e.value}').join(',')}'}',
       );
       return AutoFreeScanResult(
         groups,
@@ -737,6 +829,77 @@ class AutoFreeService {
 
   /// Files that differ from their backup, by kind, for the log of a check.
   final _mismatches = <String, int>{};
+
+  /// The same files by resolution: a compressed replacement has fewer pixels.
+  final _frames = <String, int>{};
+
+  Future<String> _compareFrames(String mediaId, DriveFileMetadata cloud) async {
+    final local = await _frameLoader(mediaId);
+    final width = cloud.width, height = cloud.height;
+    if (local == null || width == null || height == null) return 'unknown';
+    // Either side may or may not have applied the rotation.
+    final mine = local.width * local.height, theirs = width * height;
+    if (mine < theirs) return 'local_lower';
+    if (mine > theirs) return 'local_higher';
+    return min(local.width, local.height) == min(width, height)
+        ? 'same'
+        : 'unknown';
+  }
+
+  Future<List<AutoFreeBlockedItem>> _differing(
+    HistoryDb db,
+    List<DriveUploadJobStatus> jobs,
+    Map<int, Set<String>>? only,
+  ) async {
+    final reasons = <String, String>{};
+    for (final job in jobs) {
+      if (job.state != DriveBackupState.skipped ||
+          driveDiffersText(job.reason) == null) {
+        continue;
+      }
+      final group = '${job.platform}:${job.postId}#${job.itemIndex}';
+      if (job.role == 'xmp') {
+        reasons.putIfAbsent(group, () => 'sidecar_differs');
+      } else {
+        reasons[group] = job.reason!;
+      }
+    }
+    if (reasons.isEmpty) return const [];
+    final result = <AutoFreeBlockedItem>[];
+    for (final record in await db.getAllActiveForBackup()) {
+      final indices = {for (final file in record.files) file.itemIndex};
+      for (final index in indices) {
+        final group = '${record.postKey}#$index';
+        final reason = reasons[group];
+        if (reason == null ||
+            (only != null && !(only[record.id]?.contains(group) ?? false))) {
+          continue;
+        }
+        final files = [
+          for (final file in record.files)
+            if (file.itemIndex == index && file.status == FileStatus.found)
+              file,
+        ];
+        if (files.isEmpty) continue;
+        result.add((
+          record: record,
+          item: FreeSpaceCandidateItem(
+            itemIndex: index,
+            isLive: files.length > 1,
+            isVideo: files.every((file) => !file.isImage),
+            files: files,
+            totalBytes: files.fold(0, (sum, file) => sum + (file.size ?? 0)),
+            coverFile: files.firstWhere(
+              (file) => file.isImage,
+              orElse: () => files.first,
+            ),
+          ),
+          reason: reason,
+        ));
+      }
+    }
+    return result;
+  }
 
   /// Was the file changed after it was uploaded?
   static String _modified(MediaMd5Result local, DriveFileMetadata cloud) {
@@ -818,6 +981,8 @@ class AutoFreeService {
               (n) => n + 1,
               ifAbsent: () => 1,
             );
+            final frame = await _compareFrames(file.mediaId!, meta);
+            _frames.update(frame, (n) => n + 1, ifAbsent: () => 1);
             return differs;
           }
           if ((local.sidecarRequired == true ||

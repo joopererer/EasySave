@@ -19,6 +19,7 @@ import '../services/selection_bar_style.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
 import 'auto_free_preview_page.dart';
+import 'auto_free_run_page.dart';
 import 'backup_restore_page.dart';
 import 'download_queue_page.dart';
 import 'history_page.dart';
@@ -156,16 +157,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => const DownloadQueuePage()),
       );
-    } else if (route == AutoFreeScheduler.route) {
+    } else if (route == AutoFreeScheduler.route ||
+        route == AutoFreeScheduler.resultRoute) {
       final navigator = Navigator.of(context);
       final page = MaterialPageRoute<void>(
-        settings: const RouteSettings(name: AutoFreeScheduler.route),
-        builder: (_) => const AutoFreePreviewPage(),
+        settings: RouteSettings(name: route),
+        builder: (_) => route == AutoFreeScheduler.route
+            ? const AutoFreePreviewPage()
+            : const AutoFreeRunPage(),
       );
       // A second tap shows fresh counts instead of stacking the page.
       var open = false;
       navigator.popUntil((top) {
-        open = top.settings.name == AutoFreeScheduler.route;
+        open = top.settings.name == route;
         return true;
       });
       if (open) {

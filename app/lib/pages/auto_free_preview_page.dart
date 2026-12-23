@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../services/auth.dart';
@@ -42,6 +44,14 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
   FreeSpaceCancelToken? _releasing;
   String? _progress;
 
+  /// Why the last release left a post on the phone, by post.
+  final _notes = <String, String>{};
+
+  /// A check in the background: how far it got, and what stops it.
+  Future<void>? _refreshing;
+  double? _refreshed;
+  bool _refreshFailed = false, _stopRefresh = false;
+
   @override
   void initState() {
     super.initState();
@@ -53,7 +63,8 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
       _result = null;
       _message = null;
       _selected.clear();
-      _settings = _failed = false;
+      _notes.clear();
+      _settings = _failed = _refreshFailed = false;
     });
     try {
       final status = await _service.status();
@@ -78,22 +89,114 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     }
   }
 
+  /// Checks everything again while the list stays in use, then changes only
+  /// the rows that differ.
+  void _refresh() {
+    if (_refreshing != null || !mounted) return;
+    setState(() {
+      _stopRefresh = _refreshFailed = false;
+      _refreshed = null;
+    });
+    final run = _runRefresh();
+    _refreshing = run;
+    unawaited(
+      run.whenComplete(() {
+        _refreshing = null;
+        if (mounted) setState(() {});
+      }),
+    );
+  }
+
+  Future<void> _runRefresh() async {
+    try {
+      final result = await _service.check(
+        mayVerify: () async => false,
+        cancelled: () => _stopRefresh || !mounted,
+        onProgress: (done, total) {
+          if (!mounted || total == 0) return;
+          final value = done / total;
+          // The bar has no use for every single step.
+          if (value - (_refreshed ?? 0) < 0.02) return;
+          setState(() => _refreshed = value);
+        },
+      );
+      if (!mounted || _stopRefresh) return;
+      if (!result.completed) {
+        setState(() => _refreshFailed = true);
+        return;
+      }
+      setState(() => _merge(result));
+    } catch (_) {
+      if (mounted && !_stopRefresh) setState(() => _refreshFailed = true);
+    }
+  }
+
+  /// Rows keep their place and their tick; new posts go to the end.
+  void _merge(AutoFreeScanResult next) {
+    final order = <String, int>{};
+    for (final (:record, item: _) in _result!.items) {
+      order.putIfAbsent(record.postKey, () => order.length);
+    }
+    for (final (:record, item: _) in next.items) {
+      order.putIfAbsent(record.postKey, () => order.length);
+    }
+    final items = [...next.items]
+      ..sort((a, b) {
+        final post = order[a.record.postKey]! - order[b.record.postKey]!;
+        return post != 0 ? post : a.item.itemIndex - b.item.itemIndex;
+      });
+    _result = next.withItems(items);
+    final here = {for (final (:record, item: _) in items) record.id};
+    _selected.removeWhere((id) => !here.contains(id));
+  }
+
+  /// Takes the released groups out and says why the others stayed.
+  void _apply(Map<String, String?> groups) {
+    final result = _result!;
+    _notes.clear();
+    final items = [
+      for (final entry in result.items)
+        if (!_freed(groups, entry.record, entry.item)) entry,
+    ];
+    for (final (:record, :item) in items) {
+      final reason = groups['${record.postKey}#${item.itemIndex}'];
+      if (reason != null) {
+        _notes.putIfAbsent(record.postKey, () => autoFreeSkipText(reason));
+      }
+    }
+    _result = result.withItems(items);
+    _selected.clear();
+  }
+
+  static bool _freed(
+    Map<String, String?> groups,
+    HistoryRecord record,
+    FreeSpaceCandidateItem item,
+  ) {
+    final key = '${record.postKey}#${item.itemIndex}';
+    return groups.containsKey(key) && groups[key] == null;
+  }
+
   Future<void> _release() async {
-    final result = _result;
-    if (result == null || _selected.isEmpty || _releasing != null) return;
+    if (_result == null || _selected.isEmpty || _releasing != null) return;
     final messenger = ScaffoldMessenger.of(context);
     final token = FreeSpaceCancelToken();
+    final chosen = {..._selected};
     setState(() {
       _releasing = token;
       _progress = '正在核对云端备份…';
+      _stopRefresh = true;
     });
+    // One check at a time.
+    await _refreshing;
+    if (!mounted) return;
     String text;
-    var reload = true;
+    Map<String, String?>? groups;
     try {
       final outcome =
           await (widget.release ?? AutoFreeRelease(service: _service)).run(
-            result,
-            {..._selected},
+            _result!,
+            chosen,
             cancel: token,
             onBatch: (batch, batches) {
               if (!mounted || batches < 2) return;
@@ -101,14 +204,17 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
             },
           );
       text = outcome.message ?? outcome.summary;
-      reload = outcome.message == null;
+      if (outcome.message == null) groups = outcome.groups;
     } catch (_) {
       text = '释放失败，请稍后重试';
     }
     messenger.showSnackBar(SnackBar(content: Text(text)));
     if (!mounted) return;
-    setState(() => _releasing = _progress = null);
-    if (reload) await _load();
+    setState(() {
+      _releasing = _progress = null;
+      if (groups != null) _apply(groups);
+    });
+    _refresh();
   }
 
   @override
@@ -116,7 +222,28 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     // Leaving would hide a system confirmation that is still to come.
     canPop: _releasing == null,
     child: Scaffold(
-      appBar: AppBar(title: const Text('待释放内容')),
+      appBar: AppBar(
+        title: const Text('待释放内容'),
+        bottom: _refreshing == null
+            ? null
+            : PreferredSize(
+                preferredSize: const Size.fromHeight(24),
+                child: Column(
+                  children: [
+                    Text(
+                      '正在更新其余内容的状态…',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 4),
+                    LinearProgressIndicator(
+                      key: const Key('auto_free_refreshing'),
+                      value: _refreshed,
+                      minHeight: 2,
+                    ),
+                  ],
+                ),
+              ),
+      ),
       body: _body(context),
       bottomNavigationBar: _bar(context),
     ),
@@ -207,30 +334,35 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     }
     if (result == null) return const Center(child: CircularProgressIndicator());
 
-    final posts = <String, ({HistoryRecord record, int item, int files})>{};
+    final posts =
+        <
+          String,
+          ({HistoryRecord record, List<FreeSpaceCandidateItem> items})
+        >{};
     for (final (:record, :item) in result.items) {
-      final seen = posts[record.postKey];
-      posts[record.postKey] = (
-        record: record,
-        item: seen?.item ?? item.itemIndex,
-        files: (seen?.files ?? 0) + item.files.length,
-      );
+      posts
+          .putIfAbsent(record.postKey, () => (record: record, items: []))
+          .items
+          .add(item);
     }
     final rows = posts.values.toList();
     final blocked =
         <
           String,
-          ({HistoryRecord record, int item, int files, String reason})
+          ({
+            HistoryRecord record,
+            List<FreeSpaceCandidateItem> items,
+            String reason,
+          })
         >{};
     for (final (:record, :item, :reason) in result.blocked) {
-      final key = '${record.postKey} $reason';
-      final seen = blocked[key];
-      blocked[key] = (
-        record: record,
-        item: seen?.item ?? item.itemIndex,
-        files: (seen?.files ?? 0) + item.files.length,
-        reason: reason,
-      );
+      blocked
+          .putIfAbsent(
+            '${record.postKey} $reason',
+            () => (record: record, items: [], reason: reason),
+          )
+          .items
+          .add(item);
     }
     final kept = blocked.values.toList();
     final theme = Theme.of(context);
@@ -251,10 +383,16 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
                 Text(
                   result.posts == 0
                       ? '暂无可释放内容'
-                      : '${autoFreeSize(result.bytes)}，都已备份到 Google Drive。'
+                      : '${autoFreeSize(result.bytes)}。以下内容均已完整备份到 Google Drive，'
                             '勾选要从手机移除的帖子，云端备份会保留。',
                   style: theme.textTheme.bodyMedium,
                 ),
+                if (_refreshFailed)
+                  TextButton(
+                    style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                    onPressed: _refresh,
+                    child: const Text('状态更新失败，点按重试'),
+                  ),
               ],
             ),
           );
@@ -268,11 +406,12 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
         if (i > rows.length + 1) {
           final row = kept[i - rows.length - 2];
           return ListTile(
-            leading: _thumb(row.record, row.item),
+            leading: _thumb(row.record, row.items.first.itemIndex),
             title: _title(row.record),
             subtitle: _details(
               row.record,
-              '${row.files} 个文件\n${autoFreeBlockedReason(row.reason)}',
+              row.items,
+              reason: autoFreeBlockedReason(row.reason),
             ),
           );
         }
@@ -285,9 +424,16 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
               : (on) => setState(
                   () => on == true ? _selected.add(id) : _selected.remove(id),
                 ),
-          secondary: _thumb(row.record, row.item),
+          secondary: _thumb(row.record, row.items.first.itemIndex),
           title: _title(row.record),
-          subtitle: _details(row.record, '${row.files} 个文件'),
+          subtitle: _details(
+            row.record,
+            row.items,
+            reason: switch (_notes[row.record.postKey]) {
+              final note? => '上次未释放：$note',
+              _ => null,
+            },
+          ),
         );
       },
     );
@@ -310,7 +456,11 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     );
   }
 
-  Widget _details(HistoryRecord record, String text) => Padding(
+  Widget _details(
+    HistoryRecord record,
+    List<FreeSpaceCandidateItem> items, {
+    String? reason,
+  }) => Padding(
     padding: const EdgeInsets.only(top: 4),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -320,7 +470,11 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
           savedDisplayName: record.platformDisplayName,
         ),
         const SizedBox(height: 4),
-        Text(text),
+        Text(
+          '${autoFreeKinds(items.map((i) => (live: i.isLive, video: i.isVideo)))}'
+          ' · ${autoFreeSize(items.fold(0, (sum, i) => sum + i.totalBytes))}',
+        ),
+        if (reason != null) Text(reason),
       ],
     ),
   );
