@@ -1023,6 +1023,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
     var total = 0;
     var failed = 0;
     for (final j in relevant) {
+      // Upkeep, not files of the user: it stays out of the count. The queue
+      // page lists it, and one that fails is still marked.
+      if (j.kind != 'media') {
+        if (j.state == DriveBackupState.failed) failed++;
+        continue;
+      }
       total++;
       if (!j.state.isTerminal) active++;
       if (j.state == DriveBackupState.done) done++;

@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -783,6 +784,12 @@ object DriveUploadChannels {
             networkChecker = checker,
             scope = scope,
             eventListener = { event ->
+                if (event.state == DriveJobState.WAITING_WIFI || event.state == DriveJobState.WAITING_NETWORK) {
+                    DriveWaitingUploads.request(
+                        appContext,
+                        event.state == DriveJobState.WAITING_WIFI || (sharedScheduler?.wifiOnly ?: initialWifiOnly),
+                    )
+                }
                 broadcastEvent(event)
                 TransferService.instance?.onDriveEvent(event)
             },
@@ -794,6 +801,12 @@ object DriveUploadChannels {
             postTags = tags,
             postJsonBuilder = { platform, postId ->
                 postJsonBuilder.build(platform, postId, tags.forWrite("$platform:$postId"))
+            },
+            thumbsPending = { platform, postId ->
+                // Thumbnails are made by the service (startDriveMaintenance).
+                TransferService.instance != null && thumbnails.pending(
+                    sharedScheduler?.jobs?.values?.filter { it.platform == platform && it.postId == postId }.orEmpty(),
+                )
             },
         )
         scheduler.restoreFromStore()
@@ -812,12 +825,15 @@ object DriveUploadChannels {
         owner.launch(Dispatchers.IO) {
             var waitMs = 5_000L
             while (isActive) {
-                delay(waitMs)
+                // A post file that waits for its thumbnails ends the pause.
+                withTimeoutOrNull(waitMs) { scheduler.holdSignal.receive() }
                 waitMs = 5_000L
                 if (!auth.hasDriveScopeCached() || auth.needsReauth()) continue
-                if (scheduler.snapshot().any { !it.state.isTerminal }) continue
+                if (scheduler.hasOtherWork()) continue
                 val uploaded = try {
-                    thumbnails.backfillOne { job ->
+                    thumbnails.backfillOne(
+                        preferred = { scheduler.isHeld(NativePostJsonBuilder.postAssetId(it.platform, it.postId)) },
+                    ) { job ->
                         scheduler.enqueuePostJson(job.platform, job.postId, "cloud_thumb")
                     }
                 } catch (_: java.io.IOException) {

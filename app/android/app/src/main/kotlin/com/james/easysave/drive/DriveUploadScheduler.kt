@@ -74,6 +74,8 @@ sealed interface DriveSchedulerEvent {
         /** Size of the Drive file a skipped job differs from. */
         val cloudSize: Long? = null,
     ) : DriveSchedulerEvent
+    /** Looks at the queue again: a held post file may be free to go. */
+    data object Wake : DriveSchedulerEvent
     data class Sync(val ack: CompletableDeferred<Unit>) : DriveSchedulerEvent
 }
 
@@ -119,6 +121,14 @@ class DriveUploadScheduler(
     private val postJsonBuilder: ((platform: String, postId: String) -> String?)? = null,
     val postTags: DrivePostTags? = null,
     private val uploadAccountKey: () -> String? = { null },
+    /**
+     * Whether cloud thumbnails of a post are still to be uploaded. Its JSON
+     * lists them, so it waits for the last one instead of being written again
+     * after each. Null: it never waits.
+     */
+    private val thumbsPending: ((platform: String, postId: String) -> Boolean)? = null,
+    /** How long the JSON waits without a new thumbnail once nothing else is queued. */
+    private val postHoldMs: Long = 120_000L,
 ) : ReconcileJobSink {
     companion object {
         val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
@@ -164,6 +174,17 @@ class DriveUploadScheduler(
     private var activeCoroutineJob: Job? = null
     private var networkWaiter: CompletableDeferred<Unit>? = null
     private var lastOrderTs: Long = 0L
+
+    /**
+     * Post JSON tasks waiting for thumbnails, with the time they go anyway
+     * (0: not running yet). In memory only: after a restart they go at once.
+     */
+    private val heldPosts = ConcurrentHashMap<String, Long>()
+    private val rewriteAfterUpload = ConcurrentHashMap.newKeySet<String>()
+    private var holdTimer: Job? = null
+
+    /** Signals that only held post files are left, so their thumbnails can go now. */
+    internal val holdSignal = Channel<Unit>(Channel.CONFLATED)
     private val lastProgressEmitMs = ConcurrentHashMap<String, Long>()
 
     private fun nextOrderTs(): Long {
@@ -213,6 +234,36 @@ class DriveUploadScheduler(
                 it.state == DriveJobState.WAITING_NETWORK ||
                 it.state == DriveJobState.WAITING_WIFI
         }
+    }
+
+    /** Unfinished tasks other than post files that wait for their thumbnails. */
+    fun hasOtherWork(): Boolean = snapshot().any { !it.state.isTerminal && !isHeld(it.assetId) }
+
+    fun isHeld(assetId: String): Boolean = heldPosts.containsKey(assetId)
+
+    fun hasWaiting(): Boolean = jobs.values.any {
+        it.state == DriveJobState.WAITING_WIFI || it.state == DriveJobState.WAITING_NETWORK
+    }
+
+    /** Something is uploading or about to. Tasks waiting for a network do not count. */
+    fun isBusy(): Boolean = activeAssetId != null ||
+        queuePausedReason == null && jobs.values.any { it.state == DriveJobState.QUEUED }
+
+    private fun networkAllows(): Boolean = if (wifiOnly) {
+        networkChecker.isDefaultNetworkUnmetered()
+    } else {
+        networkChecker.isDefaultNetworkValidated()
+    }
+
+    /**
+     * Restarts tasks that wait for a network when the current one will do. For
+     * callers other than the service's own network callback, which exists only
+     * while the service runs. Returns whether there was anything to restart.
+     */
+    fun resumeWaiting(): Boolean {
+        if (queuePausedReason != null || !hasWaiting() || !networkAllows()) return false
+        send(DriveSchedulerEvent.NetworkChanged(true))
+        return true
     }
 
     fun enqueue(rawJobs: List<DriveUploadJob>): Int {
@@ -365,6 +416,15 @@ class DriveUploadScheduler(
             )
         ) {
             // Already pending: the queued task will read the latest local data.
+            if (reason == "cloud_thumb") {
+                if (current.state == DriveJobState.UPLOADING || current.state == DriveJobState.VERIFYING) {
+                    // Its body was built before this thumbnail existed.
+                    rewriteAfterUpload.add(assetId)
+                } else {
+                    heldPosts.computeIfPresent(assetId) { _, _ -> 0L }
+                    send(DriveSchedulerEvent.Wake)
+                }
+            }
             return false
         }
         val job = DriveUploadJob(
@@ -382,6 +442,7 @@ class DriveUploadScheduler(
             kind = DriveUploadJob.KIND_POST,
         )
         DriveLog.postEnqueue(postKey, files, reason)
+        if (thumbsPending != null && (reason == "complete" || reason == "cloud_thumb")) heldPosts[assetId] = 0L
         send(DriveSchedulerEvent.Enqueue(listOf(job)))
         return true
     }
@@ -546,6 +607,7 @@ class DriveUploadScheduler(
     private fun processEvent(event: DriveSchedulerEvent) {
         when (event) {
             is DriveSchedulerEvent.Sync -> Unit
+            is DriveSchedulerEvent.Wake -> dispatchNextIfIdle()
             is DriveSchedulerEvent.Restore -> {
                 jobStore.cleanupOldRecords()
                 val stored = jobStore.getAllJobs()
@@ -621,6 +683,7 @@ class DriveUploadScheduler(
                         "state=${cur?.state?.value ?: "none"} result=$outcome"
                 )
                 if (cur == null || outcome == "ignored") return
+                heldPosts.remove(event.assetId)
                 if (outcome == "hidden") {
                     // The backup record stays: the file is still missing in the
                     // cloud, and its badge must keep saying so.
@@ -718,6 +781,8 @@ class DriveUploadScheduler(
                 activeCoroutineJob = null
                 activeAssetId = null
                 queuePausedReason = null
+                heldPosts.clear()
+                rewriteAfterUpload.clear()
                 jobs.clear()
                 jobStore.clearAllJobs()
                 eventListener(
@@ -767,12 +832,7 @@ class DriveUploadScheduler(
             is DriveSchedulerEvent.NetworkChanged -> {
                 lastNetworkChangeAtMs = System.currentTimeMillis()
                 pauseActiveForMeteredNetwork()
-                val canProceed = if (wifiOnly) {
-                    networkChecker.isDefaultNetworkUnmetered()
-                } else {
-                    networkChecker.isDefaultNetworkValidated()
-                }
-                if (canProceed) {
+                if (networkAllows()) {
                     // Preserve original updatedAt order so waiting jobs resume serially in order.
                     for (cur in jobs.values.sortedBy { it.updatedAt }) {
                         if (cur.state == DriveJobState.WAITING_NETWORK || cur.state == DriveJobState.WAITING_WIFI) {
@@ -830,6 +890,12 @@ class DriveUploadScheduler(
                         successAccount = receiptAccount,
                         successAt = event.uploadSuccessAt?.takeIf { receiptAccount != null },
                     )
+                    if (updated.kind == DriveUploadJob.KIND_POST &&
+                        rewriteAfterUpload.remove(updated.assetId) &&
+                        updated.state == DriveJobState.DONE
+                    ) {
+                        enqueuePostJson(updated.platform, updated.postId, "cloud_thumb")
+                    }
                     if (updated.kind == DriveUploadJob.KIND_POST && postTags != null) {
                         val key = NativePostJsonBuilder.postKey(updated.platform, updated.postId)
                         if (updated.state == DriveJobState.DONE) {
@@ -889,12 +955,7 @@ class DriveUploadScheduler(
             notifyIdleChanged()
             return
         }
-        val next = jobs.values
-            .filter { it.state == DriveJobState.QUEUED }
-            // The posts JSON task is the lowest priority: its bytes are tiny but
-            // it must never delay a user's media upload.
-            .sortedWith(compareBy({ if (it.kind == DriveUploadJob.KIND_POST) 1 else 0 }, { it.updatedAt }))
-            .firstOrNull()
+        val next = nextQueued()
         if (next == null) {
             notifyIdleChanged()
             return
@@ -919,6 +980,50 @@ class DriveUploadScheduler(
         activeCoroutineJob = scope.launch(Dispatchers.IO) {
             runWorker(uploading)
         }
+    }
+
+    private fun nextQueued(): DriveUploadJob? {
+        holdTimer?.cancel()
+        holdTimer = null
+        // The posts JSON task is the lowest priority: its bytes are tiny but
+        // it must never delay a user's media upload.
+        val (posts, others) = jobs.values
+            .filter { it.state == DriveJobState.QUEUED }
+            .sortedBy { it.updatedAt }
+            .partition { it.kind == DriveUploadJob.KIND_POST }
+        others.firstOrNull()?.let {
+            // Thumbnails wait for the media too, so the time starts over.
+            heldPosts.replaceAll { _, _ -> 0L }
+            return it
+        }
+        val now = System.currentTimeMillis()
+        var started = false
+        var wakeAt = Long.MAX_VALUE
+        for (post in posts) {
+            val until = heldPosts[post.assetId] ?: return post
+            val pending = try {
+                thumbsPending?.invoke(post.platform, post.postId) == true
+            } catch (_: Exception) {
+                false
+            }
+            if (!pending || until in 1..now) {
+                heldPosts.remove(post.assetId)
+                return post
+            }
+            if (until == 0L) {
+                heldPosts[post.assetId] = now + postHoldMs
+                started = true
+            }
+            wakeAt = minOf(wakeAt, heldPosts.getValue(post.assetId))
+        }
+        if (wakeAt != Long.MAX_VALUE) {
+            holdTimer = scope.launch {
+                delay((wakeAt - now).coerceAtLeast(1L))
+                send(DriveSchedulerEvent.Wake)
+            }
+        }
+        if (started) holdSignal.trySend(Unit)
+        return null
     }
 
     private suspend fun awaitNetworkConstraint(job: DriveUploadJob) {

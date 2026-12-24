@@ -5,6 +5,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -153,6 +154,24 @@ double waterfallCardHeight(HistoryRecord record, double width) {
 /// Exact height of an [AllMediaCard] in a column [width] wide.
 double allMediaCardHeight(MediaItem? item, double width) =>
     width / aspectRatioFor(item);
+
+/// Whether the cards of [a] and [b], two versions of one post, are equally
+/// tall in both waterfalls. A height never depends on a loaded picture, only on
+/// the sizes in the record and on which files are shown.
+bool sameCardHeights(HistoryRecord a, HistoryRecord b) {
+  if (identical(a, b)) return true;
+  List<int> shown(HistoryRecord record) => [
+    for (final file in record.visibleFiles) file.itemIndex,
+  ];
+  final indexes = shown(a);
+  if (a.itemsJson == b.itemsJson && listEquals(indexes, shown(b))) return true;
+  return aspectRatioFor(coverItemFor(a)) == aspectRatioFor(coverItemFor(b)) &&
+      indexes.toSet().every(
+        (index) =>
+            aspectRatioFor(allMediaItemFor(a, index)) ==
+            aspectRatioFor(allMediaItemFor(b, index)),
+      );
+}
 
 /// The media item an [AllMediaCard] shows for [itemIndex].
 MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) =>

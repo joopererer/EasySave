@@ -35,6 +35,9 @@ internal class DriveCloudThumbnails(
     private val backfillLock = Mutex()
     private val loadSampleCounter = AtomicLong(0L)
 
+    /** Files no thumbnail can be made of. Nothing waits for them. */
+    private val unencodable = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     fun uploadedThumbId(job: DriveUploadJob): String? {
         val accountId = account() ?: return null
         val mediaId = job.driveFileId ?: return null
@@ -43,17 +46,36 @@ internal class DriveCloudThumbnails(
             ?.takeIf { it != rejectedId(binding) }
     }
 
-    suspend fun backfillOne(onUploaded: (DriveUploadJob) -> Unit): Boolean = backfillLock.withLock {
+    /** The Drive file of [job] when it still needs a thumbnail. The local file may be gone. */
+    private fun withoutThumb(job: DriveUploadJob, accountId: String): String? {
+        if (job.kind != DriveUploadJob.KIND_MEDIA || job.state != DriveJobState.DONE ||
+            job.role == "xmp" || job.mediaId.isBlank() || job.platform !in DriveUploadScheduler.ALLOWED_PLATFORMS
+        ) return null
+        val mediaId = job.driveFileId ?: return null
+        val binding = key(accountId, job.assetId, mediaId)
+        val catalogId = catalogThumbId(job.assetId, mediaId)
+        if (state.contains(binding) || (catalogId != null && catalogId != rejectedId(binding))) return null
+        return mediaId
+    }
+
+    /** Whether [backfillOne] still has a thumbnail to upload for one of [jobs]. */
+    fun pending(jobs: Collection<DriveUploadJob>): Boolean {
+        val accountId = account() ?: return false
+        return jobs.any {
+            it.assetId !in unencodable && withoutThumb(it, accountId) != null && resolveLocal(it.mediaId) != null
+        }
+    }
+
+    /** Uploads one missing thumbnail, of a [preferred] file if there is one. */
+    suspend fun backfillOne(
+        preferred: (DriveUploadJob) -> Boolean = { false },
+        onUploaded: (DriveUploadJob) -> Unit,
+    ): Boolean = backfillLock.withLock {
         val accountId = account() ?: return@withLock false
         if (!networkAllowed()) return@withLock false
-        for (job in store.getAllJobs()) {
-            if (job.kind != DriveUploadJob.KIND_MEDIA || job.state != DriveJobState.DONE ||
-                job.role == "xmp" || job.mediaId.isBlank() || job.platform !in DriveUploadScheduler.ALLOWED_PLATFORMS
-            ) continue
-            val mediaId = job.driveFileId ?: continue
+        for (job in store.getAllJobs().sortedBy { if (preferred(it)) 0 else 1 }) {
+            val mediaId = withoutThumb(job, accountId) ?: continue
             val binding = key(accountId, job.assetId, mediaId)
-            val catalogId = catalogThumbId(job.assetId, mediaId)
-            if (state.contains(binding) || (catalogId != null && catalogId != rejectedId(binding))) continue
             val local = resolveLocal(job.mediaId) ?: continue
             if (account() != accountId || !networkAllowed()) break
             val tmp = File.createTempFile("drive-thumb-", ".jpg", context.cacheDir)
@@ -62,7 +84,10 @@ internal class DriveCloudThumbnails(
                 val thumbId = if (existing != null && rejectedId(binding) != existing.id) {
                     existing.id
                 } else {
-                    if (!encode(local.uri, local.mimeType, tmp)) continue
+                    if (!encode(local.uri, local.mimeType, tmp)) {
+                        unencodable.add(job.assetId)
+                        continue
+                    }
                     val folder = api.ensureThumbFolderPath(job.platform, tokens, store)
                     api.uploadFileResumable(
                         uploadId = "thumb:${job.assetId}",

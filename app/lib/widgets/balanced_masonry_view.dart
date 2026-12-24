@@ -23,6 +23,15 @@
 //   * [layoutBalancedMasonry] for the 帖子 waterfall (left column never the
 //     shorter one, ties to the left, deterministic);
 //   * [layoutGreedyMasonry] for the 全部 waterfall (classic staggered order).
+//
+// Build 204: a group outside the viewport's cache extent is one box of the
+// height the same layout computed. A sliver list builds a card even there, so a
+// library of 180 days built hundreds of cards nobody saw, and a jump had to
+// build every card on the way. The lists also place their cards by the computed
+// heights and report the exact column height instead of the average Flutter
+// guesses, so a group is equally tall as a box, half built and fully built.
+
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -71,6 +80,9 @@ class _LazyMasonrySliverState extends State<LazyMasonrySliver> {
   double? _width;
   Widget? _columns;
 
+  /// Height of the group, the gap below its last card included.
+  double _height = 0;
+
   @override
   void didUpdateWidget(LazyMasonrySliver oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -84,7 +96,7 @@ class _LazyMasonrySliverState extends State<LazyMasonrySliver> {
     return SliverLayoutBuilder(
       builder: (BuildContext context, SliverConstraints constraints) {
         final double width = constraints.crossAxisExtent;
-        if (_width == width && _columns != null) return _columns!;
+        if (_width == width && _columns != null) return _shown(constraints);
         _width = width;
         final double columnWidth = ((width - widget.columnGap) / 2).clamp(0.0, width);
         final List<double> heights = <double>[
@@ -105,19 +117,49 @@ class _LazyMasonrySliverState extends State<LazyMasonrySliver> {
           (layout.slots[i].column == 0 ? left : right).add(i);
         }
 
-        return _columns = SliverCrossAxisGroup(
+        final double leftHeight = _columnHeight(left, heights);
+        final double rightHeight = _columnHeight(right, heights);
+        _height = math.max(leftHeight, rightHeight);
+        _columns = SliverCrossAxisGroup(
           slivers: <Widget>[
-            _column(context, left, leading: 0, trailing: widget.columnGap / 2),
-            _column(context, right, leading: widget.columnGap / 2, trailing: 0),
+            _column(
+              left,
+              heights,
+              leftHeight,
+              leading: 0,
+              trailing: widget.columnGap / 2,
+            ),
+            _column(
+              right,
+              heights,
+              rightHeight,
+              leading: widget.columnGap / 2,
+              trailing: 0,
+            ),
           ],
         );
+        return _shown(constraints);
       },
     );
   }
 
+  /// The cards, or a box of the same height while none of them is near the
+  /// viewport.
+  Widget _shown(SliverConstraints constraints) {
+    final double start = constraints.scrollOffset + constraints.cacheOrigin;
+    if (constraints.remainingCacheExtent > 0 && start < _height) {
+      return _columns!;
+    }
+    return SliverToBoxAdapter(child: SizedBox(height: _height));
+  }
+
+  double _columnHeight(List<int> indices, List<double> heights) =>
+      indices.fold(0, (sum, index) => sum + heights[index] + widget.rowGap);
+
   Widget _column(
-    BuildContext context,
-    List<int> indices, {
+    List<int> indices,
+    List<double> heights,
+    double height, {
     required double leading,
     required double trailing,
   }) {
@@ -125,8 +167,12 @@ class _LazyMasonrySliverState extends State<LazyMasonrySliver> {
       for (var position = 0; position < indices.length; position++)
         '$_keyPrefix${widget.itemKeys[indices[position]]}': position,
     };
-    return SliverList(
-      delegate: SliverChildBuilderDelegate(
+    return SliverVariedExtentList(
+      itemExtentBuilder: (int position, _) => position < indices.length
+          ? heights[indices[position]] + widget.rowGap
+          : null,
+      delegate: _ColumnDelegate(
+        height,
         (BuildContext context, int position) {
           final int index = indices[position];
           return Padding(
@@ -147,4 +193,26 @@ class _LazyMasonrySliverState extends State<LazyMasonrySliver> {
       ),
     );
   }
+}
+
+/// Reports the known height of the column: without it a list that has built
+/// only some of its cards guesses the rest from their average, and everything
+/// below the group moves while it scrolls into view.
+class _ColumnDelegate extends SliverChildBuilderDelegate {
+  _ColumnDelegate(
+    this.height,
+    super.builder, {
+    super.childCount,
+    super.findChildIndexCallback,
+  });
+
+  final double height;
+
+  @override
+  double? estimateMaxScrollOffset(
+    int firstIndex,
+    int lastIndex,
+    double leadingScrollOffset,
+    double trailingScrollOffset,
+  ) => height;
 }

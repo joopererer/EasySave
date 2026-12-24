@@ -16,6 +16,7 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import android.util.Log
+import com.james.easysave.drive.DriveWaitingUploads
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -154,6 +155,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         playback?.foreground()
         previews?.foreground()
+        DriveWaitingUploads.resume(this, "foreground")
     }
 
     override fun onTrimMemory(level: Int) {

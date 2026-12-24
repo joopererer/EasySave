@@ -107,6 +107,11 @@ void main() {
       final queue = _Queue();
       addTearDown(queue.dispose);
       await queue.coordinator.ensureInitialized();
+      // Post files never count on the button (build 204), so the task's own
+      // state shows whether an old list brought it back.
+      DriveBackupState state() => queue.coordinator.allJobs
+          .firstWhere((job) => job.assetId == id)
+          .state;
 
       // The first event of an unknown post task asks for the queue, twice.
       queue
@@ -121,14 +126,17 @@ void main() {
       await pumpEventQueue();
       queue.answer(0);
       await pumpEventQueue();
-      expect(queue.active, 1);
+      expect(state(), DriveBackupState.uploading);
+      expect(queue.active, 0);
 
       queue.events.add(
         _event(DriveBackupState.done, assetId: id, kind: 'post'),
       );
+      expect(state(), DriveBackupState.done);
       expect(queue.active, 0);
       queue.answer(1);
       await pumpEventQueue();
+      expect(state(), DriveBackupState.done);
       expect(queue.active, 0);
     });
 
