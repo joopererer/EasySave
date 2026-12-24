@@ -107,6 +107,8 @@ jobs:
           overwrite_files: false
           name: Parser ${{ github.ref_name }}
           generate_release_notes: true
+          # Latest belongs to the App release, which has the APK.
+          make_latest: 'false'
 
       - name: Read back and verify Release attachments
         env:
