@@ -236,34 +236,43 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
         final (title, hint) = _categories[key]!;
         final value = bytes[key] ?? 0;
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
+          padding: const EdgeInsets.only(bottom: 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            title,
-                            style: theme.textTheme.titleMedium,
+              // Every title row has the height of the button, so rows with
+              // and without one look the same.
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 40),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              title,
+                              style: theme.textTheme.titleMedium,
+                            ),
                           ),
-                        ),
-                        if (_clearable.containsKey(key) && value > 0)
-                          TextButton(
-                            key: Key('clear_$key'),
-                            onPressed: () => _clear(key),
-                            child: const Text('清理'),
-                          ),
-                      ],
+                          if (_clearable.containsKey(key) && value > 0)
+                            TextButton(
+                              key: Key('clear_$key'),
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(48, 40),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                visualDensity: VisualDensity.standard,
+                              ),
+                              onPressed: () => _clear(key),
+                              child: const Text('清理'),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Text(_size(value), style: theme.textTheme.titleMedium),
-                ],
+                    Text(_size(value), style: theme.textTheme.titleMedium),
+                  ],
+                ),
               ),
-              const SizedBox(height: 6),
               LinearProgressIndicator(
                 value: total == 0 ? 0 : value / total,
                 borderRadius: BorderRadius.circular(4),

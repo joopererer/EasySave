@@ -626,7 +626,66 @@ class PlatformIcon extends StatelessWidget {
   }
 }
 
-/// A list title behind the icon of its platform.
+/// The platform mark in its brand colours. The tile gives every platform the
+/// same size, although the marks themselves have very different proportions.
+class PlatformBadge extends StatelessWidget {
+  const PlatformBadge({super.key, required this.platform, this.size = 18});
+  final String platform;
+  final double size;
+
+  static Color colorOf(String platform) {
+    final raw = SiteRegistry.current
+        .byId(SiteRegistry.current.canonicalId(platform))
+        ?.data['tagColor'];
+    return raw is String && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(raw)
+        ? Color(0xFF000000 | int.parse(raw.substring(1), radix: 16))
+        : const Color(0xFF607D8B);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final id = SiteRegistry.current.canonicalId(platform);
+    final instagram = id == 'instagram';
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: instagram ? null : colorOf(platform),
+        gradient: instagram
+            ? const LinearGradient(
+                begin: Alignment.bottomLeft,
+                end: Alignment.topRight,
+                colors: [
+                  Color(0xFFFEDA75),
+                  Color(0xFFFA7E1E),
+                  Color(0xFFD62976),
+                  Color(0xFF962FBF),
+                  Color(0xFF4F5BD5),
+                ],
+              )
+            : null,
+        borderRadius: BorderRadius.circular(size * 0.25),
+      ),
+      // Keeps black tiles visible on a dark page.
+      foregroundDecoration: BoxDecoration(
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outlineVariant,
+          width: 0.5,
+        ),
+        borderRadius: BorderRadius.circular(size * 0.25),
+      ),
+      // The Xiaohongshu mark is a wide word, so it takes the whole tile.
+      child: PlatformIcon(
+        platform: platform,
+        size: size * (id == 'xhs' ? 0.88 : 0.66),
+        color: Colors.white,
+      ),
+    );
+  }
+}
+
+/// A one-line list title behind the icon of its platform.
 class PlatformTitle extends StatelessWidget {
   const PlatformTitle({
     super.key,
@@ -639,24 +698,20 @@ class PlatformTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Padding(
-        padding: const EdgeInsets.only(top: 4),
-        child: Semantics(
-          label: platformLabel(platform, savedDisplayName: savedDisplayName),
-          child: ExcludeSemantics(
-            child: PlatformIcon(
-              platform: platform,
-              size: 16,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ),
+      Semantics(
+        label: platformLabel(platform, savedDisplayName: savedDisplayName),
+        child: ExcludeSemantics(child: PlatformBadge(platform: platform)),
       ),
       const SizedBox(width: 6),
       Expanded(
-        child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis),
+        child: Text(
+          // A line break in the title would end the only line early.
+          text.replaceAll(RegExp(r'\s+'), ' '),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 15),
+        ),
       ),
     ],
   );
@@ -669,16 +724,10 @@ class PlatformTag extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final raw = SiteRegistry.current
-        .byId(SiteRegistry.current.canonicalId(platform))
-        ?.data['tagColor'];
-    final color = raw is String && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(raw)
-        ? Color(0xFF000000 | int.parse(raw.substring(1), radix: 16))
-        : const Color(0xFF607D8B);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
-        color: color,
+        color: PlatformBadge.colorOf(platform),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Row(
