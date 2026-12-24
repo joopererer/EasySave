@@ -346,7 +346,7 @@ object DriveUploadChannels {
                 ?: driveStore.getJob(candidate.assetId)
             if (existing != null &&
                 existing.kind == DriveUploadJob.KIND_MEDIA &&
-                existing.state == DriveJobState.DONE &&
+                (existing.state == DriveJobState.DONE || existing.unchecked) &&
                 !existing.driveFileId.isNullOrBlank()
             ) {
                 alreadyDoneCount++
@@ -536,6 +536,46 @@ object DriveUploadChannels {
     private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult =
         reconcileMutex.withLock { reconcileLocked(context, force) }
 
+    private fun resolveSource(context: Context, mediaId: String): ResolvedDriveSource? =
+        MediaStoreBridge.resolvePresentMedia(context, mediaId)?.let {
+            ResolvedDriveSource(
+                source = ContentUriUploadSource(context.contentResolver, it.uri, it.size),
+                size = it.size,
+                mimeType = it.mimeType,
+                fileName = it.displayName,
+                modifiedAt = it.modifiedAt,
+            )
+        }
+
+    /** In the background; whatever is left is taken up again after the next reconciliation. */
+    private fun checkAdopted(context: Context, scheduler: DriveUploadScheduler) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val store = DriveUploadStore(context)
+                val changed = DriveAdoptionCheck(store, scheduler, { resolveSource(context, it) }, {
+                    com.james.easysave.AutoFree.conditions(context, "check").let {
+                        it["batteryLow"] == true && it["charging"] != true
+                    }
+                }).run()
+                if (changed) broadcastSnapshotChanged()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                DriveLog.w("[DRIVE] adoption_check failed type=${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun broadcastSnapshotChanged() = broadcastEvent(
+        DriveUploadProgressEvent(
+            type = "snapshot_changed",
+            assetId = "",
+            state = DriveJobState.DONE,
+            uploadedBytes = 0L,
+            totalBytes = 0L,
+        ),
+    )
+
     private suspend fun reconcileLocked(context: Context, force: Boolean): ReconcileResult {
         val appContext = context.applicationContext
         val store = DriveUploadStore(appContext)
@@ -568,20 +608,7 @@ object DriveUploadChannels {
             tokenProvider = auth.tokenProvider(appContext),
             jobStore = store,
             scheduler = sched,
-            mediaResolver = { mediaId ->
-                val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
-                    ?: return@DriveChangesReconciler null
-                ResolvedDriveSource(
-                    source = ContentUriUploadSource(
-                        appContext.contentResolver,
-                        info.uri,
-                        info.size,
-                    ),
-                    size = info.size,
-                    mimeType = info.mimeType,
-                    fileName = info.displayName,
-                )
-            },
+            mediaResolver = { resolveSource(appContext, it) },
             prefs = SharedPreferencesReconcilePrefs(
                 appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE),
             ),
@@ -624,6 +651,7 @@ object DriveUploadChannels {
         } finally {
             reconcileTags(appContext, sched)
         }
+        checkAdopted(appContext, sched)
         if (res.adopted > 0 || res.mode == "baseline") {
             // Adopted / restored records change what every badge should show.
             // Tell any live engine to pull a fresh snapshot right away instead of
@@ -1774,7 +1802,10 @@ object DriveUploadChannels {
                             kind = DriveUploadJob.KIND_MEDIA,
                             md5 = (m["md5"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
                             updatedAt = now,
-                        )
+                        ).let { restored ->
+                            val local = MediaStoreBridge.resolvePresentMedia(appContext, restored.mediaId)
+                            if (local == null) restored else restored.comparedBySize(local.size)
+                        }
                         val existing = store.getJob(assetId)
                         if (existing == null) {
                             if (sched != null) {
@@ -1788,10 +1819,15 @@ object DriveUploadChannels {
                         ) {
                             // Still the local file that differs from Drive.
                             continue
+                        } else if (existing.unchecked &&
+                            (job.mediaId.isEmpty() || job.mediaId == existing.mediaId)
+                        ) {
+                            continue
                         } else if (existing.state != DriveJobState.DONE || existing.driveFileId.isNullOrBlank()) {
                             val updated = existing.copy(
-                                state = DriveJobState.DONE,
-                                queueHidden = true,
+                                state = job.state,
+                                reason = job.reason,
+                                queueHidden = job.queueHidden,
                                 driveFileId = driveFileId,
                                 md5 = job.md5 ?: existing.md5,
                                 expectedSize = if (expectedSize > 0) expectedSize else existing.expectedSize,
@@ -1800,10 +1836,12 @@ object DriveUploadChannels {
                                 updatedAt = now,
                             )
                             store.upsertJob(updated)
+                            sched?.jobs?.computeIfPresent(assetId) { _, _ -> updated }
                             registered++
                         }
                     }
                     DriveLog.d("[DRIVE] restore_register count=$registered total=${rawFiles.size}")
+                    checkAdopted(appContext, getOrCreateScheduler(appContext))
                     mainHandler.post { result.success(registered) }
                 }
             }

@@ -2,11 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../services/auth.dart';
+import '../core/dev_log.dart';
 import '../services/auto_free_release.dart';
 import '../services/auto_free_service.dart';
 import '../services/free_space_service.dart';
 import '../services/history_db.dart';
+import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
 import '../widgets/shared.dart';
 import 'auto_free_settings_page.dart';
@@ -19,6 +20,7 @@ class AutoFreePreviewPage extends StatefulWidget {
     this.service,
     this.initial,
     this.release,
+    this.openPost,
   });
 
   final AutoFreeService? service;
@@ -29,6 +31,9 @@ class AutoFreePreviewPage extends StatefulWidget {
 
   /// Tests replace it, so that no media is deleted.
   final AutoFreeRelease? release;
+
+  /// Tests replace it; otherwise the viewer of the saved page.
+  final Future<bool> Function(HistoryRecord record, int itemIndex)? openPost;
 
   @override
   State<AutoFreePreviewPage> createState() => _AutoFreePreviewPageState();
@@ -52,15 +57,35 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
   double? _refreshed;
   bool _refreshFailed = false, _stopRefresh = false;
 
+  /// When the rows still on screen were checked; null once they are current.
+  int? _storedAt;
+
+  /// Checked posts that are not on screen yet, and the pause between two
+  /// changes of the list.
+  final _pending = <AutoFreePostUpdate>[];
+  Timer? _pause;
+
+  /// From opening the page to its first rows, for the log.
+  Stopwatch? _opening;
+  bool _viewing = false;
+
   @override
   void initState() {
     super.initState();
     if (_result == null) _load();
   }
 
+  @override
+  void dispose() {
+    _pause?.cancel();
+    super.dispose();
+  }
+
   Future<void> _load() async {
+    _opening = Stopwatch()..start();
     setState(() {
       _result = null;
+      _storedAt = null;
       _message = null;
       _selected.clear();
       _notes.clear();
@@ -76,10 +101,16 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
         });
         return;
       }
-      final result = await _service.check(mayVerify: () async => false);
+      final stored = await _service.stored();
       if (!mounted) return;
-      if (!result.completed) throw StateError('rule changed');
-      setState(() => _result = result);
+      if (stored != null) {
+        setState(() {
+          _result = stored.result;
+          _storedAt = stored.at;
+        });
+        _logFirst('stored');
+      }
+      _refresh();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -87,6 +118,106 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
         _failed = true;
       });
     }
+  }
+
+  void _logFirst(String source) {
+    final opening = _opening;
+    if (opening == null || !opening.isRunning) return;
+    opening.stop();
+    DevLog.write(
+      'FREE',
+      'list_first source=$source posts=${_result!.posts} '
+          'blocked=${_result!.blocked.length} ms=${opening.elapsedMilliseconds}',
+    );
+  }
+
+  /// The first post at once, the following ones in batches.
+  void _onPost(AutoFreePostUpdate update) {
+    if (!mounted || _stopRefresh) return;
+    _pending.add(update);
+    if (_pause == null) _flush();
+  }
+
+  void _flush() {
+    _pause = null;
+    if (!mounted || _stopRefresh || _pending.isEmpty) return;
+    setState(() {
+      _result = _withPosts(_result, _pending);
+      _pending.clear();
+    });
+    if (_result!.posts > 0 || _result!.blocked.isNotEmpty) _logFirst('scan');
+    _pause = Timer(const Duration(milliseconds: 200), _flush);
+  }
+
+  /// Replaces the rows of checked posts where they are; new ones go to the end.
+  static AutoFreeScanResult _withPosts(
+    AutoFreeScanResult? shown,
+    List<AutoFreePostUpdate> updates,
+  ) {
+    final result =
+        shown ??
+        AutoFreeScanResult(
+          0,
+          0,
+          0,
+          0,
+          accountKey: updates.first.accountKey,
+          revision: updates.first.revision,
+        );
+    final byPost = {for (final update in updates) update.postKey: update};
+    List<T> replace<T>(
+      List<T> old,
+      String Function(T) postOf,
+      List<T> Function(AutoFreePostUpdate) rowsOf,
+    ) {
+      final left = {...byPost};
+      return [
+        for (final row in old)
+          if (!byPost.containsKey(postOf(row)))
+            row
+          else if (left.remove(postOf(row)) case final update?)
+            ...rowsOf(update),
+        for (final update in left.values) ...rowsOf(update),
+      ];
+    }
+
+    return result.withItems(
+      replace(result.items, (e) => e.record.postKey, (u) => u.items),
+      blocked: replace(
+        result.blocked,
+        (e) => e.record.postKey,
+        (u) => u.blocked,
+      ),
+      assets: replace(result.assets, (row) {
+        final group = row['group_key'] as String;
+        return group.substring(0, group.lastIndexOf('#'));
+      }, (u) => u.assets),
+    );
+  }
+
+  Future<void> _open(HistoryRecord record, int itemIndex) async {
+    if (_viewing) return;
+    _viewing = true;
+    final messenger = ScaffoldMessenger.of(context);
+    var changed = false;
+    try {
+      final opened =
+          await (widget.openPost?.call(record, itemIndex) ??
+              openSavedPost(
+                context,
+                record,
+                itemIndex: itemIndex,
+                onChanged: () => changed = true,
+              ));
+      if (!opened) {
+        messenger.showSnackBar(const SnackBar(content: Text('未找到可查看的媒体文件')));
+      }
+    } catch (_) {
+      messenger.showSnackBar(const SnackBar(content: Text('打开失败，请稍后重试')));
+    } finally {
+      _viewing = false;
+    }
+    if (changed) _refresh();
   }
 
   /// Checks everything again while the list stays in use, then changes only
@@ -108,9 +239,11 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
   }
 
   Future<void> _runRefresh() async {
+    final watch = Stopwatch()..start();
+    _pending.clear();
     try {
-      final result = await _service.check(
-        mayVerify: () async => false,
+      final result = await _service.checkLive(
+        onPost: _onPost,
         cancelled: () => _stopRefresh || !mounted,
         onProgress: (done, total) {
           if (!mounted || total == 0) return;
@@ -122,19 +255,37 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
       );
       if (!mounted || _stopRefresh) return;
       if (!result.completed) {
-        setState(() => _refreshFailed = true);
+        setState(_failRefresh);
         return;
       }
-      setState(() => _merge(result));
+      _pending.clear();
+      setState(() {
+        _merge(result);
+        _storedAt = null;
+      });
+      _logFirst('scan');
+      DevLog.write(
+        'FREE',
+        'list_complete posts=${result.posts} ms=${watch.elapsedMilliseconds}',
+      );
     } catch (_) {
-      if (mounted && !_stopRefresh) setState(() => _refreshFailed = true);
+      if (mounted && !_stopRefresh) setState(_failRefresh);
     }
+  }
+
+  void _failRefresh() {
+    if (_result != null) {
+      _refreshFailed = true;
+      return;
+    }
+    _message = '加载失败，请稍后重试';
+    _failed = true;
   }
 
   /// Rows keep their place and their tick; new posts go to the end.
   void _merge(AutoFreeScanResult next) {
     final order = <String, int>{};
-    for (final (:record, item: _) in _result!.items) {
+    for (final (:record, item: _) in _result?.items ?? next.items) {
       order.putIfAbsent(record.postKey, () => order.length);
     }
     for (final (:record, item: _) in next.items) {
@@ -230,10 +381,12 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
                 preferredSize: const Size.fromHeight(24),
                 child: Column(
                   children: [
-                    Text(
-                      '正在更新其余内容的状态…',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
+                    Text(switch (_storedAt) {
+                      final at? => '上次检查于 ${_time(at)}，正在更新',
+                      null when _opening != null && _result == null =>
+                        '正在检查可释放的内容…',
+                      null => '正在更新其余内容的状态…',
+                    }, style: Theme.of(context).textTheme.bodySmall),
                     const SizedBox(height: 4),
                     LinearProgressIndicator(
                       key: const Key('auto_free_refreshing'),
@@ -248,6 +401,15 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
       bottomNavigationBar: _bar(context),
     ),
   );
+
+  static String _time(int at) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    final time = DateTime.fromMillisecondsSinceEpoch(at), now = DateTime.now();
+    final clock = '${two(time.hour)}:${two(time.minute)}';
+    return DateUtils.isSameDay(time, now)
+        ? clock
+        : '${two(time.month)}-${two(time.day)} $clock';
+  }
 
   Widget? _bar(BuildContext context) {
     final result = _result;
@@ -301,7 +463,10 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     final result = _result;
     final message =
         _message ??
-        (result != null && result.posts == 0 && result.blocked.isEmpty
+        (result != null &&
+                result.posts == 0 &&
+                result.blocked.isEmpty &&
+                !(_opening?.isRunning ?? false)
             ? '暂无可释放内容'
             : null);
     if (message != null) {
@@ -332,7 +497,9 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
         ),
       );
     }
-    if (result == null) return const Center(child: CircularProgressIndicator());
+    if (result == null || (_opening?.isRunning ?? false)) {
+      return const Center(child: CircularProgressIndicator());
+    }
 
     final posts =
         <
@@ -406,6 +573,10 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
         if (i > rows.length + 1) {
           final row = kept[i - rows.length - 2];
           return ListTile(
+            onTap: _releasing != null
+                ? null
+                : () => _open(row.record, row.items.first.itemIndex),
+            trailing: const Icon(Icons.chevron_right),
             leading: _thumb(row.record, row.items.first.itemIndex),
             title: _title(row.record),
             subtitle: _details(
@@ -447,14 +618,11 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     ),
   );
 
-  Widget _title(HistoryRecord record) {
-    final title = record.title?.trim() ?? '';
-    return Text(
-      title.isEmpty ? _source(record) : title,
-      maxLines: 2,
-      overflow: TextOverflow.ellipsis,
-    );
-  }
+  Widget _title(HistoryRecord record) => PlatformTitle(
+    platform: record.platform,
+    savedDisplayName: record.platformDisplayName,
+    text: autoFreeTitle(record),
+  );
 
   Widget _details(
     HistoryRecord record,
@@ -465,11 +633,6 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        PlatformTag(
-          platform: record.platform,
-          savedDisplayName: record.platformDisplayName,
-        ),
-        const SizedBox(height: 4),
         Text(
           '${autoFreeKinds(items.map((i) => (live: i.isLive, video: i.isVideo)))}'
           ' · ${autoFreeSize(items.fold(0, (sum, i) => sum + i.totalBytes))}',
@@ -478,13 +641,4 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
       ],
     ),
   );
-
-  static String _source(HistoryRecord record) {
-    final platform = platformLabel(
-      record.platform,
-      savedDisplayName: record.platformDisplayName,
-    );
-    final author = record.authorName?.trim() ?? '';
-    return author.isEmpty ? platform : '$author · $platform';
-  }
 }

@@ -429,7 +429,7 @@ class DriveChangesReconcilerTest {
     }
 
     @Test
-    fun `baseline adopts drive only files back to done when local records were lost`() = runBlocking {
+    fun `baseline adopts drive only files and compares them before they count as done`() = runBlocking {
         // build 106 "清除已完成" deleted the local done rows: drive_upload.db is empty.
         rememberHistory("xhs:p1#1:main", mediaId = "101")
         rememberHistory("xhs:p1#2:main", mediaId = "102")
@@ -451,11 +451,12 @@ class DriveChangesReconcilerTest {
         assertEquals(0, res.requeued)
 
         val adopted = jobStore.getJob("xhs:p1#1:main")
-        assertEquals(DriveJobState.DONE, adopted?.state)
+        // The file on the phone has the same size, but its MD5 is still to be read.
+        assertEquals(DriveJobState.SKIPPED, adopted?.state)
+        assertEquals("pending_check", adopted?.reason)
         assertEquals("drv_1", adopted?.driveFileId)
         assertEquals("md5_one", adopted?.md5)
         assertEquals(100L, adopted?.expectedSize)
-        assertEquals("adopted", adopted?.reason)
         assertTrue(adopted?.queueHidden == true)
         assertEquals("101", adopted?.mediaId)
         assertEquals("media", adopted?.kind)

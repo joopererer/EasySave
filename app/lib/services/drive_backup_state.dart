@@ -370,6 +370,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     DriveBackupState.cloudMissing,
     DriveBackupState.queued,
     DriveBackupState.cloudOnly,
+    DriveBackupState.unchecked,
   ];
 
   static DriveBackupState aggregateStates(Iterable<DriveBackupState> states) {
@@ -437,7 +438,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
     DriveBackupState state,
     Iterable<DriveUploadJobStatus> jobs,
   ) =>
-      (state == DriveBackupState.done || state == DriveBackupState.none) &&
+      (state == DriveBackupState.done ||
+              state == DriveBackupState.unchecked ||
+              state == DriveBackupState.none) &&
           jobs.any((job) => job.differsFromCloud)
       ? DriveBackupState.skipped
       : state;
@@ -959,6 +962,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final relevant = _jobsByAssetId.values.where(
       (j) =>
           j.state != DriveBackupState.cancelled &&
+          j.state != DriveBackupState.unchecked &&
           j.state != DriveBackupState.skipped &&
           !j.removedMissing &&
           !(j.state == DriveBackupState.done && j.reason == 'existing'),

@@ -54,6 +54,7 @@ int _bucketOrder(DriveBackupState state) {
     case DriveBackupState.done:
     case DriveBackupState.cloudOnly:
     case DriveBackupState.skipped:
+    case DriveBackupState.unchecked:
     case DriveBackupState.cancelled:
     case DriveBackupState.none:
       return 4; // Completed (collapsed by default)
@@ -303,6 +304,8 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
       case DriveBackupState.skipped:
         return driveDiffersText(job.reason) ??
             '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
+      case DriveBackupState.unchecked:
+        return '待核对 · 正在后台与云端文件比对';
       case DriveBackupState.cloudMissing:
         return '云端缺失 · 点击重新备份';
       case DriveBackupState.cloudOnly:

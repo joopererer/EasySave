@@ -307,7 +307,7 @@ void main() {
       expect(after.blocked.single.reason, 'local_smaller');
       expect(
         autoFreeBlockedReason(after.blocked.single.reason),
-        contains('优化存储空间'),
+        contains('本地文件与云端备份不一致（本地较小）'),
       );
       // Remembered by later lists, until the files agree again.
       expect((await shown()).blocked, hasLength(1));
@@ -663,9 +663,10 @@ void main() {
           tester.widget(find.byKey(const Key('auto_free_release')));
       expect(button().onPressed, isNull);
       expect(find.byType(CheckboxListTile), findsNWidgets(2));
-      expect(find.byType(PlatformTag), findsNWidgets(3));
+      expect(find.byType(PlatformIcon), findsNWidgets(3));
+      expect(find.byType(PlatformTag), findsNothing);
       expect(find.text('暂不能释放'), findsOneWidget);
-      expect(find.textContaining('优化存储空间'), findsOneWidget);
+      expect(find.textContaining('本地较小'), findsOneWidget);
       await tester.tap(find.text('标题a'));
       await tester.pump();
       expect(find.text('释放所选（1 篇帖子 / 1 个文件，约 120 MB）'), findsOneWidget);

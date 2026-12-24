@@ -24,6 +24,8 @@ data class ResolvedDriveSource(
     val size: Long,
     val mimeType: String,
     val fileName: String,
+    /** When the file was last changed; with the size it tells whether a stored MD5 still holds. */
+    val modifiedAt: Long? = null,
 )
 
 data class DriveNotificationSummary(
@@ -293,6 +295,17 @@ class DriveUploadScheduler(
         return next
     }
 
+    /** The outcome for a job as [checked]; ignored when the job has changed since. */
+    override fun settleCheck(checked: DriveUploadJob, reason: String?) {
+        val cur = jobs[checked.assetId] ?: jobStore.getJob(checked.assetId) ?: return
+        if (!cur.unchecked || cur.mediaId != checked.mediaId || cur.driveFileId != checked.driveFileId) return
+        val next = cur.settled(reason).copy(updatedAt = System.currentTimeMillis())
+        DriveLog.jobTransition(cur.assetId, cur.role, cur.state.value, next.state.value, next.reason)
+        jobs[cur.assetId] = next
+        jobStore.upsertJob(next)
+        emitState(next)
+    }
+
     /**
      * P1-4 reconciliation: re-register a Drive-only file as done locally. The
      * local record was lost (build 106 "清除已完成" deleted done rows), so the
@@ -302,8 +315,9 @@ class DriveUploadScheduler(
         val existing = jobs[job.assetId] ?: jobStore.getJob(job.assetId)
         if (existing != null) return false
         val adopted = job.copy(
-            state = DriveJobState.DONE,
-            queueHidden = true,
+            // A file on the phone is compared first (DriveAdoptionCheck).
+            state = if (job.unchecked || job.differs) job.state else DriveJobState.DONE,
+            queueHidden = !job.differs,
             kind = DriveUploadJob.KIND_MEDIA,
             updatedAt = System.currentTimeMillis(),
         )
@@ -334,7 +348,7 @@ class DriveUploadScheduler(
             it.kind == DriveUploadJob.KIND_MEDIA &&
                 it.platform == canonicalPlatform &&
                 it.postId == canonicalPost &&
-                it.state == DriveJobState.DONE &&
+                (it.state == DriveJobState.DONE || it.unchecked) &&
                 !it.driveFileId.isNullOrBlank()
         }
         if (files == 0) return false
@@ -568,7 +582,7 @@ class DriveUploadScheduler(
                     }
                     if (j.kind == DriveUploadJob.KIND_MEDIA &&
                         existing != null &&
-                        existing.state == DriveJobState.DONE &&
+                        (existing.state == DriveJobState.DONE || existing.unchecked) &&
                         !existing.driveFileId.isNullOrBlank()
                     ) {
                         if (existing.mediaId != j.mediaId && j.mediaId.isNotBlank()) {
@@ -674,7 +688,7 @@ class DriveUploadScheduler(
                     queuePausedReason = null
                 }
                 for (cur in jobs.values.toList()) {
-                    if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED) {
+                    if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED && !cur.unchecked) {
                         updateJobState(
                             cur,
                             DriveJobState.QUEUED,
@@ -1429,7 +1443,7 @@ class DriveUploadScheduler(
                 it.platform == doneJob.platform
         }
         if (siblings.isEmpty()) return
-        if (siblings.any { it.state != DriveJobState.DONE }) return
+        if (siblings.any { it.state != DriveJobState.DONE && !it.unchecked }) return
         enqueuePostJson(doneJob.platform, doneJob.postId, "complete")
     }
 

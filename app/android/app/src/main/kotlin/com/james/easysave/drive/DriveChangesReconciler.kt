@@ -87,6 +87,9 @@ interface ReconcileJobSink {
      */
     fun registerAdopted(job: DriveUploadJob): Boolean = false
 
+    /** Ends the comparison of a record that came back from Drive: backed up, or [reason] it differs. */
+    fun settleCheck(checked: DriveUploadJob, reason: String?) = Unit
+
     /** Marks a finished job as different from Drive (see [DriveUploadJob.DIFFERS]). Never queues it. */
     fun markDiffers(assetId: String, reason: String, remote: DriveApiClient.DriveRemoteMedia): DriveUploadJob? =
         markJobState(assetId, DriveJobState.SKIPPED, reason, remote.fileId)
@@ -312,7 +315,7 @@ class DriveChangesReconciler(
                 }
                 continue
             }
-            val job = DriveUploadJob(
+            val job = compared(DriveUploadJob(
                     assetId = file.assetId,
                     mediaId = facts.mediaId,
                     platform = file.props["platform"].orEmpty().ifBlank { platformOf(file.assetId) },
@@ -329,14 +332,10 @@ class DriveChangesReconciler(
                     queueHidden = true,
                     kind = DriveUploadJob.KIND_MEDIA,
                     md5 = file.md5Checksum ?: facts.md5,
-            )
+            ), copiesByKey.getValue(file.assetId))
             if (!scheduler.registerAdopted(job)) continue
             adopted++
-            // By size only: reading every adopted file after a reinstall would take
-            // minutes. Releasing space compares the MD5 anyway.
-            val local = resolveLocal(job) ?: continue
-            val recorded = job.copy(expectedSize = local.size, md5 = null)
-            if (markIfDifferent(recorded, copiesByKey.getValue(file.assetId))) differing++
+            if (job.differs) differing++
         }
 
         // ---- local -> Drive: unchanged behaviour (mark or re-upload) ----
@@ -545,6 +544,17 @@ class DriveChangesReconciler(
             driveListed = page.changes.size,
             differing = differing,
         )
+    }
+
+    /** What a record that came back from Drive counts as until the file on the phone was read. */
+    private fun compared(job: DriveUploadJob, copies: List<DriveApiClient.DriveRemoteMedia>): DriveUploadJob {
+        val local = resolveLocal(job) ?: return job
+        val same = copies.firstOrNull { it.size == local.size } ?: copies.maxBy { it.size }
+        return job.copy(
+            driveFileId = same.fileId,
+            expectedSize = if (same.size > 0) same.size else job.expectedSize,
+            md5 = same.md5Checksum ?: job.md5,
+        ).comparedBySize(local.size)
     }
 
     private fun resolveLocal(job: DriveUploadJob): ResolvedDriveSource? = try {

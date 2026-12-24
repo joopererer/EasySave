@@ -449,6 +449,7 @@ class BackupBadgePainter extends CustomPainter {
         return BackupBadgeKind.queued;
       case DriveBackupState.waitingNetwork:
       case DriveBackupState.waitingWifi:
+      case DriveBackupState.unchecked:
         return BackupBadgeKind.waiting;
       case DriveBackupState.failed:
         return BackupBadgeKind.failed;

@@ -722,6 +722,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       (j) =>
           j.state != DriveBackupState.cancelled &&
           j.state != DriveBackupState.skipped &&
+          j.state != DriveBackupState.unchecked &&
           !j.removedMissing &&
           !(j.state == DriveBackupState.done && j.reason == 'existing'),
     );

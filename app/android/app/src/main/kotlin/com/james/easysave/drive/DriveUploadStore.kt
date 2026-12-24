@@ -115,14 +115,18 @@ data class DriveUploadJob(
     /** The cloud has this asset with other content than the phone. */
     val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
 
+    /** The record came back from Drive; the file on the phone is still to be compared with it. */
+    val unchecked: Boolean get() = state == DriveJobState.SKIPPED && reason == PENDING_CHECK
+
     /** A Drive file of this asset is known, whether or not its content is the local one. */
-    val inCloud: Boolean get() = !driveFileId.isNullOrBlank() && (state == DriveJobState.DONE || differs)
+    val inCloud: Boolean get() = !driveFileId.isNullOrBlank() && (state == DriveJobState.DONE || differs || unchecked)
 
     companion object {
         /** The cloud has another version of the file. Stored as the reason of a skipped job. */
         const val LOCAL_SMALLER = "local_smaller"
         const val LOCAL_LARGER = "local_larger"
         const val LOCAL_MD5 = "local_md5"
+        const val PENDING_CHECK = "pending_check"
         val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5)
 
         const val KIND_MEDIA = "media"
@@ -291,6 +295,36 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         const val TABLE_POSTS = "drive_posts"
         const val TABLE_POST_CACHE = "drive_post_cache"
         const val TABLE_REMOTE_MEDIA_CACHE = "drive_remote_media_cache"
+    }
+
+    /** Derived data only, so it needs no schema version. */
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS local_md5(media_id TEXT PRIMARY KEY, " +
+                "size INTEGER NOT NULL, modified_at INTEGER NOT NULL, md5 TEXT NOT NULL)",
+        )
+    }
+
+    /** The MD5 read earlier, if the file still has that size and date. */
+    fun localMd5(mediaId: String, size: Long, modifiedAt: Long): String? = readableDatabase.query(
+        "local_md5", arrayOf("md5"), "media_id = ? AND size = ? AND modified_at = ?",
+        arrayOf(mediaId, size.toString(), modifiedAt.toString()), null, null, null,
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    fun putLocalMd5(mediaId: String, size: Long, modifiedAt: Long, md5: String) {
+        writableDatabase.insertWithOnConflict(
+            "local_md5",
+            null,
+            ContentValues().apply {
+                put("media_id", mediaId)
+                put("size", size)
+                put("modified_at", modifiedAt)
+                put("md5", md5)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
     }
 
     override fun onCreate(db: SQLiteDatabase) {

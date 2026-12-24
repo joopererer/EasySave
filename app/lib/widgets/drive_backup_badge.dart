@@ -78,6 +78,8 @@ class DriveBackupBadge extends StatefulWidget {
         return '等待网络';
       case DriveBackupState.waitingWifi:
         return '等待 Wi-Fi';
+      case DriveBackupState.unchecked:
+        return '待核对';
       case DriveBackupState.failed:
         return '备份失败';
       case DriveBackupState.cloudMissing:
@@ -105,6 +107,7 @@ class DriveBackupBadge extends StatefulWidget {
         return kRestoringTeal;
       case DriveBackupState.waitingNetwork:
       case DriveBackupState.waitingWifi:
+      case DriveBackupState.unchecked:
         return Colors.grey.shade400;
       case DriveBackupState.failed:
         return kFailedOrange;

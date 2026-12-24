@@ -23,7 +23,14 @@ enum DriveBackupState {
   cloudOnly,
 
   /// Currently downloading a `cloudOnly` item back to the local album.
-  restoring;
+  restoring,
+
+  /// The record came back from Drive, and the file on the phone is still to be
+  /// compared with it: neither backed up nor releasable.
+  unchecked;
+
+  static DriveBackupState fromJob(String? state, String? reason) =>
+      state == 'skipped' && reason == 'pending_check' ? unchecked : fromValue(state);
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -63,6 +70,7 @@ enum DriveBackupState {
       this == DriveBackupState.done ||
       this == DriveBackupState.failed ||
       this == DriveBackupState.skipped ||
+      this == DriveBackupState.unchecked ||
       this == DriveBackupState.cancelled;
 
   bool get isInFlight =>
@@ -226,7 +234,10 @@ class DriveUploadJobStatus {
       uploadSuccessSize: (map['uploadSuccessSize'] as num?)?.toInt(),
       expectedSize: (map['expectedSize'] as num?)?.toInt() ?? 0,
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
-      state: DriveBackupState.fromValue(map['state'] as String?),
+      state: DriveBackupState.fromJob(
+        map['state'] as String?,
+        map['reason'] as String?,
+      ),
       reason: map['reason'] as String?,
       driveFileId: map['driveFileId'] as String?,
       queueHidden: map['queueHidden'] as bool? ?? false,
@@ -309,7 +320,10 @@ class DriveUploadEvent {
     return DriveUploadEvent(
       type: map['type'] as String? ?? '',
       assetId: map['assetId'] as String? ?? '',
-      state: DriveBackupState.fromValue(map['state'] as String?),
+      state: DriveBackupState.fromJob(
+        map['state'] as String?,
+        map['reason'] as String?,
+      ),
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
       totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
       reason: map['reason'] as String?,

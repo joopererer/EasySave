@@ -318,6 +318,35 @@ extension HistoryDbAutoFree on HistoryDb {
     await db.delete('auto_free_run', where: where, whereArgs: args);
   }
 
+  /// Every file of the last check, in the form a release starts from.
+  Future<List<Map<String, Object?>>> autoFreePending(
+    String account,
+    int revision,
+  ) => _db.rawQuery(
+    'SELECT i.group_key, i.record_id, i.item_index, i.asset_id, i.media_id, '
+    'i.drive_file_id, i.md5, i.size, i.backup_success_at, i.content_version, '
+    'i.outcome, i.reason_code FROM auto_free_run_item i '
+    'JOIN auto_free_schedule s ON s.pending_run_id = i.run_id '
+    'JOIN auto_free_run r ON r.run_id = i.run_id '
+    'WHERE s.account_key = ? AND r.rule_revision = ? ORDER BY i.rowid',
+    [account, revision],
+  );
+
+  Future<Map<int, HistoryRecord>> getByIds(Set<int> ids) async {
+    final all = ids.toList(), found = <int, HistoryRecord>{};
+    for (var i = 0; i < all.length; i += 500) {
+      final part = all.skip(i).take(500).toList();
+      for (final row in await _db.query(
+        'history_records',
+        where: 'id IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      )) {
+        found[row['id'] as int] = HistoryRecord.fromMap(row);
+      }
+    }
+    return found;
+  }
+
   /// The waiting candidates that are still on the phone.
   Future<({int posts, int files, int bytes})?> autoFreeCandidates(
     String account,
@@ -411,7 +440,7 @@ extension HistoryDbAutoFree on HistoryDb {
       'SELECT i.asset_id, i.media_id, i.drive_file_id, i.reason_code '
       'FROM auto_free_run_item i JOIN auto_free_run r ON r.run_id = i.run_id '
       "WHERE r.account_key = ? AND i.outcome = 'skipped' "
-      "AND i.reason_code IN ('local_smaller', 'local_larger', 'local_md5', 'size_mismatch', "
+      "AND i.reason_code IN ('local_lower', 'local_smaller', 'local_larger', 'local_md5', 'size_mismatch', "
       "'md5_mismatch', 'record_size', 'record_md5', 'cloud_not_found', "
       "'cloud_trashed', 'sidecar_missing', 'live_pair_incomplete', "
       "'local_unreadable', 'md5_unavailable') ORDER BY r.created_at",

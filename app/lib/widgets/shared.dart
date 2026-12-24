@@ -626,6 +626,42 @@ class PlatformIcon extends StatelessWidget {
   }
 }
 
+/// A list title behind the icon of its platform.
+class PlatformTitle extends StatelessWidget {
+  const PlatformTitle({
+    super.key,
+    required this.platform,
+    required this.text,
+    this.savedDisplayName,
+  });
+  final String platform, text;
+  final String? savedDisplayName;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Semantics(
+          label: platformLabel(platform, savedDisplayName: savedDisplayName),
+          child: ExcludeSemantics(
+            child: PlatformIcon(
+              platform: platform,
+              size: 16,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+      const SizedBox(width: 6),
+      Expanded(
+        child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis),
+      ),
+    ],
+  );
+}
+
 class PlatformTag extends StatelessWidget {
   const PlatformTag({super.key, required this.platform, this.savedDisplayName});
   final String platform;

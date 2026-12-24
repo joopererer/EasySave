@@ -7,7 +7,6 @@ import '../services/auto_free_restore.dart';
 import '../services/auto_free_service.dart';
 import '../services/history_db.dart';
 import '../services/host_bridge.dart';
-import '../services/auth.dart' show platformLabel;
 import '../widgets/history_cards.dart';
 import '../widgets/shared.dart';
 
@@ -326,7 +325,6 @@ class _AutoFreeRunPageState extends State<AutoFreeRunPage> {
 
   Widget _row(BuildContext context, _Group group) {
     final record = group.record;
-    final title = record?.title?.trim() ?? '';
     final (text, problem) = _status(group);
     final theme = Theme.of(context);
     return ListTile(
@@ -339,29 +337,18 @@ class _AutoFreeRunPageState extends State<AutoFreeRunPage> {
                 child: HistoryThumb(record: record, itemIndex: group.item),
               ),
       ),
-      title: Text(
-        title.isNotEmpty
-            ? title
-            : record == null
-            ? '历史记录已删除'
-            : platformLabel(
-                record.platform,
-                savedDisplayName: record.platformDisplayName,
-              ),
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-      ),
+      title: record == null
+          ? const Text('历史记录已删除')
+          : PlatformTitle(
+              platform: record.platform,
+              savedDisplayName: record.platformDisplayName,
+              text: autoFreeTitle(record),
+            ),
       subtitle: Padding(
         padding: const EdgeInsets.only(top: 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (record != null)
-              PlatformTag(
-                platform: record.platform,
-                savedDisplayName: record.platformDisplayName,
-              ),
-            const SizedBox(height: 4),
             Text('${group.kinds} · ${autoFreeSize(group.bytes)}'),
             Text(
               text,

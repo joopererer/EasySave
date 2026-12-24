@@ -243,7 +243,22 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
               Row(
                 children: [
                   Expanded(
-                    child: Text(title, style: theme.textTheme.titleMedium),
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            title,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                        if (_clearable.containsKey(key) && value > 0)
+                          TextButton(
+                            key: Key('clear_$key'),
+                            onPressed: () => _clear(key),
+                            child: const Text('清理'),
+                          ),
+                      ],
+                    ),
                   ),
                   Text(_size(value), style: theme.textTheme.titleMedium),
                 ],
@@ -258,15 +273,6 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
                 '${_counts[key] ?? 0} 个文件 · $hint',
                 style: theme.textTheme.bodyMedium,
               ),
-              if (_clearable.containsKey(key) && value > 0)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    key: Key('clear_$key'),
-                    onPressed: () => _clear(key),
-                    child: const Text('清理'),
-                  ),
-                ),
               if (key == 'transfers' && _downloads == null)
                 const Text('暂时无法读取任务状态')
               else if (key == 'transfers' && _downloads!.paused.isNotEmpty)

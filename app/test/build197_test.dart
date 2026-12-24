@@ -437,7 +437,7 @@ void main() {
       ],
     );
 
-    testWidgets('preview: author and platform stand in for a title', (
+    testWidgets('preview: author stands in for a title', (
       tester,
     ) async {
       await tester.pumpWidget(
@@ -454,7 +454,7 @@ void main() {
       expect(find.text('2 篇帖子 / 2 个文件'), findsOneWidget);
       expect(find.textContaining('约 1.2 GB'), findsOneWidget);
       expect(find.text('标题'), findsOneWidget);
-      expect(find.text('小林 · 小红书'), findsOneWidget);
+      expect(find.text('小林'), findsOneWidget);
       // Releasing is possible since 198, but nothing is selected at first.
       expect(
         tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,

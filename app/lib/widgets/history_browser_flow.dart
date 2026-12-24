@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import '../core/models.dart';
 import '../pages/preview_page.dart';
 import '../services/download_manager.dart';
+import '../services/drive_backup_state.dart';
 import '../services/history_db.dart';
 import '../services/history_deletion.dart';
 import '../services/history_item_delete.dart';
@@ -322,4 +323,63 @@ Future<void> deleteRecordForGood(
   }
   final db = await HistoryDb.instance();
   await deleteHistoryRecords(db, [fresh]);
+}
+
+/// Opens [shown] at [itemIndex] in the viewer the saved page uses. Returns
+/// false when there is nothing to view. [onChanged] runs after a deletion.
+Future<bool> openSavedPost(
+  BuildContext context,
+  HistoryRecord shown, {
+  required int itemIndex,
+  void Function()? onChanged,
+}) async {
+  final record = await reloadRecord(shown);
+  final built = await savedBrowserItems(
+    record: record,
+    files: record.visibleFiles,
+    post: record.toPost(),
+    highlightItemIndex: itemIndex,
+  );
+  if (!context.mounted) return true;
+  if (built.items.isEmpty) {
+    logOpenNoViewable(record);
+    return false;
+  }
+  final backup = DriveBackupCoordinator.instance;
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (browserContext) => GalleryBrowserPage(
+        items: built.items,
+        initialIndex: built.initial,
+        originalTotal: record.originalItemCount,
+        deletedIndices: deletedItemIndices(record.files),
+        authorName: record.authorName ?? '',
+        title: record.title?.isNotEmpty == true ? record.title! : record.postId,
+        platform: record.platform,
+        postUrl: record.postUrl,
+        aiLabel: record.aiLabel,
+        aiLabelSource: record.aiLabelSource,
+        tagPost: record,
+        driveBackupState: backup.statusForRecord(record),
+        hasDriveBackup: backup.hasAnyDriveBackup(record),
+        onRedownloadItems: (indices) =>
+            redownloadRecordItems(browserContext, record, indices),
+        onDeleteItem: (item, {required bool deleteAlbumFiles}) =>
+            deleteBrowserItemForRecord(
+              record,
+              item,
+              deleteAlbumFiles: deleteAlbumFiles,
+              onChanged: onChanged,
+            ),
+        onDeleteItems: (items, {required bool deleteAlbumFiles}) =>
+            deleteBrowserItemsForRecord(
+              record,
+              items,
+              deleteAlbumFiles: deleteAlbumFiles,
+              onChanged: onChanged,
+            ),
+      ),
+    ),
+  );
+  return true;
 }

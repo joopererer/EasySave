@@ -1750,6 +1750,9 @@ class FreeSpaceService {
     Future<Set<String>> Function()? loadActiveDownloadKeys,
     int? nowMs,
     Set<int>? onlyRecordIds,
+    // Every post as soon as it is found; false ends the scan.
+    Future<bool> Function(FreeSpaceCandidatePost post)? onPost,
+    void Function(int done, int total)? onRecord,
   }) async {
     final sw = Stopwatch()..start();
     final historyDb = db ?? await HistoryDb.instance();
@@ -1802,6 +1805,7 @@ class FreeSpaceService {
       if (idx > 0 && idx % 50 == 0) {
         await Future<void>.delayed(Duration.zero);
       }
+      onRecord?.call(idx, records.length);
       final record = records[idx];
       if (record.id == null || record.isDeleted) continue;
       if (onlyRecordIds != null && !onlyRecordIds.contains(record.id)) continue;
@@ -1909,6 +1913,7 @@ class FreeSpaceService {
       totalItems += postItems.length;
       totalFiles += postFiles;
       totalBytes += postBytes;
+      if (onPost != null && !await onPost(filteredPosts.last)) break;
     }
 
     filteredPosts.sort((a, b) => switch (sortOrder) {

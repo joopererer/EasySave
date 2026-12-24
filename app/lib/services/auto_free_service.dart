@@ -155,8 +155,10 @@ class AutoFreeScanResult {
 
   /// The same check with fewer or reordered groups.
   AutoFreeScanResult withItems(
-    List<({HistoryRecord record, FreeSpaceCandidateItem item})> items,
-  ) {
+    List<({HistoryRecord record, FreeSpaceCandidateItem item})> items, {
+    List<AutoFreeBlockedItem>? blocked,
+    List<Map<String, Object?>>? assets,
+  }) {
     final groups = {
       for (final (:record, :item) in items)
         '${record.postKey}#${item.itemIndex}',
@@ -170,9 +172,9 @@ class AutoFreeScanResult {
       unverified: unverified,
       items: List.unmodifiable(items),
       runId: runId,
-      blocked: blocked,
+      blocked: blocked ?? this.blocked,
       assets: [
-        for (final row in assets)
+        for (final row in assets ?? this.assets)
           if (groups.contains(row['group_key'])) row,
       ],
       dependencies: [
@@ -194,10 +196,23 @@ typedef AutoFreeBlockedItem = ({
   String reason,
 });
 
+/// One post of a check that is still running: what of it can be released now.
+/// Empty lists mean that nothing can.
+typedef AutoFreePostUpdate = ({
+  String accountKey,
+  int revision,
+  String postKey,
+  List<({HistoryRecord record, FreeSpaceCandidateItem item})> items,
+  List<AutoFreeBlockedItem> blocked,
+  List<Map<String, Object?>> assets,
+});
+
 /// Codes of [AutoFreeScanResult.blocked] in words.
 String autoFreeBlockedReason(String code) => switch (code) {
-  'local_smaller' => '本地文件比云端备份小，可能被相册的“优化存储空间”替换成了压缩版',
-  'local_larger' => '本地文件比云端备份大，可能在备份后被修改过',
+  // Fewer pixels than on Drive: only then a compressed replacement is likely.
+  'local_lower' => '本地文件的分辨率比云端备份低，可能被相册的“优化存储空间”替换成了压缩版，已跳过',
+  'local_smaller' => '本地文件与云端备份不一致（本地较小），已跳过',
+  'local_larger' => '本地文件与云端备份不一致（本地较大），已跳过',
   'local_md5' || 'size_mismatch' || 'md5_mismatch' => '本地文件已被修改，与云端备份不一致',
   'record_size' || 'record_md5' || 'backup_changed' => '云端备份与备份记录不一致',
   'cloud_not_found' => '云端备份不存在',
@@ -242,6 +257,7 @@ String autoFreeSkipText(String? code) => switch (code) {
   'disconnected' ||
   'backup_off' => '提醒设置、账号或备份状态有变化',
   'unsupported' => '当前系统不支持批量释放',
+  'local_lower' ||
   'local_smaller' ||
   'local_larger' ||
   'local_md5' ||
@@ -405,6 +421,119 @@ class AutoFreeService {
     );
   }
 
+  /// What the last check found, as far as it is still on the phone. Reads the
+  /// history only: no album, no Drive. Null when nothing is stored.
+  Future<({AutoFreeScanResult result, int at})?> stored({
+    HistoryDb? historyDb,
+  }) async {
+    final auth = await _authLoader();
+    if (!connected(auth)) return null;
+    final account = auth.accountKey!;
+    final db = historyDb ?? await HistoryDb.instance();
+    final rule = AutoFreeRule.fromRow(await db.loadAutoFreeRule(account));
+    final at = await db.autoFreeLastScan(account);
+    final rows = await db.autoFreePending(account, rule.revision);
+    if (!rule.enabled || at == null || rows.isEmpty) return null;
+    final groups = <String, List<Map<String, Object?>>>{};
+    for (final row in rows) {
+      groups.putIfAbsent(row['group_key'] as String, () => []).add(row);
+    }
+    final records = await db.getByIds({
+      for (final row in rows) row['record_id'] as int,
+    });
+    final items = <({HistoryRecord record, FreeSpaceCandidateItem item})>[];
+    final blocked = <AutoFreeBlockedItem>[];
+    final assets = <Map<String, Object?>>[];
+    for (final group in groups.values) {
+      final record = records[group.first['record_id']];
+      final index = group.first['item_index'] as int;
+      if (record == null || record.isDeleted) continue;
+      final files = [
+        for (final file in record.files)
+          if (file.itemIndex == index && file.status == FileStatus.found) file,
+      ];
+      // Released, deleted or saved again since.
+      if (files.length != group.length ||
+          files.any((f) => !group.any((row) => row['media_id'] == f.mediaId))) {
+        continue;
+      }
+      final skipped = group.first['outcome'] == 'skipped';
+      final item = _itemOf(
+        index,
+        files,
+        bytes: skipped
+            ? null
+            : group.fold<int>(
+                0,
+                (sum, row) => sum + (row['size'] as int? ?? 0),
+              ),
+      );
+      if (skipped) {
+        final reason = group.first['reason_code'] as String?;
+        if (reason != null) {
+          blocked.add((record: record, item: item, reason: reason));
+        }
+        continue;
+      }
+      items.add((record: record, item: item));
+      // The same rows a check returns: the outcome belongs to that run.
+      assets.addAll([
+        for (final row in group)
+          {...row}
+            ..remove('outcome')
+            ..remove('reason_code'),
+      ]);
+    }
+    if (items.isEmpty && blocked.isEmpty) return null;
+    items.sort((a, b) => b.record.createdAt.compareTo(a.record.createdAt));
+    return (
+      result: AutoFreeScanResult(
+        0,
+        0,
+        0,
+        0,
+        accountKey: account,
+        revision: rule.revision,
+      ).withItems(items, blocked: blocked, assets: assets),
+      at: at,
+    );
+  }
+
+  static FreeSpaceCandidateItem _itemOf(
+    int index,
+    List<HistoryFile> files, {
+    int? bytes,
+  }) => FreeSpaceCandidateItem(
+    itemIndex: index,
+    isLive: files.length > 1 || files.any((file) => file.pairId != null),
+    isVideo: files.length == 1 && !files.first.isImage,
+    files: files,
+    totalBytes: bytes ?? files.fold(0, (sum, file) => sum + (file.size ?? 0)),
+    coverFile: files.firstWhere(
+      (file) => file.isImage,
+      orElse: () => files.first,
+    ),
+  );
+
+  /// A check for the list on screen: [onPost] gets every post as soon as it is
+  /// done, instead of all of them at the end.
+  Future<AutoFreeScanResult> checkLive({
+    required void Function(AutoFreePostUpdate) onPost,
+    HistoryDb? historyDb,
+    void Function(int done, int total)? onProgress,
+    bool Function()? cancelled,
+  }) {
+    _onPost = onPost;
+    return check(
+      historyDb: historyDb,
+      mayVerify: () async => false,
+      onProgress: onProgress,
+      cancelled: cancelled,
+    ).whenComplete(() => _onPost = null);
+  }
+
+  void Function(AutoFreePostUpdate)? _onPost;
+
   Future<int?> lastScanAt(String account) async {
     final auth = await _authLoader();
     if (!connected(auth) || auth.accountKey != account) return null;
@@ -456,6 +585,8 @@ class AutoFreeService {
     try {
       stage = 'precondition';
       _mismatches.clear();
+      _gaps.clear();
+      final live = only == null ? _onPost : null;
       _frames.clear();
       final db = historyDb ?? await HistoryDb.instance();
       final auth = await _authLoader();
@@ -486,8 +617,12 @@ class AutoFreeService {
         0,
         rule.savedDays,
       );
-      final candidates = await FreeSpaceService.instance.scanCandidates(
+      Future<FreeSpaceCandidateScanResult> scanPosts({
+        Future<bool> Function(FreeSpaceCandidatePost)? onPost,
+      }) => FreeSpaceService.instance.scanCandidates(
         db: db,
+        onPost: onPost,
+        onRecord: onPost == null ? null : onProgress,
         nowMs: now,
         savedBeforeOrAt: now - leadAge * day,
         loadDriveSnapshot: () async => jobs,
@@ -496,6 +631,7 @@ class AutoFreeService {
         loadActiveDownloadKeys: () async => {},
         onlyRecordIds: only?.keys.toSet(),
       );
+      final candidates = live == null ? await scanPosts() : null;
       stage = 'evidence';
       var groups = 0, files = 0, bytes = 0, verified = 0;
       var confirmed = 0, processed = 0, unverified = 0;
@@ -508,11 +644,12 @@ class AutoFreeService {
       blocked.addAll(await _differing(db, jobs, only));
       // A limited check starts somewhere else each time, so posts that keep
       // failing cannot use up every run.
-      final posts = candidates.posts;
+      final posts = candidates?.posts ?? const [];
       final first = mayVerify == null || posts.isEmpty
           ? 0
           : Random().nextInt(posts.length);
-      for (final post in posts.skip(first).followedBy(posts.take(first))) {
+      // Returns a result only when the whole check has to stop.
+      Future<AutoFreeScanResult?> visit(FreeSpaceCandidatePost post) async {
         if (cancelled?.call() ?? false) {
           return const AutoFreeScanResult.invalidated('cancelled');
         }
@@ -530,17 +667,19 @@ class AutoFreeService {
                   (j.state != DriveBackupState.done || restoring(j.assetId)),
             )) {
           processed += post.items.length;
-          continue;
+          return null;
         }
         final postJob = byAsset['post:${record.postKey}'];
         if (postJob == null || postJob.state != DriveBackupState.done) {
           processed += post.items.length;
-          continue;
+          return null;
         }
         for (final item in post.items) {
           final groupKey = '${record.postKey}#${item.itemIndex}';
           if (only != null && !only[record.id]!.contains(groupKey)) continue;
-          onProgress?.call(processed, candidates.totalItems);
+          if (candidates != null) {
+            onProgress?.call(processed, candidates.totalItems);
+          }
           processed++;
           if (await invalid() case final result?) return result;
           if (await db.autoFreeRestoreProtected(account, groupKey, now)) {
@@ -773,6 +912,32 @@ class AutoFreeService {
             });
           }
         }
+        return null;
+      }
+
+      AutoFreeScanResult? stopped;
+      if (live == null) {
+        for (final post in posts.skip(first).followedBy(posts.take(first))) {
+          if (await visit(post) case final result?) return result;
+        }
+      } else {
+        await scanPosts(
+          onPost: (post) async {
+            final from = (items.length, blocked.length, found.length);
+            stopped = await visit(post);
+            if (stopped != null) return false;
+            live((
+              accountKey: account,
+              revision: rule.revision,
+              postKey: post.record.postKey,
+              items: items.sublist(from.$1),
+              blocked: blocked.sublist(from.$2),
+              assets: found.sublist(from.$3),
+            ));
+            return true;
+          },
+        );
+        if (stopped case final result?) return result;
       }
       if (await invalid() case final result?) return result;
       stage = 'save';
@@ -793,13 +958,14 @@ class AutoFreeService {
               bytes: bytes,
               items: [...found, ...blockedRows],
             );
-      onProgress?.call(processed, candidates.totalItems);
+      onProgress?.call(processed, processed);
       DevLog.write(
         'FREE',
         'scan_end account_hash=${DevLog.shortHash(account)} '
             'confirmed=$confirmed eligible_groups=$groups eligible_files=$files eligible_bytes=$bytes legacy_verified=$verified unverified=$unverified'
             '${_reasonCounts(blocked)}'
             '${_mismatches.isEmpty ? '' : ' mismatch=${_mismatches.entries.map((e) => '${e.key}:${e.value}').join(',')}'}'
+            '${_gaps.isEmpty ? '' : ' gap=${_gaps.entries.map((e) => '${e.key}:${e.value}').join(',')}'}'
             '${_frames.isEmpty ? '' : ' resolution=${_frames.entries.map((e) => '${e.key}:${e.value}').join(',')}'}',
       );
       return AutoFreeScanResult(
@@ -829,6 +995,16 @@ class AutoFreeService {
 
   /// Files that differ from their backup, by kind, for the log of a check.
   final _mismatches = <String, int>{};
+
+  /// The smaller ones by media type and by how much is missing: a few KB are
+  /// metadata, more is a new encoding.
+  final _gaps = <String, int>{};
+
+  static String _gap(int bytes) => bytes < 10 * 1024
+      ? 'under_10k'
+      : bytes <= 1024 * 1024
+      ? '10k_1m'
+      : 'over_1m';
 
   /// The same files by resolution: a compressed replacement has fewer pixels.
   final _frames = <String, int>{};
@@ -883,17 +1059,7 @@ class AutoFreeService {
         if (files.isEmpty) continue;
         result.add((
           record: record,
-          item: FreeSpaceCandidateItem(
-            itemIndex: index,
-            isLive: files.length > 1,
-            isVideo: files.every((file) => !file.isImage),
-            files: files,
-            totalBytes: files.fold(0, (sum, file) => sum + (file.size ?? 0)),
-            coverFile: files.firstWhere(
-              (file) => file.isImage,
-              orElse: () => files.first,
-            ),
-          ),
+          item: _itemOf(index, files),
           reason: reason,
         ));
       }
@@ -983,6 +1149,14 @@ class AutoFreeService {
             );
             final frame = await _compareFrames(file.mediaId!, meta);
             _frames.update(frame, (n) => n + 1, ifAbsent: () => 1);
+            if (size < cloudSize) {
+              _gaps.update(
+                '${file.isImage ? 'image' : 'video'}/${_gap(cloudSize - size)}',
+                (n) => n + 1,
+                ifAbsent: () => 1,
+              );
+              if (frame == 'local_lower') return 'local_lower';
+            }
             return differs;
           }
           if ((local.sidecarRequired == true ||

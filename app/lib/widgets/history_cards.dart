@@ -11,6 +11,7 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
 import '../pages/download_queue_page.dart';
+import '../services/auth.dart' show platformLabel;
 import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
@@ -205,6 +206,19 @@ MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
 /// Local-album thumbnail for a record (optionally a specific file). Falls back
 /// to a shimmer while locating, a "deleted" placeholder when fully authorized
 /// and missing, or a neutral placeholder otherwise. Never uses the CDN.
+/// The title of a post in the release lists; without one its author, and only
+/// without both the platform.
+String autoFreeTitle(HistoryRecord record) {
+  final title = record.title?.trim() ?? '';
+  if (title.isNotEmpty) return title;
+  final author = record.authorName?.trim() ?? '';
+  if (author.isNotEmpty) return author;
+  return platformLabel(
+    record.platform,
+    savedDisplayName: record.platformDisplayName,
+  );
+}
+
 class HistoryThumb extends StatelessWidget {
   const HistoryThumb({
     super.key,
