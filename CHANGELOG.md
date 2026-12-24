@@ -5,6 +5,38 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-24
+
+### 新增 / Added
+
+- 自动释放提醒：在后台查找已完整备份到 Google Drive 的内容并提醒。默认关闭，只提醒，不会自动删除；释放前由你勾选，并经系统确认。
+  Free-up reminders find content fully backed up to Google Drive in the background and notify you. They are off by default and never delete anything: you choose what to release, and Android asks for confirmation.
+- 「最近一次自动释放」显示上次释放的结果，可一键从 Google Drive 恢复。
+  See what was released last time and restore it from Google Drive in one tap.
+- 下载前预览视频可边下边播、拖动进度，悬浮窗中也能播放。使用移动数据时会先询问。
+  Video previews play while they load and support seeking, also in the floating window. EasySave asks before using mobile data.
+- 「存储占用明细」显示各类内容占用的空间，可单独清理缓存。
+  Storage usage shows how much space each kind of content takes and lets you clear caches one by one.
+- 支持小红书海外版短链接 `r.rednote.com`。
+  Support `r.rednote.com` short links from the international version of Xiaohongshu.
+
+### 改进与修复 / Changed and Fixed
+
+- 恢复 X 帖子的解析。帖子已删除、作者账号被暂停等情况会给出明确提示。
+  X posts can be parsed again, with clear messages for deleted posts and suspended accounts.
+- Google Drive 上已有的原文件不会被覆盖。本地文件与云端不同时，会标记「与云端不一致」并说明原因。
+  Original files already in Google Drive are never overwritten. Local files that differ are marked with the reason.
+- 释放空间前核对本地和云端文件，不一致时自动跳过并保留本地文件。从云端找回备份记录时也会核对文件内容。
+  Local files are checked against their cloud copies before freeing space and are kept if they differ. File contents are also checked when backup records are recovered from the cloud.
+- 内容较多时，「已保存」页的滚动、拖动滚动条和切换视图更顺畅。加载失败的封面不再反复下载。
+  Scrolling, dragging the scrollbar and switching views in Saved are smoother with large libraries. Covers that fail to load are no longer downloaded repeatedly.
+- 连上 Wi-Fi 后，等待中的上传会自动开始，App 在后台时也有效。修复上传角标残留数字或反复闪烁的问题。
+  Waiting uploads start automatically once Wi-Fi is back, even in the background. The upload badge no longer flickers or keeps an outdated count.
+- 修复未完成的下载可能不显示在队列中的问题。上传队列中「云端缺失」的内容可以移除或重新备份。
+  Fixed unfinished downloads that could be missing from the queue. Items missing from the cloud can be removed from the upload queue or backed up again.
+- 修复查看器中封面加载和长按缩略图的问题，双指缩放时不再误翻页。
+  Fixed cover loading and thumbnail long-press in the viewer. Pinch-to-zoom no longer turns the page by accident.
+
 ## [1.18.0] - 2026-12-20
 
 ### 新增 / Added
