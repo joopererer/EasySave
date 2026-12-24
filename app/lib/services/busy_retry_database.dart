@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:sqflite/sqflite.dart';
 
 /// SQLITE_BUSY: another connection holds the write lock.
@@ -5,11 +8,13 @@ bool databaseBusy(DatabaseException error) =>
     ((error.getResultCode() ?? 0) & 0xff) == 5 ||
     '$error'.contains('database is locked');
 
-/// Tries [action] again while another connection writes.
+/// Tries [action] again while another connection writes, for [limit] or until
+/// [expired] says so.
 Future<T> retryWhileBusy<T>(
   Future<T> Function() action, {
   bool Function()? started,
   Duration limit = const Duration(seconds: 10),
+  bool Function()? expired,
 }) async {
   final clock = Stopwatch()..start();
   while (true) {
@@ -18,11 +23,70 @@ Future<T> retryWhileBusy<T>(
     } on DatabaseException catch (error) {
       if (!databaseBusy(error) ||
           (started?.call() ?? false) ||
-          clock.elapsed >= limit) {
+          (expired?.call() ?? clock.elapsed >= limit)) {
         rethrow;
       }
     }
     await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+}
+
+/// One time limit for all steps of an open together. It ends the wait of the
+/// caller; a native call that never returns cannot be ended from here.
+class OpenBudget {
+  OpenBudget(this.limit);
+
+  final Duration limit;
+  final _clock = Stopwatch()..start();
+  bool _abandoned = false;
+
+  bool get expired => _abandoned || _clock.elapsed >= limit;
+
+  /// Creating or upgrading the schema takes the time it needs.
+  void pause() => _clock.stop();
+  void resume() => _clock.start();
+
+  void check() {
+    if (expired) throw TimeoutException('database open', limit);
+  }
+
+  /// Fails with a [TimeoutException] when the budget runs out. A result that
+  /// arrives after that goes to [late].
+  Future<T> run<T>(
+    Future<T> Function() open, {
+    required void Function(T result) late,
+  }) {
+    final done = Completer<T>.sync();
+    final zone = Zone.current;
+    Timer? timer;
+    void arm() {
+      final left = limit - _clock.elapsed;
+      const least = Duration(milliseconds: 50);
+      // Not a timer of the caller's zone: a widget test counts those.
+      timer = Zone.root.run(
+        () => Timer(left < least ? least : left, () {
+          if (!expired) return arm();
+          zone.scheduleMicrotask(() {
+            if (done.isCompleted) return;
+            _abandoned = true;
+            done.completeError(TimeoutException('database open', limit));
+          });
+        }),
+      );
+    }
+
+    arm();
+    open().then(
+      (result) {
+        timer?.cancel();
+        done.isCompleted ? late(result) : done.complete(result);
+      },
+      onError: (Object error, StackTrace stack) {
+        timer?.cancel();
+        if (!done.isCompleted) done.completeError(error, stack);
+      },
+    );
+    return done.future;
   }
 }
 
@@ -33,12 +97,65 @@ Future<T> retryWhileBusy<T>(
 ///
 /// Nothing runs twice: a busy statement wrote nothing, and a transaction is
 /// repeated only when its BEGIN failed.
+///
+/// Another engine can close the connection it shares with this one. Then the
+/// first call to notice opens a new one with [reopen] and runs once more. That
+/// is safe too: SQLite never saw a statement that failed because of it.
 class BusyRetryDatabase implements Database {
-  BusyRetryDatabase(this._db);
+  BusyRetryDatabase(this._db, {this.reopen, this.expired});
 
   static const waitMs = 100;
 
-  final Database _db;
+  Database _db;
+  final Future<Database> Function(Database lost)? reopen;
+
+  /// Replaces the usual limit of ten seconds for each statement.
+  final bool Function()? expired;
+
+  /// [close] was called: stay closed.
+  bool _closed = false;
+
+  /// A reopen has begun and not succeeded yet.
+  bool _lost = false;
+  Future<void>? _reopening;
+
+  Future<T> _run<T>(
+    Future<T> Function(Database db) action, {
+    bool Function()? started,
+  }) async {
+    final db = _db;
+    Future<T> attempt(Database db) =>
+        retryWhileBusy(() => action(db), started: started, expired: expired);
+    try {
+      return await attempt(db);
+    } on DatabaseException catch (error) {
+      if (!error.isDatabaseClosedError() ||
+          (started?.call() ?? false) ||
+          reopen == null ||
+          _closed) {
+        rethrow;
+      }
+      // sqflite itself knows it as closed: this engine closed it on purpose.
+      if (identical(db, _db) && !db.isOpen && !_lost) rethrow;
+    }
+    if (identical(db, _db)) {
+      await (_reopening ??= _reopen(db).whenComplete(() => _reopening = null));
+    }
+    return attempt(_db);
+  }
+
+  Future<void> _reopen(Database lost) async {
+    _lost = true;
+    final db = await reopen!(lost);
+    _db = db;
+    _lost = false;
+    if (_closed) await db.close();
+  }
+
+  /// Each store has its own wrapper, also when sqflite gives them all the same
+  /// connection. Compare this one to tell whether they share it.
+  @visibleForTesting
+  Database get connection => _db;
 
   @override
   Future<T> transaction<T>(
@@ -46,8 +163,8 @@ class BusyRetryDatabase implements Database {
     bool? exclusive,
   }) {
     var started = false;
-    return retryWhileBusy(
-      () => _db.transaction((txn) {
+    return _run(
+      (db) => db.transaction((txn) {
         started = true;
         return action(txn);
       }, exclusive: exclusive),
@@ -56,30 +173,38 @@ class BusyRetryDatabase implements Database {
   }
 
   @override
-  Future<T> readTransaction<T>(Future<T> Function(Transaction txn) action) =>
-      _db.readTransaction(action);
+  Future<T> readTransaction<T>(Future<T> Function(Transaction txn) action) {
+    var started = false;
+    return _run(
+      (db) => db.readTransaction((txn) {
+        started = true;
+        return action(txn);
+      }),
+      started: () => started,
+    );
+  }
 
   @override
   Future<void> execute(String sql, [List<Object?>? arguments]) =>
-      retryWhileBusy(() => _db.execute(sql, arguments));
+      _run((db) => db.execute(sql, arguments));
 
   @override
   Future<int> rawInsert(String sql, [List<Object?>? arguments]) =>
-      retryWhileBusy(() => _db.rawInsert(sql, arguments));
+      _run((db) => db.rawInsert(sql, arguments));
 
   @override
   Future<int> rawUpdate(String sql, [List<Object?>? arguments]) =>
-      retryWhileBusy(() => _db.rawUpdate(sql, arguments));
+      _run((db) => db.rawUpdate(sql, arguments));
 
   @override
   Future<int> rawDelete(String sql, [List<Object?>? arguments]) =>
-      retryWhileBusy(() => _db.rawDelete(sql, arguments));
+      _run((db) => db.rawDelete(sql, arguments));
 
   @override
   Future<List<Map<String, Object?>>> rawQuery(
     String sql, [
     List<Object?>? arguments,
-  ]) => retryWhileBusy(() => _db.rawQuery(sql, arguments));
+  ]) => _run((db) => db.rawQuery(sql, arguments));
 
   @override
   Future<int> insert(
@@ -87,8 +212,8 @@ class BusyRetryDatabase implements Database {
     Map<String, Object?> values, {
     String? nullColumnHack,
     ConflictAlgorithm? conflictAlgorithm,
-  }) => retryWhileBusy(
-    () => _db.insert(
+  }) => _run(
+    (db) => db.insert(
       table,
       values,
       nullColumnHack: nullColumnHack,
@@ -103,8 +228,8 @@ class BusyRetryDatabase implements Database {
     String? where,
     List<Object?>? whereArgs,
     ConflictAlgorithm? conflictAlgorithm,
-  }) => retryWhileBusy(
-    () => _db.update(
+  }) => _run(
+    (db) => db.update(
       table,
       values,
       where: where,
@@ -115,9 +240,7 @@ class BusyRetryDatabase implements Database {
 
   @override
   Future<int> delete(String table, {String? where, List<Object?>? whereArgs}) =>
-      retryWhileBusy(
-        () => _db.delete(table, where: where, whereArgs: whereArgs),
-      );
+      _run((db) => db.delete(table, where: where, whereArgs: whereArgs));
 
   @override
   Future<List<Map<String, Object?>>> query(
@@ -131,8 +254,8 @@ class BusyRetryDatabase implements Database {
     String? orderBy,
     int? limit,
     int? offset,
-  }) => retryWhileBusy(
-    () => _db.query(
+  }) => _run(
+    (db) => db.query(
       table,
       distinct: distinct,
       columns: columns,
@@ -153,7 +276,10 @@ class BusyRetryDatabase implements Database {
   @override
   bool get isOpen => _db.isOpen;
   @override
-  Future<void> close() => _db.close();
+  Future<void> close() {
+    _closed = true;
+    return _db.close();
+  }
 
   // Cursors, plain batches and developer calls are not used on it.
   @override

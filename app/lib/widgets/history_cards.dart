@@ -206,16 +206,50 @@ MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
 /// Local-album thumbnail for a record (optionally a specific file). Falls back
 /// to a shimmer while locating, a "deleted" placeholder when fully authorized
 /// and missing, or a neutral placeholder otherwise. Never uses the CDN.
-/// The title of a post in the release lists; without one its author, and only
-/// without both the platform.
+/// The title of a post in the release lists; without one its author. The
+/// platform has its own capsule and is never repeated here.
 String autoFreeTitle(HistoryRecord record) {
   final title = record.title?.trim() ?? '';
   if (title.isNotEmpty) return title;
   final author = record.authorName?.trim() ?? '';
-  if (author.isNotEmpty) return author;
-  return platformLabel(
-    record.platform,
-    savedDisplayName: record.platformDisplayName,
+  return author.isNotEmpty ? author : '无标题';
+}
+
+/// The one-line title of a row in the release lists.
+class AutoFreeRowTitle extends StatelessWidget {
+  const AutoFreeRowTitle({super.key, required this.record});
+  final HistoryRecord record;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    // A line break in the title would end the only line early.
+    autoFreeTitle(record).replaceAll(RegExp(r'\s+'), ' '),
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: const TextStyle(fontSize: 15),
+  );
+}
+
+/// The second line of such a row: the platform, then kinds and size.
+class AutoFreeRowSummary extends StatelessWidget {
+  const AutoFreeRowSummary({
+    super.key,
+    required this.record,
+    required this.text,
+  });
+  final HistoryRecord record;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      PlatformTag(
+        platform: record.platform,
+        savedDisplayName: record.platformDisplayName,
+      ),
+      const SizedBox(width: 6),
+      Expanded(child: Text(text)),
+    ],
   );
 }
 

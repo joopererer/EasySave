@@ -8,7 +8,6 @@ import '../services/auto_free_service.dart';
 import '../services/history_db.dart';
 import '../services/host_bridge.dart';
 import '../widgets/history_cards.dart';
-import '../widgets/shared.dart';
 
 typedef _Group = ({
   HistoryRecord? record,
@@ -339,17 +338,19 @@ class _AutoFreeRunPageState extends State<AutoFreeRunPage> {
       ),
       title: record == null
           ? const Text('历史记录已删除')
-          : PlatformTitle(
-              platform: record.platform,
-              savedDisplayName: record.platformDisplayName,
-              text: autoFreeTitle(record),
-            ),
+          : AutoFreeRowTitle(record: record),
       subtitle: Padding(
         padding: const EdgeInsets.only(top: 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('${group.kinds} · ${autoFreeSize(group.bytes)}'),
+            if (record == null)
+              Text('${group.kinds} · ${autoFreeSize(group.bytes)}')
+            else
+              AutoFreeRowSummary(
+                record: record,
+                text: '${group.kinds} · ${autoFreeSize(group.bytes)}',
+              ),
             Text(
               text,
               style: problem ? TextStyle(color: theme.colorScheme.error) : null,

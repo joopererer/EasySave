@@ -664,7 +664,7 @@ void main() {
       expect(button().onPressed, isNull);
       expect(find.byType(CheckboxListTile), findsNWidgets(2));
       expect(find.byType(PlatformIcon), findsNWidgets(3));
-      expect(find.byType(PlatformTag), findsNothing);
+      expect(find.byType(PlatformTag), findsNWidgets(3));
       expect(find.text('暂不能释放'), findsOneWidget);
       expect(find.textContaining('本地较小'), findsOneWidget);
       await tester.tap(find.text('标题a'));

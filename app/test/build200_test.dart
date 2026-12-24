@@ -401,7 +401,7 @@ void main() {
       expect(find.text('状态更新失败，点按重试'), findsOneWidget);
     });
 
-    testWidgets('icon before the title, author alone, blocked rows open', (
+    testWidgets('capsule under the title, author alone, blocked rows open', (
       tester,
     ) async {
       final opened = <(String, int)>[];
@@ -425,12 +425,14 @@ void main() {
       await tester.pump();
       expect(find.text('小林'), findsOneWidget);
       expect(find.textContaining('· 小红书'), findsNothing);
-      expect(find.byType(PlatformTag), findsNothing);
+      expect(find.byType(PlatformTag), findsNWidgets(3));
       expect(find.byType(PlatformIcon), findsNWidgets(3));
+      final title = find.text('标题a');
+      final capsule = find.byType(PlatformTag).first;
+      expect(tester.getTopLeft(capsule).dx, tester.getTopLeft(title).dx);
       expect(
-        tester.getTopRight(find.byType(PlatformIcon).first).dx <
-            tester.getTopLeft(find.text('标题a')).dx,
-        isTrue,
+        tester.getTopLeft(capsule).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(title).dy),
       );
       await tester.tap(find.text('标题c'));
       await tester.pumpAndSettle();
@@ -450,7 +452,7 @@ void main() {
           createdAt: DateTime(2026),
         ),
       ),
-      '小红书',
+      '无标题',
     );
   });
 

@@ -262,9 +262,25 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
                                 minimumSize: const Size(48, 40),
                                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                 visualDensity: VisualDensity.standard,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
                               ),
                               onPressed: () => _clear(key),
-                              child: const Text('清理'),
+                              // The capsule is lower than the tap area.
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 3,
+                                ),
+                                decoration: ShapeDecoration(
+                                  color: theme.colorScheme.primary.withValues(
+                                    alpha: 0.14,
+                                  ),
+                                  shape: const StadiumBorder(),
+                                ),
+                                child: const Text('清理'),
+                              ),
                             ),
                         ],
                       ),

@@ -9,7 +9,6 @@ import '../services/free_space_service.dart';
 import '../services/history_db.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
-import '../widgets/shared.dart';
 import 'auto_free_settings_page.dart';
 
 /// "待释放内容": what the reminder is about. Nothing is selected until the user
@@ -618,11 +617,7 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     ),
   );
 
-  Widget _title(HistoryRecord record) => PlatformTitle(
-    platform: record.platform,
-    savedDisplayName: record.platformDisplayName,
-    text: autoFreeTitle(record),
-  );
+  Widget _title(HistoryRecord record) => AutoFreeRowTitle(record: record);
 
   Widget _details(
     HistoryRecord record,
@@ -633,9 +628,11 @@ class _AutoFreePreviewPageState extends State<AutoFreePreviewPage> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '${autoFreeKinds(items.map((i) => (live: i.isLive, video: i.isVideo)))}'
-          ' · ${autoFreeSize(items.fold(0, (sum, i) => sum + i.totalBytes))}',
+        AutoFreeRowSummary(
+          record: record,
+          text:
+              '${autoFreeKinds(items.map((i) => (live: i.isLive, video: i.isVideo)))}'
+              ' · ${autoFreeSize(items.fold(0, (sum, i) => sum + i.totalBytes))}',
         ),
         if (reason != null) Text(reason),
       ],

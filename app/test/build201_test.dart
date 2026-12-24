@@ -1,54 +1,9 @@
 import 'package:easysave/pages/storage_usage_page.dart';
-import 'package:easysave/widgets/shared.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('platform badges share one size and use brand colours', (
-    tester,
-  ) async {
-    const platforms = ['xhs', 'instagram', 'x', 'tiktok', 'other'];
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Material(
-          child: Column(
-            children: [
-              for (final platform in platforms)
-                PlatformTitle(platform: platform, text: '标题\n$platform ' * 40),
-            ],
-          ),
-        ),
-      ),
-    );
-    final badges = find.byType(PlatformBadge);
-    expect(badges, findsNWidgets(platforms.length));
-    for (var i = 0; i < platforms.length; i++) {
-      expect(tester.getSize(badges.at(i)), const Size.square(18));
-      final title = find.descendant(
-        of: find.byType(PlatformTitle).at(i),
-        matching: find.byType(Text),
-      );
-      final text = tester.widget<Text>(title);
-      expect(text.data, isNot(contains('\n')));
-      expect((text.maxLines, text.overflow), (1, TextOverflow.ellipsis));
-      expect(tester.getSize(title).height, lessThan(30));
-    }
-    BoxDecoration tile(int i) =>
-        tester
-                .widget<Container>(
-                  find.descendant(
-                    of: badges.at(i),
-                    matching: find.byType(Container),
-                  ),
-                )
-                .decoration!
-            as BoxDecoration;
-    expect(tile(0).color, PlatformBadge.colorOf('xhs'));
-    expect(tile(0).color, isNot(PlatformBadge.colorOf('other')));
-    expect(tile(1).gradient, isNotNull);
-  });
-
   testWidgets('storage: a clear button does not change the spacing', (
     tester,
   ) async {
