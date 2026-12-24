@@ -269,6 +269,10 @@ class _CoverImageState extends State<CoverImage>
               color: Colors.black12,
               child: InkWell(
                 onTap: () async {
+                  SharedThumbnailCache.instance.forgetRefusals([
+                    ?widget.item.thumbnailUrl,
+                    ...urlsFor(widget.item),
+                  ]);
                   await CdnImage(
                     widget.item,
                     platform: widget.platform,

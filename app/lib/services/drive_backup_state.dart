@@ -878,7 +878,23 @@ class DriveBackupCoordinator extends ChangeNotifier {
     });
   }
 
+  // Reading the queue takes two native calls, and the second one reads the
+  // database. State events keep arriving meanwhile and are newer than the job
+  // list that is about to be applied.
+  int _refreshStarted = 0;
+  int _refreshApplied = 0;
+  int _refreshesRunning = 0;
+  int _eventSeq = 0;
+  final Map<String, int> _eventSeqByAssetId = {};
+
+  void _markEvent(String assetId) {
+    if (_refreshesRunning > 0) _eventSeqByAssetId[assetId] = ++_eventSeq;
+  }
+
   Future<bool> refresh() async {
+    final id = ++_refreshStarted;
+    final sinceEvent = _eventSeq;
+    _refreshesRunning++;
     try {
       final jobs = await (_snapshotLoaderOverride != null
           ? _snapshotLoaderOverride()
@@ -886,7 +902,14 @@ class DriveBackupCoordinator extends ChangeNotifier {
       final status = await (_queueStatusLoaderOverride != null
           ? _queueStatusLoaderOverride()
           : DriveUploadService.getQueueStatus());
-      _replaceSnapshot(jobs, status.pausedReason, status.wifiOnly);
+      // A refresh that started later has already been applied.
+      if (id < _refreshApplied) return true;
+      _refreshApplied = id;
+      _replaceSnapshot(
+        _withNewerEvents(jobs, sinceEvent),
+        status.pausedReason,
+        status.wifiOnly,
+      );
       _remoteMedia = status.remoteMedia;
       _syncPostNotifiers();
       _updateQueueSummary();
@@ -894,7 +917,35 @@ class DriveBackupCoordinator extends ChangeNotifier {
       return true;
     } catch (_) {
       return false;
+    } finally {
+      if (--_refreshesRunning == 0) _eventSeqByAssetId.clear();
     }
+  }
+
+  /// [jobs] with the state of every job an event has changed since [sinceEvent].
+  List<DriveUploadJobStatus> _withNewerEvents(
+    List<DriveUploadJobStatus> jobs,
+    int sinceEvent,
+  ) {
+    final newer = {
+      for (final entry in _eventSeqByAssetId.entries)
+        if (entry.value > sinceEvent) entry.key: ?_jobsByAssetId[entry.key],
+    };
+    if (newer.isEmpty) return jobs;
+    return [
+      for (final job in jobs)
+        if (newer.remove(job.assetId) case final current?)
+          job.copyWith(
+            expectedSize: current.expectedSize,
+            uploadedBytes: current.uploadedBytes,
+            state: current.state,
+            reason: current.reason,
+            driveFileId: current.driveFileId,
+          )
+        else
+          job,
+      ...newer.values,
+    ];
   }
 
   void _replaceSnapshot(
@@ -1087,6 +1138,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
           driveFileId: event.driveFileId,
         );
         _jobsByAssetId[event.assetId] = updated;
+        _markEvent(event.assetId);
         affectedPostKey = postKey(existing.platform, existing.postId);
         final list = _jobsByPostKey[affectedPostKey];
         if (list != null) {
@@ -1158,6 +1210,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
           driveFileId: event.driveFileId,
         );
         _jobsByAssetId[event.assetId] = job;
+        _markEvent(event.assetId);
         affectedPostKey = postKey(parsed.platform, parsed.postId);
         _jobsByPostKey.putIfAbsent(affectedPostKey, () => []).add(job);
         stateChanged = true;
