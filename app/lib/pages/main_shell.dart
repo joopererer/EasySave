@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../services/auto_free_scheduler.dart';
 import '../services/backup/backup_folder_guard.dart';
 import '../services/backup/backup_model.dart';
 import '../services/backup/backup_service.dart';
@@ -17,6 +18,8 @@ import '../services/host_bridge.dart';
 import '../services/selection_bar_style.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
+import 'auto_free_preview_page.dart';
+import 'auto_free_run_page.dart';
 import 'backup_restore_page.dart';
 import 'download_queue_page.dart';
 import 'history_page.dart';
@@ -154,6 +157,26 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => const DownloadQueuePage()),
       );
+    } else if (route == AutoFreeScheduler.route ||
+        route == AutoFreeScheduler.resultRoute) {
+      final navigator = Navigator.of(context);
+      final page = MaterialPageRoute<void>(
+        settings: RouteSettings(name: route),
+        builder: (_) => route == AutoFreeScheduler.route
+            ? const AutoFreePreviewPage()
+            : const AutoFreeRunPage(),
+      );
+      // A second tap shows fresh counts instead of stacking the page.
+      var open = false;
+      navigator.popUntil((top) {
+        open = top.settings.name == route;
+        return true;
+      });
+      if (open) {
+        navigator.pushReplacement(page);
+      } else {
+        navigator.push(page);
+      }
     }
   }
 
@@ -175,6 +198,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       // be picked up without waiting for the next cold start. The check itself
       // keeps a minimum interval.
       unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
+      unawaited(AutoFreeScheduler.sync(refresh: true));
     }
   }
 

@@ -106,8 +106,29 @@ data class DriveUploadJob(
     val localDeletedAt: Long? = null,
     val addedAt: Long = updatedAt,
     val completedAt: Long? = if (state.isTerminal) updatedAt else null,
+    val uploadSuccessAt: Long? = null,
+    val uploadSuccessAccount: String? = null,
+    val uploadSuccessFileId: String? = null,
+    val uploadSuccessMd5: String? = null,
+    val uploadSuccessSize: Long? = null,
 ) {
+    /** The cloud has this asset with other content than the phone. */
+    val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
+
+    /** The record came back from Drive; the file on the phone is still to be compared with it. */
+    val unchecked: Boolean get() = state == DriveJobState.SKIPPED && reason == PENDING_CHECK
+
+    /** A Drive file of this asset is known, whether or not its content is the local one. */
+    val inCloud: Boolean get() = !driveFileId.isNullOrBlank() && (state == DriveJobState.DONE || differs || unchecked)
+
     companion object {
+        /** The cloud has another version of the file. Stored as the reason of a skipped job. */
+        const val LOCAL_SMALLER = "local_smaller"
+        const val LOCAL_LARGER = "local_larger"
+        const val LOCAL_MD5 = "local_md5"
+        const val PENDING_CHECK = "pending_check"
+        val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5)
+
         const val KIND_MEDIA = "media"
         const val KIND_POST = "post"
         const val KIND_DELETE = "delete"
@@ -267,13 +288,43 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 10
+        const val DB_VERSION = 11
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
         const val TABLE_POSTS = "drive_posts"
         const val TABLE_POST_CACHE = "drive_post_cache"
         const val TABLE_REMOTE_MEDIA_CACHE = "drive_remote_media_cache"
+    }
+
+    /** Derived data only, so it needs no schema version. */
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS local_md5(media_id TEXT PRIMARY KEY, " +
+                "size INTEGER NOT NULL, modified_at INTEGER NOT NULL, md5 TEXT NOT NULL)",
+        )
+    }
+
+    /** The MD5 read earlier, if the file still has that size and date. */
+    fun localMd5(mediaId: String, size: Long, modifiedAt: Long): String? = readableDatabase.query(
+        "local_md5", arrayOf("md5"), "media_id = ? AND size = ? AND modified_at = ?",
+        arrayOf(mediaId, size.toString(), modifiedAt.toString()), null, null, null,
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    fun putLocalMd5(mediaId: String, size: Long, modifiedAt: Long, md5: String) {
+        writableDatabase.insertWithOnConflict(
+            "local_md5",
+            null,
+            ContentValues().apply {
+                put("media_id", mediaId)
+                put("size", size)
+                put("modified_at", modifiedAt)
+                put("md5", md5)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -407,7 +458,12 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 md5 TEXT,
                 local_deleted_at INTEGER,
                 added_at INTEGER,
-                completed_at INTEGER
+                completed_at INTEGER,
+                upload_success_at INTEGER,
+                upload_success_account TEXT,
+                upload_success_file_id TEXT,
+                upload_success_md5 TEXT,
+                upload_success_size INTEGER
             )
             """.trimIndent(),
         )
@@ -465,6 +521,23 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
         if (oldVersion < 9 && "added_at" !in tableColumns(db, TABLE_JOBS)) {
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN added_at INTEGER")
             db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN completed_at INTEGER")
+        }
+        if (oldVersion < 11) {
+            createJobsTable(db)
+            addUploadSuccessColumns(db)
+        }
+    }
+
+    internal fun addUploadSuccessColumns(db: SQLiteDatabase) {
+        val columns = tableColumns(db, TABLE_JOBS)
+        for ((name, type) in listOf(
+            "upload_success_at" to "INTEGER",
+            "upload_success_account" to "TEXT",
+            "upload_success_file_id" to "TEXT",
+            "upload_success_md5" to "TEXT",
+            "upload_success_size" to "INTEGER",
+        )) {
+            if (name !in columns) db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN $name $type")
         }
     }
 
@@ -625,6 +698,11 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("local_deleted_at", job.localDeletedAt)
             put("added_at", job.addedAt)
             put("completed_at", job.completedAt)
+            put("upload_success_at", job.uploadSuccessAt)
+            put("upload_success_account", job.uploadSuccessAccount)
+            put("upload_success_file_id", job.uploadSuccessFileId)
+            put("upload_success_md5", job.uploadSuccessMd5)
+            put("upload_success_size", job.uploadSuccessSize)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -881,6 +959,15 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 else cursor.getLong(column)
             },
             completedAt = cursor.getColumnIndexOrThrow("completed_at").let { column ->
+                if (cursor.isNull(column)) null else cursor.getLong(column)
+            },
+            uploadSuccessAt = cursor.getColumnIndexOrThrow("upload_success_at").let { column ->
+                if (cursor.isNull(column)) null else cursor.getLong(column)
+            },
+            uploadSuccessAccount = cursor.getString(cursor.getColumnIndexOrThrow("upload_success_account")),
+            uploadSuccessFileId = cursor.getString(cursor.getColumnIndexOrThrow("upload_success_file_id")),
+            uploadSuccessMd5 = cursor.getString(cursor.getColumnIndexOrThrow("upload_success_md5")),
+            uploadSuccessSize = cursor.getColumnIndexOrThrow("upload_success_size").let { column ->
                 if (cursor.isNull(column)) null else cursor.getLong(column)
             },
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,

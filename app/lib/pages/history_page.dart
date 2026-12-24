@@ -46,6 +46,7 @@ import '../services/parse_service.dart';
 import '../services/perf_trace.dart';
 import '../services/settings.dart';
 import '../services/site_registry.dart';
+import '../services/unfinished_downloads.dart';
 import '../services/local_thumbnail_queue.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/transfer_client.dart';
@@ -1093,8 +1094,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
   }
 
-  /// Applies a read. A post added, removed or moved is structural and
-  /// rebuilds the grid, at most once per [_structuralWindow]; a change to
+  /// Applies a read. A post added, removed, moved or shown at another height
+  /// is structural and rebuilds the grid, at most once per [_structuralWindow]; a change to
   /// existing records only rebuilds the cards whose post changed.
   void _applyRecords(List<HistoryRecord> newRecords) {
     if (!mounted) return;
@@ -1102,7 +1103,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     var structural = old.length != newRecords.length;
     if (!structural) {
       for (var i = 0; i < old.length; i++) {
-        if (old[i].postId != newRecords[i].postId) {
+        // The waterfall places its cards by their heights, so a new height is
+        // a new layout, not a change to one card.
+        if (old[i].postId != newRecords[i].postId ||
+            !sameCardHeights(old[i], newRecords[i])) {
           structural = true;
           break;
         }
@@ -1571,6 +1575,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  static const double _highlightBorder = 2;
+
+  /// Height of a waterfall cell [width] wide: the card, plus the border
+  /// [_highlightWrapper] keeps around it (transparent unless highlighted).
+  static double _cellHeight(double width, double Function(double) cardHeight) =>
+      cardHeight((width - 2 * _highlightBorder).clamp(0, double.infinity)) +
+      2 * _highlightBorder;
+
   Widget _highlightWrapper(String postId, Widget child) {
     final isHighlighted = _highlightedPostIds.contains(postId);
     return AnimatedContainer(
@@ -1581,7 +1593,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           color: isHighlighted
               ? Theme.of(context).colorScheme.primary
               : Colors.transparent,
-          width: 2.0,
+          width: _highlightBorder,
         ),
       ),
       child: child,
@@ -3399,6 +3411,24 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       children: [
                         if (_searchOpen) _searchField(),
                         _viewSwitcher(),
+                        if (!_searchOpen)
+                          ValueListenableBuilder<UnfinishedDownloads>(
+                            valueListenable: DownloadManager.instance.unfinishedDownloads,
+                            builder: (context, downloads, _) {
+                              final hint = downloads.reminder(DateTime.now().millisecondsSinceEpoch);
+                              if (hint == null) return const SizedBox.shrink();
+                              return TextButton.icon(
+                                icon: const Icon(Icons.pause_circle_outline),
+                                label: Text('$hint · 去处理'),
+                                onPressed: () async {
+                                  await Navigator.push(context, MaterialPageRoute<void>(
+                                    builder: (_) => const DownloadQueuePage(),
+                                  ));
+                                  if (mounted) unawaited(_refreshDownloads());
+                                },
+                              );
+                            },
+                          ),
                         _activeFilterBar(),
                       ],
                     ),
@@ -3557,12 +3587,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Widget _queueButton() {
-    return ValueListenableBuilder<int>(
+    return ValueListenableBuilder<UnfinishedDownloads>(
+      valueListenable: DownloadManager.instance.unfinishedDownloads,
+      builder: (context, downloads, _) => ValueListenableBuilder<int>(
       valueListenable: DriveBackupCoordinator.instance.activeRestoreCount,
       builder: (context, restoring, _) => ValueListenableBuilder<int>(
         valueListenable: _unfinishedCount,
         builder: (context, unfinished, _) {
-          final count = unfinished + restoring;
+          final count = unfinished + restoring + downloads.detached.length;
           return _queueCircleButton(
             key: const Key('download_queue_button'),
             icon: Icons.download_for_offline_outlined,
@@ -3584,6 +3616,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             count: count,
           );
         },
+      ),
       ),
     );
   }
@@ -4985,8 +5018,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   itemKeys: [
                     for (final record in groups[gi].posts) 'wf-${record.id}',
                   ],
-                  estimatedHeightOf: (index, columnWidth) =>
-                      waterfallCardHeight(groups[gi].posts[index], columnWidth),
+                  estimatedHeightOf: (index, columnWidth) => _cellHeight(
+                    columnWidth,
+                    (width) =>
+                        waterfallCardHeight(groups[gi].posts[index], width),
+                  ),
                   itemBuilder: (context, index) {
                     final record = groups[gi].posts[index];
                     final key = _postKey(record);
@@ -5343,9 +5379,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     ],
                     estimatedHeightOf: (index, columnWidth) {
                       final ref = groups[gi].media[index];
-                      return allMediaCardHeight(
-                        allMediaItemFor(ref.record, ref.itemIndex),
+                      return _cellHeight(
                         columnWidth,
+                        (width) => allMediaCardHeight(
+                          allMediaItemFor(ref.record, ref.itemIndex),
+                          width,
+                        ),
                       );
                     },
                     itemBuilder: (_, index) =>
@@ -5887,7 +5926,8 @@ DriveBackupState resolveCardDriveState(
   if (visible.isNotEmpty &&
       visible.every(isCloudOnlyHistoryFile) &&
       (postDriveState == DriveBackupState.done ||
-          postDriveState == DriveBackupState.none)) {
+          postDriveState == DriveBackupState.none ||
+          postDriveState == DriveBackupState.skipped)) {
     return DriveBackupState.cloudOnly;
   }
   return postDriveState;

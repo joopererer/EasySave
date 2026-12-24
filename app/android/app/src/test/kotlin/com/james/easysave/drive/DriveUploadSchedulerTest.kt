@@ -287,7 +287,7 @@ class DriveUploadSchedulerTest {
         server.enqueue(
             MockResponse.Builder()
                 .code(200)
-                .body("""{"files":[{"id":"drv_existing","size":"256","md5Checksum":"abc"}]}""")
+                .body("""{"files":[{"id":"drv_existing","size":"256","md5Checksum":"${md5Hex(bytes)}"}]}""")
                 .build(),
         )
 
@@ -316,28 +316,17 @@ class DriveUploadSchedulerTest {
     }
 
     @Test
-    fun `existing assetId with different size updates via PATCH files update`() = runBlocking {
+    fun `existing assetId with different size is never replaced`() = runBlocking {
         val bytes = ByteArray(512) { 2 }
-        val md5 = md5Hex(bytes)
-        val sessionUrl = server.url("/upload/session/update").toString()
         val sched = makeScheduler(
             mapOf("11" to ResolvedDriveSource(ByteArraySource(bytes), 512L, "image/jpeg", "b.jpg")),
         )
 
-        // 1. findByAssetId returns different size (256 != 512)
+        // findByAssetId returns different size (256 != 512)
         server.enqueue(
             MockResponse.Builder()
                 .code(200)
                 .body("""{"files":[{"id":"drv_old_ver","size":"256","md5Checksum":"old"}]}""")
-                .build(),
-        )
-        // 2. PATCH resumable session init
-        server.enqueue(MockResponse.Builder().code(200).addHeader("Location", sessionUrl).build())
-        // 3. PUT chunk completes
-        server.enqueue(
-            MockResponse.Builder()
-                .code(200)
-                .body("""{"id":"drv_old_ver","md5Checksum":"$md5","size":"512"}""")
                 .build(),
         )
 
@@ -358,11 +347,11 @@ class DriveUploadSchedulerTest {
             ),
         )
 
-        waitUntil { jobStore.getJob("instagram:ig1#1:main")?.state == DriveJobState.DONE }
-        server.takeRequest() // findByAssetId
-        val initReq = server.takeRequest()
-        assertEquals("PATCH", initReq.method)
-        assertTrue(initReq.url.encodedPath.contains("drv_old_ver"))
+        waitUntil { jobStore.getJob("instagram:ig1#1:main")?.state == DriveJobState.SKIPPED }
+        assertEquals("local_larger", jobStore.getJob("instagram:ig1#1:main")?.reason)
+        // Only the lookup: no PATCH, no upload.
+        assertEquals(1, server.requestCount)
+        assertEquals("GET", server.takeRequest().method)
     }
 
     @Test
@@ -1434,5 +1423,42 @@ class DriveUploadSchedulerTest {
         assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_local_del#1:main")?.state)
         assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_hist_deleted#1:main")?.state)
         assertEquals(DriveJobState.CLOUD_MISSING, jobStore.getJob("xhs:p_keep#1:main")?.state)
+    }
+
+    @Test
+    fun `removing a cloud missing job hides it and re-backup shows it again`() = runBlocking {
+        val sched = makeScheduler(
+            mapOf("13" to ResolvedDriveSource(ByteArraySource(ByteArray(3)), 3L, "image/jpeg", "c.jpg")),
+        )
+        val missing = mediaJob("xhs:gone#1:main", postId = "gone").copy(
+            mediaId = "13", state = DriveJobState.CLOUD_MISSING, reason = "cloud_missing",
+        )
+        val lost = mediaJob("xhs:lost#1:main", postId = "lost").copy(
+            mediaId = "99", state = DriveJobState.CLOUD_MISSING, reason = "cloud_missing",
+        )
+        jobStore.upsertJob(missing)
+        jobStore.upsertJob(lost)
+        sched.pauseQueue("user")
+        sched.send(DriveSchedulerEvent.Restore)
+        sched.awaitActorIdle()
+
+        sched.cancel(missing.assetId)
+        sched.awaitActorIdle()
+        val hidden = jobStore.getJob(missing.assetId)!!
+        assertTrue(hidden.queueHidden)
+        // Only the queue forgets it: the badge still says that the backup is missing.
+        assertEquals(DriveJobState.CLOUD_MISSING, hidden.state)
+
+        assertEquals(1, sched.rebackupMissing("xhs", "gone"))
+        val again = jobStore.getJob(missing.assetId)!!
+        assertEquals(DriveJobState.QUEUED, again.state)
+        assertEquals(false, again.queueHidden)
+
+        // Neither on the device nor in the cloud: it stays, and can be removed.
+        assertEquals(0, sched.rebackupMissing("xhs", "lost"))
+        assertEquals(1, sched.countCloudMissing("xhs", "lost"))
+        sched.cancel(lost.assetId)
+        sched.awaitActorIdle()
+        assertTrue(jobStore.getJob(lost.assetId)!!.queueHidden)
     }
 }

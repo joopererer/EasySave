@@ -24,6 +24,15 @@ import android.database.sqlite.SQLiteOpenHelper
 class TransferStore(context: Context, dbName: String = DB_NAME) :
     SQLiteOpenHelper(context, dbName, null, DB_VERSION) {
 
+    // Keep only the failure receipt after a permanently missing Drive object.
+    // A restart must not turn a non-retryable restore back into a retryable one.
+    private val missing = context.applicationContext.getSharedPreferences(
+        "$dbName.missing_restore", Context.MODE_PRIVATE
+    )
+    fun missingAsset(id: String): String? = missing.getString(id, null)
+    fun rememberMissing(id: String, asset: String): Boolean =
+        asset.isNotBlank() && missing.edit().putString(id, asset).commit()
+
     companion object {
         const val DB_NAME = "transfer.db"
         const val DB_VERSION = 6
@@ -312,6 +321,7 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
 
     @Synchronized
     fun deleteJob(jobId: String): Int {
+        missing.edit().remove(jobId).apply()
         return writableDatabase.delete(TABLE_JOBS, "$COL_JOB_ID = ?", arrayOf(jobId))
     }
 
@@ -388,6 +398,7 @@ class TransferStore(context: Context, dbName: String = DB_NAME) :
 
     @Synchronized
     fun clearAll() {
+        missing.edit().clear().apply()
         writableDatabase.delete(TABLE_JOBS, null, null)
     }
 

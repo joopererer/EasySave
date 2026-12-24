@@ -5,12 +5,14 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
 import '../pages/download_queue_page.dart';
+import '../services/auth.dart' show platformLabel;
 import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
@@ -153,6 +155,24 @@ double waterfallCardHeight(HistoryRecord record, double width) {
 double allMediaCardHeight(MediaItem? item, double width) =>
     width / aspectRatioFor(item);
 
+/// Whether the cards of [a] and [b], two versions of one post, are equally
+/// tall in both waterfalls. A height never depends on a loaded picture, only on
+/// the sizes in the record and on which files are shown.
+bool sameCardHeights(HistoryRecord a, HistoryRecord b) {
+  if (identical(a, b)) return true;
+  List<int> shown(HistoryRecord record) => [
+    for (final file in record.visibleFiles) file.itemIndex,
+  ];
+  final indexes = shown(a);
+  if (a.itemsJson == b.itemsJson && listEquals(indexes, shown(b))) return true;
+  return aspectRatioFor(coverItemFor(a)) == aspectRatioFor(coverItemFor(b)) &&
+      indexes.toSet().every(
+        (index) =>
+            aspectRatioFor(allMediaItemFor(a, index)) ==
+            aspectRatioFor(allMediaItemFor(b, index)),
+      );
+}
+
 /// The media item an [AllMediaCard] shows for [itemIndex].
 MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) =>
     (_allMediaItems[record] ??= {}).putIfAbsent(
@@ -205,6 +225,53 @@ MediaItem? _buildAllMediaItem(HistoryRecord record, int itemIndex) {
 /// Local-album thumbnail for a record (optionally a specific file). Falls back
 /// to a shimmer while locating, a "deleted" placeholder when fully authorized
 /// and missing, or a neutral placeholder otherwise. Never uses the CDN.
+/// The title of a post in the release lists; without one its author. The
+/// platform has its own capsule and is never repeated here.
+String autoFreeTitle(HistoryRecord record) {
+  final title = record.title?.trim() ?? '';
+  if (title.isNotEmpty) return title;
+  final author = record.authorName?.trim() ?? '';
+  return author.isNotEmpty ? author : '无标题';
+}
+
+/// The one-line title of a row in the release lists.
+class AutoFreeRowTitle extends StatelessWidget {
+  const AutoFreeRowTitle({super.key, required this.record});
+  final HistoryRecord record;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    // A line break in the title would end the only line early.
+    autoFreeTitle(record).replaceAll(RegExp(r'\s+'), ' '),
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: const TextStyle(fontSize: 15),
+  );
+}
+
+/// The second line of such a row: the platform, then kinds and size.
+class AutoFreeRowSummary extends StatelessWidget {
+  const AutoFreeRowSummary({
+    super.key,
+    required this.record,
+    required this.text,
+  });
+  final HistoryRecord record;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      PlatformTag(
+        platform: record.platform,
+        savedDisplayName: record.platformDisplayName,
+      ),
+      const SizedBox(width: 6),
+      Expanded(child: Text(text)),
+    ],
+  );
+}
+
 class HistoryThumb extends StatelessWidget {
   const HistoryThumb({
     super.key,

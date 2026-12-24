@@ -94,7 +94,7 @@ class DrivePostTagsTest {
             it.version = 9
         }
         DriveUploadStore(context, "old9").use {
-            assertEquals(10, it.readableDatabase.version)
+            assertEquals(11, it.readableDatabase.version)
             it.readableDatabase.rawQuery("SELECT local_deleted_at,last_written_tags_json,last_written_tags_updated_at FROM drive_posts", null).use { row ->
                 assertTrue(row.moveToFirst())
                 assertEquals(200L, row.getLong(0))

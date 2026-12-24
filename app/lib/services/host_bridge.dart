@@ -47,6 +47,9 @@ abstract final class HostBridge {
   /// Set when a notification tap requests opening an internal route (e.g. `upload_queue`).
   static final ValueNotifier<String?> openRoute = ValueNotifier<String?>(null);
 
+  /// The push can arrive as well as the pull below: open the route once.
+  static bool _routeReceived = false;
+
   /// Register the handler once, from main().
   static void init() {
     _channel.setMethodCallHandler((call) async {
@@ -63,6 +66,7 @@ abstract final class HostBridge {
           unawaited(_channel.invokeMethod<void>('clearPendingOpen'));
           break;
         case 'openRoute':
+          _routeReceived = true;
           openRoute.value = call.arguments as String?;
           unawaited(_channel.invokeMethod<void>('clearPendingRoute'));
           break;
@@ -97,6 +101,18 @@ abstract final class HostBridge {
       }
     } catch (_) {
       // No pending open / channel unavailable.
+    }
+  }
+
+  /// Pull the page of a notification tapped while the app was not running.
+  static Future<void> pullPendingRoute() async {
+    try {
+      final route = await _channel.invokeMethod<String>('getPendingRoute');
+      if (route == null || route.isEmpty || _routeReceived) return;
+      openRoute.value = route;
+      await _channel.invokeMethod<void>('clearPendingRoute');
+    } catch (_) {
+      // No pending route / channel unavailable.
     }
   }
 }

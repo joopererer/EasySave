@@ -15,6 +15,8 @@ import '../services/history_db.dart';
 import '../services/settings.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
+import '../services/auto_free_scheduler.dart';
+import 'auto_free_settings_page.dart';
 import 'cloud_restore_page.dart';
 import 'free_space_page.dart';
 import 'upload_queue_page.dart';
@@ -220,6 +222,10 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
   @override
   void dispose() {
     _eventSub?.cancel();
+    // The connection or auto backup may have changed here.
+    if (widget.gateway is DefaultCloudBackupGateway) {
+      unawaited(AutoFreeScheduler.sync());
+    }
     super.dispose();
   }
 
@@ -716,6 +722,8 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
       (j) =>
           j.state != DriveBackupState.cancelled &&
           j.state != DriveBackupState.skipped &&
+          j.state != DriveBackupState.unchecked &&
+          !j.removedMissing &&
           !(j.state == DriveBackupState.done && j.reason == 'existing'),
     );
     final activeCount = relevantJobs.where((j) => !j.state.isTerminal).length;
@@ -725,7 +733,7 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('云备份'),
+        title: const Text('云备份与释放'),
         actions: [
           if (widget.gateway is DefaultCloudBackupGateway)
             IconButton(
@@ -1102,7 +1110,15 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                         : () async {
                             await Navigator.of(context).push<void>(
                               MaterialPageRoute<void>(
-                                builder: (_) => const FreeSpacePage(),
+                                builder: (pageContext) => FreeSpacePage(
+                                  onConfigureAutoFree: () =>
+                                      Navigator.of(pageContext).push<void>(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) =>
+                                              const AutoFreeSettingsPage(),
+                                        ),
+                                      ),
+                                ),
                               ),
                             );
                             if (mounted) {
@@ -1112,6 +1128,25 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
+                if (widget.gateway is DefaultCloudBackupGateway)
+                  Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: ListTile(
+                      key: const Key('cloud_auto_free_entry'),
+                      contentPadding: entryPadding,
+                      horizontalTitleGap: entryTitleGap,
+                      minLeadingWidth: entryIconWidth,
+                      leading: const Icon(Icons.notifications_active_outlined),
+                      title: const Text('自动释放提醒'),
+                      subtitle: const Text('设置提醒条件，查看待释放内容'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const AutoFreeSettingsPage(),
+                        ),
+                      ),
+                    ),
+                  ),
                 Card(
                   child: ListTile(
                     key: const Key('cloud_upload_queue_entry'),

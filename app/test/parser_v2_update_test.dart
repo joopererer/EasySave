@@ -133,6 +133,10 @@ void main() {
           '[ParserUpdate] event=rejected reason=sites.xhs.shortLinks.stopAtPost',
         ),
       );
+      expect(
+        lines.join('\n'),
+        contains('stage=config code=sites.xhs.shortLinks.stopAtPost'),
+      );
     },
   );
 
@@ -202,12 +206,19 @@ void main() {
   );
   test('hash mismatch keeps current bundle and watermark', () async {
     await install(above(3));
+    final lines = <String>[];
+    final previous = debugPrint;
+    debugPrint = (message, {wrapWidth}) {
+      if (message != null) lines.add(message);
+    };
+    addTearDown(() => debugPrint = previous);
     final before = File('${directory.path}/state.json').readAsStringSync();
     final broken = payload(above(4))..['sha256'] = List.filled(64, '0').join();
     remote = await sign(broken);
     expect(await manager.checkForUpdates(force: true), isFalse);
     expect(File('${directory.path}/state.json').readAsStringSync(), before);
     expect(await manager.getActiveScript(), script);
+    expect(lines.join('\n'), contains('stage=activate code=parser_candidate'));
   });
   test(
     'new remote watermark rejects older remote above builtin and same-sequence equivocation',

@@ -1252,6 +1252,11 @@ var EasySaveParser = (() => {
   function xFailure(code) {
     return { ok: false, error: { code, message: X_ERROR_COPY[code].zh } };
   }
+  function xSyndicationFailure(statusCode) {
+    if (statusCode === 404) return { ok: false, error: { code: "POST_NOT_FOUND", message: "\u5E16\u5B50\u4E0D\u5B58\u5728" } };
+    if (statusCode === 403) return { ok: false, error: { code: "INVALID_PAGE", message: "X \u6682\u65F6\u65E0\u6CD5\u8FD4\u56DE\u5E16\u5B50\u5185\u5BB9\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5" } };
+    return void 0;
+  }
   function classifyXUnavailable(result) {
     const typename = result["__typename"];
     const reason = typeof result["reason"] === "string" ? result["reason"] : "";
@@ -1265,6 +1270,8 @@ var EasySaveParser = (() => {
           return xFailure("AGE_RESTRICTED");
         case "Protected":
           return xFailure("PROTECTED");
+        case "Suspended":
+          return { ok: false, error: { code: "PRIVATE_OR_UNAVAILABLE", message: "\u4F5C\u8005\u8D26\u53F7\u5DF2\u88AB\u6682\u505C" } };
       }
       if (/log.?in|sign.?in|authentication/i.test(reason)) return xFailure("LOGIN_REQUIRED");
       if (/age/i.test(reason)) return xFailure("AGE_RESTRICTED");
@@ -1274,7 +1281,7 @@ var EasySaveParser = (() => {
       const text2 = tombstoneText(result);
       if (/^age.restricted/i.test(text2.trim())) return xFailure("AGE_RESTRICTED");
       if (/(?:log|sign)\s*in\b/i.test(text2)) return xFailure("LOGIN_REQUIRED");
-      return xFailure("PRIVATE_OR_UNAVAILABLE");
+      return { ok: false, error: { code: "PRIVATE_OR_UNAVAILABLE", message: /suspended account|account.{0,30}suspended/i.test(text2) ? "\u4F5C\u8005\u8D26\u53F7\u5DF2\u88AB\u6682\u505C" : "\u5E16\u5B50\u5DF2\u5220\u9664\u6216\u4E0D\u53EF\u89C1" } };
     }
     return void 0;
   }
@@ -1314,6 +1321,29 @@ var EasySaveParser = (() => {
   function calculateToken(id) {
     return (Number(id) / 1e15 * Math.PI).toString(36).replace(/(0+|\.)/g, "");
   }
+  function calculateSignature(id) {
+    let seed = 9;
+    for (const char of id) {
+      seed = Math.imul(seed ^ char.charCodeAt(0), 9 ** 9);
+    }
+    seed ^= seed >>> 9;
+    const random = () => {
+      let value = seed += 1831565813;
+      value = Math.imul(value ^ value >>> 15, value | 1);
+      value ^= value + Math.imul(value ^ value >>> 7, value | 61);
+      return ((value ^ value >>> 14) >>> 0) / 2 ** 32;
+    };
+    const byte = () => Math.floor(random() * 256);
+    const range = (low, high) => Number((byte() * (high - low) / 255 + low).toFixed(2));
+    const params = {};
+    for (let i = 0; i < range(4, 10); i++) {
+      const name = random().toString(36).slice(2, 8);
+      const digits = String(Number(id) * byte()).slice(-range(7, 15)).split("e")[0] || "-1";
+      const reversed = [...digits].reverse().join("").replace(/0/g, "");
+      params[name] = (Number(reversed) * Math.PI).toString(36).replace(".", "8");
+    }
+    return params;
+  }
   function parseX(input, pageUrl) {
     let root;
     if (typeof input === "string") {
@@ -1345,6 +1375,15 @@ var EasySaveParser = (() => {
     if (unavailable) return unavailable;
     if (Array.isArray(root["errors"]) && root["errors"].length > 0) {
       return xFailure("PRIVATE_OR_UNAVAILABLE");
+    }
+    if (Object.hasOwn(root, "error")) {
+      if (typeof root["error"] === "string" && /^forbidden\.?$/i.test(root["error"].trim())) {
+        return xSyndicationFailure(403);
+      }
+      return {
+        ok: false,
+        error: { code: "INVALID_PAGE", message: "X syndication returned an error." }
+      };
     }
     const idStr = typeof root["id_str"] === "string" ? root["id_str"] : typeof root["id"] === "number" || typeof root["id"] === "string" ? String(root["id"]) : extractTweetId(pageUrl);
     if (!idStr) {
@@ -1983,12 +2022,17 @@ var EasySaveParser = (() => {
         const id = extractTweetId(c.url);
         if (!id) throw new Error("UNSUPPORTED_URL");
         const template = c.site.load.endpointTemplate;
+        let url = template.replaceAll("{id}", id).replaceAll("{token}", calculateToken(id));
+        if (url.includes("{signature}")) {
+          const query = new URLSearchParams(calculateSignature(id)).toString();
+          url = url.replaceAll("{signature}", query);
+        }
         return {
-          url: template.replaceAll("{id}", id).replaceAll("{token}", calculateToken(id)),
+          url,
           headers: c.site.load.headers || {}
         };
       },
-      parse: (c) => c.statusCode === 404 ? { ok: false, error: failure2("PRIVATE_OR_UNAVAILABLE", "Post is unavailable or private") } : parseX(c.input || "", c.url)
+      parse: (c) => xSyndicationFailure(c.statusCode ?? 0) ?? parseX(c.input || "", c.url)
     },
     xhs: {
       // App-only download order: original resolution first, preview scenes

@@ -51,7 +51,7 @@ class DriveTagUpgradeTest {
             history.execSQL("""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<$count)
                 INSERT INTO history_records SELECT 'xhs',i,NULL FROM n""")
             DriveUploadStore(ctx, name).use { store ->
-                assertEquals(10, store.readableDatabase.version)
+                assertEquals(11, store.readableDatabase.version)
                 store.readableDatabase.rawQuery("SELECT count(*) FROM drive_posts WHERE last_written_tags_json IS NULL AND last_written_tags_updated_at IS NULL", null).use {
                     assertTrue(it.moveToFirst())
                     assertEquals(count, it.getInt(0))

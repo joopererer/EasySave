@@ -7,6 +7,7 @@ class DriveAuthState {
     this.displayName,
     required this.hasDriveScope,
     this.needsReauth = false,
+    this.accountKey,
   });
 
   final bool signedIn;
@@ -14,6 +15,7 @@ class DriveAuthState {
   final String? displayName;
   final bool hasDriveScope;
   final bool needsReauth;
+  final String? accountKey;
 
   factory DriveAuthState.fromMap(Map<Object?, Object?> map) {
     return DriveAuthState(
@@ -22,6 +24,7 @@ class DriveAuthState {
       displayName: map['displayName'] as String?,
       hasDriveScope: map['hasDriveScope'] == true,
       needsReauth: map['needsReauth'] == true,
+      accountKey: map['accountKey'] as String?,
     );
   }
 }

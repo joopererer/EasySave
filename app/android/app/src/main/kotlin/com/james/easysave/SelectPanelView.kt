@@ -46,6 +46,14 @@ import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.widget.SeekBar
+import com.james.easysave.playback.PlaybackCache
+import com.james.easysave.playback.PlaybackFailure
+import com.james.easysave.playback.PreviewLoadControl
+import com.james.easysave.playback.PreviewStream
+import com.james.easysave.playback.previewFailureOf
+import com.james.easysave.playback.previewMediaSource
+import com.james.easysave.playback.previewNeedsConsent
+import okhttp3.OkHttpClient
 import java.util.Locale
 import java.net.HttpURLConnection
 import java.net.URL
@@ -444,8 +452,22 @@ class SelectPanelView(
     private var videoTimeText: TextView? = null
     private var isTrackingTouch = false
 
+    /** Set while the preview asks about mobile data; a click accepts. */
+    private var meteredPrompt: (() -> Unit)? = null
+
+    /** The user agreed to mobile data: the peek stays open until it is closed. */
+    private var pinnedPreview = false
+
+    /** Where the finger is, in this view. */
+    private var touchX = 0f
+    private var touchY = 0f
+    private var overPrompt = false
+
+    internal var previewHttp: OkHttpClient = PreviewStream.shared
+    private var videoPlay: VideoPlay? = null
+
     private val isStickyPreview: Boolean
-        get() = try {
+        get() = pinnedPreview || try {
             val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             if (prefs.contains("flutter.bubblePreviewSticky")) {
                 prefs.getBoolean("flutter.bubblePreviewSticky", false)
@@ -491,10 +513,24 @@ class SelectPanelView(
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        touchX = ev.x
+        touchY = ev.y
         if ((!isStickyPreview || holdPreview) && previewOverlay?.visibility == View.VISIBLE) {
-            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
-                hidePreview()
-                return true
+            val accept = meteredPrompt
+            when (ev.actionMasked) {
+                // The grid below would take a slide for scrolling and end the peek.
+                MotionEvent.ACTION_MOVE -> if (accept != null) {
+                    hoverPrompt(promptAt(ev.x, ev.y))
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (accept != null && promptAt(ev.x, ev.y)) accept() else hidePreview()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    hidePreview()
+                    return true
+                }
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -983,12 +1019,12 @@ class SelectPanelView(
             textSize = 15f
             minHeight = dp(48)
             setPadding(dp(20), dp(10), dp(20), dp(10))
-            background = GradientDrawable().apply {
-                setColor(0xCC202020.toInt())
-                cornerRadius = dp(24).toFloat()
-            }
+            background = promptBackground(false)
             setOnClickListener {
-                if (isStickyPreview && stillState == StillState.FAILED) {
+                val accept = meteredPrompt
+                if (accept != null) {
+                    accept()
+                } else if (isStickyPreview && stillState == StillState.FAILED) {
                     requestStillHd(previewIndex, previewGeneration)
                 }
             }
@@ -1270,6 +1306,7 @@ class SelectPanelView(
                 mp.pause()
                 playPauseBtn?.isPlaying = false
             } else {
+                if (mp.playbackState == Player.STATE_ENDED) mp.seekTo(0L)
                 mp.play()
                 playPauseBtn?.isPlaying = true
             }
@@ -1372,7 +1409,7 @@ class SelectPanelView(
             val poster = if (cell.live) listOf(cell.imageRequest) + cell.imageFallbacks
                 else listOf(cell.thumbRequest) + cell.thumbFallbacks
             if (poster.any { !it.requiresAppPreview }) loadImage(poster, generation, keepProgress = true)
-            playVideo(cell, generation)
+            playVideo(VideoPlay(cell, generation).also { videoPlay = it })
             main.removeCallbacks(updateProgressRunnable)
             main.post(updateProgressRunnable)
         } else {
@@ -1440,7 +1477,10 @@ class SelectPanelView(
         stillAttempt++
         stillState = StillState.IDLE
         stillFrame = null
+        meteredPrompt = null
         previewFailure.visibility = View.GONE
+        previewFailure.translationY = 0f
+        hoverPrompt(false)
     }
 
     private fun loadStillThumbnail(cell: Cell, generation: Int) {
@@ -1564,118 +1604,326 @@ class SelectPanelView(
         }
     }
 
-    private fun playVideo(cell: Cell, generation: Int) {
+    private class MeteredNetwork : java.io.IOException("METERED_NETWORK")
+
+    /** One video on screen. Consent is for this video on one network only. */
+    private inner class VideoPlay(val cell: Cell, val generation: Int) {
+        val request get() = cell.videoRequest
+        val control = PreviewLoadControl(limited = false)
+        val disk: PlaybackCache.Session? = request.streamKey
+            ?.let { PlaybackCache.previews(context).session("preview", it) }
+        @Volatile var approved: String? = null
+        @Volatile var stream: PreviewStream? = null
+        @Volatile private var cancelled = false
+
+        /** The network that still needs a yes. */
+        fun unapproved() = NetworkStatusChannel.meteredId(context)?.takeIf { it != approved }
+
+        /** Every request passes here, on the loader's thread. */
+        private fun admit() {
+            val metered = NetworkStatusChannel.meteredId(context)
+            if (metered != null && metered != approved) throw PlaybackFailure("metered")
+            control.metered = metered != null
+            stream?.economical = metered != null
+        }
+
+        fun open(size: Long) = stream ?: PreviewStream(request, previewHttp, disk, ::admit, size,
+            onSize = { NativeLog.i("PreviewPlayer", "event=file source=overlay sizeBytes=$it") },
+        ).also {
+            it.play()
+            stream = it
+            if (cancelled) it.cancel()
+        }
+
+        fun cancel() {
+            cancelled = true
+            stream?.let {
+                it.cancel()
+                NativeLog.i("PreviewPlayer", "event=release source=overlay networkBytes=${it.networkBytes}")
+            }
+        }
+    }
+
+    private fun promptBackground(active: Boolean) = GradientDrawable().apply {
+        setColor((if (active) 0xFFFF5340 else 0xCC202020).toInt())
+        cornerRadius = dp(24).toFloat()
+    }
+
+    private fun promptAt(x: Float, y: Float) = previewFailure.run {
+        visibility == View.VISIBLE && x >= this.x && x < this.x + width && y >= this.y && y < this.y + height
+    }
+
+    private fun hoverPrompt(over: Boolean) {
+        if (over == overPrompt) return
+        overPrompt = over
+        previewFailure.background = promptBackground(over)
+        if (over) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    /** Lifting the finger where it already rests must not be a yes. */
+    private fun movePromptAwayFromFinger() {
+        previewFailure.measure(
+            MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST),
+            MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST),
+        )
+        val half = previewFailure.measuredHeight / 2f
+        val middle = height / 2f
+        val target = when {
+            kotlin.math.abs(touchY - middle) >= half + dp(72) -> middle
+            touchY >= middle -> touchY - half - dp(72)
+            else -> touchY + half + dp(72)
+        }
+        previewFailure.translationY = target - middle
+    }
+
+    /**
+     * Asks before mobile data is used. During a peek the finger is still down:
+     * it slides onto the button and lets go to accept, anywhere else to cancel.
+     */
+    private fun askMetered(play: VideoPlay, network: String, size: Long?, go: () -> Unit) {
+        if (!previewCurrent(play.generation)) return
+        val peek = !isStickyPreview
+        NativeLog.i("PreviewPlayer", "event=hold source=overlay reason=metered total=${size ?: -1} peek=$peek")
+        previewProgress?.visibility = View.GONE
+        videoControlBar?.visibility = View.GONE
+        previewFailure.apply {
+            text = meteredPreviewText(size, slide = peek)
+            isClickable = true
+            isFocusable = true
+            visibility = View.VISIBLE
+            bringToFront()
+        }
+        if (peek) movePromptAwayFromFinger()
+        meteredPrompt = {
+            NativeLog.i("PreviewPlayer", "event=consent source=overlay peek=$peek")
+            meteredPrompt = null
+            play.approved = network
+            previewFailure.visibility = View.GONE
+            hoverPrompt(false)
+            previewProgress?.visibility = View.VISIBLE
+            pinnedPreview = true
+            previewCloseBtn?.visibility = View.VISIBLE
+            prevArrowBtn?.visibility = if (previewIndex > 0) View.VISIBLE else View.GONE
+            nextArrowBtn?.visibility = if (previewIndex < cells.size - 1) View.VISIBLE else View.GONE
+            videoControlBar?.visibility = View.VISIBLE
+            go()
+        }
+    }
+
+    private fun videoFailed(play: VideoPlay, code: String) {
+        if (!previewCurrent(play.generation)) return
+        NativeLog.i("PreviewPlayer", "event=error source=overlay errorCode=$code")
+        showLiveStill(play.cell, play.generation, failed = true)
+    }
+
+    private fun playVideo(play: VideoPlay) {
         pool.execute {
-            val file = java.io.File(context.cacheDir, "policy_preview_${System.nanoTime()}.mp4")
+            try {
+                val (received, whole) = runCatching { play.disk?.coverage() }.getOrNull() ?: (0L to null)
+                val source = play.open(whole ?: 0L)
+                // A complete copy on disk is checked before it counts as one.
+                val complete = whole != null && received >= whole &&
+                    runCatching { play.disk?.complete(whole) }.getOrNull() == true
+                val metered = NetworkStatusChannel.meteredId(context)
+                if (previewNeedsConsent(metered, play.approved, if (complete) received else 0L, whole)) {
+                    // The question names the size. This one byte is all it costs.
+                    val size = runCatching { source.probe() }.getOrNull()?.takeIf { it > 0 }
+                    main.post { askMetered(play, metered!!, size) { playVideo(play) } }
+                    return@execute
+                }
+                play.request.checkedHeaders(play.request.checkedUri(play.request.url).host)
+                main.post {
+                    if (previewCurrent(play.generation)) startPlayer(play, source, null) else play.cancel()
+                }
+            } catch (error: Exception) {
+                val code = if (error is NativeMediaRequest.Rejected) error.code else "SOURCE_OPEN_FAILED"
+                main.post { videoFailed(play, code) }
+            }
+        }
+    }
+
+    /** For servers that do not answer ranges: the whole file is fetched before it plays. */
+    private fun downloadVideo(play: VideoPlay) {
+        pool.execute {
+            fun ask(network: String) {
+                val size = runCatching { play.request.videoSize() }.getOrNull()
+                main.post { askMetered(play, network, size) { downloadVideo(play) } }
+            }
+            play.unapproved()?.let { ask(it); return@execute }
+            val file = try { PreviewPool.files.acquire(true) } catch (_: Exception) {
+                main.post { videoFailed(play, "SOURCE_NO_SPACE") }
+                return@execute
+            }
             try {
                 // All HTTPS headers and every redirect remain policy checked here.
                 // ExoPlayer receives only a private local file, never cookies.
-                cell.videoRequest.writeVideo(file)
+                play.request.writeVideo(
+                    file,
+                    admit = { if (play.unapproved() != null) throw MeteredNetwork() },
+                ) { PreviewPool.files.reserve(file, it) }
             } catch (error: Exception) {
-                file.delete()
-                main.post {
-                    if (!previewCurrent(generation)) return@post
-                    NativeLog.i("PreviewPlayer", "event=error errorCode=SOURCE_DOWNLOAD_FAILED")
-                    showLiveStill(cell, generation, failed = true)
+                PreviewPool.files.release(file)
+                if (error !is NativeMediaRequest.Rejected) {
+                    play.unapproved()?.let { ask(it); return@execute }
                 }
+                main.post { videoFailed(play, "SOURCE_DOWNLOAD_FAILED") }
                 return@execute
             }
             main.post {
-                if (!previewCurrent(generation)) { file.delete(); return@post }
+                if (!previewCurrent(play.generation)) { PreviewPool.files.release(file); return@post }
                 previewVideoFile = file
-                var mime = "unknown"
-                var decoder = "unknown"
-                var width = 0
-                var height = 0
-                var fallback = false
-                val fallbackTrace = DecoderFallbackTrace()
-                val (token, player) = playerSessions.begin {
-                    val renderers = object : DefaultRenderersFactory(context) {
-                        override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
-                            val delegate = super.getCodecAdapterFactory()
-                            return MediaCodecAdapter.Factory { configuration ->
-                                try { delegate.createAdapter(configuration) }
-                                catch (error: Exception) {
-                                    if (configuration.format.sampleMimeType?.startsWith("video/") == true) {
-                                        fallbackTrace.initializationFailed(configuration.codecInfo.name)
-                                    }
-                                    throw error
-                                }
-                            }
-                        }
-                    }.setEnableDecoderFallback(true)
-                    ExoPlayer.Builder(context, renderers).build()
-                }
-                mediaPlayer = player
-                fun current() = previewCurrent(generation) && playerSessions.accepts(token, player)
-                fun log(event: String, code: String = "none") {
-                    if (!current()) return
-                    fun safe(value: String) = value.take(120).replace(Regex("[^A-Za-z0-9_./-]"), "_")
-                    NativeLog.i("PreviewPlayer", "event=$event generation=$token host=${cell.videoRequest.diagnosticHost} " +
-                        "mime=${safe(mime)} width=$width height=$height decoder=${safe(decoder)} " +
-                        "decoderFallback=$fallback fallbackEnabled=true errorCode=${safe(code)}")
-                }
-                fun failed(code: String) {
-                    if (!current()) return
-                    log("error", code)
-                    // Invalidate first, unbind and release before displaying a still.
-                    releasePlayer()
-                    showLiveStill(cell, generation, failed = true)
-                }
-                player.addAnalyticsListener(object : AnalyticsListener {
-                    override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime,
-                        format: Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
-                        if (!current()) return
-                        mime = format.sampleMimeType ?: "unknown"
-                        width = format.width.coerceAtLeast(0)
-                        height = format.height.coerceAtLeast(0)
-                        log("format")
-                    }
-                    override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
-                        if (!current()) return
-                        fallbackTrace.codecFailed()
-                        log("decoderError", "VIDEO_CODEC_ERROR")
-                    }
-                    override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime,
-                        decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
-                        if (!current()) return
-                        fallback = fallbackTrace.initialized(decoderName)
-                        decoder = decoderName
-                        log("decoderInitialized")
-                    }
-                })
-                player.addListener(object : Player.Listener {
-                    override fun onVideoSizeChanged(videoSize: VideoSize) {
-                        if (!current()) return
-                        width = videoSize.width
-                        height = videoSize.height
-                        fitVideoToView(width, height)
-                    }
-                    override fun onRenderedFirstFrame() {
-                        if (!current()) return
-                        log("firstFrame")
-                        previewTexture?.alpha = 1f
-                        previewFrameTimeout?.let { main.removeCallbacks(it) }
-                        previewFrameTimeout = null
-                        previewProgress?.visibility = View.GONE
-                        previewImage?.visibility = View.GONE
-                    }
-                    override fun onPlayerError(error: PlaybackException) { failed(error.errorCodeName) }
-                })
-                try {
-                    player.repeatMode = Player.REPEAT_MODE_ONE
-                    player.volume = 0f
-                    player.setVideoTextureView(previewTexture)
-                    player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
-                    val timeout = Runnable { failed("ERROR_CODE_TIMEOUT") }
-                    previewFrameTimeout = timeout
-                    main.postDelayed(timeout, 15000L)
-                    log("prepare")
-                    player.prepare()
-                    player.play()
-                } catch (_: Exception) { failed("ERROR_CODE_UNSPECIFIED") }
+                startPlayer(play, null, file)
             }
         }
+    }
+
+    /** Plays [stream], or the downloaded [file]. */
+    private fun startPlayer(play: VideoPlay, stream: PreviewStream?, file: java.io.File?) {
+        val opened = SystemClock.elapsedRealtime()
+        var mime = "unknown"
+        var decoder = "unknown"
+        var width = 0
+        var height = 0
+        var fallback = false
+        var shown = false
+        val fallbackTrace = DecoderFallbackTrace()
+        val (token, player) = playerSessions.begin {
+            val renderers = object : DefaultRenderersFactory(context) {
+                override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
+                    val delegate = super.getCodecAdapterFactory()
+                    return MediaCodecAdapter.Factory { configuration ->
+                        try { delegate.createAdapter(configuration) }
+                        catch (error: Exception) {
+                            if (configuration.format.sampleMimeType?.startsWith("video/") == true) {
+                                fallbackTrace.initializationFailed(configuration.codecInfo.name)
+                            }
+                            throw error
+                        }
+                    }
+                }
+            }.setEnableDecoderFallback(true)
+            ExoPlayer.Builder(context, renderers)
+                .apply { if (stream != null) setLoadControl(play.control) }.build()
+        }
+        mediaPlayer = player
+        fun current() = previewCurrent(play.generation) && playerSessions.accepts(token, player)
+        fun log(event: String, code: String = "none") {
+            if (!current()) return
+            fun safe(value: String) = value.take(120).replace(Regex("[^A-Za-z0-9_./-]"), "_")
+            NativeLog.i("PreviewPlayer", "event=$event source=${if (stream != null) "overlay" else "overlay_file"} " +
+                "generation=$token host=${play.request.diagnosticHost} " +
+                "mime=${safe(mime)} width=$width height=$height decoder=${safe(decoder)} " +
+                "decoderFallback=$fallback fallbackEnabled=true errorCode=${safe(code)} " +
+                "networkBytes=${stream?.networkBytes ?: 0} elapsedMs=${SystemClock.elapsedRealtime() - opened}")
+        }
+        fun failed(code: String) {
+            if (!current()) return
+            log("error", code)
+            // Invalidate first, unbind and release before displaying a still.
+            releasePlayer()
+            showLiveStill(play.cell, play.generation, failed = true)
+        }
+        fun stopTimeout() {
+            previewFrameTimeout?.let { main.removeCallbacks(it) }
+            previewFrameTimeout = null
+        }
+        fun startTimeout() {
+            stopTimeout()
+            // A stream also has to fetch its beginning.
+            val timeout = Runnable { failed("ERROR_CODE_TIMEOUT") }
+            previewFrameTimeout = timeout
+            main.postDelayed(timeout, if (stream != null) 30000L else 15000L)
+        }
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime,
+                format: Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
+                if (!current()) return
+                mime = format.sampleMimeType ?: "unknown"
+                width = format.width.coerceAtLeast(0)
+                height = format.height.coerceAtLeast(0)
+                log("format")
+            }
+            override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
+                if (!current()) return
+                fallbackTrace.codecFailed()
+                log("decoderError", "VIDEO_CODEC_ERROR")
+            }
+            override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime,
+                decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
+                if (!current()) return
+                fallback = fallbackTrace.initialized(decoderName)
+                decoder = decoderName
+                log("decoderInitialized")
+            }
+        })
+        player.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (!current()) return
+                width = videoSize.width
+                height = videoSize.height
+                fitVideoToView(width, height)
+            }
+            override fun onRenderedFirstFrame() {
+                if (!current()) return
+                shown = true
+                log("firstFrame")
+                previewTexture?.alpha = 1f
+                stopTimeout()
+                previewProgress?.visibility = View.GONE
+                previewImage?.visibility = View.GONE
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (!current()) return
+                if (state == Player.STATE_READY) {
+                    // Looping a video that does not fit the cache would load it again and again.
+                    player.repeatMode = if (stream == null || stream.replayable) Player.REPEAT_MODE_ONE
+                        else Player.REPEAT_MODE_OFF
+                    if (shown) previewProgress?.visibility = View.GONE
+                } else if (state == Player.STATE_ENDED) {
+                    // As in the App, consent ends with the video.
+                    play.approved = null
+                    player.pause()
+                    playPauseBtn?.isPlaying = false
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                if (!current()) return
+                val cause = previewFailureOf(error)
+                val metered = play.unapproved()
+                when {
+                    stream != null && metered != null && cause?.reason in setOf("metered", "io") -> {
+                        // The last picture stays under the question.
+                        stopTimeout()
+                        log("hold")
+                        askMetered(play, metered, stream.size.takeIf { it > 0 }) {
+                            if (!shown) startTimeout()
+                            player.prepare()
+                            player.play()
+                        }
+                    }
+                    stream != null && cause?.reason == "range" && !shown -> {
+                        log("fallback", "range")
+                        stopTimeout()
+                        playerSessions.close()
+                        mediaPlayer = null
+                        downloadVideo(play)
+                    }
+                    // The network came back free between the failure and this call.
+                    cause?.reason == "metered" -> player.prepare()
+                    else -> failed(cause?.reason ?: error.errorCodeName)
+                }
+            }
+        })
+        try {
+            player.volume = 0f
+            player.setVideoTextureView(previewTexture)
+            if (stream != null) player.setMediaSource(previewMediaSource(stream))
+            else player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file!!)))
+            startTimeout()
+            log("prepare")
+            player.prepare()
+            player.play()
+        } catch (_: Exception) { failed("ERROR_CODE_UNSPECIFIED") }
     }
 
     private fun loadImage(requests: List<NativeMediaRequest>, generation: Int, keepProgress: Boolean = false) {
@@ -1727,6 +1975,7 @@ class SelectPanelView(
         cancelHoldPreview()
         previewIndex = -1
         previewGeneration++
+        pinnedPreview = false
         resetStill()
         releasePlayer()
         previewOverlay?.visibility = View.GONE
@@ -1769,13 +2018,15 @@ class SelectPanelView(
         previewFrameTimeout = null
         playerSessions.close()
         mediaPlayer = null
+        videoPlay?.cancel()
+        videoPlay = null
         previewTexture?.surfaceTextureListener = null
         previewTexture?.setTransform(Matrix())
         previewTexture?.alpha = 0f
         previewImage?.scaleType = ImageView.ScaleType.FIT_CENTER
         previewImage?.imageMatrix = Matrix()
         previewImage?.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER)
-        previewVideoFile?.delete()
+        previewVideoFile?.let(PreviewPool.files::release)
         previewVideoFile = null
     }
 
@@ -1956,6 +2207,16 @@ class SelectPanelView(
  * it out of shape.
  */
 internal data class VideoFit(val scaleX: Float, val scaleY: Float)
+
+internal fun meteredPreviewText(size: Long?, slide: Boolean = false): String {
+    val cost = when {
+        size == null -> "视频大小未知"
+        size >= 100L * 1024 * 1024 -> "视频大小 ${size / (1024 * 1024)} MB"
+        else -> String.format(Locale.US, "视频大小 %.1f MB", size / (1024.0 * 1024))
+    }
+    val how = if (slide) "按住滑到此处松手，仅本次播放" else "点按此处仅本次播放"
+    return "使用移动数据播放？\n$cost，加载会消耗流量\n$how"
+}
 
 internal fun previewUsesVideo(video: Boolean, live: Boolean) = video || live
 

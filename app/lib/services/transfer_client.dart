@@ -35,6 +35,9 @@ class TransferJobSnapshot {
     this.waitingWifi = false,
     this.cloudMissing = false,
     this.restoreFailure,
+    this.postUrl,
+    this.postTitle,
+    this.breakpointBytes,
   });
 
   factory TransferJobSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -68,6 +71,9 @@ class TransferJobSnapshot {
       waitingWifi: map['waitingWifi'] == true,
       cloudMissing: map['cloudMissing'] == true,
       restoreFailure: map['restoreFailure'] as String?,
+      postUrl: map['postUrl'] as String?,
+      postTitle: map['postTitle'] as String?,
+      breakpointBytes: map['breakpointBytes'] as int?,
     );
   }
 
@@ -100,6 +106,8 @@ class TransferJobSnapshot {
   final bool waitingWifi;
   final bool cloudMissing;
   final String? restoreFailure;
+  final String? postUrl, postTitle;
+  final int? breakpointBytes;
 }
 
 /// 传输事件基类
@@ -398,6 +406,13 @@ class TransferClient {
     return res ?? false;
   }
 
+  Future<bool> discardDownload(TransferJobSnapshot job) async =>
+      await _methodChannel.invokeMethod<bool>('discardDownload', {
+        'jobId': job.jobId,
+        'createdAt': job.createdAt,
+        'updatedAt': job.updatedAt,
+      }).timeout(const Duration(seconds: 10)) ?? false;
+
   Future<bool> cancel(String jobId) async {
     final res = await _methodChannel.invokeMethod<bool>('cancel', {'jobId': jobId});
     return res ?? false;
@@ -420,9 +435,15 @@ class TransferClient {
     }
   }
 
-  Future<List<TransferJobSnapshot>> snapshot() async {
-    final res = await _methodChannel.invokeMethod<List<dynamic>>('snapshot');
-    if (res == null) return const [];
+  Future<List<TransferJobSnapshot>> snapshot() => _snapshot(false);
+  Future<List<TransferJobSnapshot>> queueSnapshot() => _snapshot(true);
+
+  Future<List<TransferJobSnapshot>> _snapshot(bool details) async {
+    final res = await _methodChannel.invokeMethod<List<dynamic>>(
+      'snapshot',
+      details ? {'downloadDetails': true} : null,
+    );
+    if (res == null) throw StateError('无法读取传输任务快照');
     return res
         .whereType<Map<dynamic, dynamic>>()
         .map((m) => TransferJobSnapshot.fromMap(m))

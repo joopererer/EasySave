@@ -12,13 +12,27 @@ class CrashReport {
   static void install() {
     final previous = FlutterError.onError;
     FlutterError.onError = (details) {
-      unawaited(_record(details.exception, details.stack));
+      if (!isExpectedCdnImageFailure(details)) {
+        unawaited(_record(details.exception, details.stack));
+      }
       previous?.call(details);
     };
     PlatformDispatcher.instance.onError = (error, stack) {
       unawaited(_record(error, stack));
       return true;
     };
+  }
+
+  /// The framework's image-resource error path already has a display fallback.
+  /// Only the known exhausted CDN candidates are excluded from crash history.
+  @visibleForTesting
+  static bool isExpectedCdnImageFailure(FlutterErrorDetails details) {
+    final error = details.exception;
+    final top = _frame.firstMatch(details.stack?.toString() ?? '')?.group(1);
+    return details.library == 'image resource service' &&
+        error is StateError &&
+        error.message == 'all image urls failed' &&
+        top == 'CdnImage._fetchBytes';
   }
 
   static Future<void> reportPrevious() async {

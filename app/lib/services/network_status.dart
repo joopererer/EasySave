@@ -17,6 +17,16 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+/// One reading of the active network, for transfers that may cost money.
+class ActiveNetwork {
+  const ActiveNetwork({this.online = true, this.metered});
+  final bool online;
+
+  /// Opaque id of the network when it is metered, null when it is not. Consent
+  /// to use one metered network never covers another.
+  final String? metered;
+}
+
 class NetworkStatus extends ChangeNotifier {
   NetworkStatus._();
 
@@ -28,6 +38,29 @@ class NetworkStatus extends ChangeNotifier {
   String _networkType = 'unknown';
   bool _listening = false;
   bool _detached = false;
+
+  /// The active metered network, null on an unmetered one. Kept apart from this
+  /// notifier: the download queue must not react to it.
+  final ValueNotifier<String?> metered = ValueNotifier(null);
+
+  /// Asks the system now. A push may still be on its way when a request starts.
+  Future<ActiveNetwork> query() async {
+    ActiveNetwork network;
+    try {
+      final state = await _channel.invokeMapMethod<String, Object?>('active');
+      network = ActiveNetwork(
+        online: state?['online'] != false,
+        metered: state?['metered'] as String?,
+      );
+    } on MissingPluginException {
+      network = ActiveNetwork(online: _online, metered: metered.value);
+    } catch (_) {
+      // Unknown is not free.
+      network = ActiveNetwork(online: _online, metered: 'unknown');
+    }
+    metered.value = network.metered;
+    return network;
+  }
 
   /// Whether the system currently has a validated connection.
   bool get online => _online;
@@ -42,6 +75,7 @@ class NetworkStatus extends ChangeNotifier {
     _channel.setMethodCallHandler((MethodCall call) async {
       if (call.method == 'online') _apply(call.arguments == true);
       if (call.method == 'networkType') _applyType(call.arguments as String? ?? 'none');
+      if (call.method == 'metered') metered.value = call.arguments as String?;
       return null;
     });
     try {
@@ -91,6 +125,7 @@ class NetworkStatus extends ChangeNotifier {
     _detached = false;
     _online = true;
     _networkType = 'unknown';
+    metered.value = null;
   }
 
   /// Stops listening (the app is going away).

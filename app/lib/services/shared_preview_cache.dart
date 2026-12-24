@@ -114,6 +114,11 @@ DateTime? mediaUrlExpiry(String value) {
   return null;
 }
 
+/// The server's answer, or the file's size, will be the same on the next try.
+class ThumbnailRefusedException extends HttpException {
+  const ThumbnailRefusedException(super.message);
+}
+
 /// One authorized download implementation for both engines. Disk reads,
 /// foreground downloads, validation and speculative work have separate budgets.
 class SharedThumbnailCache {
@@ -121,11 +126,47 @@ class SharedThumbnailCache {
     http.Client? client,
     this.channel = sharedPreviewChannel,
     this.prefetchInterval = const Duration(milliseconds: 300),
-  }) : client = client ?? http.Client();
+    DateTime Function()? now,
+  }) : client = client ?? http.Client(),
+       _now = now ?? DateTime.now;
   static final instance = SharedThumbnailCache();
   final http.Client client;
   final MethodChannel channel;
   final Duration prefetchInterval;
+  final DateTime Function() _now;
+
+  /// Addresses that were refused, so that showing the same cover again does not
+  /// ask for them again. As long-lived as a cached file.
+  static const refusalLifetime = Duration(minutes: 10);
+  static const _refusalLimit = 512;
+  final _refused =
+      <String, ({ThumbnailRefusedException error, DateTime expires})>{};
+
+  void _throwIfRefused(MediaRequestResource resource) {
+    final key = opaquePreviewKey(resource.url);
+    final refusal = _refused[key];
+    if (refusal == null) return;
+    if (refusal.expires.isAfter(_now())) throw refusal.error;
+    _refused.remove(key);
+  }
+
+  void _rememberRefusal(
+    MediaRequestResource resource,
+    ThumbnailRefusedException error,
+  ) {
+    final key = opaquePreviewKey(resource.url);
+    _refused.remove(key);
+    if (_refused.length >= _refusalLimit) _refused.remove(_refused.keys.first);
+    _refused[key] = (error: error, expires: _now().add(refusalLifetime));
+  }
+
+  /// The user asked to try again: ask the server for these addresses again.
+  void forgetRefusals(Iterable<String> urls) {
+    for (final url in urls) {
+      _refused.remove(opaquePreviewKey(url));
+    }
+  }
+
   final _pending = <String, Future<({Uint8List bytes, String? path})>>{};
   final _resources =
       <
@@ -365,6 +406,9 @@ class SharedThumbnailCache {
           return await _load(policy, resource, key, label, prefetch);
         } on MediaPolicyException {
           rethrow;
+        } on ThumbnailRefusedException catch (error) {
+          _rememberRefusal(resource, error);
+          rethrow;
         } catch (_) {
           if (attempt >= 2) rethrow;
           await Future<void>.delayed(
@@ -451,6 +495,7 @@ class SharedThumbnailCache {
       prefetch: prefetch,
     );
     if (cached != null) return cached;
+    _throwIfRefused(resource);
     var speculative = prefetch;
     if (prefetch) {
       while (true) {
@@ -478,6 +523,7 @@ class SharedThumbnailCache {
     final bytes = await (speculative ? _prefetchSlots : _downloadSlots).run(
       () => _download(policy, resource, label),
       event: 'network',
+      outcome: true,
       queue: speculative ? 'prefetch' : 'download',
       key: label,
     );
@@ -519,6 +565,16 @@ class SharedThumbnailCache {
     return (bytes: bytes, path: path);
   }
 
+  static const _maxBytes = 10 * 1024 * 1024;
+
+  /// A fixed word for the log: never a URL or a server's message.
+  static String _failure(Object error) => switch (error) {
+    TimeoutException() => 'timeout',
+    HttpException(:final message) when message.startsWith('THUMBNAIL_') =>
+      message.substring('THUMBNAIL_'.length).toLowerCase(),
+    _ => 'network_error',
+  };
+
   Future<Uint8List> _download(
     MediaRequestPolicy policy,
     MediaRequestResource resource,
@@ -535,14 +591,26 @@ class SharedThumbnailCache {
     );
     if (response.statusCode != 200) {
       await response.stream.drain<void>();
-      throw const HttpException('THUMBNAIL_HTTP_STATUS');
+      final status = response.statusCode;
+      final message = 'THUMBNAIL_HTTP_$status';
+      // A timeout (408) or a rate limit (429) can pass; other 4xx cannot.
+      if (status >= 400 && status < 500 && status != 408 && status != 429) {
+        throw ThumbnailRefusedException(message);
+      }
+      throw HttpException(message);
+    }
+    if ((response.contentLength ?? 0) > _maxBytes) {
+      // Nothing is read: ending the subscription closes the connection.
+      await response.stream.listen(null).cancel();
+      throw const ThumbnailRefusedException('THUMBNAIL_TOO_LARGE');
     }
     final builder = BytesBuilder(copy: false);
     await for (final chunk in response.stream.timeout(
       const Duration(seconds: 8),
     )) {
-      if (builder.length + chunk.length > 10 * 1024 * 1024)
-        throw const HttpException('THUMBNAIL_TOO_LARGE');
+      if (builder.length + chunk.length > _maxBytes) {
+        throw const ThumbnailRefusedException('THUMBNAIL_TOO_LARGE');
+      }
       builder.add(chunk);
     }
     final bytes = builder.takeBytes();
@@ -566,6 +634,7 @@ class ThumbnailSlots {
     String? event,
     String queue = 'read',
     String? key,
+    bool outcome = false,
   }) async {
     final timer = Stopwatch()..start();
     if (_active >= limit) {
@@ -576,14 +645,18 @@ class ThumbnailSlots {
       _active++;
     }
     final waitMs = timer.elapsedMilliseconds;
+    var result = 'ok';
     try {
       return await action();
+    } catch (error) {
+      result = SharedThumbnailCache._failure(error);
+      rethrow;
     } finally {
       if (event != null)
         unawaited(
           DevLog.write(
             'ThumbLoad',
-            'event=$event layer=dart queue=$queue waitMs=$waitMs ioMs=${timer.elapsedMilliseconds - waitMs} ms=${timer.elapsedMilliseconds} key=${safeCacheLabel(key ?? 'unbound')}',
+            'event=$event layer=dart queue=$queue waitMs=$waitMs ioMs=${timer.elapsedMilliseconds - waitMs} ms=${timer.elapsedMilliseconds}${outcome ? ' result=$result' : ''} key=${safeCacheLabel(key ?? 'unbound')}',
           ),
         );
       if (_waiting.isNotEmpty) {

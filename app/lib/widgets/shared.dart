@@ -241,19 +241,23 @@ class _CoverImageState extends State<CoverImage>
                               : MediaQuery.sizeOf(context).width) *
                           MediaQuery.devicePixelRatioOf(context))
                       .ceil();
+        final image = CdnImage(
+          widget.item,
+          platform: widget.platform,
+          cacheWidth: width,
+        );
         return Image(
           key: ValueKey(_retry),
-          image: CdnImage(
-            widget.item,
-            platform: widget.platform,
-            cacheWidth: width,
-          ),
+          image: image,
           fit: widget.fit,
           width: widget.width,
           height: widget.height,
           gaplessPlayback: true,
           frameBuilder: (context, child, frame, wasSync) {
-            if (frame != null) _reportFrame();
+            if (frame != null) {
+              image.markShown();
+              _reportFrame();
+            }
             return child;
           },
           errorBuilder: (context, error, _) {
@@ -265,6 +269,10 @@ class _CoverImageState extends State<CoverImage>
               color: Colors.black12,
               child: InkWell(
                 onTap: () async {
+                  SharedThumbnailCache.instance.forgetRefusals([
+                    ?widget.item.thumbnailUrl,
+                    ...urlsFor(widget.item),
+                  ]);
                   await CdnImage(
                     widget.item,
                     platform: widget.platform,
@@ -339,6 +347,19 @@ class CdnImage extends ImageProvider<CdnImage> {
         ? 'image'
         : 'thumb',
   );
+
+  /// The picture each cover last painted with, most recent last. A larger view
+  /// of the same cover shows it at once, from the decoded image cache.
+  static final _shown = <String, CdnImage>{};
+  static const _shownLimit = 200;
+
+  static CdnImage? lastShown(CdnImage image) => _shown[image.cacheIdentity];
+
+  void markShown() {
+    _shown.remove(cacheIdentity);
+    _shown[cacheIdentity] = this;
+    if (_shown.length > _shownLimit) _shown.remove(_shown.keys.first);
+  }
 
   /// One [PreviewPoster] line per (reason, host) keeps a grid of identical
   /// failing tiles from filling the log.
@@ -671,40 +692,60 @@ class ErrorCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final copy = errorCopyFor(code);
     final displayMessage = displayErrorMessage(code, message);
+    final actions = <Widget>[
+      if (copy.action != ErrorAction.backHome &&
+          (copy.action != ErrorAction.goLogin || canLogin))
+        FilledButton(
+          onPressed: () => onAction(copy.action),
+          child: Text(_actionLabel(copy.action)),
+        ),
+      if (showLoginAction && copy.action != ErrorAction.goLogin && canLogin)
+        OutlinedButton(
+          onPressed: () => onAction(ErrorAction.goLogin),
+          child: const Text('去登录'),
+        ),
+      if (code == ParseErrorCode.invalidPage && diagnostics != null)
+        OutlinedButton(
+          onPressed: () async {
+            await Clipboard.setData(
+              ClipboardData(text: diagnostics!()),
+            );
+          },
+          child: const Text('复制诊断信息'),
+        ),
+    ];
     return Card(
       color: SecondaryBg.pink(context),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 4,
+          bottom: actions.isEmpty ? 0 : 8,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(displayMessage, style: const TextStyle(fontSize: 14)),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
+            Row(
               children: [
-                if (copy.action != ErrorAction.goLogin || canLogin)
-                  FilledButton(
-                    onPressed: () => onAction(copy.action),
-                    child: Text(_actionLabel(copy.action)),
+                Expanded(
+                  child: Text(
+                    displayMessage,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 14),
                   ),
-                if (showLoginAction && copy.action != ErrorAction.goLogin && canLogin)
-                  OutlinedButton(
-                    onPressed: () => onAction(ErrorAction.goLogin),
-                    child: const Text('去登录'),
-                  ),
-                if (code == ParseErrorCode.invalidPage && diagnostics != null)
-                  OutlinedButton(
-                    onPressed: () async {
-                      await Clipboard.setData(
-                        ClipboardData(text: diagnostics!()),
-                      );
-                    },
-                    child: const Text('复制诊断信息'),
-                  ),
+                ),
+                IconButton(
+                  key: const Key('parse_error_close'),
+                  tooltip: '关闭',
+                  icon: const Icon(Icons.close, size: 20),
+                  onPressed: () => onAction(ErrorAction.backHome),
+                ),
               ],
             ),
+            if (actions.isNotEmpty)
+              Wrap(spacing: 8, children: actions),
           ],
         ),
       ),

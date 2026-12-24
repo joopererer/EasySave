@@ -11,6 +11,7 @@ export type XErrorCode =
   | "AGE_RESTRICTED"
   | "PROTECTED"
   | "PRIVATE_OR_UNAVAILABLE"
+  | "POST_NOT_FOUND"
   | "BLOCKED"
   | "INVALID_PAGE"
   | "UNSUPPORTED_URL";
@@ -98,6 +99,12 @@ function xFailure(code: keyof typeof X_ERROR_COPY): XResult {
   return { ok: false, error: { code, message: X_ERROR_COPY[code].zh } };
 }
 
+export function xSyndicationFailure(statusCode: number): XResult | undefined {
+  if (statusCode === 404) return { ok: false, error: { code: "POST_NOT_FOUND", message: "帖子不存在" } };
+  if (statusCode === 403) return { ok: false, error: { code: "INVALID_PAGE", message: "X 暂时无法返回帖子内容，请稍后重试" } };
+  return undefined;
+}
+
 /**
  * Classify an unavailable tweet result (syndication or GraphQL). Returns
  * undefined when the object is not an unavailable result.
@@ -111,6 +118,7 @@ export function classifyXUnavailable(result: Record<string, unknown>): XResult |
       case "NsfwViewerHasNoStatedAge": return xFailure("AGE_NOT_SET");
       case "NsfwViewerIsUnderage": return xFailure("AGE_RESTRICTED");
       case "Protected": return xFailure("PROTECTED");
+      case "Suspended": return { ok: false, error: { code: "PRIVATE_OR_UNAVAILABLE", message: "作者账号已被暂停" } };
     }
     if (/log.?in|sign.?in|authentication/i.test(reason)) return xFailure("LOGIN_REQUIRED");
     if (/age/i.test(reason)) return xFailure("AGE_RESTRICTED");
@@ -120,7 +128,8 @@ export function classifyXUnavailable(result: Record<string, unknown>): XResult |
     const text = tombstoneText(result);
     if (/^age.restricted/i.test(text.trim())) return xFailure("AGE_RESTRICTED");
     if (/(?:log|sign)\s*in\b/i.test(text)) return xFailure("LOGIN_REQUIRED");
-    return xFailure("PRIVATE_OR_UNAVAILABLE");
+    return { ok: false, error: { code: "PRIVATE_OR_UNAVAILABLE", message: /suspended account|account.{0,30}suspended/i.test(text)
+      ? "作者账号已被暂停" : "帖子已删除或不可见" } };
   }
   return undefined;
 }
@@ -165,6 +174,35 @@ export function extractTweetId(url: string): string | undefined {
 
 export function calculateToken(id: string): string {
   return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, "");
+}
+
+/** Additional per-ID query parameters from react-tweet PR #229 (MIT). */
+export function calculateSignature(id: string): Record<string, string> {
+  let seed = 9;
+  for (const char of id) {
+    seed = Math.imul(seed ^ char.charCodeAt(0), 9 ** 9);
+  }
+  seed ^= seed >>> 9;
+
+  const random = () => {
+    let value = (seed += 0x6d2b79f5);
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 2 ** 32;
+  };
+  const byte = () => Math.floor(random() * 256);
+  const range = (low: number, high: number) =>
+    Number(((byte() * (high - low)) / 255 + low).toFixed(2));
+
+  const params: Record<string, string> = {};
+  // The PR samples the loop bound on every iteration; preserve that RNG order.
+  for (let i = 0; i < range(4, 10); i++) {
+    const name = random().toString(36).slice(2, 8);
+    const digits = String(Number(id) * byte()).slice(-range(7, 15)).split("e")[0] || "-1";
+    const reversed = [...digits].reverse().join("").replace(/0/g, "");
+    params[name] = (Number(reversed) * Math.PI).toString(36).replace(".", "8");
+  }
+  return params;
 }
 
 /**
@@ -215,6 +253,17 @@ export function parseX(
   // Error responses from syndication endpoint
   if (Array.isArray(root["errors"]) && (root["errors"] as unknown[]).length > 0) {
     return xFailure("PRIVATE_OR_UNAVAILABLE");
+  }
+  // Syndication can also return a singular error (including HTTP 403).
+  // The URL's tweet ID must not turn this response into an empty post.
+  if (Object.hasOwn(root, "error")) {
+    if (typeof root["error"] === "string" && /^forbidden\.?$/i.test(root["error"].trim())) {
+      return xSyndicationFailure(403)!;
+    }
+    return {
+      ok: false,
+      error: { code: "INVALID_PAGE", message: "X syndication returned an error." },
+    };
   }
 
   // Identify tweet ID

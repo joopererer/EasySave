@@ -16,6 +16,7 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import android.util.Log
+import com.james.easysave.drive.DriveWaitingUploads
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -23,6 +24,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var playback: com.james.easysave.playback.PlaybackChannel? = null
+    private var previews: com.james.easysave.playback.PreviewPlaybackChannel? = null
     companion object {
         private const val SEAL_CHANNEL = "easysave/seal"
         private const val SEAL_PACKAGE = "com.junkfood.seal"
@@ -152,15 +154,19 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         playback?.foreground()
+        previews?.foreground()
+        DriveWaitingUploads.resume(this, "foreground")
     }
 
     override fun onTrimMemory(level: Int) {
         playback?.trimMemory(level)
+        previews?.trimMemory(level)
         super.onTrimMemory(level)
     }
 
     override fun onStop() {
         playback?.background()
+        previews?.background()
         if (receiverRegistered) {
             try {
                 unregisterReceiver(historyReceiver)
@@ -178,6 +184,8 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         playback?.dispose()
         playback = null
+        previews?.dispose()
+        previews = null
         SharedPreviewBridge.detach(flutterEngine.dartExecutor.binaryMessenger)
         NetworkStatusChannel.detach(flutterEngine.dartExecutor.binaryMessenger)
         super.cleanUpFlutterEngine(flutterEngine)
@@ -189,6 +197,7 @@ class MainActivity : FlutterActivity() {
         NativeChannels.registerShared(this, flutterEngine.dartExecutor.binaryMessenger)
         super.configureFlutterEngine(flutterEngine)
         playback = com.james.easysave.playback.PlaybackChannel(this, flutterEngine)
+        previews = com.james.easysave.playback.PreviewPlaybackChannel(this, flutterEngine)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SEAL_CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -232,6 +241,39 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+
+        val scanId = java.util.concurrent.atomic.AtomicLong()
+        val app = applicationContext
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "easysave/storage_usage")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "cancel" -> {
+                        scanId.incrementAndGet()
+                        result.success(null)
+                    }
+                    "clear" -> {
+                        val key = call.argument<String>("category").orEmpty()
+                        kotlin.concurrent.thread(name = "storage-clear") {
+                            val removed = runCatching { StorageUsage.clear(app, key) }.getOrNull()
+                            if (removed == null) result.error("not_clearable", null, null) else result.success(removed)
+                        }
+                    }
+                    "scan" -> {
+                        val id = scanId.incrementAndGet()
+                        kotlin.concurrent.thread(name = "storage-usage") {
+                            try {
+                                val totals = StorageUsage.scan(app) { id != scanId.get() }
+                                result.success(if (id == scanId.get()) totals else null)
+                            } catch (_: Exception) {
+                                result.error("scan_failed", "Storage scan failed", null)
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        AutoFree.register(this, flutterEngine.dartExecutor.binaryMessenger)
 
         val mediaStore = MediaStoreBridge(applicationContext)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_CHANNEL,

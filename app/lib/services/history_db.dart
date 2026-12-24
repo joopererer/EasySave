@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:characters/characters.dart';
 import 'package:flutter/foundation.dart';
@@ -11,6 +12,7 @@ import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../core/monotonic_clock.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
+import 'busy_retry_database.dart';
 import 'clipboard_guard.dart';
 import 'drive_backup_state.dart';
 import 'drive_upload_service.dart' show DriveUploadJobStatus, DriveUploadService;
@@ -20,6 +22,7 @@ import 'media_header_service.dart';
 import 'site_registry.dart';
 
 part 'history_db_tags.dart';
+part 'history_db_auto_free.dart';
 
 enum FileStatus {
   /// Never resolved against the album (a legacy guess, or a row written before
@@ -992,6 +995,11 @@ class HistoryDb {
       '${SiteRegistry.current.canonicalId(platform)}:$postId';
   void _remember(HistoryRecord record) =>
       _knownRecords[_postKey(record.platform, record.postId)] = record;
+  static HistoryRecord? knownPost(String platform, String postId) {
+    final record = _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
+    return record == null || record.isDeleted ? null : record;
+  }
+
   static List<HistoryFile> knownSavedFiles(String platform, String postId) {
     final record =
         _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
@@ -999,6 +1007,18 @@ class HistoryDb {
   }
 
   static String engine = 'main';
+
+  /// Set by an engine that lives only for one check. Opening the shared
+  /// connection again rolls back whatever transaction the app is in.
+  static bool ownConnection = false;
+
+  static Future<void> closeOwnConnection() async {
+    if (!ownConnection) return;
+    final opening = _instances.remove(_defaultKey);
+    _readyInstances.remove(_defaultKey);
+    if (opening != null) await (await opening)._db.close();
+  }
+
   Future<T> _writeTransaction<T>(Future<T> Function(Transaction) action) async {
     final watch = Stopwatch()..start();
     var waitMs = 0;
@@ -1307,15 +1327,10 @@ class HistoryDb {
         stores.add(await entry.value.timeout(const Duration(seconds: 2)));
       } on TimeoutException {
         // A widget can leave an open parked on its stopped fake clock.
-        // If it completes later, never close a handle reused by a new test.
         unawaited(
-          entry.value.then<void>((store) async {
-            final handle = store._db;
-            if (handle.isOpen &&
-                !_readyInstances.values.any((db) => identical(db._db, handle))) {
-              await handle.close();
-            }
-          }).catchError((Object _) {
+          _closeAbandonedForTesting(entry.key, entry.value).catchError((
+            Object _,
+          ) {
             debugPrint('[TEST_CLEANUP] type=sqlite count=1');
           }),
         );
@@ -1352,6 +1367,36 @@ class HistoryDb {
     }
     if (failures != 0) {
       debugPrint('[TEST_CLEANUP] type=sqlite count=$failures');
+    }
+  }
+
+  /// Closes the connection of an open that reset gave up on, unless a newer
+  /// open uses it: sqflite shares one connection per file. Reached only from
+  /// [resetInstanceForTesting], which the app never calls.
+  static Future<void> _closeAbandonedForTesting(
+    String key,
+    Future<HistoryDb> opening,
+  ) async {
+    Object connection(HistoryDb store) => switch (store._db) {
+      // ignore: invalid_use_of_visible_for_testing_member
+      final BusyRetryDatabase db => db.connection,
+      final db => db,
+    };
+    final store = await opening;
+    final newer = _instances[key];
+    if (newer != null && !identical(newer, opening)) {
+      try {
+        // It may hold the same connection without being ready yet.
+        if (identical(connection(await newer), connection(store))) return;
+      } catch (_) {
+        // A failed open uses no connection.
+      }
+    }
+    if (store._db.isOpen &&
+        !_readyInstances.values.any(
+          (db) => identical(connection(db), connection(store)),
+        )) {
+      await store._db.close();
     }
   }
 
@@ -1416,146 +1461,245 @@ class HistoryDb {
     return _instances[key] = opening;
   }
 
-  static Future<HistoryDb> _open(String? dbPath) async {
-    final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
-    final db = await openDatabase(
-      path,
-      version: 11,
-      // Two engines (main UI isolate + background isolate) can hold a
-      // connection to the same file. WAL lets readers work while a writer is
-      // active, and busy_timeout makes a writer wait for the lock instead of
-      // failing with SQLITE_BUSY.
-      onConfigure: (db) => _applyPragmas(db),
-      onOpen: (db) async {
-        await _applyPragmas(db);
-        // Operational barrier, separate from backed-up history schema/data.
-        await db.execute(
-          'CREATE TABLE IF NOT EXISTS download_delete_barriers('
-          'platform TEXT NOT NULL, post_id TEXT NOT NULL, deleted_at INTEGER NOT NULL,'
-          'PRIMARY KEY(platform, post_id))',
-        );
-        await db.execute(
-          'CREATE TABLE IF NOT EXISTS removed_posts('
-          'platform TEXT NOT NULL, post_id TEXT NOT NULL, PRIMARY KEY(platform, post_id))',
-        );
-        await db.execute(
-          'CREATE TABLE IF NOT EXISTS resolved_post_links('
-          'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
-        );
-        await db.execute(_createFreeSpaceJournalSql);
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS history_visible_recent '
-          'ON history_records(is_deleted, created_at DESC, id DESC)',
-        );
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS history_post_id_folded '
-          'ON history_records(LOWER(post_id))',
-        );
-        await _deleteOrphanPostTags(db);
+  /// How long an open may take in all, except to create or upgrade the schema.
+  @visibleForTesting
+  static Duration openLimit = const Duration(seconds: 10);
+
+  /// Files that were opened and did not get through [_prepare] yet.
+  static final _unprepared = <String>{};
+
+  /// While a connection opens, SQLite itself waits for the write lock.
+  static const _openWaitMs = 5000;
+
+  /// Opens a connection that is ready for use. [own] is one that no other
+  /// engine shares; it is closed when a later step fails or comes too late.
+  ///
+  /// A failed openDatabase closes the connection for every engine that shares
+  /// it. So it writes only to create or upgrade the schema. Everything else
+  /// comes after it, where a busy statement is simply tried again.
+  static Future<Database> _connect(
+    String? dbPath, {
+    required bool own,
+    Database? lost,
+  }) {
+    final budget = OpenBudget(openLimit);
+    var private = own;
+    Future<Database> open() async {
+      final path = dbPath ?? '${await getDatabasesPath()}/easysave_history.db';
+      final opened = await _openSchema(path, own: private, budget: budget);
+      try {
+        final db = BusyRetryDatabase(opened, expired: () => budget.expired);
+        await _setBusyTimeout(db, BusyRetryDatabase.waitMs);
+        budget.check();
+        // sqflite may return a connection that is open already.
+        if (_unprepared.contains(path)) {
+          await _prepare(db);
+          _unprepared.remove(path);
+        }
+        budget.check();
+        await _savePlatformNames(db);
+        budget.check();
+      } catch (error) {
+        // sqflite would hand out a connection that is already closed again.
+        if (private || _closedElsewhere(error)) await opened.close();
+        rethrow;
+      }
+      return opened;
+    }
+
+    return budget.run(
+      () async {
+        // For the same reason.
+        if (lost != null) await lost.close();
+        try {
+          return await open();
+        } catch (error) {
+          if (private || !_closedElsewhere(error)) rethrow;
+        }
+        // Another engine closed the shared connection meanwhile.
+        private = true;
+        _logReopen('stage=open');
+        return open();
       },
-      onCreate: (db, version) async {
-        await db.execute(
-          'CREATE TABLE history_records('
-          'id INTEGER PRIMARY KEY AUTOINCREMENT,'
-          'platform TEXT NOT NULL,'
-          'platform_display_name TEXT,'
-          'post_id TEXT NOT NULL,'
-          'author_name TEXT,'
-          'title TEXT,'
-          'caption TEXT,'
-          'ai_label TEXT,'
-          'ai_label_source TEXT,'
-          'thumbnail_url TEXT,'
-          'post_url TEXT NOT NULL UNIQUE,'
-          'file_count INTEGER NOT NULL,'
-          'created_at INTEGER NOT NULL,'
-          'items_json TEXT,'
-          'files_json TEXT,'
-          'is_deleted INTEGER DEFAULT 0,'
-          'download_error TEXT,'
-          'tags_updated_at INTEGER)',
-        );
-        await db.execute(_createFreeSpaceJournalSql);
-        await _createHistoryTagTables(db);
-      },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 2) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN files_json TEXT',
-          );
-          final rows = await db.query('history_records');
-          for (final row in rows) {
-            final id = row['id'] as int;
-            final postId = row['post_id'] as String;
-            final authorName = row['author_name'] as String? ?? '';
-            final createdAt = DateTime.fromMillisecondsSinceEpoch(
-              (row['created_at'] as num).toInt(),
-            );
-            final itemsJson = row['items_json'] as String?;
-            final inferred = inferHistoryFiles(
-              postId: postId,
-              authorName: authorName,
-              createdAt: createdAt,
-              itemsJson: itemsJson,
-            );
-            await db.update(
-              'history_records',
-              {
-                'files_json': jsonEncode([for (final f in inferred) f.toMap()]),
-              },
-              where: 'id = ?',
-              whereArgs: [id],
-            );
-            DevLog.write(
-              'HIST',
-              'file rows written source=migration post=${DevLog.shortHash(postId)} count=${inferred.length}',
-            );
-          }
-        }
-        if (oldVersion < 3) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN is_deleted INTEGER DEFAULT 0',
-          );
-        }
-        if (oldVersion < 5) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN platform_display_name TEXT',
-          );
-        }
-        if (oldVersion < 4) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN ai_label TEXT',
-          );
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN ai_label_source TEXT',
-          );
-        }
-        if (oldVersion < 6) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN download_error TEXT',
-          );
-        }
-        if (oldVersion < 7) {
-          await _cleanResidualFileRows(db);
-        }
-        if (oldVersion < 8) {
-          await _ensureFilesJsonMd5SchemaV8(db);
-        }
-        if (oldVersion < 9) {
-          await _ensureFilesJsonCloudOnlySchemaV9(db);
-        }
-        if (oldVersion < 10) {
-          await db.execute(_createFreeSpaceJournalSql);
-        }
-        if (oldVersion < 11) {
-          await db.execute(
-            'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
-          );
-          await _createHistoryTagTables(db);
-        }
+      late: (db) {
+        if (private) unawaited(db.close());
       },
     );
-    // Save names while a site is known, so later removal keeps records legible.
+  }
+
+  static bool _closedElsewhere(Object error) =>
+      error is DatabaseException && error.isDatabaseClosedError();
+
+  static void _logReopen(String detail) => unawaited(
+    DevLog.write(
+      'HistoryDb',
+      'event=reopen reason=closed engine=$engine $detail',
+    ),
+  );
+
+  static Future<Database> _openSchema(
+    String path, {
+    required bool own,
+    required OpenBudget budget,
+  }) {
+    return retryWhileBusy(
+      () => openDatabase(
+        path,
+        version: 12,
+        singleInstance: !own,
+        // Two engines (main UI isolate + background isolate) can hold a
+        // connection to the same file. WAL lets readers work while a writer is
+        // active; [BusyRetryDatabase] lets a writer wait for the lock.
+        onConfigure: _applyPragmas,
+        onOpen: (db) async {
+          budget.resume();
+          _unprepared.add(path);
+          await _applyPragmas(db);
+        },
+        onCreate: (db, version) async {
+          budget.pause();
+          await db.execute(
+            'CREATE TABLE history_records('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT,'
+            'platform TEXT NOT NULL,'
+            'platform_display_name TEXT,'
+            'post_id TEXT NOT NULL,'
+            'author_name TEXT,'
+            'title TEXT,'
+            'caption TEXT,'
+            'ai_label TEXT,'
+            'ai_label_source TEXT,'
+            'thumbnail_url TEXT,'
+            'post_url TEXT NOT NULL UNIQUE,'
+            'file_count INTEGER NOT NULL,'
+            'created_at INTEGER NOT NULL,'
+            'items_json TEXT,'
+            'files_json TEXT,'
+            'is_deleted INTEGER DEFAULT 0,'
+            'download_error TEXT,'
+            'tags_updated_at INTEGER)',
+          );
+          await db.execute(_createFreeSpaceJournalSql);
+          await _createHistoryTagTables(db);
+          await createAutoFreeSchema(db);
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          budget.pause();
+          if (oldVersion < 2) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN files_json TEXT',
+            );
+            final rows = await db.query('history_records');
+            for (final row in rows) {
+              final id = row['id'] as int;
+              final postId = row['post_id'] as String;
+              final authorName = row['author_name'] as String? ?? '';
+              final createdAt = DateTime.fromMillisecondsSinceEpoch(
+                (row['created_at'] as num).toInt(),
+              );
+              final itemsJson = row['items_json'] as String?;
+              final inferred = inferHistoryFiles(
+                postId: postId,
+                authorName: authorName,
+                createdAt: createdAt,
+                itemsJson: itemsJson,
+              );
+              await db.update(
+                'history_records',
+                {
+                  'files_json': jsonEncode([
+                    for (final f in inferred) f.toMap(),
+                  ]),
+                },
+                where: 'id = ?',
+                whereArgs: [id],
+              );
+              DevLog.write(
+                'HIST',
+                'file rows written source=migration post=${DevLog.shortHash(postId)} count=${inferred.length}',
+              );
+            }
+          }
+          if (oldVersion < 3) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN is_deleted INTEGER DEFAULT 0',
+            );
+          }
+          if (oldVersion < 5) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN platform_display_name TEXT',
+            );
+          }
+          if (oldVersion < 4) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN ai_label TEXT',
+            );
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN ai_label_source TEXT',
+            );
+          }
+          if (oldVersion < 6) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN download_error TEXT',
+            );
+          }
+          if (oldVersion < 7) {
+            await _cleanResidualFileRows(db);
+          }
+          if (oldVersion < 8) {
+            await _ensureFilesJsonMd5SchemaV8(db);
+          }
+          if (oldVersion < 9) {
+            await _ensureFilesJsonCloudOnlySchemaV9(db);
+          }
+          if (oldVersion < 10) {
+            await db.execute(_createFreeSpaceJournalSql);
+          }
+          if (oldVersion < 11) {
+            await db.execute(
+              'ALTER TABLE history_records ADD COLUMN tags_updated_at INTEGER',
+            );
+            await _createHistoryTagTables(db);
+          }
+          if (oldVersion < 12) {
+            await createAutoFreeSchema(db);
+          }
+        },
+      ).whenComplete(budget.resume),
+      expired: () => budget.expired,
+    );
+  }
+
+  /// The writes after a file was opened.
+  static Future<void> _prepare(Database db) async {
+    // Operational barrier, separate from backed-up history schema/data.
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS download_delete_barriers('
+      'platform TEXT NOT NULL, post_id TEXT NOT NULL, deleted_at INTEGER NOT NULL,'
+      'PRIMARY KEY(platform, post_id))',
+    );
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS removed_posts('
+      'platform TEXT NOT NULL, post_id TEXT NOT NULL, PRIMARY KEY(platform, post_id))',
+    );
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS resolved_post_links('
+      'link_key TEXT PRIMARY KEY, platform TEXT NOT NULL, post_id TEXT NOT NULL)',
+    );
+    await db.execute(_createFreeSpaceJournalSql);
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS history_visible_recent '
+      'ON history_records(is_deleted, created_at DESC, id DESC)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS history_post_id_folded '
+      'ON history_records(LOWER(post_id))',
+    );
+    await _deleteOrphanPostTags(db);
+  }
+
+  /// Save names while a site is known, so later removal keeps records legible.
+  static Future<void> _savePlatformNames(Database db) async {
     for (final site in SiteRegistry.current.sites) {
       await db.update(
         'history_records',
@@ -1565,6 +1709,18 @@ class HistoryDb {
         whereArgs: [site.id, site.platform, ''],
       );
     }
+  }
+
+  static Future<HistoryDb> _open(String? dbPath) async {
+    final opened = await _connect(dbPath, own: ownConnection);
+    // Every write from here on, in every engine, waits for the lock.
+    final db = BusyRetryDatabase(
+      opened,
+      // A new database in memory would be empty.
+      reopen: dbPath == inMemoryDatabasePath
+          ? null
+          : (lost) => _reopen(dbPath, lost),
+    );
     final historyDb = HistoryDb._(
       db,
       isShadowInstance: dbPath != null && dbPath != _defaultKey,
@@ -1579,14 +1735,30 @@ class HistoryDb {
     return historyDb;
   }
 
+  /// Another engine closed the connection it shared with this one. The new one
+  /// is not shared: opening the shared one again would roll back whatever
+  /// transaction that engine is in.
+  static Future<Database> _reopen(String? dbPath, Database lost) async {
+    final watch = Stopwatch()..start();
+    var ok = false;
+    try {
+      final db = await _connect(dbPath, own: true, lost: lost);
+      ok = true;
+      return db;
+    } finally {
+      _logReopen('ok=${ok ? 1 : 0} ms=${watch.elapsedMilliseconds}');
+    }
+  }
+
   /// Insert or merge a history record. The whole read-merge-write runs in one
   /// transaction so two engines writing at the same time cannot lose files
-  /// (the second writer waits for the lock thanks to busy_timeout).
+  /// (the second writer waits for the lock, see [BusyRetryDatabase]).
   /// Apply the concurrency pragmas. Every `PRAGMA` that returns a value must
   /// go through [Database.rawQuery] — sqflite's `execute` rejects statements
   /// with a result set ("Queries can be performed using ... rawQuery only").
   /// The result set is consumed so the statement really runs.
   static Future<void> _applyPragmas(Database db) async {
+    await _setBusyTimeout(db, _openWaitMs);
     try {
       final rows = await db.rawQuery('PRAGMA journal_mode=WAL');
       final mode = rows.isEmpty ? '' : '${rows.first.values.first}';
@@ -1597,20 +1769,25 @@ class HistoryDb {
       DevLog.write('V16DB', 'WAL not enabled ($e)');
     }
     try {
-      final rows = await db.rawQuery('PRAGMA busy_timeout=5000');
-      final value = rows.isEmpty ? '' : '${rows.first.values.first}';
-      if (value != '5000') {
-        DevLog.write('V16DB', 'busy_timeout is "$value" (expected 5000)');
-      }
-    } catch (e) {
-      DevLog.write('V16DB', 'busy_timeout not set ($e)');
-    }
-    try {
       final rows = await db.rawQuery('PRAGMA synchronous=NORMAL');
       // Touch the cursor so the statement is actually executed.
       if (rows.isNotEmpty) rows.first.values.first;
     } catch (e) {
       DevLog.write('V16DB', 'synchronous not set ($e)');
+    }
+  }
+
+  static Future<void> _setBusyTimeout(Database db, int waitMs) async {
+    try {
+      final rows = await db.rawQuery(
+        'PRAGMA busy_timeout=$waitMs',
+      );
+      final value = rows.isEmpty ? '' : '${rows.first.values.first}';
+      if (value != '$waitMs') {
+        DevLog.write('V16DB', 'busy_timeout is "$value"');
+      }
+    } catch (e) {
+      DevLog.write('V16DB', 'busy_timeout not set ($e)');
     }
   }
 
@@ -2046,6 +2223,12 @@ class HistoryDb {
         },
         where: 'id = ?',
         whereArgs: [record.id],
+      );
+      await _settleAutoFreeRestore(
+        txn,
+        assetId,
+        md5,
+        DateTime.now().millisecondsSinceEpoch,
       );
       return (record: record, files: files);
     });
@@ -3297,6 +3480,14 @@ class HistoryDb {
           e.toMap(),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+        if (e.runId != null) {
+          batch.update(
+            'auto_free_run_item',
+            {'outcome': 'requested', 'batch_no': e.batchNo},
+            where: 'run_id = ? AND asset_id = ?',
+            whereArgs: [e.runId, e.assetId],
+          );
+        }
       }
       await batch.commit(noResult: true);
     });
@@ -3307,12 +3498,25 @@ class HistoryDb {
     return rows.map(FreeSpaceJournalEntry.fromMap).toList();
   }
 
-  Future<void> deleteFreeSpaceJournalEntries(Iterable<String> assetIds) async {
+  /// [runOutcomes] settles the run items of the same files in the same
+  /// transaction, so a crash cannot clear one without the other.
+  Future<void> deleteFreeSpaceJournalEntries(
+    Iterable<String> assetIds, {
+    Map<String, String> runOutcomes = const {},
+  }) async {
     final ids = assetIds.where((id) => id.isNotEmpty).toList();
     if (ids.isEmpty) return;
     await _writeTransaction((txn) async {
       final batch = txn.batch();
       for (final id in ids) {
+        final outcome = runOutcomes[id];
+        if (outcome != null) {
+          batch.rawUpdate(
+            'UPDATE auto_free_run_item SET outcome = ? WHERE asset_id = ? AND '
+            'run_id = (SELECT run_id FROM free_space_journal WHERE asset_id = ?)',
+            [outcome, id, id],
+          );
+        }
         batch.delete(
           'free_space_journal',
           where: 'asset_id = ?',
@@ -3469,6 +3673,10 @@ class FreeSpaceJournalEntry {
     required this.recordId,
     required this.fileKey,
     required this.freedAt,
+    this.runId,
+    this.groupKey,
+    this.source,
+    this.batchNo,
   });
 
   final String assetId;
@@ -3480,7 +3688,16 @@ class FreeSpaceJournalEntry {
   final String fileKey;
   final int freedAt;
 
+  /// Set for a release confirmed from the auto-free reminder.
+  final String? runId, groupKey, source;
+
+  /// Only for the run item; the journal has no such column.
+  final int? batchNo;
+
   Map<String, Object?> toMap() => {
+    if (runId != null) 'run_id': runId,
+    if (groupKey != null) 'group_key': groupKey,
+    if (source != null) 'source': source,
     'asset_id': assetId,
     'media_id': mediaId,
     'drive_file_id': driveFileId,
@@ -3501,6 +3718,9 @@ class FreeSpaceJournalEntry {
       recordId: (map['record_id'] as num?)?.toInt() ?? 0,
       fileKey: map['file_key'] as String? ?? '',
       freedAt: (map['freed_at'] as num?)?.toInt() ?? 0,
+      runId: map['run_id'] as String?,
+      groupKey: map['group_key'] as String?,
+      source: map['source'] as String?,
     );
   }
 }

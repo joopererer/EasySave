@@ -23,7 +23,14 @@ enum DriveBackupState {
   cloudOnly,
 
   /// Currently downloading a `cloudOnly` item back to the local album.
-  restoring;
+  restoring,
+
+  /// The record came back from Drive, and the file on the phone is still to be
+  /// compared with it: neither backed up nor releasable.
+  unchecked;
+
+  static DriveBackupState fromJob(String? state, String? reason) =>
+      state == 'skipped' && reason == 'pending_check' ? unchecked : fromValue(state);
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -56,10 +63,14 @@ enum DriveBackupState {
     }
   }
 
+  /// The same rule as the native `DriveJobState.isTerminal`: a file missing in
+  /// the cloud waits for the user, nothing is running for it.
   bool get isTerminal =>
+      this == DriveBackupState.cloudMissing ||
       this == DriveBackupState.done ||
       this == DriveBackupState.failed ||
       this == DriveBackupState.skipped ||
+      this == DriveBackupState.unchecked ||
       this == DriveBackupState.cancelled;
 
   bool get isInFlight =>
@@ -151,6 +162,11 @@ class DriveUploadJobStatus {
     this.updatedAt = 0,
     this.addedAt = 0,
     this.completedAt,
+    this.uploadSuccessAt,
+    this.uploadSuccessAccount,
+    this.uploadSuccessFileId,
+    this.uploadSuccessMd5,
+    this.uploadSuccessSize,
   });
 
   final String assetId;
@@ -165,6 +181,11 @@ class DriveUploadJobStatus {
   final int updatedAt;
   final int addedAt;
   final int? completedAt;
+  final int? uploadSuccessAt;
+  final String? uploadSuccessAccount;
+  final String? uploadSuccessFileId;
+  final String? uploadSuccessMd5;
+  final int? uploadSuccessSize;
   final int expectedSize;
   final int uploadedBytes;
   final DriveBackupState state;
@@ -175,6 +196,11 @@ class DriveUploadJobStatus {
   /// but not shown in the upload-queue page.
   final bool queueHidden;
 
+  /// A missing backup the user took off the queue. It counts nowhere in the
+  /// queue, while its post keeps the "云端缺失" state.
+  bool get removedMissing =>
+      queueHidden && state == DriveBackupState.cloudMissing;
+
   /// `media` or `post` (the `posts/<platform>_<postId>.json` task, build 110).
   final String kind;
 
@@ -182,6 +208,10 @@ class DriveUploadJobStatus {
   final String? md5;
 
   bool get isPostJson => kind == 'post';
+
+  /// Drive has this file with other content, so it was not uploaded.
+  bool get differsFromCloud =>
+      state == DriveBackupState.skipped && driveDiffersText(reason) != null;
 
   factory DriveUploadJobStatus.fromMap(Map<Object?, Object?> map) {
     return DriveUploadJobStatus(
@@ -197,9 +227,17 @@ class DriveUploadJobStatus {
       updatedAt: (map['updatedAt'] as num?)?.toInt() ?? 0,
       addedAt: (map['addedAt'] as num?)?.toInt() ?? 0,
       completedAt: (map['completedAt'] as num?)?.toInt(),
+      uploadSuccessAt: (map['uploadSuccessAt'] as num?)?.toInt(),
+      uploadSuccessAccount: map['uploadSuccessAccount'] as String?,
+      uploadSuccessFileId: map['uploadSuccessFileId'] as String?,
+      uploadSuccessMd5: map['uploadSuccessMd5'] as String?,
+      uploadSuccessSize: (map['uploadSuccessSize'] as num?)?.toInt(),
       expectedSize: (map['expectedSize'] as num?)?.toInt() ?? 0,
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
-      state: DriveBackupState.fromValue(map['state'] as String?),
+      state: DriveBackupState.fromJob(
+        map['state'] as String?,
+        map['reason'] as String?,
+      ),
       reason: map['reason'] as String?,
       driveFileId: map['driveFileId'] as String?,
       queueHidden: map['queueHidden'] as bool? ?? false,
@@ -228,6 +266,11 @@ class DriveUploadJobStatus {
       updatedAt: updatedAt,
       addedAt: addedAt,
       completedAt: completedAt,
+      uploadSuccessAt: uploadSuccessAt,
+      uploadSuccessAccount: uploadSuccessAccount,
+      uploadSuccessFileId: uploadSuccessFileId,
+      uploadSuccessMd5: uploadSuccessMd5,
+      uploadSuccessSize: uploadSuccessSize,
       expectedSize: expectedSize ?? this.expectedSize,
       uploadedBytes: uploadedBytes ?? this.uploadedBytes,
       state: state ?? this.state,
@@ -277,7 +320,10 @@ class DriveUploadEvent {
     return DriveUploadEvent(
       type: map['type'] as String? ?? '',
       assetId: map['assetId'] as String? ?? '',
-      state: DriveBackupState.fromValue(map['state'] as String?),
+      state: DriveBackupState.fromJob(
+        map['state'] as String?,
+        map['reason'] as String?,
+      ),
       uploadedBytes: (map['uploadedBytes'] as num?)?.toInt() ?? 0,
       totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
       reason: map['reason'] as String?,
@@ -740,6 +786,39 @@ class DriveUploadService {
         .toList();
   }
 
+  /// Developer diagnostic: counts Drive media with more than one version.
+  /// Reads lists only. The text is what the page shows.
+  static Future<String> scanRevisions() async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'scanRevisions',
+      );
+      final days = raw?['oldestDays'];
+      final failed = raw?['failed'] as int? ?? 0;
+      return '共 ${raw?['files'] ?? 0} 个文件，${raw?['multiple'] ?? 0} 个有多个历史版本'
+          '${days == null ? '' : '，最早的版本在 $days 天前'}'
+          '${failed == 0 ? '' : '，$failed 个未能读取'}';
+    } on PlatformException catch (error) {
+      return error.code == 'needs_auth' ? '检查失败：请重新授权 Google Drive' : '检查失败，请稍后重试';
+    } on MissingPluginException {
+      return '当前版本不支持此检查';
+    }
+  }
+
+  /// Pixel size of a local file, read from the file itself.
+  static Future<({int width, int height})?> mediaFrame(String mediaId) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'mediaFrame',
+        {'mediaId': mediaId},
+      );
+      if (raw == null) return null;
+      return (width: raw['width']! as int, height: raw['height']! as int);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Streams the local MediaStore file identified by [mediaId] to compute its
   /// lowercase hex MD5 and byte size.
   static Future<MediaMd5Result> computeMediaMd5(String mediaId) async {
@@ -754,6 +833,15 @@ class DriveUploadService {
   }
 }
 
+/// A local file that differs from the one on Drive is not uploaded. In words,
+/// or null for the other reasons of a skipped job.
+String? driveDiffersText(String? reason) => switch (reason) {
+  'local_smaller' => '与云端不一致：本地文件较小，云端原文件已保留',
+  'local_larger' => '与云端不一致：本地文件较大，云端原文件已保留',
+  'local_md5' => '与云端不一致：大小相同但内容不同，云端原文件已保留',
+  _ => null,
+};
+
 class DriveFileMetadata {
   const DriveFileMetadata({
     required this.fileId,
@@ -763,6 +851,10 @@ class DriveFileMetadata {
     this.size,
     this.md5Checksum,
     this.httpCode,
+    this.createdAt,
+    this.modifiedAt,
+    this.width,
+    this.height,
   });
 
   final String fileId;
@@ -773,6 +865,13 @@ class DriveFileMetadata {
   final String? md5Checksum;
   final int? httpCode;
 
+  /// When Drive got the file, and when it last changed there (epoch ms). An
+  /// upload can replace the content in place, so the last upload was between.
+  final int? createdAt, modifiedAt;
+
+  /// Pixels, when Drive has read the image or video.
+  final int? width, height;
+
   factory DriveFileMetadata.fromMap(Map<Object?, Object?> map) {
     return DriveFileMetadata(
       fileId: map['fileId'] as String? ?? '',
@@ -782,9 +881,16 @@ class DriveFileMetadata {
       size: (map['size'] as num?)?.toInt(),
       md5Checksum: map['md5Checksum'] as String?,
       httpCode: (map['httpCode'] as num?)?.toInt(),
+      createdAt: _epoch(map['createdTime']),
+      modifiedAt: _epoch(map['modifiedTime']),
+      width: (map['width'] as num?)?.toInt(),
+      height: (map['height'] as num?)?.toInt(),
     );
   }
 }
+
+int? _epoch(Object? time) =>
+    DateTime.tryParse(time as String? ?? '')?.millisecondsSinceEpoch;
 
 class MediaMd5Result {
   const MediaMd5Result({
@@ -793,8 +899,15 @@ class MediaMd5Result {
     this.md5,
     this.size,
     this.reason,
+    this.modifiedAt,
+    this.hasProvenance,
   });
 
+  /// The file's own modification time (epoch ms).
+  final int? modifiedAt;
+
+  /// Whether source information written by this app is in the file.
+  final bool? hasProvenance;
   final bool ok;
   final String? md5;
   final int? size;
@@ -809,6 +922,8 @@ class MediaMd5Result {
       md5: map['md5'] as String?,
       size: (map['size'] as num?)?.toInt(),
       reason: map['reason'] as String?,
+      modifiedAt: (map['modifiedAt'] as num?)?.toInt(),
+      hasProvenance: map['hasProvenance'] as bool?,
     );
   }
 }

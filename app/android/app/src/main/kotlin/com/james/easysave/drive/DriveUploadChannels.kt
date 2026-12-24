@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -136,9 +137,7 @@ object DriveUploadChannels {
         }
         val jobsByPost = (sched?.jobs?.values?.toList() ?: store.getAllJobs())
             .filter {
-                it.kind == DriveUploadJob.KIND_MEDIA &&
-                    it.state == DriveJobState.DONE &&
-                    !it.driveFileId.isNullOrBlank()
+                it.kind == DriveUploadJob.KIND_MEDIA && it.inCloud
             }
             .groupBy { "${it.platform.trim().lowercase()}:${it.postId.trim()}" }
         val authOk = checkAuth?.invoke() ?: run {
@@ -348,7 +347,7 @@ object DriveUploadChannels {
                 ?: driveStore.getJob(candidate.assetId)
             if (existing != null &&
                 existing.kind == DriveUploadJob.KIND_MEDIA &&
-                existing.state == DriveJobState.DONE &&
+                (existing.state == DriveJobState.DONE || existing.unchecked) &&
                 !existing.driveFileId.isNullOrBlank()
             ) {
                 alreadyDoneCount++
@@ -538,6 +537,46 @@ object DriveUploadChannels {
     private suspend fun runReconcile(context: Context, force: Boolean): ReconcileResult =
         reconcileMutex.withLock { reconcileLocked(context, force) }
 
+    private fun resolveSource(context: Context, mediaId: String): ResolvedDriveSource? =
+        MediaStoreBridge.resolvePresentMedia(context, mediaId)?.let {
+            ResolvedDriveSource(
+                source = ContentUriUploadSource(context.contentResolver, it.uri, it.size),
+                size = it.size,
+                mimeType = it.mimeType,
+                fileName = it.displayName,
+                modifiedAt = it.modifiedAt,
+            )
+        }
+
+    /** In the background; whatever is left is taken up again after the next reconciliation. */
+    private fun checkAdopted(context: Context, scheduler: DriveUploadScheduler) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val store = DriveUploadStore(context)
+                val changed = DriveAdoptionCheck(store, scheduler, { resolveSource(context, it) }, {
+                    com.james.easysave.AutoFree.conditions(context, "check").let {
+                        it["batteryLow"] == true && it["charging"] != true
+                    }
+                }).run()
+                if (changed) broadcastSnapshotChanged()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                DriveLog.w("[DRIVE] adoption_check failed type=${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun broadcastSnapshotChanged() = broadcastEvent(
+        DriveUploadProgressEvent(
+            type = "snapshot_changed",
+            assetId = "",
+            state = DriveJobState.DONE,
+            uploadedBytes = 0L,
+            totalBytes = 0L,
+        ),
+    )
+
     private suspend fun reconcileLocked(context: Context, force: Boolean): ReconcileResult {
         val appContext = context.applicationContext
         val store = DriveUploadStore(appContext)
@@ -570,20 +609,7 @@ object DriveUploadChannels {
             tokenProvider = auth.tokenProvider(appContext),
             jobStore = store,
             scheduler = sched,
-            mediaResolver = { mediaId ->
-                val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
-                    ?: return@DriveChangesReconciler null
-                ResolvedDriveSource(
-                    source = ContentUriUploadSource(
-                        appContext.contentResolver,
-                        info.uri,
-                        info.size,
-                    ),
-                    size = info.size,
-                    mimeType = info.mimeType,
-                    fileName = info.displayName,
-                )
-            },
+            mediaResolver = { resolveSource(appContext, it) },
             prefs = SharedPreferencesReconcilePrefs(
                 appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE),
             ),
@@ -626,6 +652,7 @@ object DriveUploadChannels {
         } finally {
             reconcileTags(appContext, sched)
         }
+        checkAdopted(appContext, sched)
         if (res.adopted > 0 || res.mode == "baseline") {
             // Adopted / restored records change what every badge should show.
             // Tell any live engine to pull a fresh snapshot right away instead of
@@ -757,6 +784,12 @@ object DriveUploadChannels {
             networkChecker = checker,
             scope = scope,
             eventListener = { event ->
+                if (event.state == DriveJobState.WAITING_WIFI || event.state == DriveJobState.WAITING_NETWORK) {
+                    DriveWaitingUploads.request(
+                        appContext,
+                        event.state == DriveJobState.WAITING_WIFI || (sharedScheduler?.wifiOnly ?: initialWifiOnly),
+                    )
+                }
                 broadcastEvent(event)
                 TransferService.instance?.onDriveEvent(event)
             },
@@ -764,9 +797,16 @@ object DriveUploadChannels {
                 TransferService.instance?.checkCombinedIdle()
             },
             initialWifiOnly = initialWifiOnly,
+            uploadAccountKey = auth::thumbnailAccountKey,
             postTags = tags,
             postJsonBuilder = { platform, postId ->
                 postJsonBuilder.build(platform, postId, tags.forWrite("$platform:$postId"))
+            },
+            thumbsPending = { platform, postId ->
+                // Thumbnails are made by the service (startDriveMaintenance).
+                TransferService.instance != null && thumbnails.pending(
+                    sharedScheduler?.jobs?.values?.filter { it.platform == platform && it.postId == postId }.orEmpty(),
+                )
             },
         )
         scheduler.restoreFromStore()
@@ -785,12 +825,15 @@ object DriveUploadChannels {
         owner.launch(Dispatchers.IO) {
             var waitMs = 5_000L
             while (isActive) {
-                delay(waitMs)
+                // A post file that waits for its thumbnails ends the pause.
+                withTimeoutOrNull(waitMs) { scheduler.holdSignal.receive() }
                 waitMs = 5_000L
                 if (!auth.hasDriveScopeCached() || auth.needsReauth()) continue
-                if (scheduler.snapshot().any { !it.state.isTerminal }) continue
+                if (scheduler.hasOtherWork()) continue
                 val uploaded = try {
-                    thumbnails.backfillOne { job ->
+                    thumbnails.backfillOne(
+                        preferred = { scheduler.isHeld(NativePostJsonBuilder.postAssetId(it.platform, it.postId)) },
+                    ) { job ->
                         scheduler.enqueuePostJson(job.platform, job.postId, "cloud_thumb")
                     }
                 } catch (_: java.io.IOException) {
@@ -869,8 +912,159 @@ object DriveUploadChannels {
         }
     }
 
+    /**
+     * For an engine that only looks: creating the scheduler would resume
+     * uploads, so the snapshot comes from the store unless one is running.
+     */
+    fun registerReadOnly(context: Context, messenger: BinaryMessenger) {
+        val appContext = context.applicationContext
+        MethodChannel(messenger, METHOD_CHANNEL_NAME).setMethodCallHandler { call, result ->
+            if (call.method == "snapshot") {
+                scope.launch(Dispatchers.IO) {
+                    val jobs = try {
+                        sharedScheduler?.snapshot()
+                            ?: DriveUploadStore(appContext).use { it.getAllJobs() }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val list = jobs?.map { jobToMap(it) }
+                    mainHandler.post {
+                        if (list == null) result.error("snapshot_failed", null, null)
+                        else result.success(list)
+                    }
+                }
+            } else if (!handleReadOnlyCall(appContext, call, result)) {
+                result.notImplemented()
+            }
+        }
+        DrivePrototypeBridge.registerAuthState(appContext, messenger)
+    }
+
+    /** Calls that touch neither the queue nor its scheduler. */
+    private fun handleReadOnlyCall(context: Context, call: MethodCall, result: MethodChannel.Result): Boolean {
+        when (call.method) {
+            "verifyDriveFiles" -> {
+                val appContext = context.applicationContext
+                val fileIds = ((call.arguments as? Map<*, *>)?.get("fileIds") as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    ?: emptyList()
+                scope.launch(Dispatchers.IO) {
+                    if (fileIds.isEmpty()) {
+                        mainHandler.post { result.success(emptyList<Map<String, Any?>>()) }
+                        return@launch
+                    }
+                    val api = DriveApiClient()
+                    val tokens = DriveAuthManager.getInstance(appContext).tokenProvider(appContext)
+                    val semaphore = Semaphore(4)
+                    val results = coroutineScope {
+                        fileIds.map { fid ->
+                            async {
+                                semaphore.withPermit {
+                                    val meta = api.getFileMetadata(fid, tokens)
+                                    mapOf(
+                                        "fileId" to fid,
+                                        "ok" to (meta.status == "ok"),
+                                        "status" to meta.status,
+                                        "trashed" to meta.trashed,
+                                        "size" to meta.size,
+                                        "md5Checksum" to meta.md5Checksum,
+                                        "httpCode" to meta.httpCode,
+                                        "createdTime" to meta.createdTime,
+                                        "modifiedTime" to meta.modifiedTime,
+                                        "width" to meta.width,
+                                        "height" to meta.height,
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    mainHandler.post { result.success(results) }
+                }
+            }
+            "scanRevisions" -> {
+                val appContext = context.applicationContext
+                if (!com.james.easysave.AutoFree.isDevelopment(appContext)) {
+                    result.notImplemented()
+                    return true
+                }
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val found = DriveRevisionScan(
+                            DriveApiClient(),
+                            DriveAuthManager.getInstance(appContext).tokenProvider(appContext),
+                        ).run()
+                        mainHandler.post { result.success(found.toMap()) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        val code = (e as? DriveApiException)?.code ?: "network"
+                        DriveLog.w("[DRIVE] revision_scan failed code=$code")
+                        mainHandler.post { result.error(code, null, null) }
+                    }
+                }
+            }
+            "mediaFrame" -> {
+                val appContext = context.applicationContext
+                val mediaId = call.argument<String>("mediaId").orEmpty()
+                scope.launch(Dispatchers.IO) {
+                    val frame = MediaFrame.read(appContext, mediaId)
+                    mainHandler.post {
+                        result.success(frame?.let { mapOf("width" to it.first, "height" to it.second) })
+                    }
+                }
+            }
+            "computeMediaMd5" -> {
+                val appContext = context.applicationContext
+                val mediaId = ((call.arguments as? Map<*, *>)?.get("mediaId") as? String)?.trim().orEmpty()
+                scope.launch(Dispatchers.IO) {
+                    if (mediaId.isBlank()) {
+                        mainHandler.post {
+                            result.success(mapOf("ok" to false, "reason" to "missing_media_id"))
+                        }
+                        return@launch
+                    }
+                    val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
+                    if (info == null) {
+                        mainHandler.post {
+                            result.success(mapOf("ok" to false, "reason" to "source_missing"))
+                        }
+                        return@launch
+                    }
+                    val outcome = try {
+                        appContext.contentResolver.openInputStream(info.uri)?.use { stream ->
+                            val digest = MessageDigest.getInstance("MD5")
+                            val buf = ByteArray(64 * 1024)
+                            var totalBytes = 0L
+                            val marker = ProvenanceMarker()
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                digest.update(buf, 0, n)
+                                marker.read(buf, n)
+                                totalBytes += n
+                            }
+                            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                            mapOf(
+                                "ok" to true, "md5" to hex, "size" to totalBytes,
+                                "sidecarRequired" to info.sidecarRequired,
+                                "modifiedAt" to info.modifiedAt,
+                                "hasProvenance" to marker.found(),
+                            )
+                        } ?: mapOf("ok" to false, "reason" to "open_failed")
+                    } catch (_: Throwable) {
+                        mapOf("ok" to false, "reason" to "read_failed")
+                    }
+                    mainHandler.post { result.success(outcome) }
+                }
+            }
+            else -> return false
+        }
+        return true
+    }
+
     private fun handleMethodCall(context: Context, call: MethodCall, result: MethodChannel.Result) {
         val scheduler = getOrCreateScheduler(context)
+        if (handleReadOnlyCall(context, call, result)) return
         when (call.method) {
             // build 110: a cheap readiness probe so Dart only subscribes to the
             // Drive event channel when a native side actually exists (widget
@@ -1066,77 +1260,6 @@ object DriveUploadChannels {
                             ),
                         )
                     }
-                }
-            }
-            "verifyDriveFiles" -> {
-                val appContext = context.applicationContext
-                val fileIds = ((call.arguments as? Map<*, *>)?.get("fileIds") as? List<*>)
-                    ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
-                    ?: emptyList()
-                scope.launch(Dispatchers.IO) {
-                    if (fileIds.isEmpty()) {
-                        mainHandler.post { result.success(emptyList<Map<String, Any?>>()) }
-                        return@launch
-                    }
-                    val api = DriveApiClient()
-                    val tokens = DriveAuthManager.getInstance(appContext).tokenProvider(appContext)
-                    val semaphore = Semaphore(4)
-                    val results = coroutineScope {
-                        fileIds.map { fid ->
-                            async {
-                                semaphore.withPermit {
-                                    val meta = api.getFileMetadata(fid, tokens)
-                                    mapOf(
-                                        "fileId" to fid,
-                                        "ok" to (meta.status == "ok"),
-                                        "status" to meta.status,
-                                        "trashed" to meta.trashed,
-                                        "size" to meta.size,
-                                        "md5Checksum" to meta.md5Checksum,
-                                        "httpCode" to meta.httpCode,
-                                    )
-                                }
-                            }
-                        }.awaitAll()
-                    }
-                    mainHandler.post { result.success(results) }
-                }
-            }
-            "computeMediaMd5" -> {
-                val appContext = context.applicationContext
-                val mediaId = ((call.arguments as? Map<*, *>)?.get("mediaId") as? String)?.trim().orEmpty()
-                scope.launch(Dispatchers.IO) {
-                    if (mediaId.isBlank()) {
-                        mainHandler.post {
-                            result.success(mapOf("ok" to false, "reason" to "missing_media_id"))
-                        }
-                        return@launch
-                    }
-                    val info = MediaStoreBridge.resolvePresentMedia(appContext, mediaId)
-                    if (info == null) {
-                        mainHandler.post {
-                            result.success(mapOf("ok" to false, "reason" to "source_missing"))
-                        }
-                        return@launch
-                    }
-                    val outcome = try {
-                        appContext.contentResolver.openInputStream(info.uri)?.use { stream ->
-                            val digest = MessageDigest.getInstance("MD5")
-                            val buf = ByteArray(64 * 1024)
-                            var totalBytes = 0L
-                            while (true) {
-                                val n = stream.read(buf)
-                                if (n <= 0) break
-                                digest.update(buf, 0, n)
-                                totalBytes += n
-                            }
-                            val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                            mapOf("ok" to true, "md5" to hex, "size" to totalBytes, "sidecarRequired" to info.sidecarRequired)
-                        } ?: mapOf("ok" to false, "reason" to "open_failed")
-                    } catch (_: Throwable) {
-                        mapOf("ok" to false, "reason" to "read_failed")
-                    }
-                    mainHandler.post { result.success(outcome) }
                 }
             }
             "enqueueUpload" -> {
@@ -1695,7 +1818,10 @@ object DriveUploadChannels {
                             kind = DriveUploadJob.KIND_MEDIA,
                             md5 = (m["md5"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
                             updatedAt = now,
-                        )
+                        ).let { restored ->
+                            val local = MediaStoreBridge.resolvePresentMedia(appContext, restored.mediaId)
+                            if (local == null) restored else restored.comparedBySize(local.size)
+                        }
                         val existing = store.getJob(assetId)
                         if (existing == null) {
                             if (sched != null) {
@@ -1704,10 +1830,20 @@ object DriveUploadChannels {
                                 store.upsertJob(job)
                                 registered++
                             }
+                        } else if (existing.reason in DriveUploadJob.DIFFERS &&
+                            (job.mediaId.isEmpty() || job.mediaId == existing.mediaId)
+                        ) {
+                            // Still the local file that differs from Drive.
+                            continue
+                        } else if (existing.unchecked &&
+                            (job.mediaId.isEmpty() || job.mediaId == existing.mediaId)
+                        ) {
+                            continue
                         } else if (existing.state != DriveJobState.DONE || existing.driveFileId.isNullOrBlank()) {
                             val updated = existing.copy(
-                                state = DriveJobState.DONE,
-                                queueHidden = true,
+                                state = job.state,
+                                reason = job.reason,
+                                queueHidden = job.queueHidden,
                                 driveFileId = driveFileId,
                                 md5 = job.md5 ?: existing.md5,
                                 expectedSize = if (expectedSize > 0) expectedSize else existing.expectedSize,
@@ -1716,10 +1852,12 @@ object DriveUploadChannels {
                                 updatedAt = now,
                             )
                             store.upsertJob(updated)
+                            sched?.jobs?.computeIfPresent(assetId) { _, _ -> updated }
                             registered++
                         }
                     }
                     DriveLog.d("[DRIVE] restore_register count=$registered total=${rawFiles.size}")
+                    checkAdopted(appContext, getOrCreateScheduler(appContext))
                     mainHandler.post { result.success(registered) }
                 }
             }
@@ -1740,6 +1878,11 @@ object DriveUploadChannels {
         "updatedAt" to job.updatedAt,
         "addedAt" to job.addedAt,
         "completedAt" to job.completedAt,
+        "uploadSuccessAt" to job.uploadSuccessAt,
+        "uploadSuccessAccount" to job.uploadSuccessAccount,
+        "uploadSuccessFileId" to job.uploadSuccessFileId,
+        "uploadSuccessMd5" to job.uploadSuccessMd5,
+        "uploadSuccessSize" to job.uploadSuccessSize,
         "expectedSize" to job.expectedSize,
         "uploadedBytes" to job.uploadedBytes,
         "state" to job.state.value,

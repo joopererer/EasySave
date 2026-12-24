@@ -4,6 +4,8 @@ import 'dart:async';
 
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show kDebugMode, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -11,11 +13,13 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../core/dev_log.dart';
 import '../services/album_name_registry.dart';
 import '../services/auth.dart';
+import '../services/auto_free_scheduler.dart';
 import '../services/badge_style.dart';
 import '../services/drive_restore_catalog_service.dart';
 import '../services/drive_restore_dry_run.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
+import '../widgets/auto_free_summary_tile.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/shared.dart';
@@ -35,6 +39,7 @@ import '../services/tile_service.dart';
 import '../services/update_service.dart';
 import 'backup_restore_page.dart';
 import 'cloud_backup_page.dart';
+import 'storage_usage_page.dart';
 import 'tag_management_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
@@ -80,6 +85,32 @@ class MinePage extends StatefulWidget {
   State<MinePage> createState() => _MinePageState();
 }
 
+/// Debug builds and `-dev` packages can check for a parser update on demand.
+/// [version] is `versionName+buildNumber`.
+@visibleForTesting
+bool showParserCheckEntry(String version, {bool debug = kDebugMode}) =>
+    debug || version.split('+').first.endsWith('-dev');
+
+/// The result line of a check: the same words the log uses.
+@visibleForTesting
+String parserCheckSummary(ParserCheckOutcome? outcome) {
+  if (outcome == null) return '未执行检查';
+  final label = switch (outcome.result) {
+    'newer' => '已更新到新版本',
+    'same' => '已是当前版本',
+    'older' => '远端较旧，保留本地版本',
+    'skipped' => '未到检查间隔',
+    _ => '检查失败',
+  };
+  final code = outcome.code ?? outcome.reason;
+  return [
+    label,
+    'result=${outcome.result}',
+    if (outcome.remoteManifest != null) 'remote=${outcome.remoteManifest}',
+    ?code,
+  ].join(' · ');
+}
+
 class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   final Map<String, bool> _loggedIn = {for (final p in loginSiteIds) p: false};
   SessionStatus? _xhsStatus;
@@ -96,6 +127,45 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   /// IndexedStack before its async load finishes, and the first cold start
   /// after an update makes that window long).
   bool _settingsLoaded = false;
+  bool _checkingParser = false;
+
+  Future<void> _checkParserNow() async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _checkingParser = true);
+    try {
+      await ParserManager.instance.checkForUpdates(
+        force: true,
+        trigger: 'developer',
+      );
+    } finally {
+      if (mounted) setState(() => _checkingParser = false);
+    }
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(parserCheckSummary(ParserManager.instance.lastOutcome)),
+      ),
+    );
+  }
+
+  Future<void> _runAutoFree({required bool simulateLow}) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(const SnackBar(content: Text('正在后台检查…')));
+    final outcome = await AutoFreeScheduler.runNow(simulateLow: simulateLow);
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(AutoFreeScheduler.outcomeText(outcome))),
+      );
+  }
+
+  Future<void> _scanRevisions() async {
+    setState(() => _revisionScan = _scanningRevisions);
+    final text = await DriveUploadService.scanRevisions();
+    if (mounted) setState(() => _revisionScan = text);
+  }
+
+  static const _scanningRevisions = '正在检查，文件较多时需要几分钟…';
+  String? _revisionScan;
   String _version = '';
   final _nicknames = <String, String>{};
   Set<String> _lastExpired = const {};
@@ -1157,7 +1227,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                 ListTile(
                   key: const Key('mine_cloud_backup_entry'),
                   leading: const CloudPhotoBackupIcon(),
-                  title: const Text('云备份'),
+                  title: const Text('云备份与释放'),
                   subtitle: const Text('自动备份到 Google Drive'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
@@ -1169,6 +1239,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     await _load();
                   },
                 ),
+                AutoFreeSummaryTile(active: widget.isActive),
                 ListTile(
                   leading: const Icon(Icons.import_export),
                   title: const Text('本地备份与恢复'),
@@ -1196,6 +1267,13 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   title: const Text('为旧文件补写来源信息'),
                   subtitle: const Text('为已保存但没有来源信息的文件写入元数据'),
                   onTap: _backfillMetadata,
+                ),
+                ListTile(
+                  title: const Text('存储占用明细'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const StorageUsagePage()),
+                  ),
                 ),
                 ListTile(title: const Text('清除缓存'), onTap: _clearCache),
                 ListTile(
@@ -1272,6 +1350,35 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     subtitle: const Text('连点版本号七次可隐藏此分组'),
                     dense: true,
                   ),
+                  if (showParserCheckEntry(_version))
+                    ListTile(
+                      key: const Key('dev_parser_check'),
+                      title: const Text('立即检查解析器更新'),
+                      subtitle: const Text('跳过 6 小时间隔，仅开发包可见'),
+                      enabled: !_checkingParser,
+                      onTap: _checkParserNow,
+                    ),
+                  if (showParserCheckEntry(_version)) ...[
+                    ListTile(
+                      key: const Key('dev_auto_free_run'),
+                      title: const Text('立即运行后台检查'),
+                      subtitle: const Text('自动释放提醒：跳过调度和冷却，仅开发包可见'),
+                      onTap: () => _runAutoFree(simulateLow: false),
+                    ),
+                    ListTile(
+                      key: const Key('dev_auto_free_low'),
+                      title: const Text('模拟低空间触发'),
+                      subtitle: const Text('自动释放提醒：假定空间不足，遵守 24 小时冷却，仅开发包可见'),
+                      onTap: () => _runAutoFree(simulateLow: true),
+                    ),
+                    ListTile(
+                      key: const Key('dev_revision_scan'),
+                      title: const Text('检查云端文件历史版本'),
+                      subtitle: Text(_revisionScan ?? '只统计数量，不下载、不修改文件，仅开发包可见'),
+                      enabled: _revisionScan != _scanningRevisions,
+                      onTap: _scanRevisions,
+                    ),
+                  ],
                   SwitchListTile(
                     title: const Text('记录帧耗时'),
                     value: _settings.recordFrameTiming,

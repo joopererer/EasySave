@@ -4,6 +4,9 @@ import 'dart:io';
 import 'package:easysave/services/history_db.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+// The only place that knows which test file is running.
+// ignore: depend_on_referenced_packages, implementation_imports
+import 'package:test_api/src/backend/invoker.dart' show Invoker;
 
 /// Each test file runs in a separate isolate. Never sweep the shared TEMP:
 /// other files may still have live databases there.
@@ -36,6 +39,26 @@ final class _SuiteTemp extends IOOverrides {
       directory ??= root.createTempSync('easysave-flutter-');
 }
 
+const _deleteLimit = Duration(seconds: 8);
+
+/// An open that never finished holds sqflite's lock, and a delete then waits
+/// forever. Go on, but say so: tools/gate.ps1 counts these warnings.
+Future<void> _deleteDatabase(String path) async {
+  final clock = Stopwatch()..start();
+  await databaseFactoryFfi.deleteDatabase(path).timeout(
+    _deleteLimit,
+    onTimeout: () {
+      final suite = Invoker.current?.liveTest.suite.path ?? 'unknown';
+      stderr.writeln(
+        '[TEST_CLEANUP] WARNING delete_database_timeout '
+        'file=${suite.split(RegExp(r'[/\\]')).last} '
+        'stage=tearDownAll/delete_database '
+        'waited_ms=${clock.elapsedMilliseconds}',
+      );
+    },
+  );
+}
+
 Future<void> testExecutable(FutureOr<void> Function() testMain) async {
   // Flutter runs each test file in its own isolate. The FFI default path
   // would otherwise point all workers at the same database on disk.
@@ -59,7 +82,7 @@ Future<void> testExecutable(FutureOr<void> Function() testMain) async {
       final files = dir.list(recursive: true, followLinks: false);
       await for (final file in files) {
         if (file is File && file.path.endsWith('.db')) {
-          await databaseFactoryFfi.deleteDatabase(file.path);
+          await _deleteDatabase(file.path);
         }
       }
     } catch (_) {

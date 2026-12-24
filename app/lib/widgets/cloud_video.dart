@@ -52,8 +52,29 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   bool _holding = false;
   Timer? _armed;
 
+  final _press = Stopwatch();
+  bool _firstLogged = false;
+
+  /// One line for every stage of a live press. Fixed tokens and hashes only.
+  void _logLive(String event, [String details = '']) {
+    if (!_live) return;
+    unawaited(
+      DevLog.write(
+        'PLAYBACK',
+        'event=$event source=cloud asset=${DevLog.shortHash(widget.asset)} '
+            'elapsedMs=${_press.elapsedMilliseconds}'
+            '${details.isEmpty ? '' : ' $details'}',
+      ),
+    );
+  }
+
   void _hold() {
     if (_background || _holding || _confirmation != null) return;
+    _press
+      ..reset()
+      ..start();
+    _firstLogged = false;
+    _logLive('live_press', 'armed=${_armed != null} bound=${widget.file.isNotEmpty}');
     if (widget.ambiguous) {
       setState(() => _error = 'binding');
       return;
@@ -247,6 +268,11 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
   }) async {
     final id = _session;
     if (id == null) return;
+    _logLive(
+      'live_end',
+      'reason=${error == null ? reason : 'error'} shown=$_firstLogged '
+          'confirming=${_confirmation != null}',
+    );
     if (CloudVideo._active == this) CloudVideo._active = null;
     _holding = false;
     _armed?.cancel();
@@ -309,6 +335,12 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
         'forceConfirm': forceConfirm,
       });
       if (_session != id) return;
+      _logLive('live_network', 'answer=${switch (network) {
+        true => 'wifi',
+        'cached' => 'cached',
+        'cellular' => 'cellular',
+        _ => 'none',
+      }} consent=${network == 'cellular'}');
       if (_background || _paused) {
         await _finish(reason: 'uncreated');
         return;
@@ -316,6 +348,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       if (network == 'cellular') {
         final accepted = await _confirmCellular();
         if (_session != id) return;
+        _logLive('live_consent_result', 'accepted=$accepted');
         if (!accepted || _background || _paused) {
           await _finish(reason: 'cancel');
           return;
@@ -376,6 +409,10 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
             };
             unawaited(_finish(reason: reason));
           } else {
+            if (event['first'] == true && !_firstLogged && _texture != null) {
+              _firstLogged = true;
+              _logLive('live_first_frame', 'ratio=${event['ratio']}');
+            }
             setState(() => _state = event);
           }
         },
@@ -404,6 +441,7 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
       _resumePosition = 0;
       _resumeMuted = false;
       if (texture == null) return _finish(error: 'player');
+      _logLive('live_prepare');
       setState(() => _texture = texture);
     } on PlatformException catch (e) {
       if (_session == id) await _finish(error: e.code);
@@ -449,7 +487,11 @@ class _CloudVideoState extends State<CloudVideo> with WidgetsBindingObserver {
               widget.liveCover!,
               if (_holding && first)
                 ColoredBox(
-                  color: Colors.black,
+                  // The cover shows through until the clip moves: the player
+                  // reports its first frame before the texture has drawn it.
+                  color: (_state['position'] as int? ?? 0) > 0
+                      ? Colors.black
+                      : Colors.transparent,
                   child: Center(
                     child: AspectRatio(
                       aspectRatio: (_state['ratio'] as num).toDouble(),

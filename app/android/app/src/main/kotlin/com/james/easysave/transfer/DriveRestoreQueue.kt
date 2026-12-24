@@ -74,6 +74,8 @@ internal class DriveRestoreQueue(
                 val includeXmp = live && (known("xmp") || request["expectXmp"] == true)
                 val roles = if (!live) listOf("main") else if (includeXmp)
                     listOf("main", "live_video", "xmp") else listOf("main", "live_video")
+                // The other half of a pair that never left the phone is checked, not fetched.
+                val kept = rows.filter { it["present"] == true }.mapNotNull { it["role"] as? String }.toSet()
                 val sources = mutableListOf<Pair<DriveRestoreSource, String?>>()
                 for (member in roles) {
                     val assetId = DriveApiClient.buildMediaAssetId(platform, postId, itemIndex, member)
@@ -166,11 +168,14 @@ internal class DriveRestoreQueue(
                 if (live && !includeXmp) {
                     DriveLog.d("[RESTORE] restore_resolve req=$req item=$item role=xmp reason=optional_xmp_skipped count=0")
                 }
-                for ((raw, mime) in sources) {
-                    val source = raw.copy(groupSize = sources.size)
+                // Its sidecar was never released either.
+                val wanted = if (kept.isEmpty()) sources else
+                    sources.filter { it.first.role !in kept && it.first.role != "xmp" }
+                for ((raw, mime) in wanted) {
+                    val source = raw.copy(groupSize = wanted.size)
                     val job = TransferJob(
                         jobId = "$batchId-${planned.size}", batchId = batchId,
-                        pairId = if (live) "$batchId:$platform:$postId:$itemIndex" else null,
+                        pairId = if (live && wanted.size > 1) "$batchId:$platform:$postId:$itemIndex" else null,
                         category = if (mime?.startsWith("image/") == true) JobCategory.IMAGE else JobCategory.LARGE_FILE,
                         platform = platform, postId = postId, itemIndex = itemIndex, mime = mime, totalBytes = source.size,
                     )

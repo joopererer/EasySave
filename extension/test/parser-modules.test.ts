@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { moduleCall } from '../src/_parse_page';
 import { calculateToken } from '../src/x';
 import sites from '../../config/sites.json';
+import signatureVectors from '../../spec/test-vectors/x-syndication-signature.json';
 const call = (id: string, hook: string, extra: any = {}) => JSON.parse(moduleCall(id, hook,
   {url: '', site: sites.find(s => s.id === id), ...extra})).value;
 afterEach(() => vi.unstubAllGlobals());
@@ -22,7 +23,26 @@ describe('manifest-selected parser hooks', () => {
     expect(call('x', 'request', {url: 'https://x.com/user/status/' + id, site}))
       .toEqual({url: 'https://api.example.test/' + id + '?token=' + calculateToken(id), headers: site.load.headers});
     expect(call('x', 'request', {url: 'https://x.com/user'})).toBeNull();
-    expect(call('x', 'parse', {statusCode:404}).error.code).toBe('PRIVATE_OR_UNAVAILABLE');
+    expect(call('x', 'parse', {statusCode:404}).error).toEqual({code: 'POST_NOT_FOUND', message: '帖子不存在'});
+    expect(call('x', 'parse', {
+      url: 'https://x.com/i/status/2135014788677976157',
+      statusCode: 403,
+      input: '{"error":"Forbidden."}',
+    })).toEqual({ok: false, error: {code: 'INVALID_PAGE', message: 'X 暂时无法返回帖子内容，请稍后重试'}});
+  });
+  it('expands the configured per-ID signature without a configurable Origin or Cookie', () => {
+    const site = sites.find(s => s.id === 'x')!;
+    for (const [id, signature] of Object.entries(signatureVectors)) {
+      const request = call('x', 'request', {url: `https://x.com/i/status/${id}`, site});
+      expect(Object.fromEntries(new URL(request.url).searchParams)).toEqual({
+        id, lang: 'en', token: calculateToken(id), ...signature,
+      });
+      expect(request.headers).toEqual(site.load.headers);
+      expect(Object.keys(request.headers).map(key => key.toLowerCase())).not.toContain('origin');
+      expect(Object.keys(request.headers).map(key => key.toLowerCase())).not.toContain('cookie');
+    }
+    expect(call('x', 'parse', {url: 'https://x.com/i/status/2180000000000000000', input: '', statusCode: 404}))
+      .toEqual({ok: false, error: {code: 'POST_NOT_FOUND', message: '帖子不存在'}});
   });
   it('waits for the requested note, not stale state for a different note', () => {
     vi.stubGlobal('window', {__INITIAL_STATE__: {note: {noteDetailMap: {abc: {}}}}});

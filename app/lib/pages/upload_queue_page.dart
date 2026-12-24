@@ -54,6 +54,7 @@ int _bucketOrder(DriveBackupState state) {
     case DriveBackupState.done:
     case DriveBackupState.cloudOnly:
     case DriveBackupState.skipped:
+    case DriveBackupState.unchecked:
     case DriveBackupState.cancelled:
     case DriveBackupState.none:
       return 4; // Completed (collapsed by default)
@@ -81,7 +82,11 @@ int _bucketOrder(DriveBackupState state) {
     final first = list.first;
     final states = list.map((j) => j.state);
     final worst = DriveBackupCoordinator.aggregateStates(states);
-    final effectiveWorst = worst == DriveBackupState.none
+    final differs = list.any((job) => job.differsFromCloud);
+    final effectiveWorst =
+        differs && (worst == DriveBackupState.none || worst == DriveBackupState.done)
+        ? DriveBackupState.skipped
+        : worst == DriveBackupState.none
         ? (list.any((j) => j.state == DriveBackupState.done)
             ? DriveBackupState.done
             : list.first.state)
@@ -297,7 +302,10 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
             ? '已备份（云端已存在）'
             : '已备份 · ${_formatBytes(job.expectedSize)}';
       case DriveBackupState.skipped:
-        return '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
+        return driveDiffersText(job.reason) ??
+            '已跳过：${job.reason == 'source_missing' ? '源文件不在本机' : (job.reason ?? '')}';
+      case DriveBackupState.unchecked:
+        return '待核对 · 正在后台与云端文件比对';
       case DriveBackupState.cloudMissing:
         return '云端缺失 · 点击重新备份';
       case DriveBackupState.cloudOnly:
@@ -423,9 +431,14 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
 
   Widget _buildGroupCard(UploadPostGroup group, {bool embedded = false}) {
     final cs = Theme.of(context).colorScheme;
-    final stateColor = DriveBackupBadge.colorFor(group.worstState, context, onDark: false);
+    final differs = group.worstState == DriveBackupState.skipped &&
+        group.jobs.any((job) => job.differsFromCloud);
+    final stateColor = differs
+        ? DriveBackupBadge.kFailedOrange
+        : DriveBackupBadge.colorFor(group.worstState, context, onDark: false);
     final hasGroupActive = group.jobs.any((j) => !j.state.isTerminal);
     final hasGroupFailed = group.jobs.any((j) => j.state == DriveBackupState.failed);
+    final hasGroupMissing = group.jobs.any((j) => j.state == DriveBackupState.cloudMissing);
 
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -445,16 +458,18 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 ),
               ),
               Text(
-                DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
+                differs
+                    ? '与云端不一致'
+                    : DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
                 style: TextStyle(fontSize: 12, color: stateColor, fontWeight: FontWeight.w500),
               ),
-              if (group.worstState == DriveBackupState.cloudMissing && !hasGroupActive)
+              if (hasGroupMissing)
                 IconButton(
                   tooltip: '重新备份',
                   icon: const Icon(Icons.cloud_upload_outlined, size: 18),
                   onPressed: () => _rebackupGroup(group),
                 ),
-              if (hasGroupFailed) ...[
+              if (hasGroupFailed)
                 IconButton(
                   tooltip: '重试整组',
                   icon: const Icon(Icons.refresh, size: 18),
@@ -467,19 +482,20 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                     await _load();
                   },
                 ),
+              if (hasGroupFailed || hasGroupMissing)
                 IconButton(
                   tooltip: '移除整组',
                   icon: const Icon(Icons.delete_outline, size: 18),
                   onPressed: () async {
                     for (final j in group.jobs) {
-                      if (j.state == DriveBackupState.failed) {
+                      if (j.state == DriveBackupState.failed ||
+                          j.state == DriveBackupState.cloudMissing) {
                         await widget.gateway.cancel(j.assetId);
                       }
                     }
                     await _load();
                   },
                 ),
-              ],
               if (hasGroupActive)
                 IconButton(
                   tooltip: '取消整组',
@@ -500,6 +516,9 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           const Divider(height: 1),
           ListTile(
             dense: true,
+            onTap: job.state == DriveBackupState.cloudMissing
+                ? () => _rebackupGroup(group)
+                : null,
             leading: Icon(
               job.isPostJson
                   ? Icons.description_outlined
@@ -541,6 +560,15 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 if (!job.state.isTerminal)
                   IconButton(
                     tooltip: '取消',
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () async {
+                      await widget.gateway.cancel(job.assetId);
+                      await _load();
+                    },
+                  )
+                else if (job.state == DriveBackupState.cloudMissing)
+                  IconButton(
+                    tooltip: '移除',
                     icon: const Icon(Icons.close, size: 18),
                     onPressed: () async {
                       await widget.gateway.cancel(job.assetId);

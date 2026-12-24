@@ -370,6 +370,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
     DriveBackupState.cloudMissing,
     DriveBackupState.queued,
     DriveBackupState.cloudOnly,
+    DriveBackupState.unchecked,
   ];
 
   static DriveBackupState aggregateStates(Iterable<DriveBackupState> states) {
@@ -425,8 +426,24 @@ class DriveBackupCoordinator extends ChangeNotifier {
     // the reason a post looks backed up.
     final mediaJobs = jobs.where((j) => !j.isPostJson).toList();
     if (mediaJobs.isEmpty) return DriveBackupState.none;
-    return aggregateStates(mediaJobs.map((j) => j.state));
+    return _exceptDiffering(
+      aggregateStates(mediaJobs.map((j) => j.state)),
+      mediaJobs,
+    );
   }
+
+  /// A post with a file that differs from Drive is not backed up, even when all
+  /// its other files are.
+  static DriveBackupState _exceptDiffering(
+    DriveBackupState state,
+    Iterable<DriveUploadJobStatus> jobs,
+  ) =>
+      (state == DriveBackupState.done ||
+              state == DriveBackupState.unchecked ||
+              state == DriveBackupState.none) &&
+          jobs.any((job) => job.differsFromCloud)
+      ? DriveBackupState.skipped
+      : state;
 
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
     if (isRestoreWaitingWifi(assetIdForFile(record, file))) {
@@ -443,7 +460,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
         (job == null || job.state == DriveBackupState.done)) {
       return DriveBackupState.done;
     }
-    if (job != null) return job.state;
+    if (job != null &&
+        !(job.differsFromCloud && file.status == FileStatus.cloudOnly)) {
+      return job.state;
+    }
     if (file.status == FileStatus.cloudOnly) return DriveBackupState.cloudOnly;
     return DriveBackupState.none;
   }
@@ -606,7 +626,10 @@ class DriveBackupCoordinator extends ChangeNotifier {
         fileStates.add(job.state);
       }
     }
-    return aggregateStates(fileStates);
+    return _exceptDiffering(
+      aggregateStates(fileStates),
+      postJobs.where((job) => !job.isPostJson),
+    );
   }
 
   /// True if ANY file or job belonging to [record] currently has a Drive backup
@@ -855,7 +878,23 @@ class DriveBackupCoordinator extends ChangeNotifier {
     });
   }
 
+  // Reading the queue takes two native calls, and the second one reads the
+  // database. State events keep arriving meanwhile and are newer than the job
+  // list that is about to be applied.
+  int _refreshStarted = 0;
+  int _refreshApplied = 0;
+  int _refreshesRunning = 0;
+  int _eventSeq = 0;
+  final Map<String, int> _eventSeqByAssetId = {};
+
+  void _markEvent(String assetId) {
+    if (_refreshesRunning > 0) _eventSeqByAssetId[assetId] = ++_eventSeq;
+  }
+
   Future<bool> refresh() async {
+    final id = ++_refreshStarted;
+    final sinceEvent = _eventSeq;
+    _refreshesRunning++;
     try {
       final jobs = await (_snapshotLoaderOverride != null
           ? _snapshotLoaderOverride()
@@ -863,7 +902,14 @@ class DriveBackupCoordinator extends ChangeNotifier {
       final status = await (_queueStatusLoaderOverride != null
           ? _queueStatusLoaderOverride()
           : DriveUploadService.getQueueStatus());
-      _replaceSnapshot(jobs, status.pausedReason, status.wifiOnly);
+      // A refresh that started later has already been applied.
+      if (id < _refreshApplied) return true;
+      _refreshApplied = id;
+      _replaceSnapshot(
+        _withNewerEvents(jobs, sinceEvent),
+        status.pausedReason,
+        status.wifiOnly,
+      );
       _remoteMedia = status.remoteMedia;
       _syncPostNotifiers();
       _updateQueueSummary();
@@ -871,7 +917,35 @@ class DriveBackupCoordinator extends ChangeNotifier {
       return true;
     } catch (_) {
       return false;
+    } finally {
+      if (--_refreshesRunning == 0) _eventSeqByAssetId.clear();
     }
+  }
+
+  /// [jobs] with the state of every job an event has changed since [sinceEvent].
+  List<DriveUploadJobStatus> _withNewerEvents(
+    List<DriveUploadJobStatus> jobs,
+    int sinceEvent,
+  ) {
+    final newer = {
+      for (final entry in _eventSeqByAssetId.entries)
+        if (entry.value > sinceEvent) entry.key: ?_jobsByAssetId[entry.key],
+    };
+    if (newer.isEmpty) return jobs;
+    return [
+      for (final job in jobs)
+        if (newer.remove(job.assetId) case final current?)
+          job.copyWith(
+            expectedSize: current.expectedSize,
+            uploadedBytes: current.uploadedBytes,
+            state: current.state,
+            reason: current.reason,
+            driveFileId: current.driveFileId,
+          )
+        else
+          job,
+      ...newer.values,
+    ];
   }
 
   void _replaceSnapshot(
@@ -939,7 +1013,9 @@ class DriveBackupCoordinator extends ChangeNotifier {
     final relevant = _jobsByAssetId.values.where(
       (j) =>
           j.state != DriveBackupState.cancelled &&
+          j.state != DriveBackupState.unchecked &&
           j.state != DriveBackupState.skipped &&
+          !j.removedMissing &&
           !(j.state == DriveBackupState.done && j.reason == 'existing'),
     );
     var active = 0;
@@ -947,6 +1023,12 @@ class DriveBackupCoordinator extends ChangeNotifier {
     var total = 0;
     var failed = 0;
     for (final j in relevant) {
+      // Upkeep, not files of the user: it stays out of the count. The queue
+      // page lists it, and one that fails is still marked.
+      if (j.kind != 'media') {
+        if (j.state == DriveBackupState.failed) failed++;
+        continue;
+      }
       total++;
       if (!j.state.isTerminal) active++;
       if (j.state == DriveBackupState.done) done++;
@@ -1062,6 +1144,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
           driveFileId: event.driveFileId,
         );
         _jobsByAssetId[event.assetId] = updated;
+        _markEvent(event.assetId);
         affectedPostKey = postKey(existing.platform, existing.postId);
         final list = _jobsByPostKey[affectedPostKey];
         if (list != null) {
@@ -1133,6 +1216,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
           driveFileId: event.driveFileId,
         );
         _jobsByAssetId[event.assetId] = job;
+        _markEvent(event.assetId);
         affectedPostKey = postKey(parsed.platform, parsed.postId);
         _jobsByPostKey.putIfAbsent(affectedPostKey, () => []).add(job);
         stateChanged = true;

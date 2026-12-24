@@ -50,9 +50,15 @@ object TransferChannels {
         val driveFileId: String? = null,
     )
 
-    private fun historySnapshot(context: Context, job: TransferJob): Map<String, Any?> {
+    private fun historySnapshot(context: Context, job: TransferJob, store: TransferStore, details: Boolean = false): Map<String, Any?> {
         val base = job.toMap()
+        if (job.jobId.startsWith("xfer_") && job.state !in setOf(JobState.DONE, JobState.CANCELED)) {
+            return downloadSnapshot(context, job, base, details)
+        }
         if (!job.jobId.startsWith("drive-restore-")) return base
+        if (job.state == JobState.FAILED) store.missingAsset(job.jobId)?.let {
+            return base + mapOf("driveAssetId" to it, "restoreFailure" to "cloud_missing", "cloudMissing" to true)
+        }
         val file = java.io.File(context.filesDir, "transfers/${job.jobId}.meta")
         val meta = TransferMeta.read(file) ?: return base
         val payload = meta.driveRestore ?: return base
@@ -73,6 +79,26 @@ object TransferChannels {
             "postId" to job.postId,
             "itemIndex" to job.itemIndex,
             "title" to (job.title ?: payload.optString("originalName")),
+        )
+    }
+
+    private fun downloadSnapshot(context: Context, job: TransferJob, base: Map<String, Any?>, details: Boolean): Map<String, Any?> {
+        val identity = base + mapOf("platform" to job.platform, "postId" to job.postId)
+        if (job.state.isInFlight && job.state != JobState.WAITING_NETWORK && job.state != JobState.WAITING_PAIR) return identity
+        val dir = java.io.File(context.filesDir, "transfers")
+        val part = java.io.File(dir, "${job.jobId}.part")
+        val file = java.io.File(dir, "${job.jobId}.meta")
+        val meta = if (details) TransferMeta.read(file) else null
+        val source = meta?.provenance?.let { runCatching {
+            com.james.easysave.provenance.ProvenanceRecord.fromMap(it)
+        }.getOrNull() }
+        val bytes = part.length()
+        return identity + mapOf(
+            "itemIndex" to job.itemIndex.takeIf { details },
+            "bytesRead" to bytes, "totalBytes" to maxOf(job.totalBytes, meta?.total ?: 0L),
+            "breakpointBytes" to bytes + file.length() + java.io.File(dir, "${job.jobId}.final").length(),
+            "postTitle" to source?.title,
+            "postUrl" to source?.sourceUrl?.takeIf { source.sourceId == job.postId && source.platform == job.platform },
         )
     }
 
@@ -281,12 +307,23 @@ object TransferChannels {
                     result.error("INVALID_ARGUMENT", "Missing jobId", null)
                 }
             }
+            "discardDownload" -> {
+                val id = call.argument<String>("jobId").orEmpty()
+                val created = call.argument<Number>("createdAt")?.toLong() ?: -1L
+                val updated = call.argument<Number>("updatedAt")?.toLong() ?: -1L
+                scheduler.send(SchedulerEvent.Discard(id, created, updated) { ok ->
+                    mainHandler.post { result.success(ok) }
+                })
+            }
             "cancel" -> {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
                 val jobId = args["jobId"] as? String
                 if (jobId != null) {
                     scheduler.send(SchedulerEvent.Cancel(jobId))
-                    result.success(true)
+                    scheduler.send(SchedulerEvent.GetSnapshot { jobs ->
+                        val state = jobs.firstOrNull { it.jobId == jobId }?.state
+                        mainHandler.post { result.success(state == null || state == JobState.CANCELED) }
+                    })
                 } else {
                     result.error("INVALID_ARGUMENT", "Missing jobId", null)
                 }
@@ -303,10 +340,11 @@ object TransferChannels {
                 }
             }
             "snapshot" -> {
+                val details = call.argument<Boolean>("downloadDetails") == true
                 scheduler.send(SchedulerEvent.GetSnapshot { list ->
                     channelScope.launch(Dispatchers.IO) {
                         val data = list.map {
-                            historySnapshot(context, it) + ("waitingWifi" to scheduler.isWaitingForRestoreWifi(it))
+                            historySnapshot(context, it, scheduler.store, details) + ("waitingWifi" to scheduler.isWaitingForRestoreWifi(it))
                         }
                         mainHandler.post { result.success(data) }
                     }
@@ -390,7 +428,7 @@ object TransferChannels {
             }
             "queryHistoryPending" -> {
                 channelScope.launch(Dispatchers.IO) {
-                    val pending = scheduler.store.getHistoryPendingJobs().map { historySnapshot(context, it) }
+                    val pending = scheduler.store.getHistoryPendingJobs().map { historySnapshot(context, it, scheduler.store) }
                     mainHandler.post { result.success(pending) }
                 }
             }

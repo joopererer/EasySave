@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import com.james.easysave.drive.DriveWaitingUploads
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.util.Collections
@@ -13,10 +14,11 @@ import java.util.Collections
 /**
  * System connectivity for the download UI (v1.11 batch 2, v1.12 build 73 multi-engine).
  *
- * Display only: Dart uses this to show "当前无网络，联网后自动开始" /
+ * Dart uses this to show "当前无网络，联网后自动开始" /
  * "等待网络…联网后自动继续". Nothing here queues, retries or cancels a
  * download — the downloader keeps its own behaviour while offline and resumes
- * by itself once the connection is back.
+ * by itself once the connection is back. Uploads that wait for a network are
+ * told about a change ([DriveWaitingUploads]).
  *
  * A network counts as online only when the system reports both INTERNET and
  * VALIDATED, so "connected to a Wi-Fi without internet" is offline too.
@@ -25,6 +27,7 @@ internal object NetworkStatusChannel {
     private const val channelName = "easysave/connectivity"
 
     @Volatile private var manager: ConnectivityManager? = null
+    @Volatile private var app: Context? = null
     private val channels = Collections.synchronizedMap(mutableMapOf<BinaryMessenger, MethodChannel>())
     @Volatile private var callback: ConnectivityManager.NetworkCallback? = null
     private val main = Handler(Looper.getMainLooper())
@@ -33,12 +36,14 @@ internal object NetworkStatusChannel {
         val cm = context.applicationContext
             .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         manager = cm
+        app = context.applicationContext
         val ch = MethodChannel(messenger, channelName)
         channels[messenger] = ch
         ch.setMethodCallHandler { call, result ->
             when (call.method) {
                 "isOnline" -> result.success(isOnline(cm))
                 "networkType" -> result.success(getNetworkType(cm))
+                "active" -> result.success(mapOf("online" to isOnline(cm), "metered" to meteredId(cm)))
                 else -> result.notImplemented()
             }
         }
@@ -103,17 +108,40 @@ internal object NetworkStatusChannel {
     }
 
     private fun push(cm: ConnectivityManager) {
+        app?.let { DriveWaitingUploads.resume(it, "network") }
         val online = isOnline(cm)
         val type = getNetworkType(cm)
+        val metered = meteredId(cm)
         main.post {
             val targets = synchronized(channels) { channels.values.toList() }
             for (ch in targets) {
                 try {
                     ch.invokeMethod("online", online)
                     ch.invokeMethod("networkType", type)
+                    ch.invokeMethod("metered", metered)
                 } catch (_: Exception) {}
             }
         }
+    }
+
+    fun meteredId(context: Context): String? = meteredId(
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    )
+
+    /**
+     * Id of the active network when it is metered, or null. A network whose
+     * state cannot be read counts as metered; no network at all does not.
+     */
+    private fun meteredId(cm: ConnectivityManager?): String? = try {
+        val network = cm?.activeNetwork
+        val caps = network?.let(cm::getNetworkCapabilities)
+        when {
+            network == null -> null
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true -> null
+            else -> network.toString()
+        }
+    } catch (_: Exception) {
+        "unknown"
     }
 
     private fun getNetworkType(cm: ConnectivityManager?): String {

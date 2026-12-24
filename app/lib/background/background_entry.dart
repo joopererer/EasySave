@@ -28,6 +28,7 @@ import '../services/network_status.dart';
 import '../services/parse_service.dart';
 import '../services/preview_hd_cache.dart';
 import '../services/preview_resources.dart';
+import '../services/preview_stream.dart' show previewStreamKeyOf;
 import '../services/shared_preview_cache.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
@@ -755,7 +756,15 @@ Future<void> _handleSubmit(
             'imageRequest': await forUrl(item.url, full: true),
             'thumbFallbacks': await imageFallbacks(thumbUrl),
             'imageFallbacks': await imageFallbacks(item.url, full: true),
-            'videoRequest': await forUrl(item.videoUrl ?? item.url),
+            'videoRequest': {
+              ...await forUrl(item.videoUrl ?? item.url),
+              // The viewer of the App finds the same video under this key.
+              'streamKey': previewStreamKeyOf(
+                post.platform,
+                post.id,
+                item.cacheItemIndex ?? i,
+              ),
+            },
             'video': item.type == 'video',
             'live':
                 item.type == 'live' &&

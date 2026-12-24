@@ -311,12 +311,10 @@ void main() {
       );
       final before = rawState();
 
-      // The new APK bundles the very same parser: 1.4.17 as manifestVersion 14.
+      // The new APK bundles exactly the same payload as the online channel.
       await prepare();
-      expect(ParserVersion.version, '1.4.17');
-      expect(builtinVersion, 14);
       expect(manager.activeSource, ParserSource.builtin);
-      expect(manager.activeVersion, '1.4.17');
+      expect(manager.activeVersion, ParserVersion.version);
       expect(manager.activeSignedManifest, isNull);
 
       // The online channel serves the same sequence with the same content.
@@ -328,7 +326,7 @@ void main() {
 
       final line = log();
       expect(line, contains('result=same'), reason: line);
-      expect(line, contains('remoteManifest=14'), reason: line);
+      expect(line, contains('remoteManifest=$builtinVersion'), reason: line);
       expect(line, contains('reason=same_as_builtin'), reason: line);
       // A same-sequence, same-content release is not reported as a conflict and
       // never rolls the device back to an older parser.
@@ -339,9 +337,9 @@ void main() {
 
       expect(rawState(), before, reason: 'nothing was written');
       expect(state()['current'], 'builtin');
-      expect(state()['highestAcceptedManifestVersion'], 14);
+      expect(state()['highestAcceptedManifestVersion'], builtinVersion);
       expect(manager.activeSource, ParserSource.builtin);
-      expect(manager.activeVersion, '1.4.17');
+      expect(manager.activeVersion, ParserVersion.version);
     },
   );
 

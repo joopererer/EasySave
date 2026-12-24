@@ -118,13 +118,19 @@ Future<List<ErrorAction>> pumpErrorCard(WidgetTester tester, HookRun run) async 
   final copy = errorCopyFor(run.code);
   final button = switch (copy.action) {
     ErrorAction.goLogin => '去登录',
-    ErrorAction.backHome => '返回首页',
+    ErrorAction.backHome => '关闭',
     ErrorAction.retry => '重试',
     ErrorAction.repaste => '重新粘贴',
     ErrorAction.openUrl => '打开原链接',
   };
-  expect(find.text(button), findsOneWidget);
-  await tester.tap(find.text(button));
+  if (copy.action == ErrorAction.backHome) {
+    expect(find.text('返回首页'), findsNothing);
+    expect(find.byKey(const Key('parse_error_close')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('parse_error_close')));
+  } else {
+    expect(find.text(button), findsOneWidget);
+    await tester.tap(find.text(button));
+  }
   await tester.pump();
   return actions;
 }
@@ -212,7 +218,7 @@ void main() {
       expect(displayErrorMessage(ig.code, ig.message), ig.message);
     });
 
-    testWidgets('the card offers 返回首页, never 去登录', (tester) async {
+    testWidgets('the card offers a close icon, never 去登录', (tester) async {
       expect(await pumpErrorCard(tester, xhs), [ErrorAction.backHome]);
       expect(find.text('去登录'), findsNothing);
     });

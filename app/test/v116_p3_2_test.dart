@@ -912,7 +912,7 @@ void main() {
     final checkDb = await databaseFactoryFfi.openDatabase(v9Path);
     try {
       final versionRows = await checkDb.rawQuery('PRAGMA user_version');
-      expect((versionRows.first.values.first as num).toInt(), 11);
+      expect((versionRows.first.values.first as num).toInt(), 12);
     } finally {
       await checkDb.close();
     }

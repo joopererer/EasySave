@@ -2,7 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { parseX, calculateToken, extractTweetId } from "../src/x";
+import { parseX, calculateToken, calculateSignature, extractTweetId } from "../src/x";
+import signatureVectors from "../../spec/test-vectors/x-syndication-signature.json";
 
 const fixtureDir = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -79,6 +80,33 @@ describe("calculateToken", () => {
     expect(calculateToken("2111025862892269612")).toBe("547zeetmng5");
     expect(calculateToken("2110932947121668283")).toBe("547ow3ru3rw");
     expect(calculateToken("2111043031700844656")).toBe("5481cbbr5b3");
+  });
+});
+
+describe("calculateSignature", () => {
+  for (const [id, expected] of Object.entries(signatureVectors)) {
+    it(`matches the anonymous request signature for ${id}`, () => {
+      expect(calculateSignature(id)).toEqual(expected);
+    });
+  }
+});
+
+describe("191 syndication responses", () => {
+  for (const [file, message] of [
+    ["syndication_signed_2135014788677976157", "帖子已删除或不可见"],
+    ["syndication_signed_2118566677374022101", "作者账号已被暂停"],
+  ]) {
+    it(`shows the exact unavailable message for ${file}`, () => {
+      const input = readFileSync(join(fixtureDir, `${file}.json`), "utf-8");
+      expect(parseX(input, sources.x![file])).toEqual({ ok: false, error: {
+        code: "PRIVATE_OR_UNAVAILABLE", message,
+      } });
+    });
+  }
+  it("reports a Forbidden response even when the previous App omits HTTP status", () => {
+    const file = "syndication_forbidden_2135014788677976157";
+    expect(parseX(readFileSync(join(fixtureDir, `${file}.json`), "utf-8"), sources.x![file]))
+      .toEqual({ ok: false, error: { code: "INVALID_PAGE", message: "X 暂时无法返回帖子内容，请稍后重试" } });
   });
 });
 

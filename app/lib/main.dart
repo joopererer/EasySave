@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'background/auto_free_entry.dart';
 import 'background/background_entry.dart' as bg;
 import 'core/dev_log.dart';
 import 'pages/main_shell.dart';
 import 'services/album_name_registry.dart';
+import 'services/auto_free_scheduler.dart';
 import 'services/backup/startup_backup_coordinator.dart';
 import 'services/bubble_service.dart';
 import 'services/download_manager.dart';
@@ -33,6 +35,12 @@ void backgroundMain() {
   bg.backgroundEntry();
 }
 
+/// Entry point of the engine AutoFreeWorker starts for one background check.
+@pragma('vm:entry-point')
+void autoFreeMain() {
+  autoFreeEntry();
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Local thumbnails decode at 160 px (media grid) or 400 px (waterfall
@@ -50,6 +58,7 @@ Future<void> main() async {
   unawaited(BubbleService.ensureStarted());
   unawaited(HostBridge.pullPendingError());
   unawaited(HostBridge.pullPendingOpen());
+  unawaited(HostBridge.pullPendingRoute());
   // Display-only connectivity for the download UI (v1.11 batch 2).
   unawaited(NetworkStatus.instance.start());
   // Register background-download callbacks and recover batches that
@@ -68,6 +77,7 @@ Future<void> main() async {
   // never reaches this code.
   unawaited(HeicSelfCheck.runIfEnabled());
   unawaited(LiveBadgeRepairService.repairIfNeeded());
+  unawaited(AutoFreeScheduler.sync(refresh: true));
   runApp(const EasySaveApp());
   // Ask for album access up-front (first launch only) so the first history
   // view and "recent" thumbnails don't stall on a mid-flow permission prompt.

@@ -56,8 +56,7 @@ class NativePostJsonBuilder(
                 it.kind == DriveUploadJob.KIND_MEDIA &&
                     it.platform == canonicalPlatform &&
                     it.postId == canonicalPost &&
-                    it.state == DriveJobState.DONE &&
-                    !it.driveFileId.isNullOrBlank()
+                    it.inCloud
             }
             .sortedWith(compareBy({ it.itemIndex }, { roleOrder(it.role) }, { it.assetId }))
         if (media.isEmpty()) return null

@@ -22,7 +22,7 @@ internal class DriveRestoreLedger(private val store: DriveUploadStore) {
             if (!unchanged) {
                 // A missing binding may only be repaired from the exact refreshed
                 // catalog entry, after the verified media was actually published.
-                if (existing.state != DriveJobState.CLOUD_MISSING) return null
+                if (existing.state != DriveJobState.CLOUD_MISSING && !existing.differs) return null
                 val remote = store.getRemoteMediaCache(source.fileId) ?: return null
                 if (remote.trashed || remote.assetId != assetId || remote.size != source.size ||
                     !remote.md5.equals(source.md5, ignoreCase = true)) return null
