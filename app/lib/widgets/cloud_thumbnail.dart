@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/frame_timing_log.dart';
 import '../services/viewport_admission.dart';
 
 /// A Drive preview stored by the native private thumbnail cache.
@@ -61,6 +62,7 @@ class _CloudThumbnailState extends State<CloudThumbnail>
   void _startLoad() {
     admissionRequestStart(() {
       if (!mounted) return;
+      FrameTimingLog.instance.count('cloud_thumb_loaded');
       final future = _load();
       setState(() {
         _thumbnail = future;

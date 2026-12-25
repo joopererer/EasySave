@@ -50,6 +50,7 @@ import 'parse_service.dart';
 import 'saver.dart';
 import 'download_provenance.dart';
 import 'export_names.dart';
+import 'frame_timing_log.dart';
 import 'download_claims.dart';
 import 'provenance_pair.dart';
 import 'save_collision.dart';
@@ -1836,6 +1837,7 @@ class DownloadManager extends ChangeNotifier {
     } catch (_) {
       // Fall back to the in-memory batches below.
     }
+    FrameTimingLog.instance.count('batch_reads', snapshots.length);
     final merged = mergeBatchViews(_batches.values, snapshots);
     final saved = <String, DownloadJob>{
       for (final b in merged)

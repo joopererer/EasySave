@@ -1,5 +1,6 @@
 import 'dart:async';
 import '../core/dev_log.dart';
+import 'frame_timing_log.dart';
 
 class HistoryRefreshCancelled implements Exception {}
 
@@ -12,6 +13,7 @@ Future<T> retryHistoryRead<T>(Future<T> Function() read, {HistoryDeadline? deadl
     try {
       if (pending == null) {
         settled = false;
+        FrameTimingLog.instance.count('refresh_db');
         pending = read().whenComplete(() => settled = true);
       }
       return await historyStep('refresh-db', () => pending!,

@@ -1388,6 +1388,28 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       await _saveSettings();
                     },
                   ),
+                  if (_settings.recordFrameTiming)
+                    ListTile(
+                      key: const Key('dev_raster_probe'),
+                      title: const Text('光栅化对照'),
+                      subtitle: const Text('只影响已保存页的瀑布流卡片，重启后恢复正常'),
+                      trailing: DropdownButton<RasterProbe>(
+                        value: FrameTimingLog.instance.probe.value,
+                        items: [
+                          for (final probe in RasterProbe.values)
+                            DropdownMenuItem(
+                              value: probe,
+                              child: Text(probe.label),
+                            ),
+                        ],
+                        onChanged: (probe) {
+                          if (probe == null) return;
+                          setState(
+                            () => FrameTimingLog.instance.probe.value = probe,
+                          );
+                        },
+                      ),
+                    ),
                   SwitchListTile(
                     key: const Key('simulate_download_failure'),
                     title: const Text('下一次下载模拟失败'),

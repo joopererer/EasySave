@@ -1184,6 +1184,7 @@ class WaterfallPostCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
+    final probe = FrameTimingLog.instance.probe.value;
     final cover = coverItemFor(record);
     final itemCount = savedMediaEntryCount(
       showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
@@ -1205,7 +1206,7 @@ class WaterfallPostCard extends StatelessWidget {
                 color: Theme.of(context).cardColor,
                 borderRadius: radius,
                 boxShadow: [
-                  BoxShadow(
+                  if (probe.shadow) BoxShadow(
                     color: Colors.black.withValues(alpha: 0.14),
                     blurRadius: 10,
                     offset: const Offset(2, 5),
@@ -1218,12 +1219,13 @@ class WaterfallPostCard extends StatelessWidget {
             padding: const EdgeInsets.only(right: 5, bottom: 5),
             child: ClipRRect(
               borderRadius: radius,
+              clipBehavior: probe.clip ? Clip.antiAlias : Clip.none,
               child: AspectRatio(
                 aspectRatio: aspectRatioFor(cover),
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    HistoryThumb(
+                    if (probe.image) HistoryThumb(
                       record: record,
                       fit: BoxFit.cover,
                       showDeleted: showDeleted,
@@ -1240,13 +1242,15 @@ class WaterfallPostCard extends StatelessWidget {
                           10,
                           tagCount > 0 ? 22 : 10,
                         ),
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [Colors.transparent, Colors.black87],
-                          ),
-                        ),
+                        decoration: probe.gradient
+                            ? const BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [Colors.transparent, Colors.black87],
+                                ),
+                              )
+                            : const BoxDecoration(color: Colors.black54),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
@@ -1858,6 +1862,7 @@ class AllMediaCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
+    final probe = FrameTimingLog.instance.probe.value;
     final item = allMediaItemFor(record, itemIndex);
     final radius = BorderRadius.circular(searchLayout ? 8 : 16);
     final filename = record.files
@@ -1872,12 +1877,13 @@ class AllMediaCard extends StatelessWidget {
       onLongPress: onLongPress,
       child: ClipRRect(
         borderRadius: radius,
+        clipBehavior: probe.clip ? Clip.antiAlias : Clip.none,
         child: AspectRatio(
           aspectRatio: searchLayout ? 1 : aspectRatioFor(item),
           child: Stack(
             fit: StackFit.expand,
             children: [
-              Opacity(
+              if (probe.image) Opacity(
                 opacity: isDeleted ? 0.55 : 1.0,
                 child: HistoryThumb(
                   record: record,

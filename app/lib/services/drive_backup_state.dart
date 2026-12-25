@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../core/dev_log.dart';
+import 'frame_timing_log.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
 import 'live_pairs.dart';
@@ -446,6 +447,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
       : state;
 
   DriveBackupState statusForFile(HistoryRecord record, HistoryFile file) {
+    FrameTimingLog.instance.count('badge_state');
     if (isRestoreWaitingWifi(assetIdForFile(record, file))) {
       return DriveBackupState.waitingWifi;
     }
@@ -582,6 +584,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   DriveBackupState statusForRecord(HistoryRecord record) {
+    FrameTimingLog.instance.count('badge_state');
     final prefix = '${postKey(record.platform, record.postId)}#';
     if (_restoreWifiAssets.any((id) => id.startsWith(prefix))) {
       return DriveBackupState.waitingWifi;
@@ -911,8 +914,13 @@ class DriveBackupCoordinator extends ChangeNotifier {
         status.wifiOnly,
       );
       _remoteMedia = status.remoteMedia;
-      _syncPostNotifiers();
-      _updateQueueSummary();
+      FrameTimingLog.instance
+        ..count('drive_refresh')
+        ..count('badge_state', _postStateNotifiers.length)
+        ..work('drive_sync', () {
+          _syncPostNotifiers();
+          _updateQueueSummary();
+        });
       notifyListeners();
       return true;
     } catch (_) {
@@ -1044,6 +1052,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   }
 
   void _onEvent(DriveUploadEvent event) {
+    FrameTimingLog.instance.count('drive_event');
     if (event.kind == 'delete') {
       unawaited(refresh());
       return;

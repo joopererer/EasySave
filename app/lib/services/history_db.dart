@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/dev_log.dart';
+import 'frame_timing_log.dart';
 import '../core/models.dart';
 import '../core/monotonic_clock.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
@@ -1123,6 +1124,7 @@ class HistoryDb {
   static int _refreshSeq = 0;
 
   static void logRefreshTrigger(String postId, String cause) {
+    FrameTimingLog.instance.count('trigger_$cause');
     DevLog.write(
       'HIST',
       'refresh_trigger post=${DevLog.shortHash(postId)} cause=$cause seq=${++_refreshSeq}',

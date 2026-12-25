@@ -704,6 +704,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Connectivity only changes what the cards say while a batch waits.
     NetworkStatus.instance.addListener(_refreshDownloads);
     // Batches of the other engine only exist as snapshots, so poll them.
+    FrameTimingLog.instance.scene = _perfScene;
+    FrameTimingLog.instance.probe.addListener(_onProbeChanged);
     _downloadPoll = Timer.periodic(
       const Duration(seconds: 3),
       (_) => _refreshDownloads(),
@@ -711,6 +713,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _refreshDownloads();
     unawaited(_attachDbListener());
     _init();
+  }
+
+  void _onProbeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Context of a frame timing report: no post, author or file in it.
+  String _perfScene() {
+    final uploads = DriveBackupCoordinator.instance.queueSummaryNotifier.value;
+    return 'view=${_view.name} layout=${_layout.name} '
+        'active=${widget.isActive} select=$_selectionMode '
+        'scrolling=${LocalThumbnailQueue.instance.isScrollActive} '
+        'downloads=${_unfinishedCount.value} uploads=${uploads.activeCount} '
+        'records=${_records.length}';
   }
 
   HistoryDb? _listenedDb;
@@ -730,6 +746,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Gallery scans and file repairs update file-location metadata on existing
     // records; reloading the whole page per scanned post would storm the DB.
     if (reason.startsWith('gallery scan') || reason.startsWith('file repair')) {
+      FrameTimingLog.instance.count('notify_skipped');
       return;
     }
     if (!_searchOpen && (reason.endsWith(' tag') || reason.endsWith(' tags'))) {
@@ -886,6 +903,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    FrameTimingLog.instance.probe.removeListener(_onProbeChanged);
+    if (FrameTimingLog.instance.scene == _perfScene) {
+      FrameTimingLog.instance.scene = null;
+    }
     SelectionBarStyleController.notifier.removeListener(_selectionStyleChanged);
     _highlightTimer?.cancel();
     _historyRefresh.dispose();
@@ -979,7 +1000,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   void _onLocatorChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    FrameTimingLog.instance.count('page_rebuild_locator');
+    setState(() {});
   }
 
   Future<void> _initPermissionsAndLoad() async {
@@ -1034,7 +1057,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       } finally {
         ThumbnailDiagnostics.instance.endHeavyOp();
       }
-      if (mounted) setState(() {});
+      if (mounted) {
+        FrameTimingLog.instance.count('page_rebuild_media');
+        setState(() {});
+      }
     }
   });
 
@@ -1069,7 +1095,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ids: _suppressedIds(readStartedAt),
               postKeys: _suppressedPostKeys(readStartedAt),
             );
-      _applyRecords(newRecords);
+      FrameTimingLog.instance.work(
+        'apply_records',
+        () => _applyRecords(newRecords),
+      );
       if (!_searchOpen && !_requestedInitialTags) {
         _requestedInitialTags = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1201,6 +1230,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // edge is held where it is (v1.11 batch 3). A read that changes nothing
     // restores the same offset, so pull-to-refresh is unchanged.
     final anchor = _captureAnchor();
+    FrameTimingLog.instance.count('page_rebuild_records');
     setState(() {
       _markHiddenModesPending();
       _records = newRecords;
@@ -3402,15 +3432,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 _permissionBanners(),
                 _videoBackfillHintBanner(),
               ],
-              if (preserveFilters)
-                ExcludeSemantics(
-                  excluding: _selectionMode,
-                  child: IgnorePointer(
-                    ignoring: _selectionMode,
-                    child: Column(
+              if (preserveFilters) ...[
+                if (_searchOpen) _inertWhileSelecting(_searchField()),
+                // The two queue buttons in this row keep working.
+                _viewSwitcher(),
+                _inertWhileSelecting(
+                  Column(
                       children: [
-                        if (_searchOpen) _searchField(),
-                        _viewSwitcher(),
                         if (!_searchOpen)
                           ValueListenableBuilder<UnfinishedDownloads>(
                             valueListenable: DownloadManager.instance.unfinishedDownloads,
@@ -3431,9 +3459,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                           ),
                         _activeFilterBar(),
                       ],
-                    ),
                   ),
                 ),
+              ],
               Expanded(
                 child: Stack(
                   key: _selectionViewportKey,
@@ -4112,6 +4140,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) => probe.firstFrame());
   }
 
+  /// Filters would change the list under the selection, so they are shown but
+  /// do nothing until the selection ends.
+  Widget _inertWhileSelecting(Widget child) => ExcludeSemantics(
+    excluding: _selectionMode,
+    child: IgnorePointer(ignoring: _selectionMode, child: child),
+  );
+
   Widget _viewSwitcher() {
     final segments = <(HistoryView, String)>[
       (HistoryView.posts, _searchOpen ? '帖子列表' : '帖子'),
@@ -4137,7 +4172,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 ),
               ),
             ),
-          Container(
+          _inertWhileSelecting(Container(
             padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(
               color: SecondaryBg.beige(context),
@@ -4191,7 +4226,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   ),
               ],
             ),
-          ),
+          )),
           if (!_searchOpen) ...[
             const Spacer(),
             _uploadQueueButton(),
@@ -4806,7 +4841,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return _modeSubtrees[view]!;
   }
 
-  Widget _buildModeView(HistoryView view) {
+  Widget _buildModeView(HistoryView view) =>
+      FrameTimingLog.instance.work('grid_build', () => _buildGridOf(view));
+
+  Widget _buildGridOf(HistoryView view) {
     FrameTimingLog.instance.gridBuilt();
     final controller = _modeScroll.putIfAbsent(
       view,
