@@ -190,7 +190,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       // early-return when the subscription is still alive.
       unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
       DownloadManager.instance.ensureTransferEventsSubscribed();
-      DownloadManager.instance.reconcile();
+      unawaited(
+        DownloadManager.instance.reconcile().then(
+          (_) => DownloadManager.instance.adoptFinishedTransfers(),
+        ),
+      );
       // Check Drive changes when the app returns to the foreground.
       unawaited(_reconcileDriveOnResume());
       // Also re-check the parser channel: updates are only fetched in the

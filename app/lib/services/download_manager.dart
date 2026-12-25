@@ -412,6 +412,7 @@ List<DownloadBatch> mergeBatchViews(
   for (final b in own) {
     if (b.usesNewTransferPipeline) {
       final existing = byId[b.batchId];
+      if (existing != null) b.adoptSettlement(existing);
       if (existing == null || b.updatedAt >= existing.updatedAt) {
         byId[b.batchId] = b;
       }
@@ -521,6 +522,27 @@ class DownloadJob {
   JobState state = JobState.queued;
   double progress = 0;
   int attempts = 0;
+
+  /// Copy the final result the other engine recorded for the same file.
+  void adoptOutcome(DownloadJob other) {
+    state = other.state;
+    saved = other.saved;
+    transferJobId = other.transferJobId ?? transferJobId;
+    transferState = other.transferState;
+    mediaId = other.mediaId;
+    savedTitle = other.savedTitle;
+    relativePath = other.relativePath;
+    md5 = other.md5;
+    fileBytes = other.fileBytes ?? fileBytes;
+    assetId = other.assetId ?? assetId;
+    candidateIndex = other.candidateIndex;
+    progress = other.state == JobState.done ? 1.0 : other.progress;
+    error = other.error;
+    errorCode = other.errorCode;
+    userPaused = false;
+    isFinishing = false;
+    savingPhase = null;
+  }
 
   /// Index into [urls] of the candidate being tried. Unlike [attempts], this
   /// advances only to a *different* candidate: a backoff retry of the same
@@ -957,6 +979,41 @@ class DownloadBatch {
   /// Epoch ms when this batch's history was permanently settled. Once non-null,
   /// startup reconciliation and `settle_repair` never re-process this batch.
   int? settledAt;
+
+  /// This engine deliberately took the settlement back (a retry, or a history
+  /// write that failed). Only in memory: until the batch settles again, a stored
+  /// settlement is the outdated one and must not be adopted.
+  bool settlementReopened = false;
+
+  /// A transfer batch another engine may already have settled.
+  bool get mayBeSettledElsewhere =>
+      usesNewTransferPipeline && settledAt == null && !settlementReopened;
+
+  /// Take over the settlement [stored] carries. Both engines hold a copy of a
+  /// transfer batch, and only the one that won the history claim records it.
+  bool adoptSettlement(DownloadBatch stored) {
+    if (!mayBeSettledElsewhere ||
+        stored.batchId != batchId ||
+        !stored.usesNewTransferPipeline ||
+        !stored.historyWritten ||
+        stored.settledAt == null) {
+      return false;
+    }
+    final byKey = {for (final j in stored.jobs) j.key: j};
+    for (final job in jobs) {
+      final other = byKey[job.key];
+      if (other == null || !other.isTerminal) continue;
+      if (job.state == JobState.done && job.saved) continue;
+      job.adoptOutcome(other);
+    }
+    historyWritten = true;
+    settledBy = stored.settledBy;
+    settledAt = stored.settledAt;
+    pendingTags = stored.pendingTags;
+    tagWriteFailed = stored.tagWriteFailed;
+    skippedTags = stored.skippedTags;
+    return true;
+  }
 
   /// Last time the owner wrote this snapshot. The owner refreshes it with a
   /// heartbeat, so a stale value means "the owning engine is gone" and lets
@@ -1533,6 +1590,13 @@ Future<void> writeBatchHistory(
           platform: batch.platform,
         );
         if (existing != null && existing.files.isNotEmpty) {
+          unawaited(
+            DevLog.write(
+              DownloadManager.logTag,
+              'history write skipped post=${DevLog.shortHash(batch.postId)} '
+              'reason=recovery_found_no_file kept=${existing.files.length}',
+            ),
+          );
           return;
         }
       }
@@ -1857,6 +1921,7 @@ class DownloadManager extends ChangeNotifier {
     _networkWaits.clear();
     _inFlightResumes.clear();
     _batches.clear();
+    _foreignSettlements.clear();
     notifyListeners();
   }
 
@@ -1975,7 +2040,11 @@ class DownloadManager extends ChangeNotifier {
       unawaited(_resumeWaitingJobs());
       if (owner == DownloadBatch.sourceMain) {
         _subscribeTransferEvents();
-        unawaited(reconcileTransferHistoryPending());
+        unawaited(
+          reconcileTransferHistoryPending().then(
+            (_) => adoptFinishedTransfers(),
+          ),
+        );
         unawaited(_refreshDriveRestoreState());
         unawaited(_cleanOrphanTransferParts());
       }
@@ -5527,6 +5596,7 @@ class DownloadManager extends ChangeNotifier {
           batch.historyWritten = false;
           batch.settledBy = null;
           batch.settledAt = null;
+          batch.settlementReopened = true;
 
           // Store assetId for reuse
           job.assetId = outcome.reusedAssetId ?? writtenAssetId;
@@ -5591,10 +5661,7 @@ class DownloadManager extends ChangeNotifier {
         ..error = null
         ..errorCode = null
         ..progress = 1;
-      batch.historyWritten = false;
-      batch.settledBy = null;
-      batch.settledAt = null;
-      _settledBatchIds.remove(batch.batchId);
+      _reopenSettlement(batch);
       await _persist(batch);
       notifyListeners();
       await _afterTerminal(
@@ -6685,6 +6752,10 @@ class DownloadManager extends ChangeNotifier {
         !_settledBatchIds.add(batch.batchId)) {
       return;
     }
+    if (await _alreadySettledElsewhere(batch, recovered: recovered)) {
+      await _finishForeignSettlement(batch, trigger: transferTrigger);
+      return;
+    }
 
     final filesCount = batch.jobs.where((j) => j.saved).length;
     final finalReason =
@@ -6773,10 +6844,12 @@ class DownloadManager extends ChangeNotifier {
         _settledBatchIds.remove(batch.batchId);
         batch.historyWritten = false;
         batch.settledAt = null;
+        batch.settlementReopened = true;
         await _persist(batch);
         _scheduleHistoryRetry(batch);
         return;
       }
+      batch.settlementReopened = false;
       final hadTags = batch.pendingTags.order.isNotEmpty;
       await batch.settleTags();
       if (hadTags) {
@@ -6899,6 +6972,92 @@ class DownloadManager extends ChangeNotifier {
     await _forgetSupersededFailureBatches(batch);
   }
 
+  /// Whether another engine finished [batch] and wrote its history.
+  ///
+  /// The native claim cannot answer this: it lives in memory and expires after
+  /// a minute, so it only separates two engines finishing at the same moment.
+  /// The stored snapshot is the regular proof. A snapshot this engine had
+  /// overwritten with its own older copy no longer carries it; then a history
+  /// record that already links every saved file answers for a recovery.
+  Future<bool> _alreadySettledElsewhere(
+    DownloadBatch batch, {
+    required bool recovered,
+  }) async {
+    if (!batch.mayBeSettledElsewhere || batch.historyWritten) return false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final stored = _decodeBatch(prefs.getString(_batchKey(batch.batchId)));
+      if (stored != null && batch.adoptSettlement(stored)) return true;
+    } catch (_) {
+      // The history record below can still answer.
+    }
+    if (!recovered) return false;
+    final ids = <String>{};
+    for (final job in batch.jobs) {
+      if (job.state != JobState.done) continue;
+      final id = job.mediaId?.trim() ?? '';
+      if (id.isEmpty) return false;
+      ids.add(id);
+    }
+    if (ids.isEmpty) return false;
+    try {
+      final db = await HistoryDb.instance();
+      final record = await db.getByPostId(
+        batch.postId,
+        platform: batch.platform,
+      );
+      if (record == null ||
+          record.isDeleted ||
+          (record.downloadError != null) != (batch.failedCount > 0)) {
+        return false;
+      }
+      final linked = {for (final f in record.files) f.mediaId};
+      if (!linked.containsAll(ids)) return false;
+    } catch (_) {
+      return false;
+    }
+    batch.historyWritten = true;
+    batch.settledAt = DateTime.now().millisecondsSinceEpoch;
+    await batch.settleTags();
+    return true;
+  }
+
+  /// Show a batch the other engine settled as finished, without a second
+  /// history write, claim, acknowledgement or backup.
+  Future<void> _finishForeignSettlement(
+    DownloadBatch batch, {
+    required String trigger,
+  }) async {
+    _foreignSettlements.add(batch.batchId);
+    unawaited(
+      DevLog.write(
+        logTag,
+        'batch_settle_skipped id=${batch.batchId} by=$owner '
+        'trigger=$trigger reason=already_settled',
+      ),
+    );
+    await DownloadClaims.release(batch.batchId);
+    await _persist(batch);
+    notifyListeners();
+    unawaited(_refreshNotification(batch, forceCancel: true));
+    unawaited(_onClaimLostRefresh(batch));
+  }
+
+  /// Batches this engine found settled by the other one.
+  final Set<String> _foreignSettlements = <String>{};
+
+  static DownloadBatch? _decodeBatch(String? raw) {
+    if (raw == null) return null;
+    try {
+      return DownloadBatch.fromJson(
+        (jsonDecode(raw) as Map).cast<String, Object?>(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// A retry runs in a fresh flow, so an older batch of the same post can still
   /// sit in the snapshot index with its failed jobs. Those stale failures kept
   /// the failure strip on the history card and at the top of the preview page
@@ -6976,6 +7135,7 @@ class DownloadManager extends ChangeNotifier {
     batch.historyWritten = false;
     batch.settledBy = null;
     batch.settledAt = null;
+    batch.settlementReopened = true;
   }
 
   /// Manual per-row retry: re-parse the post first so 403/expired CDN links
@@ -8086,6 +8246,14 @@ class DownloadManager extends ChangeNotifier {
             j.error = null;
           }
         }
+        if (batch.usesNewTransferPipeline &&
+            await _alreadySettledElsewhere(batch, recovered: true)) {
+          _batches[batch.batchId] = batch;
+          _settledBatchIds.add(batch.batchId);
+          await _finishForeignSettlement(batch, trigger: 'settle_repair');
+          repaired = true;
+          continue;
+        }
         final filesCount = batch.jobs.where((j) => j.saved).length;
         unawaited(
           DevLog.write(
@@ -8159,6 +8327,9 @@ class DownloadManager extends ChangeNotifier {
           final existing = _batches[batchId];
           if (existing == null || existing.isTerminal) {
             _batches[batchId] = batch;
+          } else if (existing.adoptSettlement(batch)) {
+            // The other engine finished it while this copy missed the events.
+            changed = true;
           }
           continue;
         }
@@ -8423,6 +8594,13 @@ class DownloadManager extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
       if (prefs.getBool('$_dismissedPrefix${batch.batchId}') == true) return;
+      // Every engine writes its own copy of a transfer batch. One that missed
+      // the end must not erase the settlement the other engine recorded: that
+      // made the next start settle the batch a second time.
+      if (batch.mayBeSettledElsewhere) {
+        final stored = _decodeBatch(prefs.getString(_batchKey(batch.batchId)));
+        if (stored != null) batch.adoptSettlement(stored);
+      }
       await prefs.setString(
         _batchKey(batch.batchId),
         jsonEncode(batch.toJson()),
@@ -8561,6 +8739,32 @@ class DownloadManager extends ChangeNotifier {
       }
     }
     return null;
+  }
+
+  /// The other engine enqueues a batch file by file. A copy loaded in between
+  /// knows the later files without their transfer id, so their events matched
+  /// nothing and they stayed 排队中 for good. The id is derived from the job
+  /// key, which is enough to recognise them.
+  (DownloadBatch, DownloadJob)? _bindTransferJob(String transferJobId) {
+    for (final batch in _batches.values) {
+      if (!batch.usesNewTransferPipeline) continue;
+      for (final job in batch.jobs) {
+        if (job.transferJobId?.isNotEmpty == true ||
+            !_isTransferIdOf(job, transferJobId)) {
+          continue;
+        }
+        job.transferJobId = transferJobId;
+        return (batch, job);
+      }
+    }
+    return null;
+  }
+
+  static bool _isTransferIdOf(DownloadJob job, String transferJobId) {
+    final base = 'xfer_${job.key}';
+    if (transferJobId == base) return true;
+    return transferJobId.startsWith('${base}_c') &&
+        int.tryParse(transferJobId.substring(base.length + 2)) != null;
   }
 
   @visibleForTesting
@@ -9149,6 +9353,8 @@ class DownloadManager extends ChangeNotifier {
   Future<void> _reloadMissingBatchesFromPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      // The batch was written by the other engine, so the cache is outdated.
+      await prefs.reload();
       for (final id
           in prefs.getStringList(_batchIndexKey) ?? const <String>[]) {
         if (_batches.containsKey(id)) continue;
@@ -9182,7 +9388,8 @@ class DownloadManager extends ChangeNotifier {
     var found = _findTransferJob(event.jobId);
     if (found == null) {
       await _reloadMissingBatchesFromPrefs();
-      found = _findTransferJob(event.jobId);
+      found = _findTransferJob(event.jobId) ??
+          _bindTransferJob(event.jobId);
     }
     if (found == null) return;
     final (batch, job) = found;
@@ -9633,6 +9840,77 @@ class DownloadManager extends ChangeNotifier {
   Future<void> syncTransferBatchesFromSnapshotForTesting() =>
       _syncTransferBatchesFromSnapshot();
 
+  /// Current state of one transfer. `known` is false when the service did not
+  /// answer, which says nothing about the job.
+  Future<({bool known, TransferJobSnapshot? job})> _transferJobNow(
+    String transferJobId,
+  ) async {
+    try {
+      final jobs = await _transferClient.snapshot();
+      return (
+        known: true,
+        job: jobs.where((s) => s.jobId == transferJobId).firstOrNull,
+      );
+    } catch (_) {
+      return (known: false, job: null);
+    }
+  }
+
+  /// Bring this engine's unfinished copies up to date with files the service
+  /// already finished. It only ever completes jobs: nothing is enqueued and
+  /// nothing is marked interrupted, because the batch may still belong to an
+  /// engine that is working on it.
+  Future<void> adoptFinishedTransfers() async {
+    final open = _batches.values
+        .where((b) => b.usesNewTransferPipeline && !b.isTerminal)
+        .toList();
+    if (open.isEmpty) return;
+    try {
+      final done = [
+        for (final s in await _transferClient.snapshot())
+          if (s.state == 'done' && (s.mediaId?.trim().isNotEmpty ?? false)) s,
+      ];
+      var changed = false;
+      for (final batch in open) {
+        var batchChanged = false;
+        for (final job in batch.jobs) {
+          if (job.isTerminal || _enqueuingTransferJobs.contains(job.key)) {
+            continue;
+          }
+          final id = job.transferJobId ?? '';
+          final snap = done
+              .where(
+                (s) => id.isNotEmpty
+                    ? s.jobId == id
+                    : s.batchId == batch.batchId &&
+                          _isTransferIdOf(job, s.jobId),
+              )
+              .firstOrNull;
+          if (snap == null) continue;
+          job.transferJobId = snap.jobId;
+          _applyTransferSnapshotToJob(job, snap);
+          batchChanged = true;
+        }
+        if (!batchChanged) continue;
+        changed = true;
+        await _persist(batch);
+        if (batch.isTerminal &&
+            !batch.historyWritten &&
+            _allTransferDoneJobsHaveMediaId(batch)) {
+          await _afterTerminal(
+            batch,
+            recovered: true,
+            fromTransferPipeline: true,
+            transferTrigger: 'snapshot',
+          );
+        }
+      }
+      if (changed) notifyListeners();
+    } catch (_) {
+      // Best effort: the next resume or start tries again.
+    }
+  }
+
   Future<void> _syncTransferBatchesFromSnapshot() async {
     try {
       final snapshots = await _transferClient.snapshot();
@@ -9696,6 +9974,29 @@ class DownloadManager extends ChangeNotifier {
             changed = true;
             continue;
           }
+          // The list above was read before this loop awaited anything, so a
+          // file enqueued since then looks missing. Ask again before acting:
+          // enqueueing a finishing file again is rejected by the service and
+          // leaves this copy on 排队中.
+          final fresh = await _transferJobNow(tId);
+          if (!fresh.known) continue;
+          if (_enqueuingTransferJobs.contains(job.key) ||
+              job.transferJobId != tId ||
+              job.state == JobState.canceled ||
+              (job.state == JobState.done && job.saved)) {
+            continue;
+          }
+          if (fresh.job != null) {
+            await DevLog.write(
+              'V16DL',
+              'transfer_snapshot_missing batch=${batch.batchId} job=$tId '
+                  'state=${fresh.job!.state} action=resynced',
+            );
+            _applyTransferSnapshotToJob(job, fresh.job!);
+            batchChanged = true;
+            changed = true;
+            continue;
+          }
           // 快照中找不到该任务：绝不可视为完成
           final partBytes = await _transferPartBytes(tId);
           if (partBytes > 0) {
@@ -9710,6 +10011,12 @@ class DownloadManager extends ChangeNotifier {
                 job,
                 initialBytesRead: partBytes,
               );
+              // The other engine may have been faster: show what the service
+              // really holds, not the queued state assumed above.
+              final now = await _transferJobNow(job.transferJobId ?? tId);
+              if (now.job != null && !(job.state == JobState.done && job.saved)) {
+                _applyTransferSnapshotToJob(job, now.job!);
+              }
             } catch (_) {
               job.state = JobState.failed;
               job.transferState = 'failed';
@@ -9985,14 +10292,19 @@ class DownloadManager extends ChangeNotifier {
             _applyTransferSnapshotToJob(job, snap);
           }
         }
-        if (batch.isTerminal && !batch.historyWritten) {
+        final owesHistory = batch.isTerminal && !batch.historyWritten;
+        if (owesHistory) {
           await _afterTerminal(
             batch,
             recovered: true,
             fromTransferPipeline: true,
             transferTrigger: 'startup_pending',
           );
-        } else if (batch.historyWritten) {
+        }
+        // A settlement of the other engine is only acknowledged here, when its
+        // files are still pending.
+        if (batch.historyWritten &&
+            (!owesHistory || _foreignSettlements.contains(batch.batchId))) {
           if (!batch.tagWriteFailed && batch.pendingTags.order.isNotEmpty) {
             await batch.settleTags();
             await _persist(batch);

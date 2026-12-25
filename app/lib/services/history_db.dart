@@ -1913,8 +1913,12 @@ class HistoryDb {
         for (final f in carried) {
           final key = '${f.itemIndex}_${f.isImage}';
           carriedKeys.add(key);
-          // The same physical album file written again is not a new file.
-          if (f.mediaId != null && recordByMediaId.containsKey(f.mediaId)) {
+          // The same physical album file written again is not a new file. A
+          // recovery write decides row by row below and often keeps the stored
+          // row, so dropping it here would lose the file altogether.
+          if (!isRecovery &&
+              f.mediaId != null &&
+              recordByMediaId.containsKey(f.mediaId)) {
             continue;
           }
           fileMap[key] = f;
@@ -1930,6 +1934,22 @@ class HistoryDb {
             final incomingValid =
                 incomingId.isNotEmpty &&
                 (presenceProbe == null || validMediaIds.contains(incomingId));
+            // One album file belongs to one row. Only an unconfirmed row gives
+            // its file up to the item the recovery proved.
+            final holder = incomingId.isEmpty
+                ? null
+                : fileMap.entries
+                      .where(
+                        (e) => e.key != key && e.value.mediaId == incomingId,
+                      )
+                      .firstOrNull;
+            if (holder != null) {
+              final status = holder.value.status;
+              final unconfirmed =
+                  status == FileStatus.unknown || status == FileStatus.notFound;
+              if (cur != null || !unconfirmed || !incomingValid) continue;
+              fileMap.remove(holder.key);
+            }
             if (cur != null) {
               if (cur.status == FileStatus.cloudOnly ||
                   cur.status == FileStatus.deleted) {
@@ -1965,7 +1985,25 @@ class HistoryDb {
           });
         // An inferred 0-based row can already be stored next to the 1-based row
         // written with the real provenance; collapse them before persisting.
-        final mergedFiles = repairHistoryFiles(sortedFiles) ?? sortedFiles;
+        var mergedFiles = repairHistoryFiles(sortedFiles) ?? sortedFiles;
+        if (isRecovery && !existing.isDeleted) {
+          // Recovery may confirm or add files, never forget one. A deleted
+          // record is left alone: its rows are not carried on purpose.
+          final stored = repairHistoryFiles(existing.files) ?? existing.files;
+          if (mergedFiles.length < stored.length ||
+              mergedFiles.where(isSavedHistoryFile).length <
+                  stored.where(isSavedHistoryFile).length) {
+            DevLog.write(
+              'HIST',
+              'file rows kept source=$source '
+                  'post=${DevLog.shortHash(record.postId)} '
+                  'reason=recovery_would_shrink stored=${stored.length} '
+                  'proposed=${mergedFiles.length}',
+              level: DevLogLevel.warn,
+            );
+            mergedFiles = stored;
+          }
+        }
         validateHistoryFiles(mergedFiles);
         // Diagnostics: how many rows the existing record contributed to this
         // write and how many unconfirmed rows were left out.
@@ -2332,6 +2370,80 @@ class HistoryDb {
         _knownRecords.remove(observed.postKey);
         notifyChanged('release album absence');
       }
+    });
+  }
+
+  /// Whether [record] exists but knows no file at all. Rows the user deleted,
+  /// freed to the cloud or lost from the album are knowledge, so a post holding
+  /// one of those is not affected.
+  static bool lacksFileRows(HistoryRecord record) =>
+      !record.isDeleted &&
+      record.files.every(
+        (f) =>
+            f.status == FileStatus.unknown &&
+            (f.mediaId?.isEmpty ?? true) &&
+            (f.assetId?.isEmpty ?? true),
+      );
+
+  /// Visible posts whose file rows are missing, see [lacksFileRows].
+  Future<List<HistoryRecord>> recordsWithoutFiles() async {
+    final rows = await _db.query(
+      'history_records',
+      where: 'is_deleted = 0 AND file_count = 0',
+    );
+    return rows.map(HistoryRecord.fromMap).where(lacksFileRows).toList();
+  }
+
+  /// Link album [files] to a post that lost its rows (v1.19.1). The row is read
+  /// again inside the transaction, so a download, a deletion or a restore that
+  /// finished during the album scan wins and nothing is written.
+  Future<bool> relinkMissingFiles(int id, List<HistoryFile> files) async {
+    if (files.isEmpty) return false;
+    return withPostLock(id, () async {
+      final result = await _writeTransaction((txn) async {
+        final rows = await txn.query(
+          'history_records',
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) return null;
+        final current = HistoryRecord.fromMap(rows.single);
+        if (!lacksFileRows(current)) return null;
+        final linked = [...files]
+          ..sort((a, b) {
+            final cmp = a.itemIndex.compareTo(b.itemIndex);
+            return cmp != 0
+                ? cmp
+                : (a.isImage ? 0 : 1).compareTo(b.isImage ? 0 : 1);
+          });
+        validateHistoryFiles(linked);
+        await txn.update(
+          'history_records',
+          {
+            'files_json': jsonEncode([for (final f in linked) f.toMap()]),
+            'file_count': linked.where(isSavedHistoryFile).length,
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        return (postId: current.postId, old: current.files, files: linked);
+      });
+      if (result == null) return false;
+      _knownRecords.removeWhere((_, record) => record.id == id);
+      _notifyFileMediaIdsRewritten(
+        oldFiles: result.old,
+        newFiles: result.files,
+      );
+      final post = DevLog.shortHash(result.postId);
+      DevLog.write(
+        'HIST',
+        'file rows written source=startup-relink post=$post '
+            'count=${result.files.length}',
+      );
+      logRefreshTrigger(result.postId, 'notify-upsert');
+      notifyChanged('startup relink post=$post');
+      return true;
     });
   }
 
