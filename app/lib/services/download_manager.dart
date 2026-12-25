@@ -1801,11 +1801,22 @@ class DownloadManager extends ChangeNotifier {
       if (!b.isTerminal) b,
   ];
 
+  /// Finished batches decoded for a caller with `reuseFinished`, with the
+  /// stored text they came from.
+  final Map<String, ({String raw, DownloadBatch batch})> _finishedSnapshots =
+      {};
+
   /// Every batch this engine knows about merged with the snapshots of the
   /// other engine (SharedPreferences are shared), newest first. A batch that
   /// the other engine is running only exists as a snapshot here.
   /// [readOnly] leaves the stored snapshots alone.
-  Future<List<DownloadBatch>> liveBatches({bool readOnly = false}) async {
+  /// [reuseFinished] hands out the same object again for a batch that finished
+  /// without a failure and whose snapshot did not change. Only for callers that
+  /// leave finished batches alone.
+  Future<List<DownloadBatch>> liveBatches({
+    bool readOnly = false,
+    bool reuseFinished = false,
+  }) async {
     final snapshots = <DownloadBatch>[];
     final dismissed = <String>{};
     try {
@@ -1820,24 +1831,41 @@ class DownloadManager extends ChangeNotifier {
       _batches.removeWhere(
         (id, batch) => dismissed.contains(id) && batch.isTerminal,
       );
-      for (final id in prefs.getStringList(_batchIndexKey) ?? const []) {
-        if (dismissed.contains(id)) continue;
-        final raw = prefs.getString(_batchKey(id));
-        if (raw == null) continue;
-        try {
-          snapshots.add(
-            DownloadBatch.fromJson(
+      final ids = prefs.getStringList(_batchIndexKey) ?? const <String>[];
+      var decoded = 0;
+      FrameTimingLog.instance.work('batch_parse', () {
+        for (final id in ids) {
+          if (dismissed.contains(id)) continue;
+          final raw = prefs.getString(_batchKey(id));
+          if (raw == null) continue;
+          final kept = reuseFinished ? _finishedSnapshots[id] : null;
+          if (kept != null && kept.raw == raw) {
+            snapshots.add(kept.batch);
+            continue;
+          }
+          decoded++;
+          try {
+            final batch = DownloadBatch.fromJson(
               (jsonDecode(raw) as Map).cast<String, Object?>(),
-            ),
-          );
-        } catch (_) {
-          // Skip a corrupt snapshot.
+            );
+            snapshots.add(batch);
+            if (reuseFinished && batch.isTerminal && batch.failedCount == 0) {
+              _finishedSnapshots[id] = (raw: raw, batch: batch);
+            }
+          } catch (_) {
+            // Skip a corrupt snapshot.
+          }
         }
+      });
+      if (reuseFinished) {
+        _finishedSnapshots.removeWhere((id, _) => !ids.contains(id));
       }
+      FrameTimingLog.instance
+        ..count('batch_calls')
+        ..count('batch_reads', decoded);
     } catch (_) {
       // Fall back to the in-memory batches below.
     }
-    FrameTimingLog.instance.count('batch_reads', snapshots.length);
     final merged = mergeBatchViews(_batches.values, snapshots);
     final saved = <String, DownloadJob>{
       for (final b in merged)
@@ -1923,6 +1951,7 @@ class DownloadManager extends ChangeNotifier {
     _networkWaits.clear();
     _inFlightResumes.clear();
     _batches.clear();
+    _finishedSnapshots.clear();
     _foreignSettlements.clear();
     notifyListeners();
   }

@@ -173,6 +173,25 @@ bool sameCardHeights(HistoryRecord a, HistoryRecord b) {
       );
 }
 
+/// [read] with the object from [shown] in place of every record whose content
+/// did not change. What was worked out from a record (its parsed items, its
+/// entries) is kept per object, so an unchanged post costs nothing again.
+List<HistoryRecord> keepUnchangedRecords(
+  List<HistoryRecord> shown,
+  List<HistoryRecord> read,
+) {
+  if (shown.isEmpty) return read;
+  final byKey = {for (final r in shown) (r.platform, r.postId): r};
+  return [
+    for (final record in read)
+      if (byKey[(record.platform, record.postId)] case final old?
+          when old.sameContent(record))
+        old
+      else
+        record,
+  ];
+}
+
 /// The media item an [AllMediaCard] shows for [itemIndex].
 MediaItem? allMediaItemFor(HistoryRecord record, int itemIndex) =>
     (_allMediaItems[record] ??= {}).putIfAbsent(

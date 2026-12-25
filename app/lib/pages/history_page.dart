@@ -7,7 +7,6 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -699,7 +698,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     GalleryLocatorService.instance.addListener(_onLocatorChanged);
     HostBridge.historyRevision.addListener(_onHostHistoryChanged);
     DriveBackupCoordinator.instance.addListener(_onBackupStateChanged);
-    DownloadManager.instance.addListener(_refreshDownloads);
+    DownloadManager.instance.addListener(_downloadRefresh.request);
     unawaited(DriveBackupCoordinator.instance.ensureInitialized());
     // Connectivity only changes what the cards say while a batch waits.
     NetworkStatus.instance.addListener(_refreshDownloads);
@@ -752,11 +751,32 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (!_searchOpen && (reason.endsWith(' tag') || reason.endsWith(' tags'))) {
       unawaited(_refreshSearchTags());
     }
-    unawaited(_reload());
+    // The delete of this page reads the history itself once it is done.
+    if (_deletingRecords) return;
+    _changeRefresh.request();
   }
+
+  bool _deletingRecords = false;
+
+  /// History changes that arrive close together (a download that writes several
+  /// posts, a backup that settles file by file) are read once.
+  late final RefreshCoalescer _changeRefresh = RefreshCoalescer(
+    () => unawaited(_reload()),
+    quiet: const Duration(milliseconds: 400),
+    maxWait: const Duration(seconds: 1),
+  );
+
+  /// A running download reports many times a second; the cards follow at most
+  /// about three times a second.
+  late final RefreshCoalescer _downloadRefresh = RefreshCoalescer(
+    () => unawaited(_refreshDownloads()),
+    quiet: const Duration(milliseconds: 300),
+    maxWait: const Duration(milliseconds: 300),
+  );
 
   Timer? _downloadPoll;
   bool _refreshingDownloads = false;
+  bool _refreshDownloadsAgain = false;
 
   /// postId -> unfinished batch, for the pause / cancel controls on a card.
   Map<String, DownloadBatch> _downloadBatches = const {};
@@ -851,12 +871,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshDownloads() async {
-    if (_refreshingDownloads || !mounted) return;
+    if (!mounted) return;
+    if (_refreshingDownloads) {
+      _refreshDownloadsAgain = true;
+      return;
+    }
     _refreshingDownloads = true;
+    _refreshDownloadsAgain = false;
+    _downloadRefresh.covered();
     try {
-      final all = await DownloadManager.instance.liveBatches().timeout(
-        const Duration(seconds: 2),
-      );
+      final all = await DownloadManager.instance
+          .liveBatches(reuseFinished: true)
+          .timeout(const Duration(seconds: 2));
       if (!mounted) return;
       final unfinished = [
         for (final b in all)
@@ -885,6 +911,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       // Progress display is best effort.
     } finally {
       _refreshingDownloads = false;
+      if (_refreshDownloadsAgain && mounted) _downloadRefresh.request();
     }
   }
 
@@ -910,6 +937,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     SelectionBarStyleController.notifier.removeListener(_selectionStyleChanged);
     _highlightTimer?.cancel();
     _historyRefresh.dispose();
+    _changeRefresh.dispose();
+    _downloadRefresh.dispose();
     _modeSwitch?.dispose();
     for (final controller in _modeScroll.values) {
       controller.dispose();
@@ -920,7 +949,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     DriveBackupCoordinator.instance.removeListener(_onBackupStateChanged);
     _listenedDb?.removeListener(_onDbChanged);
     _listenedDb = null;
-    DownloadManager.instance.removeListener(_refreshDownloads);
+    DownloadManager.instance.removeListener(_downloadRefresh.request);
     NetworkStatus.instance.removeListener(_refreshDownloads);
     _downloadPoll?.cancel();
     _structuralTimer?.cancel();
@@ -941,7 +970,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   // the new records show up without a manual refresh.
   void _onHostHistoryChanged() {
     if (!mounted) return;
-    unawaited(_reload());
+    _changeRefresh.request();
   }
 
   void _onBackupStateChanged() {
@@ -1046,7 +1075,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   final _historyRefresh = HistoryRefreshController();
-  Future<void> _reload() => _historyRefresh.refresh(_reloadRecords, () async {
+  Future<void> _reload() {
+    _changeRefresh.covered();
+    return _historyRefresh.refresh(_reloadRecords, _reloadMedia);
+  }
+
+  /// The day the page was last built for; the date groups depend on it.
+  DateTime? _builtDay;
+
+  Future<void> _reloadMedia() async {
     final locator = GalleryLocatorService.instance;
     if (locator.hasAccess) {
       await LocalThumbnailQueue.instance.waitUntilIdleForHeavyOp();
@@ -1057,12 +1094,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       } finally {
         ThumbnailDiagnostics.instance.endHeavyOp();
       }
-      if (mounted) {
+      // Media found by the lookup is reported by the locator, which rebuilds
+      // the page. Without any, only a new day changes what the page shows.
+      if (mounted && _builtDay != DateUtils.dateOnly(DateTime.now())) {
         FrameTimingLog.instance.count('page_rebuild_media');
         setState(() {});
       }
     }
-  });
+  }
 
   Future<void> _reloadRecords() async {
     if (!mounted) return;
@@ -1126,9 +1165,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Applies a read. A post added, removed, moved or shown at another height
   /// is structural and rebuilds the grid, at most once per [_structuralWindow]; a change to
   /// existing records only rebuilds the cards whose post changed.
-  void _applyRecords(List<HistoryRecord> newRecords) {
+  void _applyRecords(List<HistoryRecord> read) {
     if (!mounted) return;
     final old = _records;
+    final newRecords = keepUnchangedRecords(old, read);
     var structural = old.length != newRecords.length;
     if (!structural) {
       for (var i = 0; i < old.length; i++) {
@@ -1174,19 +1214,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     for (final record in records) {
       final notifier = _recordStateOf(record);
       final current = notifier.value;
-      if (!identical(current, record) &&
-          !mapEquals(current.toMap(), record.toMap())) {
-        notifier.value = record;
-      }
+      if (!current.sameContent(record)) notifier.value = record;
     }
   }
 
   void _updateItemCount() {
     _itemCount.value = _filtered.fold<int>(
       0,
-      (sum, r) => sum + savedMediaEntryCount(r.catalogFiles),
+      (sum, r) =>
+          sum + (_entryCounts[r] ??= savedMediaEntryCount(r.catalogFiles)),
     );
   }
+
+  /// Entry count per record object; an unchanged record keeps its object.
+  static final Expando<int> _entryCounts = Expando();
 
   void _scheduleStructuralRecords(List<HistoryRecord> records) {
     _pendingStructuralRecords = records;
@@ -3134,11 +3175,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     bool preserveFilesAsDeleted = false,
   }) async {
     try {
-      await deleteHistoryRecords(
-        db,
-        records,
-        preserveFilesAsDeleted: preserveFilesAsDeleted,
-      );
+      _deletingRecords = true;
+      try {
+        await deleteHistoryRecords(
+          db,
+          records,
+          preserveFilesAsDeleted: preserveFilesAsDeleted,
+        );
+      } finally {
+        _deletingRecords = false;
+      }
       if (mounted) {
         final committedAt = DateTime.now();
         final ids = records.map((record) => record.id).whereType<int>().toSet();
@@ -3166,10 +3212,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
       return true;
     } catch (_) {
-      if (mounted)
+      if (mounted) {
+        // Some of the posts may be gone already.
+        unawaited(_reload());
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('删除未完成，请重试')));
+      }
       return false;
     }
   }
@@ -3377,6 +3426,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    _builtDay = DateUtils.dateOnly(DateTime.now());
     final style = SelectionBarStyleController.current;
     final legacy = style == SelectionBarStyle.legacy;
     final preserveFilters = !_selectionMode || !legacy;

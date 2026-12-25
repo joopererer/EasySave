@@ -176,3 +176,65 @@ class HistoryRefreshController {
     }
   }
 }
+
+/// Joins refresh requests that arrive close together.
+///
+/// The first request after a quiet time runs at once, so one change shows
+/// without a delay. Requests within [quiet] of the last requested run wait
+/// until none arrived for [quiet], but never longer than [maxWait]. No request
+/// is lost.
+class RefreshCoalescer {
+  RefreshCoalescer(
+    this._run, {
+    required this.quiet,
+    required this.maxWait,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
+
+  final void Function() _run;
+  final Duration quiet;
+  final Duration maxWait;
+  final DateTime Function() _now;
+
+  Timer? _timer;
+  DateTime? _lastRun;
+  DateTime? _waitingSince;
+  bool _disposed = false;
+
+  void request() {
+    if (_disposed) return;
+    final now = _now();
+    final last = _lastRun;
+    if (_timer == null && (last == null || now.difference(last) >= quiet)) {
+      _fire();
+      return;
+    }
+    final since = _waitingSince ??= now;
+    final left = maxWait - now.difference(since);
+    _timer?.cancel();
+    _timer = Timer(
+      left < quiet ? (left.isNegative ? Duration.zero : left) : quiet,
+      _fire,
+    );
+  }
+
+  /// A refresh started by another path covers everything requested so far. It
+  /// does not delay the next request.
+  void covered() {
+    _timer?.cancel();
+    _timer = null;
+    _waitingSince = null;
+  }
+
+  void _fire() {
+    covered();
+    _lastRun = _now();
+    _run();
+  }
+
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    _timer = null;
+  }
+}

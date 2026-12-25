@@ -157,6 +157,30 @@ class HistoryFile {
     if (freedAt != null) 'freed_at': freedAt,
   };
 
+  /// Whether [other] holds the same values as this row. Every field of [toMap]
+  /// is compared, without building the map.
+  bool sameContent(HistoryFile other) =>
+      identical(this, other) ||
+      (filename == other.filename &&
+          savedAt == other.savedAt &&
+          mediaId == other.mediaId &&
+          status == other.status &&
+          itemIndex == other.itemIndex &&
+          isImage == other.isImage &&
+          assetId == other.assetId &&
+          relativePath == other.relativePath &&
+          itemCount == other.itemCount &&
+          capturedBy == other.capturedBy &&
+          size == other.size &&
+          notOriginal == other.notOriginal &&
+          pairId == other.pairId &&
+          undecodable == other.undecodable &&
+          md5 == other.md5 &&
+          rowVer == other.rowVer &&
+          driveFileId == other.driveFileId &&
+          mimeType == other.mimeType &&
+          freedAt == other.freedAt);
+
   factory HistoryFile.fromMap(Map<String, Object?> map) => HistoryFile(
     filename: map['filename'] as String? ?? '',
     savedAt: (map['saved_at'] as num?)?.toInt() ?? 0,
@@ -910,6 +934,38 @@ class HistoryRecord {
     'download_error': downloadError,
     'tags_updated_at': tagsUpdatedAt,
   };
+
+  /// Whether [other] holds the same values as this record. The saved page asks
+  /// this for every record of every read, so nothing is encoded here (v1.20
+  /// build 208: encoding the file lists held the UI thread for 58 ms on
+  /// average).
+  bool sameContent(HistoryRecord other) {
+    if (identical(this, other)) return true;
+    if (id != other.id ||
+        platform != other.platform ||
+        platformDisplayName != other.platformDisplayName ||
+        postId != other.postId ||
+        authorName != other.authorName ||
+        title != other.title ||
+        caption != other.caption ||
+        aiLabel != other.aiLabel ||
+        aiLabelSource != other.aiLabelSource ||
+        thumbnailUrl != other.thumbnailUrl ||
+        postUrl != other.postUrl ||
+        fileCount != other.fileCount ||
+        createdAt != other.createdAt ||
+        isDeleted != other.isDeleted ||
+        downloadError != other.downloadError ||
+        tagsUpdatedAt != other.tagsUpdatedAt ||
+        files.length != other.files.length ||
+        itemsJson != other.itemsJson) {
+      return false;
+    }
+    for (var i = 0; i < files.length; i++) {
+      if (!files[i].sameContent(other.files[i])) return false;
+    }
+    return true;
+  }
 
   static HistoryRecord fromMap(Map<String, Object?> map) {
     final postId = map['post_id'] as String;
@@ -2925,7 +2981,13 @@ class HistoryDb {
     return records;
   }
 
-  Future<void> delete(int id, {bool preserveFilesAsDeleted = false}) async {
+  /// With [notify] false the caller reports the change itself, once, after the
+  /// last of several deletes.
+  Future<void> delete(
+    int id, {
+    bool preserveFilesAsDeleted = false,
+    bool notify = true,
+  }) async {
     // Soft delete: mark as deleted instead of removing. The row count is logged
     // because a caller passing an id that does not exist silently changes
     // nothing — that used to look like "the list did not refresh".
@@ -2981,7 +3043,7 @@ class HistoryDb {
       'HIST', // i18n:ignore 日志
       'record deleted id=$id rows=$rows clearedFiles=$clearedFiles',
     );
-    notifyChanged('delete id=$id rows=$rows');
+    if (notify) notifyChanged('delete id=$id rows=$rows');
     _knownRecords.removeWhere((_, record) => record.id == id);
   }
 
