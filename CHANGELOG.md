@@ -5,6 +5,17 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-25
+
+### 修复 / Fixed
+
+- 修复用悬浮球下载后，打开帖子可能提示“未找到可查看的媒体文件”的问题。下载的文件一直都在相册中，只是帖子丢失了与它们的关联。
+  Fixed posts downloaded with the floating bubble that could later open with "no viewable media files found". The files were still in the gallery; the post had only lost its link to them.
+- 更新后首次启动时，会自动为受影响的帖子重新关联相册中的文件。只关联能确认属于该帖子的文件，不新建、不删除任何媒体。
+  On the first start after the update, affected posts are linked to their gallery files again. Only files that verifiably belong to the post are linked, and no media is created or deleted.
+- 修复下载已完成，下载队列仍显示最后一项“排队中”的问题。
+  Fixed the download queue showing the last item as queued after the download had finished.
+
 ## [1.19.0] - 2026-12-24
 
 ### 新增 / Added

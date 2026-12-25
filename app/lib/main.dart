@@ -20,6 +20,7 @@ import 'services/gallery_locator_service.dart';
 import 'services/heic_self_check.dart';
 import 'services/host_bridge.dart';
 import 'services/history_db.dart';
+import 'services/history_relink_service.dart';
 import 'services/live_badge_repair_service.dart';
 import 'services/network_status.dart';
 import 'services/preview_route_observer.dart';
@@ -90,6 +91,7 @@ Future<void> main() async {
           await GalleryLocatorService.instance.scanAlbum();
           await FreeSpaceService.instance.recoverJournal(onlyOnce: true);
         } catch (_) {}
+        unawaited(HistoryRelinkService.instance.run());
       }
       // Fill the "albums I have used" list from the albums MediaStore reports
       // for the files we already located; the rebuild scan needs it.
