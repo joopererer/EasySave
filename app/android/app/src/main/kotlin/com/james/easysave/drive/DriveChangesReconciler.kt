@@ -440,7 +440,10 @@ class DriveChangesReconciler(
         }
         val now = nowMs()
 
-        for (change in page.changes) {
+        // Only the last state of a file counts. An earlier one, such as the trash
+        // it was restored from, must not queue anything.
+        val latest = page.changes.associateBy { it.fileId }
+        for (change in latest.values) {
             if (change.file?.kind == "thumb") continue
             if (cache != null) {
                 val rf = change.file
@@ -491,6 +494,10 @@ class DriveChangesReconciler(
                 continue
             }
             val nowMissing = change.removed || change.trashed
+            if (nowMissing && isReplacedCopy(change, job, latest)) {
+                DriveLog.change(job.assetId, change.removed, change.trashed, true, "other_copy")
+                continue
+            }
             if (nowMissing) {
                 if (job.state in DONE_STATES) {
                     toMissing.add(job)
@@ -544,6 +551,19 @@ class DriveChangesReconciler(
             driveListed = page.changes.size,
             differing = differing,
         )
+    }
+
+    /**
+     * The asset was deleted and saved again: [change] is about its former file,
+     * which says nothing about the file [job] names. That one has its own change.
+     */
+    private fun isReplacedCopy(
+        change: DriveApiClient.DriveChange,
+        job: DriveUploadJob,
+        latest: Map<String, DriveApiClient.DriveChange>,
+    ): Boolean {
+        val own = job.driveFileId?.takeIf { it.isNotBlank() && it != change.fileId } ?: return false
+        return own in latest || jobStore.getJob("delete:${job.assetId}") != null
     }
 
     /** What a record that came back from Drive counts as until the file on the phone was read. */

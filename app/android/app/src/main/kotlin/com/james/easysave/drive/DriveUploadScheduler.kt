@@ -280,7 +280,8 @@ class DriveUploadScheduler(
         return true
     }
 
-    fun enqueue(rawJobs: List<DriveUploadJob>): Int {
+    /** [known]: finished files of a post that was saved again. They are checked, not uploaded. */
+    fun enqueue(rawJobs: List<DriveUploadJob>, known: Boolean = false): Int {
         val valid = mutableListOf<DriveUploadJob>()
         val byPost = LinkedHashMap<String, MutableList<String>>()
         var rejected = 0
@@ -294,7 +295,11 @@ class DriveUploadScheduler(
             byPost.getOrPut(job.postId) { mutableListOf() }.add(job.role)
         }
         for ((postId, roles) in byPost) {
-            DriveLog.enqueueSummary(postId, roles.size, roles.distinct(), rejected)
+            if (known) {
+                DriveLog.d("[DRIVE] resave_known post=${DriveLog.shortHash(postId)} files=${roles.size}")
+            } else {
+                DriveLog.enqueueSummary(postId, roles.size, roles.distinct(), rejected)
+            }
         }
         if (valid.isNotEmpty()) {
             send(DriveSchedulerEvent.Enqueue(valid))

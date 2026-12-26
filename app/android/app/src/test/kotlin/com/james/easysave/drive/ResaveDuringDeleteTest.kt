@@ -492,6 +492,25 @@ class ResaveDuringDeleteTest {
     }
 
     @Test
+    fun `the same file queued twice is uploaded once`() = runBlocking {
+        val sched = holdDeleteOf(asset, "old")
+        // The files that were known and the new ones arrive as two lists, and an
+        // acknowledged save may be reported again while the upload waits or is done.
+        sched.enqueue(listOf(media(asset)), known = true)
+        sched.enqueue(listOf(media(asset), media(asset)))
+        sched.awaitActorIdle()
+        drive.release.countDown()
+        assertBackedUp()
+        val uploaded = jobs.getJob(asset)!!.driveFileId
+        sched.enqueue(listOf(media(asset)))
+        sched.awaitActorIdle()
+        assertBackedUp()
+        assertEquals(uploaded, jobs.getJob(asset)!!.driveFileId)
+        assertEquals(1, drive.uploads)
+        assertEquals(1, events.count { it.assetId == asset && it.state == DriveJobState.QUEUED })
+    }
+
+    @Test
     fun `events say what kind of task they are about`() = runBlocking {
         val sched = scheduler()
         sched.enqueue(listOf(delete(asset)))

@@ -475,7 +475,7 @@ object DriveUploadChannels {
             ?: if (enqueueFn == null && autoEnqueueHooksForTesting == null) getOrCreateScheduler(appContext) else null
         if (checker != null) {
             for ((platform, postId) in postKeys) checker.cancelDeletes(platform, postId)
-            if (saved.isNotEmpty()) checker.enqueue(saved)
+            if (saved.isNotEmpty()) checker.enqueue(saved, known = true)
         }
         if (!connected) return
 
