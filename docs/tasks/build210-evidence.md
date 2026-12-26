@@ -47,4 +47,11 @@
 - 现在的统计只数组件，没有看 `enabled`，因此不准确：有可滚动列表时通常至少为 1，不能说明当时有滤镜在绘制。那次记录没有保存 `enabled`，无法确定当时是否正在拉伸；同一条记录是 `scrolling=false`。
 - 如果以后要用这个数，应只统计 `enabled` 为真的组件。
 
-真机结果待 James 复测。
+211 已按此修改。
+
+## 真机复测（2026-12-26，James）
+
+日志 `v16dl_build210.log`，3739 行。
+
+- **删除后马上重新下载**：`resave_known files=8`，另有 2 个文件重新上传，`copy_check files=8 ok=8`。旧文件的变动记为 `action=other_copy`（`510cb30b`、`ed3d7f20`），这两个文件没有 `done->queued`。
+- **反向测试**：James 在 Drive 网页把 `1f59d1ee`、`0acb3c4c` 移入回收站。立即检查后记为 `action=missing`，`missing=2 requeued=2`；两个文件都重新上传，`md5_match=y`。整份日志没有 `reason=existing`。

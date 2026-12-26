@@ -736,11 +736,14 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
         title: const Text('云备份与释放'),
         actions: [
           if (widget.gateway is DefaultCloudBackupGateway)
-            IconButton(
-              key: const Key('cloud_reconcile_now_button'),
-              tooltip: '立即检查云端',
-              icon: const Icon(Icons.sync),
-              onPressed: () => _reconcileDrive(force: true),
+            Tooltip(
+              message: '立即检查云端',
+              child: TextButton.icon(
+                key: const Key('cloud_reconcile_now_button'),
+                icon: const Icon(Icons.sync),
+                label: const Text('立即检查'),
+                onPressed: () => _reconcileDrive(force: true),
+              ),
             ),
         ],
       ),

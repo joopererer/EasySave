@@ -41,9 +41,11 @@ String describeRasterScene([Element? from]) {
         barriers++;
       case SnackBar():
         snackBars++;
-      case BackdropFilter():
+      // Flutter keeps a disabled filter around every list for the stretch at
+      // its end: only a filter that is being applied counts.
+      case BackdropFilter(enabled: true):
         backdrops++;
-      case ImageFiltered():
+      case ImageFiltered(enabled: true):
         imageFilters++;
       case ShaderMask():
         shaderMasks++;
