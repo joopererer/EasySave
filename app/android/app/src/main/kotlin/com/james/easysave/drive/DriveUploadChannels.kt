@@ -327,10 +327,10 @@ object DriveUploadChannels {
             return
         }
         val auth = DriveAuthManager.getInstance(appContext)
-        if (!auth.isSignedIn() || !auth.hasDriveScopeCached() || auth.needsReauth()) {
+        val connected = auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        if (!connected) {
             DriveLog.autoEnqueue(jobIds.first(), "native", 0, "not_connected")
             DriveLog.autoEnqueueDetail(jobIds.first(), jobIds.size, 0, 0, "not_connected")
-            return
         }
 
         val transfersDir = java.io.File(appContext.filesDir, "transfers")
@@ -338,6 +338,8 @@ object DriveUploadChannels {
         val ackById = ackFiles.associateBy { it.jobId }
         val driveJobs = mutableListOf<DriveUploadJob>()
         val postIds = mutableSetOf<String>()
+        val postKeys = mutableSetOf<Pair<String, String>>()
+        val saved = mutableListOf<DriveUploadJob>()
         var withMediaId = 0
         var withPlatform = 0
         var alreadyDoneCount = 0
@@ -360,6 +362,7 @@ object DriveUploadChannels {
                     schedulerOverride?.jobs?.set(candidate.assetId, refreshed)
                 }
                 DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${DriveLog.shortHash(candidate.assetId)}")
+                saved.add(candidate)
                 return
             }
             driveJobs.add(candidate)
@@ -409,6 +412,7 @@ object DriveUploadChannels {
             }
             withPlatform++
             postIds.add(postId)
+            postKeys.add(platform to postId)
             val role = ack?.role?.takeIf { it.isNotBlank() }
                 ?: if (!tJob?.pairId.isNullOrBlank() && (metaMime?.startsWith("video/") == true || tJob?.category == com.james.easysave.transfer.JobCategory.LARGE_FILE)) "live_video" else "main"
             val mimeType = metaMime
@@ -464,6 +468,16 @@ object DriveUploadChannels {
                 }
             }
         }
+
+        // The record alone does not prove a backup once the post had a delete
+        // task. Only the scheduler sees those: it asks Drive, or waits until it can.
+        val checker = schedulerOverride
+            ?: if (enqueueFn == null && autoEnqueueHooksForTesting == null) getOrCreateScheduler(appContext) else null
+        if (checker != null) {
+            for ((platform, postId) in postKeys) checker.cancelDeletes(platform, postId)
+            if (saved.isNotEmpty()) checker.enqueue(saved)
+        }
+        if (!connected) return
 
         val postLabel = postIds.firstOrNull() ?: jobIds.first()
         val ackCount = jobIds.count { ackById[it] != null }
@@ -1435,6 +1449,12 @@ object DriveUploadChannels {
                         mainHandler.post { result.error("cloud_delete_enqueue_failed", null, null) }
                     }
                 }
+            }
+            "cancelPendingDeletes" -> {
+                val platform = call.argument<String>("platform").orEmpty()
+                val postId = call.argument<String>("postId").orEmpty()
+                if (platform.isNotBlank() && postId.isNotBlank()) scheduler.cancelDeletes(platform, postId)
+                result.success(null)
             }
             "markLocalDeleted" -> {
                 // build 111 fix 4: "keep the Drive copy" branch of single-item

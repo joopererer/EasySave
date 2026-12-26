@@ -29,7 +29,7 @@ class DriveAdoptionCheck(
     suspend fun run(): Boolean {
         if (!running.tryLock()) return false
         try {
-            val waiting = store.getAllJobs().filter { it.unchecked }
+            val waiting = store.getAllJobs().filter { it.unchecked && !it.awaitsCopy }
                 .sortedBy { it.mimeType.startsWith("video/") }
             if (waiting.isEmpty()) return false
             val start = System.currentTimeMillis()

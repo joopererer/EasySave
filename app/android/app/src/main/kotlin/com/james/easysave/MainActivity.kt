@@ -351,6 +351,13 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "isRunning" -> result.success(OverlayService.isRunning)
+                    "rasterScene" -> result.success(
+                        mapOf(
+                            "refreshRate" to window.decorView.display?.refreshRate?.toDouble(),
+                            "bubble" to OverlayService.isRunning,
+                            "panel" to (HostService.instance?.isPanelShown == true),
+                        ),
+                    )
                     "updateAutoHide" -> {
                         val enabled = call.argument<Boolean>("enabled") ?: true
                         OverlayService.updateAutoHide(enabled)

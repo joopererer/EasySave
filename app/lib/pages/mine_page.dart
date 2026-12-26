@@ -43,6 +43,7 @@ import 'storage_usage_page.dart';
 import 'tag_management_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
+import 'raster_probe_page.dart';
 import 'transfer_self_check_page.dart';
 import 'transfer_new_pipeline_page.dart';
 
@@ -1392,23 +1393,17 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     ListTile(
                       key: const Key('dev_raster_probe'),
                       title: const Text('光栅化对照'),
-                      subtitle: const Text('只影响已保存页的瀑布流卡片，重启后恢复正常'),
-                      trailing: DropdownButton<RasterProbe>(
-                        value: FrameTimingLog.instance.probe.value,
-                        items: [
-                          for (final probe in RasterProbe.values)
-                            DropdownMenuItem(
-                              value: probe,
-                              child: Text(probe.label),
-                            ),
-                        ],
-                        onChanged: (probe) {
-                          if (probe == null) return;
-                          setState(
-                            () => FrameTimingLog.instance.probe.value = probe,
-                          );
-                        },
-                      ),
+                      subtitle: Text(FrameTimingLog.instance.probe.value.label),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () async {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => const RasterProbePage(),
+                          ),
+                        );
+                        if (mounted) setState(() {});
+                      },
                     ),
                   SwitchListTile(
                     key: const Key('simulate_download_failure'),

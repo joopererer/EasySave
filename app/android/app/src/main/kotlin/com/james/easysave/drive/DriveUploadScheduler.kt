@@ -74,6 +74,12 @@ sealed interface DriveSchedulerEvent {
         /** Size of the Drive file a skipped job differs from. */
         val cloudSize: Long? = null,
     ) : DriveSchedulerEvent
+    /** The post is being saved again: its deletes that have not run must not run any more. */
+    data class CancelDeletes(val platform: String, val postId: String) : DriveSchedulerEvent
+    /** Asks Drive again about the files that wait for it. */
+    data object ConfirmCopies : DriveSchedulerEvent
+    /** Drive was asked for [fileIds] (by asset); [states] is keyed by file. */
+    data class CopiesChecked(val fileIds: Map<String, String>, val states: Map<String, String>) : DriveSchedulerEvent
     /** Looks at the queue again: a held post file may be free to go. */
     data object Wake : DriveSchedulerEvent
     data class Sync(val ack: CompletableDeferred<Unit>) : DriveSchedulerEvent
@@ -90,7 +96,7 @@ data class DriveUploadProgressEvent(
     val pausedReason: String? = null,
     /** When this event left the native side, for the badge latency log. */
     val nativeMs: Long = System.currentTimeMillis(),
-    /** `media` or `post` (the posts JSON task). */
+    /** `media`, `post` (the posts JSON task) or `delete` (moves a Drive file to the trash). */
     val kind: String = DriveUploadJob.KIND_MEDIA,
 )
 
@@ -129,6 +135,8 @@ class DriveUploadScheduler(
     private val thumbsPending: ((platform: String, postId: String) -> Boolean)? = null,
     /** How long the JSON waits without a new thumbnail once nothing else is queued. */
     private val postHoldMs: Long = 120_000L,
+    /** First pause before Drive is asked again about a copy it did not answer for. */
+    private val confirmRetryMs: Long = 60_000L,
 ) : ReconcileJobSink {
     companion object {
         val ALLOWED_PLATFORMS = setOf("xhs", "instagram", "x", "tiktok")
@@ -185,6 +193,11 @@ class DriveUploadScheduler(
 
     /** Signals that only held post files are left, so their thumbnails can go now. */
     internal val holdSignal = Channel<Unit>(Channel.CONFLATED)
+
+    // Actor only: one question at a time, and the pause before the next one.
+    private var confirming = false
+    private var confirmFailures = 0
+    private var confirmTimer: Job? = null
     private val lastProgressEmitMs = ConcurrentHashMap<String, Long>()
 
     private fun nextOrderTs(): Long {
@@ -261,6 +274,7 @@ class DriveUploadScheduler(
      * while the service runs. Returns whether there was anything to restart.
      */
     fun resumeWaiting(): Boolean {
+        if (jobs.values.any { it.awaitsCopy }) send(DriveSchedulerEvent.ConfirmCopies)
         if (queuePausedReason != null || !hasWaiting() || !networkAllows()) return false
         send(DriveSchedulerEvent.NetworkChanged(true))
         return true
@@ -289,6 +303,10 @@ class DriveUploadScheduler(
     }
 
     fun cancel(assetId: String) = send(DriveSchedulerEvent.Cancel(assetId))
+
+    /** Called when a post is saved again. A delete that is already running finishes. */
+    fun cancelDeletes(platform: String, postId: String) =
+        send(DriveSchedulerEvent.CancelDeletes(platform.trim().lowercase(), postId.trim()))
     fun cancelAllQueued() = send(DriveSchedulerEvent.CancelAllQueued)
     fun removeAllFailed() = send(DriveSchedulerEvent.RemoveAllFailed)
     fun retry(assetId: String) = send(DriveSchedulerEvent.Retry(assetId))
@@ -349,7 +367,7 @@ class DriveUploadScheduler(
     /** The outcome for a job as [checked]; ignored when the job has changed since. */
     override fun settleCheck(checked: DriveUploadJob, reason: String?) {
         val cur = jobs[checked.assetId] ?: jobStore.getJob(checked.assetId) ?: return
-        if (!cur.unchecked || cur.mediaId != checked.mediaId || cur.driveFileId != checked.driveFileId) return
+        if (!cur.unchecked || cur.awaitsCopy || cur.mediaId != checked.mediaId || cur.driveFileId != checked.driveFileId) return
         val next = cur.settled(reason).copy(updatedAt = System.currentTimeMillis())
         DriveLog.jobTransition(cur.assetId, cur.role, cur.state.value, next.state.value, next.reason)
         jobs[cur.assetId] = next
@@ -604,10 +622,157 @@ class DriveUploadScheduler(
         return next
     }
 
+    private fun deleteIdOf(assetId: String) = "delete:$assetId"
+
+    /** The delete of [assetId] that is running, waiting, or failed and may be retried. */
+    private fun pendingDeleteOf(assetId: String): DriveUploadJob? =
+        jobs[deleteIdOf(assetId)]?.takeIf { !it.state.isTerminal || it.state == DriveJobState.FAILED }
+
+    private fun cancelDelete(job: DriveUploadJob) {
+        DriveLog.d("[DRIVE] cloud_delete state=superseded asset=${DriveLog.shortHash(job.mediaId)}")
+        updateJobState(job, DriveJobState.CANCELLED, reason = "cancelled")
+    }
+
+    /** The file a delete was meant for has been saved again and waits for its upload. */
+    private fun isSuperseded(delete: DriveUploadJob): Boolean =
+        delete.kind == DriveUploadJob.KIND_DELETE && !delete.mediaId.startsWith("post:") &&
+            jobs[delete.mediaId]?.state?.isTerminal == false
+
+    private fun cancelTargetOf(delete: DriveUploadJob) {
+        val target = jobs[delete.mediaId]
+        if (target != null && !target.state.isTerminal) {
+            if (activeAssetId == target.assetId) {
+                activeCoroutineJob?.cancel()
+                activeCoroutineJob = null
+                activeAssetId = null
+                networkWaiter?.cancel()
+                networkWaiter = null
+            }
+            updateJobState(target, DriveJobState.CANCELLED, reason = "cancelled")
+        }
+    }
+
+    private fun queueNew(job: DriveUploadJob) {
+        val queued = job.copy(
+            state = DriveJobState.QUEUED,
+            reason = null,
+            updatedAt = nextOrderTs(),
+        )
+        DriveLog.jobTransition(queued.assetId, queued.role, "none", queued.state.value, null)
+        jobs[queued.assetId] = queued
+        jobStore.upsertJob(queued)
+        emitState(queued)
+    }
+
+    private fun hasDeleteRecord(job: DriveUploadJob): Boolean = jobs.values.any {
+        it.kind == DriveUploadJob.KIND_DELETE && it.platform == job.platform && it.postId == job.postId
+    }
+
+    private fun store(job: DriveUploadJob) {
+        jobs[job.assetId] = job
+        jobStore.upsertJob(job)
+        emitState(job)
+    }
+
+    /**
+     * Asks Drive in one request for every file that waits for it. Without an
+     * answer the files keep waiting: nothing is uploaded on a guess.
+     */
+    private fun confirmCopies() {
+        confirmTimer?.cancel()
+        confirmTimer = null
+        if (confirming) return
+        val waiting = jobs.values.filter { it.awaitsCopy }.associate { it.assetId to it.driveFileId.orEmpty() }
+        if (waiting.isEmpty()) return
+        if (!networkChecker.isDefaultNetworkValidated()) {
+            confirmLater(confirmRetryMs)
+            return
+        }
+        confirming = true
+        scope.launch(Dispatchers.IO) {
+            val states = try {
+                apiClient.getFileStates(waiting.values, tokenProvider)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            send(DriveSchedulerEvent.CopiesChecked(waiting, states))
+        }
+    }
+
+    private fun confirmLater(delayMs: Long) {
+        confirmTimer?.cancel()
+        confirmTimer = scope.launch {
+            delay(delayMs)
+            send(DriveSchedulerEvent.ConfirmCopies)
+        }
+    }
+
+    private fun onCopiesChecked(event: DriveSchedulerEvent.CopiesChecked) {
+        confirming = false
+        val kept = mutableListOf<DriveUploadJob>()
+        var gone = 0
+        var unknown = 0
+        for ((assetId, fileId) in event.fileIds) {
+            val cur = jobs[assetId] ?: continue
+            // Changed meanwhile, or deleted again: the answer no longer matters.
+            if (!cur.awaitsCopy || cur.driveFileId != fileId || pendingDeleteOf(assetId) != null) continue
+            when (event.states[fileId]) {
+                "ok" -> {
+                    val finished = cur.reason == DriveUploadJob.CONFIRM_COPY
+                    val next = cur.copy(
+                        state = if (finished) DriveJobState.DONE else DriveJobState.SKIPPED,
+                        reason = if (finished) null else DriveUploadJob.PENDING_CHECK,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    store(next)
+                    kept.add(next)
+                }
+                "cloud_trashed", "cloud_not_found" -> {
+                    gone++
+                    val size = try {
+                        mediaResolver(cur.mediaId)?.size
+                    } catch (_: Exception) {
+                        null
+                    }
+                    queueNew(
+                        cur.copy(
+                            driveFileId = null, folderId = null, sessionUri = null, md5 = null,
+                            uploadedBytes = 0L, expectedSize = size ?: cur.expectedSize,
+                            queueHidden = false, localDeletedAt = null, completedAt = null,
+                            uploadSuccessAt = null, uploadSuccessAccount = null, uploadSuccessFileId = null,
+                            uploadSuccessMd5 = null, uploadSuccessSize = null,
+                        ),
+                    )
+                }
+                else -> unknown++
+            }
+        }
+        DriveLog.d("[DRIVE] copy_check files=${event.fileIds.size} ok=${kept.size} gone=$gone unknown=$unknown")
+        for (job in kept.distinctBy { it.platform to it.postId }) {
+            // The post file may have been trashed before the post was saved again.
+            if (jobs[deleteIdOf(NativePostJsonBuilder.postAssetId(job.platform, job.postId))] != null) {
+                maybeEnqueuePostJson(job)
+            }
+        }
+        if (unknown > 0) {
+            confirmLater((confirmRetryMs shl confirmFailures.coerceAtMost(4)).coerceAtMost(15 * 60_000L))
+            confirmFailures++
+        } else {
+            confirmFailures = 0
+            // Files that began to wait during the request.
+            confirmCopies()
+        }
+        dispatchNextIfIdle()
+    }
+
     private fun processEvent(event: DriveSchedulerEvent) {
         when (event) {
             is DriveSchedulerEvent.Sync -> Unit
             is DriveSchedulerEvent.Wake -> dispatchNextIfIdle()
+            is DriveSchedulerEvent.ConfirmCopies -> confirmCopies()
+            is DriveSchedulerEvent.CopiesChecked -> onCopiesChecked(event)
             is DriveSchedulerEvent.Restore -> {
                 jobStore.cleanupOldRecords()
                 val stored = jobStore.getAllJobs()
@@ -621,54 +786,76 @@ class DriveUploadScheduler(
                     }
                     jobs[restored.assetId] = restored
                 }
+                confirmCopies()
                 dispatchNextIfIdle()
             }
             is DriveSchedulerEvent.Enqueue -> {
+                var newToConfirm = false
                 for (j in event.jobs) {
                     val existing = jobs[j.assetId] ?: jobStore.getJob(j.assetId)
+                    if (j.kind == DriveUploadJob.KIND_DELETE) cancelTargetOf(j)
                     if (existing != null && !existing.state.isTerminal) {
                         continue
                     }
-                    if (j.kind == DriveUploadJob.KIND_DELETE) {
-                        val target = jobs[j.mediaId]
-                        if (target != null && !target.state.isTerminal) {
-                            if (activeAssetId == target.assetId) {
-                                activeCoroutineJob?.cancel()
-                                activeCoroutineJob = null
-                                activeAssetId = null
-                                networkWaiter?.cancel()
-                                networkWaiter = null
+                    var deleting = false
+                    if (j.kind == DriveUploadJob.KIND_MEDIA) {
+                        pendingDeleteOf(j.assetId)?.let { delete ->
+                            // A running delete may already have trashed the copy: the
+                            // new file is uploaded after it, whatever the old record says.
+                            deleting = delete.assetId == activeAssetId
+                            if (deleting) {
+                                val linked = delete.copy(driveFileId = existing?.driveFileId ?: delete.driveFileId)
+                                jobs[linked.assetId] = linked
+                                jobStore.upsertJob(linked)
+                                DriveLog.d("[DRIVE] resave asset=${DriveLog.shortHash(j.assetId)} delete=running")
+                            } else {
+                                cancelDelete(delete)
                             }
-                            updateJobState(target, DriveJobState.CANCELLED, reason = "cancelled")
                         }
                     }
-                    if (j.kind == DriveUploadJob.KIND_MEDIA &&
+                    if (j.kind == DriveUploadJob.KIND_MEDIA && !deleting &&
                         existing != null &&
                         (existing.state == DriveJobState.DONE || existing.unchecked) &&
                         !existing.driveFileId.isNullOrBlank()
                     ) {
-                        if (existing.mediaId != j.mediaId && j.mediaId.isNotBlank()) {
-                            val refreshed = existing.copy(
-                                mediaId = j.mediaId,
-                                updatedAt = nextOrderTs(),
+                        // Only a delete task can have taken the copy away. Any
+                        // other post that is saved again asks Drive for nothing.
+                        val confirm = !existing.awaitsCopy && hasDeleteRecord(j)
+                        newToConfirm = newToConfirm || confirm
+                        val moved = existing.mediaId != j.mediaId && j.mediaId.isNotBlank()
+                        if (moved || confirm) {
+                            store(
+                                existing.copy(
+                                    mediaId = j.mediaId.ifBlank { existing.mediaId },
+                                    state = if (confirm) DriveJobState.SKIPPED else existing.state,
+                                    reason = when {
+                                        !confirm -> existing.reason
+                                        existing.unchecked -> DriveUploadJob.CONFIRM_COPY_CHECK
+                                        else -> DriveUploadJob.CONFIRM_COPY
+                                    },
+                                    updatedAt = nextOrderTs(),
+                                ),
                             )
-                            jobs[j.assetId] = refreshed
-                            jobStore.upsertJob(refreshed)
-                            emitState(refreshed)
                         }
                         continue
                     }
-                    val queued = j.copy(
-                        state = DriveJobState.QUEUED,
-                        reason = null,
-                        updatedAt = nextOrderTs(),
-                    )
-                    DriveLog.jobTransition(queued.assetId, queued.role, "none", queued.state.value, null)
-                    jobs[queued.assetId] = queued
-                    jobStore.upsertJob(queued)
-                    emitState(queued)
+                    queueNew(j)
                 }
+                if (newToConfirm) confirmCopies()
                 dispatchNextIfIdle()
+            }
+            is DriveSchedulerEvent.CancelDeletes -> {
+                for (job in jobs.values.toList()) {
+                    if (job.kind == DriveUploadJob.KIND_DELETE &&
+                        job.platform == event.platform &&
+                        job.postId == event.postId &&
+                        job.assetId != activeAssetId &&
+                        (!job.state.isTerminal || job.state == DriveJobState.FAILED)
+                    ) {
+                        cancelDelete(job)
+                    }
+                }
+                notifyIdleChanged()
             }
             is DriveSchedulerEvent.Cancel -> {
                 val cur = jobs[event.assetId]
@@ -827,10 +1014,12 @@ class DriveUploadScheduler(
             }
             is DriveSchedulerEvent.ResumeQueue -> {
                 queuePausedReason = null
+                confirmCopies()
                 dispatchNextIfIdle()
             }
             is DriveSchedulerEvent.NetworkChanged -> {
                 lastNetworkChangeAtMs = System.currentTimeMillis()
+                confirmCopies()
                 pauseActiveForMeteredNetwork()
                 if (networkAllows()) {
                     // Preserve original updatedAt order so waiting jobs resume serially in order.
@@ -862,7 +1051,11 @@ class DriveUploadScheduler(
                     event.cloudSize?.let { job.copy(expectedSize = it) } ?: job
                 }
                 if (cur != null && cur.reason != "cancelled") {
-                    if (cur.kind == DriveUploadJob.KIND_DELETE && event.state == DriveJobState.DONE) {
+                    // Saved again while the delete ran: the record now belongs to the new file.
+                    val superseded = isSuperseded(cur)
+                    if (superseded && event.state == DriveJobState.DONE) {
+                        cur.driveFileId?.let { (jobStore as? DriveUploadStore)?.markRemoteMediaTrashed(it) }
+                    } else if (cur.kind == DriveUploadJob.KIND_DELETE && event.state == DriveJobState.DONE) {
                         val target = cur.mediaId
                         jobs.remove(target)
                         val cache = jobStore as? DriveUploadStore
@@ -882,7 +1075,12 @@ class DriveUploadScheduler(
                     }
                     val updated = updateJobState(
                         cur = cur,
-                        newState = event.state,
+                        // A retry of this delete would remove the new file's copy.
+                        newState = if (superseded && event.state == DriveJobState.FAILED) {
+                            DriveJobState.CANCELLED
+                        } else {
+                            event.state
+                        },
                         reason = event.reason,
                         driveFileId = event.driveFileId ?: cur.driveFileId,
                         uploadedBytes = if (event.uploadedBytes > 0) event.uploadedBytes else cur.uploadedBytes,
@@ -955,6 +1153,9 @@ class DriveUploadScheduler(
             notifyIdleChanged()
             return
         }
+        // A delete put back into the queue by a pause, a network change or a
+        // restart would now run after the upload and remove its copy.
+        jobs.values.filter { it.state == DriveJobState.QUEUED && isSuperseded(it) }.forEach(::cancelDelete)
         val next = nextQueued()
         if (next == null) {
             notifyIdleChanged()
@@ -1082,6 +1283,23 @@ class DriveUploadScheduler(
         }
     }
 
+    /**
+     * The search index of Drive can list a file for a while after it was trashed,
+     * so the copies of an asset that has been deleted are asked for by id.
+     */
+    private suspend fun existingCopies(assetId: String): List<DriveExistingFile> {
+        val copies = apiClient.findCopies(assetId, tokenProvider)
+        if (jobs[deleteIdOf(assetId)] == null) return copies
+        val states = apiClient.getFileStates(copies.map { it.id }, tokenProvider)
+        return copies.filter { copy ->
+            when (states[copy.id]) {
+                "ok" -> true
+                "cloud_trashed", "cloud_not_found" -> false
+                else -> throw DriveApiException("copy_check_failed", "copy state unknown", 503)
+            }
+        }
+    }
+
     /** Done when a copy on Drive is identical, otherwise skipped with the kind of difference. */
     private suspend fun finishAgainstCloud(
         job: DriveUploadJob,
@@ -1148,7 +1366,7 @@ class DriveUploadScheduler(
                     return
                 }
 
-                val copies = apiClient.findCopies(job.assetId, tokenProvider)
+                val copies = existingCopies(job.assetId)
                 if (copies.isNotEmpty()) {
                     // Whatever is on Drive stays as it is: the local file may be
                     // a compressed replacement of the original kept there.
@@ -1531,6 +1749,7 @@ class DriveUploadScheduler(
                 reason = job.reason,
                 driveFileId = job.driveFileId,
                 pausedReason = queuePausedReason,
+                kind = job.kind,
             ),
         )
     }

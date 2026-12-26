@@ -1687,6 +1687,12 @@ Future<int> maybeAutoBackupRecord(
 /// record keeps its files; the terminal [writeBatchHistory] fills in the rest.
 Future<void> writePlaceholderHistory(HistoryDb db, DownloadBatch batch) async {
   if (batch.cancelledByDeletion) return;
+  unawaited(
+    DriveUploadService.cancelPendingDeletes(
+      DriveBackupCoordinator.canonicalPlatform(batch.platform),
+      batch.postId,
+    ),
+  );
   await db.upsert(
     HistoryRecord(
       platform: batch.platform,

@@ -5,10 +5,13 @@ import android.net.Uri
 import com.james.easysave.transfer.NetworkCapabilityChecker
 import kotlinx.coroutines.delay
 import okhttp3.Dispatcher
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.MultipartReader
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -16,12 +19,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.net.ProtocolException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -140,6 +145,9 @@ class DriveApiClient(
 ) {
     companion object {
         private const val OP_REVISIONS = "revisions"
+
+        /** Drive allows no more calls in one batch request. */
+        private const val MAX_BATCH = 100
         const val DEFAULT_CHUNK_SIZE_BYTES = 8L * 1024L * 1024L // 8 MiB (multiple of 256 KiB)
         const val SLOW_CHUNK_SIZE_BYTES = 256L * 1024L // 256 KiB
         const val FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -279,6 +287,79 @@ class DriveApiClient(
                 val md5 = obj.optString("md5Checksum", "").takeIf { it.isNotBlank() }
                 DriveExistingFile(id = id, size = size, md5Checksum = md5, name = obj.optString("name"))
             }
+        }
+    }
+
+    /**
+     * What [getFileMetadata] says about the state of each file, asked in one
+     * request per 100 files. Anything Drive did not answer is `cloud_error`.
+     */
+    suspend fun getFileStates(fileIds: Collection<String>, tokenProvider: DriveTokenProvider): Map<String, String> {
+        val states = mutableMapOf<String, String>()
+        for (ids in fileIds.distinct().chunked(MAX_BATCH)) {
+            if (ids.size > 1) states += batchFileStates(ids, tokenProvider)
+            for (id in ids) {
+                if (id !in states) states[id] = getFileMetadata(id, tokenProvider).status
+            }
+        }
+        return states
+    }
+
+    /** Leaves out the files that have to be asked for one by one. */
+    private suspend fun batchFileStates(ids: List<String>, tokenProvider: DriveTokenProvider): Map<String, String> {
+        val body = MultipartBody.Builder().setType("multipart/mixed".toMediaType()).apply {
+            ids.forEachIndexed { index, id ->
+                val path = apiBaseUrl.newBuilder().addPathSegments("drive/v3/files").addPathSegment(id)
+                    .addQueryParameter("fields", "id,trashed").build()
+                addPart(
+                    Headers.headersOf("Content-ID", "<copy$index>"),
+                    "GET ${path.encodedPath}?${path.encodedQuery} HTTP/1.1\r\n\r\n".toByteArray()
+                        .toRequestBody("application/http".toMediaType()),
+                )
+            }
+        }.build()
+        val failed = ids.associateWith { "cloud_error" }
+        return try {
+            executeWithAuthRetry("copy_batch", tokenProvider) { token ->
+                Request.Builder()
+                    .url(apiBaseUrl.newBuilder().addPathSegments("batch/drive/v3").build())
+                    .header("Authorization", "Bearer $token")
+                    .post(body)
+                    .build()
+            }.use { resp ->
+                if (resp.code == 400 || resp.code == 404) return emptyMap()
+                if (!resp.isSuccessful) return failed
+                val states = mutableMapOf<String, String>()
+                try {
+                    MultipartReader(resp.body).use { reader ->
+                        while (true) {
+                            val part = reader.nextPart() ?: break
+                            val index = Regex("copy(\\d+)").find(part.headers["Content-ID"].orEmpty())
+                                ?.groupValues?.get(1)?.toIntOrNull()
+                            val id = index?.let(ids::getOrNull) ?: continue
+                            val text = part.body.readUtf8()
+                            val code = Regex("^HTTP/\\S+ (\\d{3})").find(text)?.groupValues?.get(1)?.toInt()
+                            when (code) {
+                                200 -> {
+                                    val file = JSONObject(text.substring(text.indexOf('{')))
+                                    states[id] = if (file.getBoolean("trashed")) "cloud_trashed" else "ok"
+                                }
+                                404 -> states[id] = "cloud_not_found"
+                                null, 401 -> Unit
+                                else -> states[id] = "cloud_error"
+                            }
+                        }
+                    }
+                } catch (_: ProtocolException) {
+                } catch (_: JSONException) {
+                } catch (_: IndexOutOfBoundsException) {
+                }
+                states
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed
         }
     }
 

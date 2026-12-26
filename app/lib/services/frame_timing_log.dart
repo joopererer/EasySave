@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 
 import '../core/dev_log.dart';
 
@@ -25,7 +26,18 @@ enum RasterProbe {
 }
 
 class FrameTimingLog {
-  FrameTimingLog._();
+  FrameTimingLog._() {
+    var last = probe.value;
+    probe.addListener(() {
+      unawaited(
+        DevLog.write(
+          'PERF',
+          '[PERF] probe_change from=${last.name} to=${probe.value.name}',
+        ),
+      );
+      last = probe.value;
+    });
+  }
   static final instance = FrameTimingLog._();
 
   final List<FrameTiming> _frames = [];
@@ -47,6 +59,22 @@ class FrameTimingLog {
 
   /// What the page is doing, printed with every report.
   String Function()? scene;
+
+  /// Everything on screen, asked for once when rastering becomes slow.
+  String Function()? slowScene;
+
+  /// Display and overlay state that only the platform knows.
+  Future<Map<String, Object?>> Function()? platformScene;
+
+  /// A window counts as slow when half of its frames raster longer than this.
+  static const slowRasterMs = 12.0;
+
+  /// Fewer frames than this say little about a window.
+  static const _slowMinFrames = 10;
+
+  bool _slowRaster = false;
+  AppLifecycleListener? _lifecycle;
+  final Stopwatch _sinceResume = Stopwatch();
 
   final Map<String, int> _counts = {};
   final Map<String, ({int n, int totalUs, int maxUs, int over})> _work = {};
@@ -100,6 +128,8 @@ class FrameTimingLog {
   final Set<Object> _animatingBadges = {};
 
   int get animatedBadgeCount => _animatingBadges.length;
+
+  bool isBadgeAnimating(Object badge) => _animatingBadges.contains(badge);
 
   bool get _countingBuilds => _timer != null || _counting;
 
@@ -155,6 +185,12 @@ class FrameTimingLog {
         ..reset()
         ..start();
       _lagTimer = Timer.periodic(_lagStep, _onLagTick);
+      _slowRaster = false;
+      _lifecycle = AppLifecycleListener(
+        onResume: () => _sinceResume
+          ..reset()
+          ..start(),
+      );
     } else {
       scheduler.removeTimingsCallback(_collect);
       _timer?.cancel();
@@ -162,6 +198,11 @@ class FrameTimingLog {
       _lagTimer?.cancel();
       _lagTimer = null;
       _lagWatch.stop();
+      _lifecycle?.dispose();
+      _lifecycle = null;
+      _sinceResume
+        ..stop()
+        ..reset();
       _lags = _lagMaxMs = 0;
       _frames.clear();
       _grids = _cards = _badges = 0;
@@ -205,6 +246,58 @@ class FrameTimingLog {
       ),
     );
     unawaited(DevLog.write('PERF', rebuilds));
+    double ms(double p) => double.parse(percentile(raster, p));
+    noteRaster(frames: n, p50: ms(.5), p90: ms(.9));
+  }
+
+  /// Records what is on screen when a window becomes slow. The following slow
+  /// windows belong to the same time and are not recorded again.
+  @visibleForTesting
+  void noteRaster({
+    required int frames,
+    required double p50,
+    required double p90,
+  }) {
+    if (frames < _slowMinFrames) return;
+    final slow = p50 > slowRasterMs;
+    if (slow == _slowRaster) return;
+    _slowRaster = slow;
+    if (slow) unawaited(_logSlowRaster(frames, p50, p90));
+  }
+
+  Future<void> _logSlowRaster(int frames, double p50, double p90) async {
+    // Read before anything is awaited: the page may change meanwhile.
+    final resumed = _sinceResume.isRunning
+        ? '${_sinceResume.elapsedMilliseconds}'
+        : 'none';
+    var screen = 'cards=unknown';
+    try {
+      screen = slowScene?.call() ?? screen;
+    } catch (_) {}
+    final scene = _scene();
+    final probeName = probe.value.name;
+    final flutterHz = PlatformDispatcher.instance.displays.firstOrNull
+        ?.refreshRate;
+    Map<String, Object?> platform = const {};
+    try {
+      platform =
+          await platformScene?.call().timeout(const Duration(seconds: 1)) ??
+          platform;
+    } catch (_) {}
+    String flag(String key) => switch (platform[key]) {
+      true => 'y',
+      false => 'n',
+      _ => 'unknown',
+    };
+    final hz = platform['refreshRate'];
+    await DevLog.write(
+      'PERF',
+      '[PERF] slow_raster n=$frames raster_p50=$p50 raster_p90=$p90 '
+          'display_hz=${hz is num ? hz.toStringAsFixed(1) : 'unknown'} '
+          'flutter_hz=${flutterHz?.toStringAsFixed(1) ?? 'unknown'} '
+          'since_resume_ms=$resumed bubble=${flag('bubble')} '
+          'panel=${flag('panel')} $screen probe=$probeName $scene',
+    );
   }
 
   String _scene() {

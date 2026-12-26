@@ -32,6 +32,7 @@ import '../services/history_db.dart';
 import '../services/frame_timing_log.dart';
 import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
+import '../services/bubble_service.dart';
 import '../services/history_io.dart';
 import '../services/history_search.dart';
 import '../services/history_scroll_memory.dart';
@@ -60,6 +61,7 @@ import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/raster_scene.dart';
 import '../widgets/history_search_widgets.dart';
 import '../widgets/history_selection_bars.dart';
 import '../widgets/tag_batch_sheet.dart';
@@ -703,7 +705,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Connectivity only changes what the cards say while a batch waits.
     NetworkStatus.instance.addListener(_refreshDownloads);
     // Batches of the other engine only exist as snapshots, so poll them.
-    FrameTimingLog.instance.scene = _perfScene;
+    FrameTimingLog.instance
+      ..scene = _perfScene
+      ..slowScene = describeRasterScene
+      ..platformScene = BubbleService.rasterScene;
     FrameTimingLog.instance.probe.addListener(_onProbeChanged);
     _downloadPoll = Timer.periodic(
       const Duration(seconds: 3),
@@ -716,6 +721,37 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   void _onProbeChanged() {
     if (mounted) setState(() {});
+  }
+
+  /// The cards are drawn without an effect on purpose (developer option).
+  Widget _probeNotice() {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      key: const Key('raster_probe_notice'),
+      color: colors.tertiaryContainer,
+      child: SafeArea(
+        top: _searchOpen,
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '对照中：${FrameTimingLog.instance.probe.value.label}',
+                  style: TextStyle(color: colors.onTertiaryContainer),
+                ),
+              ),
+              TextButton(
+                onPressed: () =>
+                    FrameTimingLog.instance.probe.value = RasterProbe.normal,
+                child: const Text('恢复正常'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   /// Context of a frame timing report: no post, author or file in it.
@@ -932,7 +968,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void dispose() {
     FrameTimingLog.instance.probe.removeListener(_onProbeChanged);
     if (FrameTimingLog.instance.scene == _perfScene) {
-      FrameTimingLog.instance.scene = null;
+      FrameTimingLog.instance
+        ..scene = null
+        ..slowScene = null
+        ..platformScene = null;
     }
     SelectionBarStyleController.notifier.removeListener(_selectionStyleChanged);
     _highlightTimer?.cancel();
@@ -3478,6 +3517,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               : _appBar(),
           body: Column(
             children: [
+              if (FrameTimingLog.instance.probe.value != RasterProbe.normal)
+                _probeNotice(),
               if (!_searchOpen) ...[
                 _permissionBanners(),
                 _videoBackfillHintBanner(),

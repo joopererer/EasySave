@@ -29,8 +29,15 @@ enum DriveBackupState {
   /// compared with it: neither backed up nor releasable.
   unchecked;
 
+  /// `confirm_copy…`: the post was saved again after a delete task, and Drive
+  /// has not said yet whether the copy is still there.
   static DriveBackupState fromJob(String? state, String? reason) =>
-      state == 'skipped' && reason == 'pending_check' ? unchecked : fromValue(state);
+      state == 'skipped' &&
+          (reason == 'pending_check' ||
+              reason == 'confirm_copy' ||
+              reason == 'confirm_copy_check')
+      ? unchecked
+      : fromValue(state);
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -487,6 +494,21 @@ class DriveUploadService {
       {'assetIds': assetIds},
     );
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
+  }
+
+  /// Drops the Drive deletes of a post that have not run yet, because the post
+  /// is being saved again. Best effort: the native queue checks once more before
+  /// it uploads.
+  static Future<void> cancelPendingDeletes(
+    String platform,
+    String postId,
+  ) async {
+    try {
+      await _channel.invokeMethod<void>('cancelPendingDeletes', {
+        'platform': platform,
+        'postId': postId,
+      });
+    } catch (_) {}
   }
 
   /// build 111 fix 4: single-item delete where the user kept the Drive copy.

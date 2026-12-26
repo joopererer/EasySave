@@ -7,6 +7,7 @@ import '../core/dev_log.dart';
 import 'frame_timing_log.dart';
 import 'drive_upload_service.dart';
 import 'history_db.dart';
+import 'history_io.dart';
 import 'live_pairs.dart';
 
 enum RestoreKind { single, live, ambiguous }
@@ -1051,15 +1052,45 @@ class DriveBackupCoordinator extends ChangeNotifier {
     );
   }
 
+  static const _deletePrefix = 'delete:';
+
+  /// Each finished delete removes the record of a file. A long run of them reads
+  /// the queue at the start and then at most every 5 seconds.
+  late final RefreshCoalescer _deleteRefresh = RefreshCoalescer(
+    () => unawaited(refresh()),
+    quiet: const Duration(seconds: 1),
+    maxWait: const Duration(seconds: 5),
+  );
+
+  /// A delete is no backup: it never reaches a badge or the upload count
+  /// (build 209). The queue page lists it, and the next snapshot shows which
+  /// files have lost their copy.
+  void _onDeleteEvent(DriveUploadEvent event) {
+    if (event.type == 'job_progress') return;
+    final known = _jobsByAssetId[event.assetId];
+    if (known != null) {
+      _jobsByAssetId[event.assetId] = known.copyWith(
+        expectedSize: known.expectedSize,
+        uploadedBytes: known.uploadedBytes,
+        state: event.state,
+        reason: event.reason,
+        driveFileId: event.driveFileId,
+      );
+      _markEvent(event.assetId);
+    }
+    _queueProgressController.add(event);
+    if (known == null || event.state.isTerminal) _deleteRefresh.request();
+  }
+
   void _onEvent(DriveUploadEvent event) {
     FrameTimingLog.instance.count('drive_event');
-    if (event.kind == 'delete') {
-      unawaited(refresh());
-      return;
-    }
     // A delivered event is the only real proof the bridge is alive; it resets
     // the re-subscribe backoff (build 113).
     if (_resubAttempts > 0) _resubAttempts = 0;
+    if (event.kind == 'delete' || event.assetId.startsWith(_deletePrefix)) {
+      _onDeleteEvent(event);
+      return;
+    }
     // Badge latency probe (build 110): one line per native event carrying both
     // clocks, so a slow badge shows whether the hop or the card rebuild lost
     // the time.
@@ -1266,6 +1297,7 @@ class DriveBackupCoordinator extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _deleteRefresh.dispose();
     _initRetry?.cancel();
     _initRetry = null;
     _resubRetry?.cancel();

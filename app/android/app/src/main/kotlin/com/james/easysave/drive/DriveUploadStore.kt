@@ -116,7 +116,14 @@ data class DriveUploadJob(
     val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
 
     /** The record came back from Drive; the file on the phone is still to be compared with it. */
-    val unchecked: Boolean get() = state == DriveJobState.SKIPPED && reason == PENDING_CHECK
+    val unchecked: Boolean get() = state == DriveJobState.SKIPPED && (reason == PENDING_CHECK || awaitsCopy)
+
+    /**
+     * The post was saved again after a delete task, and Drive has not said yet
+     * whether [driveFileId] is still there. Stored, so a restart keeps it.
+     */
+    val awaitsCopy: Boolean
+        get() = state == DriveJobState.SKIPPED && (reason == CONFIRM_COPY || reason == CONFIRM_COPY_CHECK)
 
     /** A Drive file of this asset is known, whether or not its content is the local one. */
     val inCloud: Boolean get() = !driveFileId.isNullOrBlank() && (state == DriveJobState.DONE || differs || unchecked)
@@ -127,6 +134,9 @@ data class DriveUploadJob(
         const val LOCAL_LARGER = "local_larger"
         const val LOCAL_MD5 = "local_md5"
         const val PENDING_CHECK = "pending_check"
+        /** A finished record waits for Drive; the second one was still [PENDING_CHECK] before. */
+        const val CONFIRM_COPY = "confirm_copy"
+        const val CONFIRM_COPY_CHECK = "confirm_copy_check"
         val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5)
 
         const val KIND_MEDIA = "media"

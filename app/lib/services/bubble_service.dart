@@ -27,6 +27,12 @@ abstract final class BubbleService {
     });
   }
 
+  /// Refresh rate of the display and which of our windows lie over the app, for
+  /// the record of a slow raster window.
+  static Future<Map<String, Object?>> rasterScene() async =>
+      await _channel.invokeMapMethod<String, Object?>('rasterScene') ??
+      const {};
+
   /// Whether the "display over other apps" permission is granted.
   static Future<bool> hasPermission() async {
     try {

@@ -177,6 +177,7 @@ class HostService : Service() {
     private var rebuildAfterRelease = false
     private var parseStartedForActiveRequest = false
     private var panelView: SelectPanelView? = null
+    val isPanelShown: Boolean get() = panelView != null
     private var panelHostActivity: android.app.Activity? = null
     private val pending = ArrayDeque<Map<String, Any?>>()
     private val handler = Handler(Looper.getMainLooper())

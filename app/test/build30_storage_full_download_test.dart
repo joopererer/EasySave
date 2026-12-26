@@ -221,7 +221,9 @@ void main() {
     final file = await tempDownload(batch, 2048);
     manager.gallerySaveForTesting = (_, _) async =>
         (mediaId: '7001', title: 'x_${_postId}_1.mp4', relativePath: 'Movies/EasySave/');
-    manager.historyRetryDelay = const Duration(milliseconds: 50);
+    // The next round is started by hand below: a short delay could start it
+    // before the retries of the first round are counted.
+    manager.historyRetryDelay = const Duration(minutes: 10);
     var diskFull = true;
     manager.historyWriterForTesting = (db, batch, recovered) async {
       if (diskFull) {
@@ -238,6 +240,7 @@ void main() {
     expect(logs.any((l) => l.contains('event=write_failed') && l.contains(storageFullCode)), isTrue);
 
     diskFull = false;
+    await manager.afterTerminalForTesting(batch, recovered: false);
     final retryDeadline = DateTime.now().add(const Duration(seconds: 3));
     while (!batch.historyWritten && DateTime.now().isBefore(retryDeadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
