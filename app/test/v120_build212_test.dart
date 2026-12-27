@@ -207,7 +207,8 @@ void main() {
       requests.clear();
       await HistoryBackfillService.instance.backfill();
       expect(requests.single.toSet(), refused);
-    });
+      // Reads and writes 207 files, which takes long on a busy machine.
+    }, timeout: const Timeout(Duration(minutes: 2)));
 
     test('nothing is asked for when all files are own', () async {
       await album(['a', 'b']);

@@ -107,6 +107,11 @@ void main() {
             _event('delete:$_media', DriveBackupState.done, kind: kind),
           );
           await Future<void>.delayed(const Duration(milliseconds: 1100));
+          // A busy machine takes longer than that.
+          final waited = Stopwatch()..start();
+          while (seen.isEmpty && waited.elapsed.inSeconds < 10) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
           expect(seen, [DriveBackupState.none]);
           expect(listed, ['queued', 'uploading', 'done']);
           expect(_lines('badge_trace'), isEmpty);

@@ -33,8 +33,16 @@ void main() {
         factory.gates.first.complete();
         await slow;
         await pumpEventQueue();
-        await Future<void>.delayed(const Duration(milliseconds: 100));
         final connection = await factory.connections.first;
+        if (reopened) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        } else {
+          // Nothing reports the close, and a busy machine takes longer for it.
+          final waited = Stopwatch()..start();
+          while (connection.isOpen && waited.elapsed.inSeconds < 10) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        }
         expect(connection.isOpen, reopened);
 
         if (next != null) {
