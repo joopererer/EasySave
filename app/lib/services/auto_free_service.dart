@@ -1141,7 +1141,13 @@ class AutoFreeService {
               : local.md5?.toLowerCase() != cloudMd5
               ? 'local_md5'
               : null;
-          if (differs != null) {
+          if (differs != null &&
+              !(size > cloudSize &&
+                  await DriveUploadService.sameAsBackup(
+                    file.mediaId!,
+                    md5: cloudMd5,
+                    size: cloudSize,
+                  ))) {
             _mismatches.update(
               '$differs/${_modified(local, meta)}/${_provenance(local, file)}',
               (n) => n + 1,

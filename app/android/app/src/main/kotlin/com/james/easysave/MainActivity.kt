@@ -284,6 +284,13 @@ class MainActivity : FlutterActivity() {
                     "supportsBatchDelete" -> result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
                     "deleteMedia" -> runOnUiThread { deleteMedia(call, result) }
                     "requestWriteAccess" -> runOnUiThread { requestWriteAccess(call, result) }
+                    "needsWriteAccess" -> {
+                        val ids = call.argument<List<String>>("ids") ?: emptyList()
+                        Thread {
+                            val foreign = WriteAccess.foreign(applicationContext, ids)
+                            runOnUiThread { result.success(foreign) }
+                        }.start()
+                    }
                     // Activity-free reads are shared with the overlay engine.
                     else -> if (!mediaStore.handle(call, result)) result.notImplemented()
                 }

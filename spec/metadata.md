@@ -220,22 +220,35 @@ New boolean setting `saveProvenanceInImages` (key: `saveProvenanceInImages`, def
 **UI Entry**: "我的 → 设置 → 为旧文件补写来源信息"
 
 **Algorithm**:
-1. Query `HistoryDb` for all records with at least one file having `status == FileStatus.found`
-2. For each record with a linked `mediaId`:
-   - Try to open the file for writing via `photo_manager` asset path
-   - If **writable**:
-     - Read existing XMP from file
-     - Extract `assetId` priority: **file XMP → HistoryDb files_json → newly generated**
-     - Build provenance metadata from `HistoryRecord`
-     - Use `capturedAt` from `files_json[i].savedAt` (original download time), not current time
-     - Write XMP using the same logic as §4
-     - If `assetId` was newly generated, write it back to `HistoryDb.files_json`
-     - Log success
-   - If **not writable** (scoped storage restriction):
-     - Use `MediaStore.createWriteRequest` (same pattern as `MediaDeleteService` for `MediaStore.createDeleteRequest`) to batch-request write permission for all failed files
-     - If **user grants**: write metadata to the authorized files
-     - If **user denies**: increment skipped counter
-3. Show result: `"{success} files updated, {auth} required permission, {skipped} skipped"`
+1. Collect the files of the history that are in the album and carry no source information.
+2. Leave out what cannot be written: unsupported containers, files with C2PA data, missing files.
+3. Files owned by the app (`OWNER_PACKAGE_NAME`) are written directly and never asked for.
+4. The others are asked for with `MediaStore.createWriteRequest`, up to 100 files in one
+   system window. The dialog shows "第 N 批，共 M 批". A refused batch is skipped as a whole and
+   counted; no file is asked for on its own. An own file the system refuses joins these batches.
+5. Writing uses the logic of §4 and `files_json[i].savedAt` as `capturedAt`. The asset id is written
+   into the current history record, one file at a time, so other changes are kept.
+6. While the backfill runs, the checks of a returning app (parser update, download and Drive
+   reconciliation, history reload) wait. They run once afterwards if the app returned meanwhile.
+7. Show result: written, required permission, skipped.
+
+**Same content**: Drive keeps the version from before the backfill. Wherever the phone and Drive
+differ, the file is compared once more with the package of this app left out, in memory. It is the
+same content only if size and MD5 then match exactly. A package with any field the app does not write,
+or a file that had XMP before, does not match this way. In addition the pair of MD5s and sizes is kept in
+`drive_upload.db` (`content_link`) and in the post JSON on Drive:
+
+```json
+{"assetId": "xhs:...#1:main", "size": 100, "md5": "<on Drive>",
+ "contentLink": {"originalMd5": "<on Drive>", "originalSize": 100,
+                 "writtenMd5": "<on the phone>", "writtenSize": 160}}
+```
+
+`contentLink` is optional and only written while `originalMd5` equals `md5`. Logs carry short hashes only.
+
+**Restored files** that lack source information get it while they are written, unless the setting for
+source information is off. The history and the backup record keep the MD5 and size of the file on Drive. A live
+photo restored together with its `.xmp` file is written unchanged.
 
 **Note**: `MediaStore.createWriteRequest` is the same native channel pattern already used in `MediaDeleteService`. See `MainActivity.kt` for the Android-side implementation.
 

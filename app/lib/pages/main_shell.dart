@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/foreground_checks.dart';
 import '../services/auto_free_scheduler.dart';
 import '../services/backup/backup_folder_guard.dart';
 import '../services/backup/backup_model.dart';
@@ -72,6 +73,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ForegroundChecks.drop(this);
     HostBridge.parseError.removeListener(_consumeHostError);
     HostBridge.openRequest.removeListener(_consumeHostOpen);
     HostBridge.openRoute.removeListener(_consumeHostRoute);
@@ -184,26 +186,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Pick up downloads that completed while the app was suspended.
     if (state == AppLifecycleState.resumed) {
-      // build 113: event bridges can die (onError/onDone) while the app is
-      // backgrounded. Rebuild them if needed and pull a snapshot so any
-      // state missed while the bridge was down is backfilled. Both calls
-      // early-return when the subscription is still alive.
-      unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
-      DownloadManager.instance.ensureTransferEventsSubscribed();
-      unawaited(
-        DownloadManager.instance.reconcile().then(
-          (_) => DownloadManager.instance.adoptFinishedTransfers(),
-        ),
-      );
-      // Check Drive changes when the app returns to the foreground.
-      unawaited(_reconcileDriveOnResume());
-      // Also re-check the parser channel: updates are only fetched in the
-      // foreground, and "returned to the app" is the moment a new release can
-      // be picked up without waiting for the next cold start. The check itself
-      // keeps a minimum interval.
-      unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
-      unawaited(AutoFreeScheduler.sync(refresh: true));
+      ForegroundChecks.run(this, _checkOnReturn);
     }
+  }
+
+  void _checkOnReturn() {
+    // build 113: event bridges can die (onError/onDone) while the app is
+    // backgrounded. Rebuild them if needed and pull a snapshot so any
+    // state missed while the bridge was down is backfilled. Both calls
+    // early-return when the subscription is still alive.
+    unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
+    DownloadManager.instance.ensureTransferEventsSubscribed();
+    unawaited(
+      DownloadManager.instance.reconcile().then(
+        (_) => DownloadManager.instance.adoptFinishedTransfers(),
+      ),
+    );
+    // Check Drive changes when the app returns to the foreground.
+    unawaited(_reconcileDriveOnResume());
+    // Also re-check the parser channel: updates are only fetched in the
+    // foreground, and "returned to the app" is the moment a new release can
+    // be picked up without waiting for the next cold start. The check itself
+    // keeps a minimum interval.
+    unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
+    unawaited(AutoFreeScheduler.sync(refresh: true));
   }
 
   Future<void> _reconcileDriveOnResume() async {

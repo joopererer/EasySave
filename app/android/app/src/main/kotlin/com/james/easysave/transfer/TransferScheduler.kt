@@ -146,11 +146,13 @@ class TransferScheduler(
     val publisher: MediaPublisher? = null,
     finalizer: TransferFinalizer? = null,
     private val restoreWifiOnly: () -> Boolean = { false },
+    onSourceAdded: (com.james.easysave.drive.ContentLink) -> Unit = {},
 ) {
     val finalizer: TransferFinalizer = finalizer ?: TransferFinalizer(
         transfersDir = transfersDir ?: java.io.File("."),
         store = store,
-        publisher = publisher ?: NoOpMediaPublisher()
+        publisher = publisher ?: NoOpMediaPublisher(),
+        onSourceAdded = onSourceAdded,
     )
     companion object {
         const val MAX_CONCURRENT_IMAGES = 3

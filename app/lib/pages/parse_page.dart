@@ -10,6 +10,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/foreground_checks.dart';
 import '../core/error_copy.dart';
 import '../core/dev_log.dart';
 import '../core/models.dart';
@@ -179,8 +180,10 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       // Reload history first so the clipboard dedupe sees records that were
       // downloaded in the background (tile / bubble) while we were away.
-      _reloadRecent().whenComplete(() {
-        if (mounted) unawaited(_checkClipboard());
+      ForegroundChecks.run(this, () {
+        _reloadRecent().whenComplete(() {
+          if (mounted) unawaited(_checkClipboard());
+        });
       });
     }
   }
@@ -188,6 +191,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ForegroundChecks.drop(this);
     GalleryLocatorService.instance.removeListener(_onHistoryChanged);
     HostBridge.historyRevision.removeListener(_onHistoryChanged);
     _historyDb?.removeListener(_onHistoryChanged);

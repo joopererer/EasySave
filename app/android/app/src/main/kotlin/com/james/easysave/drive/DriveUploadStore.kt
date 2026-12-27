@@ -281,6 +281,11 @@ interface DriveJobStore {
 
     /// v1.15 P2-0a: clears file-level local_deleted_at on re-download/undo.
     fun clearLocalDeleted(assetIds: Collection<String>): Int = 0
+
+    fun contentLink(assetId: String): ContentLink? = null
+
+    /** MD5s of files of [writtenSize] bytes that are [originalMd5] plus source information. */
+    fun writtenVersions(originalMd5: String, writtenSize: Long): Set<String> = emptySet()
 }
 
 /**
@@ -315,6 +320,70 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             "CREATE TABLE IF NOT EXISTS local_md5(media_id TEXT PRIMARY KEY, " +
                 "size INTEGER NOT NULL, modified_at INTEGER NOT NULL, md5 TEXT NOT NULL)",
         )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS content_link(asset_id TEXT PRIMARY KEY, " +
+                "original_md5 TEXT NOT NULL, original_size INTEGER NOT NULL, " +
+                "written_md5 TEXT NOT NULL, written_size INTEGER NOT NULL)",
+        )
+    }
+
+    override fun contentLink(assetId: String): ContentLink? = readableDatabase.query(
+        "content_link", null, "asset_id = ?", arrayOf(assetId), null, null, null,
+    ).use {
+        if (!it.moveToFirst()) return null
+        ContentLink(
+            assetId,
+            it.getString(it.getColumnIndexOrThrow("original_md5")),
+            it.getLong(it.getColumnIndexOrThrow("original_size")),
+            it.getString(it.getColumnIndexOrThrow("written_md5")),
+            it.getLong(it.getColumnIndexOrThrow("written_size")),
+        )
+    }
+
+    override fun writtenVersions(originalMd5: String, writtenSize: Long): Set<String> = readableDatabase.query(
+        "content_link", arrayOf("written_md5"), "original_md5 = ? AND written_size = ?",
+        arrayOf(originalMd5, writtenSize.toString()), null, null, null,
+    ).use { buildSet { while (it.moveToNext()) add(it.getString(0)) } }
+
+    /** [replace] false keeps what this phone recorded itself. */
+    fun putContentLink(link: ContentLink, replace: Boolean = true): Boolean {
+        val lower = link.copy(originalMd5 = link.originalMd5.lowercase(), writtenMd5 = link.writtenMd5.lowercase())
+        if (!lower.valid) return false
+        // Written to a second time: the backup is still the first version.
+        val first = contentLink(lower.assetId)?.takeIf { replace && it.writtenMd5 == lower.originalMd5 }
+        return writableDatabase.insertWithOnConflict(
+            "content_link",
+            null,
+            ContentValues().apply {
+                put("asset_id", lower.assetId)
+                put("original_md5", first?.originalMd5 ?: lower.originalMd5)
+                put("original_size", first?.originalSize ?: lower.originalSize)
+                put("written_md5", lower.writtenMd5)
+                put("written_size", lower.writtenSize)
+            },
+            if (replace) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE,
+        ) >= 0
+    }
+
+    /** Links of files listed in a post JSON from Drive. */
+    private fun readContentLinks(json: String) {
+        if (!json.contains("\"${NativePostJsonBuilder.CONTENT_LINK}\"")) return
+        val files = try {
+            org.json.JSONObject(json).optJSONArray("files")
+        } catch (_: org.json.JSONException) {
+            null
+        } ?: return
+        for (i in 0 until files.length()) {
+            val file = files.optJSONObject(i) ?: continue
+            val link = file.optJSONObject(NativePostJsonBuilder.CONTENT_LINK) ?: continue
+            putContentLink(
+                ContentLink(
+                    file.optString("assetId"), link.optString("originalMd5"), link.optLong("originalSize"),
+                    link.optString("writtenMd5"), link.optLong("writtenSize"),
+                ),
+                replace = false,
+            )
+        }
     }
 
     /** The MD5 read earlier, if the file still has that size and date. */
@@ -1050,6 +1119,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             cv,
             SQLiteDatabase.CONFLICT_REPLACE,
         )
+        readContentLinks(entry.jsonContent)
     }
 
     override fun markPostCacheNeedsRefetch(

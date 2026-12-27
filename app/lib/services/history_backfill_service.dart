@@ -13,6 +13,8 @@ import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../metadata/metadata_service.dart';
 import '../metadata/site_provenance.dart';
+import 'drive_backup_state.dart';
+import 'drive_upload_service.dart';
 import 'gallery_locator_service.dart';
 import 'history_db.dart';
 import 'media_delete_service.dart';
@@ -100,6 +102,9 @@ class HistoryBackfillService {
 
   static const _logTag = 'HistoryBackfill';
 
+  /// Files the user is asked for in one system window.
+  static const accessBatchSize = 100;
+
   /// Test override for resolving asset.file.
   @visibleForTesting
   static Future<File?> Function(AssetEntity asset)? assetFileResolver;
@@ -118,11 +123,14 @@ class HistoryBackfillService {
   ///    - Try to locate asset by mediaId first
   ///    - If no mediaId or asset not found, use GalleryLocatorService to locate by filename/postId
   ///    - Check if file already has XMP provenance (real check, not just assetId presence)
-  ///    - If not: try to write metadata directly
-  ///    - If not writable, request permission via MediaStore.createWriteRequest
+  ///    - If not: files of this app are written directly
+  ///    - The others are asked for with MediaStore.createWriteRequest, up to
+  ///      [accessBatchSize] at once. A refused batch is skipped as a whole.
   /// 3. Show result summary with breakdown by skip reason, logging every file
   Future<BackfillResult> backfill({
     void Function(int current, int total, String filename)? onProgress,
+    void Function(int batch, int batches, int files)? onBatch,
+    bool Function()? isCancelled,
   }) async {
     final db = await HistoryDb.instance();
     final records = await db.recent(limit: 10000); // Get all records
@@ -132,7 +140,6 @@ class HistoryBackfillService {
     var authRequired = 0;
     var alreadyHasMetadata = 0;
     var fileNotFound = 0;
-    var noWritePermission = 0;
     var formatNotSupported = 0;
     var skippedVideo = 0;
     var skippedNoMediaId = 0;
@@ -140,6 +147,7 @@ class HistoryBackfillService {
 
     // Collect all files needing backfill
     final filesToBackfill = <_BackfillItem>[];
+    final backedUp = <String, HistoryRecord>{};
 
     // Ensure gallery is scanned for locating files without mediaId.
     // The index only holds the albums the app has used (see
@@ -199,6 +207,9 @@ class HistoryBackfillService {
           if (existing != null && existing.assetId.isNotEmpty) {
             alreadyHasMetadata++;
             DevLog.write(_logTag, 'Already has metadata: ${DevLog.shortHash(asset.id)}');
+            if (file.assetId?.isNotEmpty != true) {
+              await _updateAssetId(record, file, existing.assetId);
+            }
             continue;
           }
         } catch (e) {
@@ -220,33 +231,88 @@ class HistoryBackfillService {
     DevLog.write(_logTag, 'Backfill candidates: $total files (from $totalFiles total)');
     DevLog.write(_logTag, 'Skipped: video=$skippedVideo, noMediaId=$skippedNoMediaId, alreadyHas=$alreadyHasMetadata');
 
-    // Process files in batches
-    final batchSize = 20;
-    for (var i = 0; i < filesToBackfill.length; i += batchSize) {
-      final batch = filesToBackfill.skip(i).take(batchSize).toList();
-
-      for (final item in batch) {
-        onProgress?.call(
-          i + batch.indexOf(item) + 1,
-          total,
-          item.asset.title ?? 'unknown',
-        );
-
-        final result = await _backfillFile(item);
-        if (result.status == _BackfillStatus.success) {
+    var done = 0;
+    void count(_BackfillStatus status) {
+      done++;
+      switch (status) {
+        case _BackfillStatus.success:
           success++;
-        } else if (result.status == _BackfillStatus.authRequired) {
+        case _BackfillStatus.authRequired:
           authRequired++;
-        } else if (result.status == _BackfillStatus.fileNotFound) {
+        case _BackfillStatus.fileNotFound:
           fileNotFound++;
-        } else if (result.status == _BackfillStatus.noWritePermission) {
-          noWritePermission++;
-        } else if (result.status == _BackfillStatus.formatNotSupported) {
+        case _BackfillStatus.formatNotSupported:
           formatNotSupported++;
-        } else {
+        case _BackfillStatus.otherError:
           otherError++;
+      }
+    }
+
+    bool cancelled() => isCancelled?.call() ?? false;
+
+    Future<_BackfillStatus> write(_BackfillItem item, _Prepared ready) {
+      onProgress?.call(done + 1, total, item.asset.title ?? 'unknown');
+      return _write(item, ready, backedUp);
+    }
+
+    // Files of this app need nobody's agreement; the others are asked for
+    // together, and only when they can be written at all.
+    final foreign = await MediaDeleteService.instance.needsWriteAccess([
+      for (final item in filesToBackfill) item.asset.id,
+    ]);
+    final needAccess = <(_BackfillItem, _Prepared)>[];
+    for (final item in filesToBackfill) {
+      if (cancelled()) break;
+      final (failure, ready) = await _prepare(item);
+      if (ready == null) {
+        count(failure ?? _BackfillStatus.otherError);
+      } else if (foreign.contains(item.asset.id)) {
+        needAccess.add((item, ready));
+      } else {
+        final status = await write(item, ready);
+        if (status == _BackfillStatus.authRequired) {
+          needAccess.add((item, ready));
+        } else {
+          count(status);
         }
       }
+    }
+
+    final batches = (needAccess.length / accessBatchSize).ceil();
+    for (var i = 0; i < batches && !cancelled(); i++) {
+      final batch = needAccess
+          .skip(i * accessBatchSize)
+          .take(accessBatchSize)
+          .toList();
+      onBatch?.call(i + 1, batches, batch.length);
+      final granted = await MediaDeleteService.instance.requestWriteAccess([
+        for (final (item, _) in batch)
+          MediaRef(
+            mediaId: item.asset.id,
+            isImage: item.asset.type == AssetType.image,
+          ),
+      ]);
+      DevLog.write(
+        _logTag,
+        'write_access batch=${i + 1}/$batches files=${batch.length} granted=$granted',
+      );
+      for (final (item, ready) in batch) {
+        if (!granted) {
+          count(_BackfillStatus.authRequired);
+        } else if (!cancelled()) {
+          count(await write(item, ready));
+        }
+      }
+    }
+    // Left out after the user cancelled.
+    otherError += total - done;
+
+    for (final record in backedUp.values) {
+      await DriveUploadService.enqueuePostJson(
+        platform: record.platform,
+        postId: record.postId,
+        reason: 'content_link',
+      );
     }
 
     return BackfillResult(
@@ -256,7 +322,7 @@ class HistoryBackfillService {
       authRequired: authRequired,
       alreadyHasMetadata: alreadyHasMetadata,
       fileNotFound: fileNotFound,
-      noWritePermission: noWritePermission,
+      noWritePermission: 0,
       formatNotSupported: formatNotSupported,
       skippedVideo: skippedVideo,
       skippedNotLocated: skippedNoMediaId,
@@ -264,195 +330,166 @@ class HistoryBackfillService {
     );
   }
 
-  Future<_BackfillStatusResult> _backfillFile(_BackfillItem item) async {
-    final record = item.record;
-    final file = item.file;
-    final asset = item.asset;
-
-    // Build provenance from history record, using savedAt from files_json as capturedAt
-    final provenance = provenanceForHistoryFile(record, file, asset);
+  /// What keeps [item] from being written, or what to write.
+  Future<(_BackfillStatus?, _Prepared?)> _prepare(_BackfillItem item) async {
+    final id = DevLog.shortHash(item.asset.id);
+    // Uses savedAt from files_json as capturedAt.
+    final provenance = provenanceForHistoryFile(
+      item.record,
+      item.file,
+      item.asset,
+    );
     if (provenance == null) {
-      DevLog.write(_logTag, 'Failed to build provenance for ${DevLog.shortHash(asset.id)}');
-      return _BackfillStatusResult(_BackfillStatus.otherError);
+      DevLog.write(_logTag, 'Failed to build provenance for $id');
+      return (_BackfillStatus.otherError, null);
     }
-
-    final targetFile = File(item.filePath);
-    if (!await targetFile.exists()) {
-      return _BackfillStatusResult(_BackfillStatus.fileNotFound);
+    if (!await File(item.filePath).exists()) {
+      return (_BackfillStatus.fileNotFound, null);
     }
-
-    final format = await MetadataService.detectFormat(targetFile.path);
+    final format = await MetadataService.detectFormat(item.filePath);
     if (format == MediaFormat.other) {
-      DevLog.write(_logTag, 'Format not supported: ${DevLog.shortHash(asset.id)}');
-      return _BackfillStatusResult(_BackfillStatus.formatNotSupported);
+      DevLog.write(_logTag, 'Format not supported: $id');
+      return (_BackfillStatus.formatNotSupported, null);
     }
-
-    if (await MetadataService.hasC2pa(targetFile.path)) {
-      DevLog.write(_logTag, 'Skipped C2PA: ${DevLog.shortHash(asset.id)}');
-      return _BackfillStatusResult(_BackfillStatus.otherError);
+    if (await MetadataService.hasC2pa(item.filePath)) {
+      DevLog.write(_logTag, 'Skipped C2PA: $id');
+      return (_BackfillStatus.otherError, null);
     }
+    return (null, _Prepared(provenance, format));
+  }
 
-    // Video path: use inPlace append, scanFile, and media URI re-read verification
-    if (format == MediaFormat.mp4) {
-      EmbedResult result = await MetadataService.embedProvenance(
-        filePath: targetFile.path,
-        provenance: provenance,
-        checkC2pa: false,
-        mp4WriteMode: Mp4WriteMode.inPlace,
+  /// [_BackfillStatus.authRequired] when the system refused the write.
+  Future<_BackfillStatus> _write(
+    _BackfillItem item,
+    _Prepared ready,
+    Map<String, HistoryRecord> backedUp,
+  ) async {
+    final id = DevLog.shortHash(item.asset.id);
+    final original = await _fingerprint(item.asset.id);
+    final _BackfillStatus status;
+    try {
+      status = ready.format == MediaFormat.mp4
+          ? await _writeVideo(item, ready.provenance)
+          : await _writeImage(item, ready);
+    } catch (e) {
+      if (_isPermissionError(e)) return _BackfillStatus.authRequired;
+      DevLog.write(_logTag, 'Write failed for $id: ${e.runtimeType}');
+      return _BackfillStatus.otherError;
+    }
+    if (status != _BackfillStatus.success) return status;
+
+    if (await _recordLink(item, original)) {
+      backedUp[item.record.postKey] = item.record;
+    }
+    await _updateAssetId(item.record, item.file, ready.provenance.assetId);
+    DevLog.write(_logTag, 'Wrote provenance to $id');
+    return status;
+  }
+
+  static bool _isPermissionError(Object? error) =>
+      error is FileSystemException &&
+      (error.osError?.errorCode == 13 ||
+          error.message.contains('Permission denied') ||
+          error.message.contains('denied'));
+
+  /// Appends in place, then reads the file back through the media index.
+  Future<_BackfillStatus> _writeVideo(
+    _BackfillItem item,
+    XmpProvenance provenance,
+  ) async {
+    final asset = item.asset;
+    final result = await MetadataService.embedProvenance(
+      filePath: item.filePath,
+      provenance: provenance,
+      checkC2pa: false,
+      mp4WriteMode: Mp4WriteMode.inPlace,
+    );
+    if (!result.success) {
+      if (result.isWriteError && _isPermissionError(result.cause)) {
+        return _BackfillStatus.authRequired;
+      }
+      DevLog.write(
+        _logTag,
+        'Video write failed for ${DevLog.shortHash(asset.id)}: ${result.errorCode}',
       );
-
-      if (!result.success) {
-        final cause = result.cause;
-        final isPermissionError = result.isWriteError &&
-            cause is FileSystemException &&
-            (cause.osError?.errorCode == 13 ||
-                cause.message.contains('Permission denied'));
-
-        if (isPermissionError) {
-          final granted = await MediaDeleteService.instance.requestWriteAccess([
-            MediaRef(mediaId: asset.id, isImage: asset.type == AssetType.image),
-          ]);
-
-          if (granted) {
-            result = await MetadataService.embedProvenance(
-              filePath: targetFile.path,
-              provenance: provenance,
-              checkC2pa: false,
-              mp4WriteMode: Mp4WriteMode.inPlace,
-            );
-          } else {
-            return _BackfillStatusResult(_BackfillStatus.authRequired);
-          }
-        }
-
-        if (!result.success) {
-          DevLog.write(_logTag, 'Video write failed for ${DevLog.shortHash(asset.id)}: ${result.errorMessage.runtimeType}');
-          if (result.isFormatError) {
-            return _BackfillStatusResult(_BackfillStatus.formatNotSupported);
-          }
-          return _BackfillStatusResult(_BackfillStatus.otherError);
-        }
-      }
-
-      final mime = asset.mimeType ?? 'video/mp4';
-      // a) Trigger MediaScannerConnection.scanFile
-      await MediaHeaderService.scanFile(targetFile.path, mime);
-
-      // b) Re-read through native layer via media URI
-      final headerBytes = await MediaHeaderService.readHeader(asset.id, mime);
-      final reReadProvenance = MetadataService.readProvenanceFromBytes(headerBytes);
-      if (reReadProvenance?.assetId != provenance.assetId) {
-        DevLog.write(
-          _logTag,
-          'Verification failed (写入了副本): reason=asset_mismatch',
-        );
-        return _BackfillStatusResult(_BackfillStatus.otherError);
-      }
-
-      await _updateAssetId(record, file, provenance.assetId);
-      DevLog.write(_logTag, 'Wrote provenance to video ${DevLog.shortHash(asset.id)}');
-      return _BackfillStatusResult(_BackfillStatus.success);
+      return result.isFormatError
+          ? _BackfillStatus.formatNotSupported
+          : _BackfillStatus.otherError;
     }
 
-    // Image path: memory modification + writeAsBytes to preserve album stability
-    Uint8List originalBytes;
-    try {
-      originalBytes = await targetFile.readAsBytes();
-    } catch (e) {
-      DevLog.write(_logTag, 'Failed to read ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
-      return _BackfillStatusResult(_BackfillStatus.otherError);
+    final mime = asset.mimeType ?? 'video/mp4';
+    await MediaHeaderService.scanFile(item.filePath, mime);
+    final headerBytes = await MediaHeaderService.readHeader(asset.id, mime);
+    final reRead = MetadataService.readProvenanceFromBytes(headerBytes);
+    if (reRead?.assetId != provenance.assetId) {
+      DevLog.write(_logTag, 'Verification failed (a copy was written): reason=asset_mismatch');
+      return _BackfillStatus.otherError;
     }
+    return _BackfillStatus.success;
+  }
 
-    Uint8List newBytes;
+  /// Writes the changed bytes back into the same file, so the album keeps it.
+  Future<_BackfillStatus> _writeImage(
+    _BackfillItem item,
+    _Prepared ready,
+  ) async {
+    final id = DevLog.shortHash(item.asset.id);
+    final file = File(item.filePath);
+    final Uint8List bytes;
     try {
-      switch (format) {
-        case MediaFormat.jpeg:
-          newBytes = writeJpegXmp(originalBytes, provenance);
-        case MediaFormat.png:
-          newBytes = writePngXmp(originalBytes, provenance);
-        case MediaFormat.webp:
-          newBytes = writeWebpXmp(originalBytes, provenance);
-        default:
-          return _BackfillStatusResult(_BackfillStatus.formatNotSupported);
-      }
+      final original = await file.readAsBytes();
+      bytes = switch (ready.format) {
+        MediaFormat.jpeg => writeJpegXmp(original, ready.provenance),
+        MediaFormat.png => writePngXmp(original, ready.provenance),
+        _ => writeWebpXmp(original, ready.provenance),
+      };
     } catch (e) {
-      DevLog.write(_logTag, 'Failed to write XMP into bytes for ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
-      return _BackfillStatusResult(_BackfillStatus.otherError);
+      DevLog.write(_logTag, 'Failed to prepare $id: ${e.runtimeType}');
+      return _BackfillStatus.otherError;
     }
+    await file.writeAsBytes(bytes, flush: true);
+    await MediaHeaderService.scanFile(item.filePath, item.asset.mimeType);
+    return _BackfillStatus.success;
+  }
 
-    // Write back directly via File.writeAsBytes without rewriteFile or temp files
+  static Future<({String md5, int size})?> _fingerprint(String mediaId) async {
     try {
-      await targetFile.writeAsBytes(newBytes, flush: true);
-      await MediaHeaderService.scanFile(targetFile.path, asset.mimeType);
-      await _updateAssetId(record, file, provenance.assetId);
-      DevLog.write(_logTag, 'Wrote provenance to ${DevLog.shortHash(asset.id)}');
-      return _BackfillStatusResult(_BackfillStatus.success);
-    } on FileSystemException catch (e) {
-      final msg = e.message;
-      if (e.osError?.errorCode == 13 || msg.contains('Permission denied') || msg.contains('denied')) {
-        final granted = await MediaDeleteService.instance.requestWriteAccess([
-          MediaRef(mediaId: asset.id, isImage: asset.type == AssetType.image),
-        ]);
-
-        if (granted) {
-          try {
-            await targetFile.writeAsBytes(newBytes, flush: true);
-            await MediaHeaderService.scanFile(targetFile.path, asset.mimeType);
-            await _updateAssetId(record, file, provenance.assetId);
-            DevLog.write(_logTag, 'Wrote provenance after auth: ${DevLog.shortHash(asset.id)}');
-            return _BackfillStatusResult(_BackfillStatus.success);
-          } catch (retryError) {
-            DevLog.write(_logTag, 'Retry write failed: $retryError');
-          }
-        }
-
-        return _BackfillStatusResult(_BackfillStatus.authRequired);
-      }
-
-      DevLog.write(_logTag, 'Write failed for ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
-      return _BackfillStatusResult(_BackfillStatus.otherError);
-    } catch (e) {
-      final msg = '$e';
-      if (msg.contains('Permission denied') || msg.contains('denied')) {
-        final granted = await MediaDeleteService.instance.requestWriteAccess([
-          MediaRef(mediaId: asset.id, isImage: asset.type == AssetType.image),
-        ]);
-
-        if (granted) {
-          try {
-            await targetFile.writeAsBytes(newBytes, flush: true);
-            await MediaHeaderService.scanFile(targetFile.path, asset.mimeType);
-            await _updateAssetId(record, file, provenance.assetId);
-            DevLog.write(_logTag, 'Wrote provenance after auth: ${DevLog.shortHash(asset.id)}');
-            return _BackfillStatusResult(_BackfillStatus.success);
-          } catch (retryError) {
-            DevLog.write(_logTag, 'Retry write failed: $retryError');
-          }
-        }
-
-        return _BackfillStatusResult(_BackfillStatus.authRequired);
-      }
-
-      DevLog.write(_logTag, 'Write failed for ${DevLog.shortHash(asset.id)}: ${e.runtimeType}');
-      return _BackfillStatusResult(_BackfillStatus.otherError);
+      final read = await DriveUploadService.computeMediaMd5(mediaId);
+      final md5 = read.md5, size = read.size;
+      if (!read.ok || md5 == null || size == null) return null;
+      return (md5: md5, size: size);
+    } catch (_) {
+      return null;
     }
   }
 
+  /// Remembers which file on Drive the changed one belongs to. True when Drive
+  /// has it, so the post data there has to name both.
+  static Future<bool> _recordLink(
+    _BackfillItem item,
+    ({String md5, int size})? original,
+  ) async {
+    if (original == null) return false;
+    final written = await _fingerprint(item.asset.id);
+    if (written == null) return false;
+    return DriveUploadService.recordContentLink(
+      assetId: DriveBackupCoordinator.assetIdForFile(item.record, item.file),
+      original: original,
+      written: written,
+    );
+  }
+
+  /// Only this file's entry: the record may have changed since the run began,
+  /// not least by the other files of the same post.
   Future<void> _updateAssetId(
     HistoryRecord record,
     HistoryFile file,
     String assetId,
   ) async {
-    // Update the assetId in the file
-    final updatedFile = file.copyWith(assetId: assetId);
-    final updatedFiles = record.files.map((f) =>
-      f == file ? updatedFile : f
-    ).toList();
-
-    if (record.id != null) {
-      final db = await HistoryDb.instance();
-      await db.updateFiles(record.id!, updatedFiles, source: 'backfill');
-    }
+    final recordId = record.id;
+    if (recordId == null) return;
+    final db = await HistoryDb.instance();
+    await db.setFileAssetId(recordId, file, assetId);
   }
 }
 
@@ -460,15 +497,15 @@ enum _BackfillStatus {
   success,
   authRequired,
   fileNotFound,
-  noWritePermission,
   formatNotSupported,
   otherError,
 }
 
-class _BackfillStatusResult {
-  final _BackfillStatus status;
+class _Prepared {
+  final XmpProvenance provenance;
+  final MediaFormat format;
 
-  _BackfillStatusResult(this.status);
+  _Prepared(this.provenance, this.format);
 }
 
 class _BackfillItem {
@@ -489,7 +526,7 @@ class _BackfillItem {
 XmpProvenance? provenanceForHistoryFile(
   HistoryRecord record,
   HistoryFile file,
-  AssetEntity asset,
+  AssetEntity? asset,
 ) {
   // Parse items from record
   List<MediaItem>? items;
@@ -509,7 +546,9 @@ XmpProvenance? provenanceForHistoryFile(
   // Fallback: create minimal item list
   items ??= [
     MediaItem(
-      type: asset.type == AssetType.video ? 'video' : 'image',
+      type: (asset == null ? !file.isImage : asset.type == AssetType.video)
+          ? 'video'
+          : 'image',
       url: '',
     ),
   ];

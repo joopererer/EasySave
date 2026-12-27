@@ -372,7 +372,9 @@ class DriveUploadScheduler(
     /** The outcome for a job as [checked]; ignored when the job has changed since. */
     override fun settleCheck(checked: DriveUploadJob, reason: String?) {
         val cur = jobs[checked.assetId] ?: jobStore.getJob(checked.assetId) ?: return
-        if (!cur.unchecked || cur.awaitsCopy || cur.mediaId != checked.mediaId || cur.driveFileId != checked.driveFileId) return
+        // A file marked as different can still turn out to be the same.
+        val recognised = cur.differs && reason == null && cur.reason == checked.reason
+        if (!cur.unchecked && !recognised || cur.awaitsCopy || cur.mediaId != checked.mediaId || cur.driveFileId != checked.driveFileId) return
         val next = cur.settled(reason).copy(updatedAt = System.currentTimeMillis())
         DriveLog.jobTransition(cur.assetId, cur.role, cur.state.value, next.state.value, next.reason)
         jobs[cur.assetId] = next
@@ -1318,14 +1320,18 @@ class DriveUploadScheduler(
             null
         }
         val same = sameSize.firstOrNull { it.md5Checksum.isNullOrBlank() || it.md5Checksum.equals(md5, ignoreCase = true) }
+            ?: withContext(Dispatchers.IO) {
+                copies.firstOrNull { sameAsBackup(local.source, local.size, it.md5Checksum, it.size, jobStore) }
+            }
         if (same != null) {
             return DriveSchedulerEvent.WorkerFinished(
                 assetId = job.assetId,
                 state = DriveJobState.DONE,
                 reason = "existing",
                 driveFileId = same.id,
-                uploadedBytes = local.size,
+                uploadedBytes = same.size.takeIf { it > 0 } ?: local.size,
                 md5 = same.md5Checksum,
+                cloudSize = same.size.takeIf { it > 0 && it != local.size },
             )
         }
         val largest = copies.maxBy { it.size }

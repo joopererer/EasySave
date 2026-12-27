@@ -14,6 +14,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/foreground_checks.dart';
 import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../models/history_selection_model.dart';
@@ -27,7 +28,6 @@ import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/free_space_service.dart';
 import '../services/gallery_locator_service.dart';
-import '../services/history_backfill_service.dart';
 import '../services/history_db.dart';
 import '../services/frame_timing_log.dart';
 import '../services/history_decode_check.dart';
@@ -51,6 +51,7 @@ import '../services/local_thumbnail_queue.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
+import '../widgets/backfill_progress.dart';
 import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
@@ -983,6 +984,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       controller.dispose();
     }
     WidgetsBinding.instance.removeObserver(this);
+    ForegroundChecks.drop(this);
     GalleryLocatorService.instance.removeListener(_onLocatorChanged);
     HostBridge.historyRevision.removeListener(_onHostHistoryChanged);
     DriveBackupCoordinator.instance.removeListener(_onBackupStateChanged);
@@ -1024,8 +1026,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       // Reload from the DB so records written by the background engine while
       // we were away (e.g. a share-to-background download) show up right away.
-      unawaited(_reload());
-      _checkPermissionAndRefresh();
+      ForegroundChecks.run(this, () {
+        unawaited(_reload());
+        _checkPermissionAndRefresh();
+      });
     }
   }
 
@@ -4173,51 +4177,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     });
     await _settings?.save();
 
-    final progressText = ValueNotifier<String>('准备中…');
     if (!mounted) return;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('正在补写来源信息'),
-        content: ValueListenableBuilder<String>(
-          valueListenable: progressText,
-          builder: (_, value, _) => Text(value),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-        ],
-      ),
-    );
-
-    try {
-      final result = await HistoryBackfillService.instance.backfill(
-        onProgress: (current, total, filename) {
-          progressText.value = '$current / $total\n$filename';
-        },
-      );
-
-      if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已完成：${result.success} 写入，${result.authRequired} 需要授权，${result.skipped} 跳过',
-          ),
-        ),
-      );
-      await _reload();
-    } catch (e) {
-      if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('写入失败：$e')));
-    }
+    await runBackfillWithProgress(context);
+    if (mounted) await _reload();
   }
 
   /// Starts the `[ModeSwitch]` measurement of a switch to [next] (v1.11 batch
@@ -5979,7 +5941,7 @@ class VideoBackfillHintBanner extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              '为已保存的视频补写来源信息',
+              '为已保存的图片和视频补写来源信息',
               style: TextStyle(color: Colors.blue.shade900, fontSize: 13),
             ),
           ),

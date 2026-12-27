@@ -610,6 +610,12 @@ class DriveChangesReconciler(
             }
             if (sameSize.any { it.md5Checksum.isNullOrBlank() || it.md5Checksum.equals(md5, ignoreCase = true) }) return false
         }
+        if (local != null) {
+            val known = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                copies.any { sameAsBackup(local.source, local.size, it.md5Checksum, it.size, jobStore) }
+            }
+            if (known) return false
+        }
         val largest = copies.maxBy { it.size }
         val reason = when {
             sameSize.isNotEmpty() -> DriveUploadJob.LOCAL_MD5

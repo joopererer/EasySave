@@ -290,8 +290,25 @@ object DriveUploadChannels {
         DriveUploadStore(context).use { store ->
             val binding = DriveRestoreLedger(store).recordRestored(source, file) ?: return false
             sharedScheduler?.onRestoreBindingChanged(binding)
+            // The post data on Drive also lists what the phone has now.
+            if (store.contentLink(binding.assetId)?.originalMd5.equals(binding.md5, ignoreCase = true) &&
+                getOrCreateScheduler(context).enqueuePostJson(binding.platform, binding.postId, "content_link")
+            ) {
+                TransferService.startService(context.applicationContext)
+            }
             return true
         }
+    }
+
+    fun recordSourceAdded(context: Context, link: ContentLink) {
+        try {
+            DriveUploadStore(context).use { it.putContentLink(link) }
+        } catch (e: android.database.SQLException) {
+            // The file is still recognised by leaving the information out.
+            DriveLog.w("[DRIVE] content_link state=failed type=${e.javaClass.simpleName}")
+            return
+        }
+        DriveLog.d("[DRIVE] content_link asset=${DriveLog.shortHash(link.assetId)} source=restore")
     }
 
     internal fun recordRestoreMissing(context: Context, source: com.james.easysave.transfer.DriveRestoreSource) {
@@ -1025,6 +1042,48 @@ object DriveUploadChannels {
                     mainHandler.post {
                         result.success(frame?.let { mapOf("width" to it.first, "height" to it.second) })
                     }
+                }
+            }
+            // Source information was written into a file on the phone.
+            "recordContentLink" -> {
+                val appContext = context.applicationContext
+                val link = ContentLink(
+                    call.argument<String>("assetId").orEmpty(),
+                    call.argument<String>("originalMd5").orEmpty(),
+                    call.argument<Number>("originalSize")?.toLong() ?: 0L,
+                    call.argument<String>("writtenMd5").orEmpty(),
+                    call.argument<Number>("writtenSize")?.toLong() ?: 0L,
+                )
+                scope.launch(Dispatchers.IO) {
+                    // Whether Drive has the original, so that its post data must name both.
+                    val backedUp = try {
+                        DriveUploadStore(appContext).use {
+                            it.putContentLink(link) &&
+                                it.contentLink(link.assetId)?.originalMd5.equals(it.getJob(link.assetId)?.md5, ignoreCase = true)
+                        }
+                    } catch (_: android.database.SQLException) {
+                        false
+                    }
+                    DriveLog.d("[DRIVE] content_link asset=${DriveLog.shortHash(link.assetId)} source=backfill backed_up=$backedUp")
+                    mainHandler.post { result.success(backedUp) }
+                }
+            }
+            // A file that differs from its backup: only by the information of this app?
+            "sameAsBackup" -> {
+                val appContext = context.applicationContext
+                val mediaId = call.argument<String>("mediaId")?.trim().orEmpty()
+                val md5 = call.argument<String>("md5")
+                val size = call.argument<Number>("size")?.toLong() ?: 0L
+                scope.launch(Dispatchers.IO) {
+                    val same = try {
+                        resolveSource(appContext, mediaId)?.let { local ->
+                            DriveUploadStore(appContext).use { sameAsBackup(local.source, local.size, md5, size, it) }
+                        } ?: false
+                    } catch (_: Exception) {
+                        false
+                    }
+                    DriveLog.d("[DRIVE] same_as_backup media=${DriveLog.shortHash(mediaId)} same=$same")
+                    mainHandler.post { result.success(same) }
                 }
             }
             "computeMediaMd5" -> {

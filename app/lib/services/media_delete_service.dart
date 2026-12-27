@@ -104,6 +104,27 @@ class MediaDeleteService {
     }
   }
 
+  @visibleForTesting
+  Future<Set<String>> Function(List<String> ids)? needsWriteAccessOverride;
+
+  /// The [ids] of files the app did not create. The system asks the user
+  /// before it lets the app change those.
+  Future<Set<String>> needsWriteAccess(List<String> ids) async {
+    final override = needsWriteAccessOverride;
+    if (override != null) return override(ids);
+    if (!isSupported || ids.isEmpty) return const {};
+    try {
+      final foreign = await _channel.invokeListMethod<String>(
+        'needsWriteAccess',
+        {'ids': ids},
+      );
+      return {...?foreign};
+    } catch (_) {
+      // Unknown: a refused write shows it, and is asked for then.
+      return const {};
+    }
+  }
+
   /// Test override for requestWriteAccess.
   @visibleForTesting
   Future<bool> Function(List<MediaRef> media)? requestWriteAccessOverride;

@@ -291,7 +291,15 @@ class AutoFreeRestore {
       } catch (_) {
         continue;
       }
-      if (!local.ok || local.md5?.toLowerCase() != md5) continue;
+      if (!local.ok) continue;
+      if (local.md5?.toLowerCase() != md5 &&
+          !await DriveUploadService.sameAsBackup(
+            id,
+            md5: md5,
+            size: item['size'] as int?,
+          )) {
+        continue;
+      }
       if (file.status == FileStatus.found && file.mediaId == id) {
         await db.markAutoFreeRestored(asset, md5, _clock());
         return true;

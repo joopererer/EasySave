@@ -19,6 +19,7 @@ import '../services/drive_restore_catalog_service.dart';
 import '../services/drive_restore_dry_run.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_db.dart';
+import '../widgets/backfill_progress.dart';
 import '../widgets/auto_free_summary_tile.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
 import '../widgets/drive_backup_badge.dart';
@@ -26,7 +27,6 @@ import '../widgets/shared.dart';
 import '../widgets/xhs_login_choices.dart';
 import '../services/bubble_service.dart';
 import '../services/gallery_locator_service.dart';
-import '../services/history_backfill_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/image_format_preference.dart';
 import '../services/provenance_pair.dart';
@@ -849,7 +849,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
         title: const Text('为旧文件补写来源信息'),
         content: const Text(
           '为历史记录中已保存但没有来源信息的文件写入元数据。\n\n'
-          '需要相册访问权限，部分文件可能需要授权写入。',
+          '需要相册访问权限。不是由本应用保存的文件，会由系统分批询问是否允许修改，每批最多 100 个。',
         ),
         actions: [
           TextButton(
@@ -865,50 +865,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     );
     if (confirmed != true || !mounted) return;
 
-    // Show progress dialog
-    final progressText = ValueNotifier<String>('准备中…');
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('正在补写来源信息'),
-        content: ValueListenableBuilder<String>(
-          valueListenable: progressText,
-          builder: (_, value, _) => Text(value),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-        ],
-      ),
-    );
-
-    try {
-      final result = await HistoryBackfillService.instance.backfill(
-        onProgress: (current, total, filename) {
-          progressText.value = '$current / $total\n$filename';
-        },
-      );
-
-      if (!mounted) return;
-      Navigator.of(context).pop(); // Close progress dialog
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已完成：${result.success} 写入，${result.authRequired} 需要授权，${result.skipped} 跳过',
-          ),
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      Navigator.of(context).pop(); // Close progress dialog
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('写入失败：$e')));
-    }
+    await runBackfillWithProgress(context);
   }
 
   /// Copy the (already redacted) log file out of the app's private directory

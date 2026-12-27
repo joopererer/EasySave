@@ -853,6 +853,56 @@ class DriveUploadService {
     }
     return MediaMd5Result.fromMap(raw);
   }
+
+  @visibleForTesting
+  static Future<bool> Function(String mediaId, String md5, int size)?
+  sameAsBackupOverride;
+
+  /// Whether a file that differs from its backup ([md5], [size]) is the same
+  /// content plus the source information this app wrote into it. False when in
+  /// doubt.
+  static Future<bool> sameAsBackup(
+    String mediaId, {
+    required String? md5,
+    required int? size,
+  }) async {
+    if (mediaId.isEmpty || md5 == null || md5.isEmpty) return false;
+    if (size == null || size <= 0) return false;
+    final override = sameAsBackupOverride;
+    if (override != null) return override(mediaId, md5, size);
+    try {
+      return await _channel.invokeMethod<bool>('sameAsBackup', {
+            'mediaId': mediaId,
+            'md5': md5,
+            'size': size,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Remembers that source information was written into the file of [assetId].
+  /// True when Drive has the original.
+  static Future<bool> recordContentLink({
+    required String assetId,
+    required ({String md5, int size}) original,
+    required ({String md5, int size}) written,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('recordContentLink', {
+        'assetId': assetId,
+        'originalMd5': original.md5,
+        'originalSize': original.size,
+        'writtenMd5': written.md5,
+            'writtenSize': written.size,
+          }) ??
+          false;
+    } catch (_) {
+      // The file is still recognised by leaving the information out.
+      return false;
+    }
+  }
 }
 
 /// A local file that differs from the one on Drive is not uploaded. In words,

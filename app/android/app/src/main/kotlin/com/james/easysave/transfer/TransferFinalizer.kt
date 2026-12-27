@@ -4,6 +4,7 @@ import android.os.Looper
 import com.james.easysave.C2paStoragePolicy
 import com.james.easysave.ExportNames
 import com.james.easysave.MediaImportPolicy
+import com.james.easysave.drive.ContentLink
 import com.james.easysave.PairSavePolicy
 import com.james.easysave.provenance.C2paDetector
 import com.james.easysave.provenance.ProvenanceEmbedder
@@ -56,6 +57,8 @@ class TransferFinalizer(
     private val transfersDir: File,
     private val store: TransferStore,
     private val publisher: MediaPublisher,
+    /** A restored file got source information. */
+    private val onSourceAdded: (ContentLink) -> Unit = {},
 ) {
     internal var onStageForTesting: ((jobId: String, stage: String) -> Unit)? = null
 
@@ -155,6 +158,7 @@ class TransferFinalizer(
         val publishedMedia: PublishedMedia
         val mimeToUse = sniffedMime ?: "image/jpeg"
         val isEmbeddable = MediaImportPolicy.provenanceEmbeddable(mimeToUse)
+        val addsSource = restore != null && lacksSource(meta, partFile, mimeToUse)
         val hasC2pa = restore == null && isEmbeddable && meta.provenance != null && C2paDetector.hasC2pa(partFile)
         var provenanceStatus = job.provenanceStatus ?: when {
             !isEmbeddable -> "skipped_unsupported"
@@ -214,7 +218,11 @@ class TransferFinalizer(
                     publisher.publish(sHandle, "", xmpBytes.size.toLong(), PairSavePolicy.SIDECAR_MIME)
                 } else {
                     publisher.openOutputStream(handle).use { outStream ->
-                        if (restore == null && isEmbeddable && meta.provenance != null) {
+                        if (addsSource) {
+                            val (result, added) = restoreWithSource(partFile, outStream, meta)
+                            writeResult = result
+                            provenanceStatus = if (added) "embedded" else "none"
+                        } else if (restore == null && isEmbeddable && meta.provenance != null) {
                             val record = ProvenanceRecord.fromMap(meta.provenance)
                             provenanceStatus = "embedded"
                             writeResult = ProvenanceEmbedder.embedToStream(partFile, outStream, record)
@@ -231,11 +239,15 @@ class TransferFinalizer(
                 return FinalizeOutcome.Failed("write_failed", t)
             }
 
-            if (restore != null && (writeResult.bytesWritten != restore.size ||
+            val sourceAdded = restore != null && provenanceStatus == "embedded"
+            if (restore != null && !sourceAdded && (writeResult.bytesWritten != restore.size ||
                     !writeResult.md5Hex.equals(restore.md5, ignoreCase = true))) {
                 publisher.deletePending(handle.mediaId)
                 partFile.delete()
                 return FinalizeOutcome.Failed("md5_mismatch")
+            }
+            if (restore != null && sourceAdded) {
+                onSourceAdded(restore.linkTo(writeResult))
             }
             publishedMedia = try {
                 if (restore == null) {
@@ -244,7 +256,7 @@ class TransferFinalizer(
                     publisher.publishRestored(
                         handle, writeResult.md5Hex, writeResult.bytesWritten,
                         mimeToUse, restore.originalTime(partFile, mimeToUse),
-                    )
+                    ).let { if (sourceAdded) it.asBackedUp(restore) else it }
                 }
             } catch (t: Throwable) {
                 TransferLog.e("job=${TransferLog.shortId(jobId)} publish failed: ${t.message}", t)
@@ -360,6 +372,46 @@ class TransferFinalizer(
             bytesWritten = bytesWritten,
             readbackBytes = readbackBytes,
         )
+    }
+
+    /** The history and the backup record go on naming the file as it is on Drive. */
+    private fun PublishedMedia.asBackedUp(source: DriveRestoreSource) = copy(md5 = source.md5, size = source.size)
+
+    private fun DriveRestoreSource.linkTo(written: StreamingFileRewriter.WriteResult) =
+        ContentLink(assetId, md5, size, written.md5Hex, written.bytesWritten)
+
+    /** A restored file that was backed up before it got source information. */
+    private fun lacksSource(meta: TransferMeta, partFile: File, mime: String): Boolean =
+        meta.provenance != null && partFile.exists() && MediaImportPolicy.provenanceEmbeddable(mime) &&
+            !C2paDetector.hasC2pa(partFile) &&
+            runCatching { ProvenanceReader.readProvenance(partFile)?.assetId }.getOrNull().isNullOrBlank()
+
+    /** Adds the information, or copies the file as it is when its container does not allow that. */
+    private fun restoreWithSource(
+        partFile: File,
+        outStream: java.io.OutputStream,
+        meta: TransferMeta,
+    ): Pair<StreamingFileRewriter.WriteResult, Boolean> {
+        var written = false
+        val watched = object : java.io.FilterOutputStream(outStream) {
+            override fun write(b: Int) {
+                written = true
+                out.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                written = true
+                out.write(b, off, len)
+            }
+        }
+        return try {
+            val record = ProvenanceRecord.fromMap(meta.provenance!!)
+            ProvenanceEmbedder.embedToStream(partFile, watched, record) to true
+        } catch (e: Exception) {
+            if (written) throw e
+            TransferLog.i("restore_source state=skipped type=${e.javaClass.simpleName}")
+            StreamingFileRewriter.copyToStream(partFile, outStream) to false
+        }
     }
 
     private fun extensionForMime(mime: String, partFile: File): String = when (mime) {
@@ -588,6 +640,9 @@ class TransferFinalizer(
             )
             onStageForTesting?.invoke(job.jobId, "after_insert")
 
+            // With a sidecar the information is already next to the file.
+            val addsSource = restore != null && restoreSources.values.none { it.role == "xmp" } &&
+                lacksSource(item.meta, item.partFile, mimeToUse)
             val provStatus: String
             val writeResult: StreamingFileRewriter.WriteResult
             try {
@@ -596,7 +651,11 @@ class TransferFinalizer(
                     writeResult = StreamingFileRewriter.WriteResult(0L, "d41d8cd98f00b204e9800998ecf8427e")
                 } else {
                     publisher.openOutputStream(handle).use { outStream ->
-                        if (item.meta.driveRestore == null && isEmbeddable && item.meta.provenance != null) {
+                        if (addsSource) {
+                            val (result, added) = restoreWithSource(item.partFile, outStream, item.meta)
+                            writeResult = result
+                            provStatus = if (added) "embedded" else "none"
+                        } else if (item.meta.driveRestore == null && isEmbeddable && item.meta.provenance != null) {
                             val record = ProvenanceRecord.fromMap(item.meta.provenance)
                             provStatus = "embedded"
                             writeResult = ProvenanceEmbedder.embedToStream(item.partFile, outStream, record)
@@ -629,7 +688,7 @@ class TransferFinalizer(
                 importStartMs = importStartMs,
                 originalTime = restore?.originalTime(item.partFile, mimeToUse),
             )
-            if (restore != null && (!restore.md5.equals(writeResult.md5Hex, ignoreCase = true) ||
+            if (restore != null && provStatus != "embedded" && (!restore.md5.equals(writeResult.md5Hex, ignoreCase = true) ||
                     restore.size != writeResult.bytesWritten)) {
                 rollbackAll()
                 item.partFile.delete()
@@ -643,12 +702,15 @@ class TransferFinalizer(
             if (job.finalizeStep == "published") continue
             val entry = pendingEntries.getValue(job.jobId)
 
+            val sourceAdded = restoreSources[job.jobId]?.takeIf { entry.provenanceStatus == "embedded" }
             val published = try {
+                sourceAdded?.let { onSourceAdded(it.linkTo(entry.writeResult)) }
                 val originalTime = entry.originalTime
                 if (originalTime == null) {
                     publisher.publish(entry.handle, entry.writeResult.md5Hex, entry.writeResult.bytesWritten, entry.mimeToUse)
                 } else {
                     publisher.publishRestored(entry.handle, entry.writeResult.md5Hex, entry.writeResult.bytesWritten, entry.mimeToUse, originalTime)
+                        .let { if (sourceAdded != null) it.asBackedUp(sourceAdded) else it }
                 }
             } catch (t: SimulatedKillException) {
                 throw t

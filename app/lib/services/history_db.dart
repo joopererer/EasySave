@@ -2401,6 +2401,20 @@ class HistoryDb {
     });
   }
 
+  /// Notes the source information id now inside [file], and nothing else.
+  Future<void> setFileAssetId(int id, HistoryFile file, String assetId) =>
+      withPostLock(id, () async {
+        final rows = await _db.query('history_records', where: 'id = ?', whereArgs: [id]);
+        if (rows.isEmpty) return;
+        final files = HistoryRecord.fromMap(rows.single).files.toList();
+        final index = files.indexWhere(
+          (f) => f.itemIndex == file.itemIndex && f.isImage == file.isImage,
+        );
+        if (index < 0 || files[index].assetId == assetId) return;
+        files[index] = files[index].copyWith(assetId: assetId);
+        await updateFiles(id, files, source: 'backfill');
+      });
+
   /// A download, restore or intentional deletion may have raced the album probe.
   Future<void> markReleaseAbsent(HistoryRecord observed, HistoryFile file) async {
     final id = observed.id;

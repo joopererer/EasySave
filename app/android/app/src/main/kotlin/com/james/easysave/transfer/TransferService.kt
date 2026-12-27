@@ -115,6 +115,9 @@ class TransferService : Service() {
                     appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
                         .getBoolean("flutter.driveWifiOnly", true)
                 },
+                onSourceAdded = {
+                    com.james.easysave.drive.DriveUploadChannels.recordSourceAdded(appContext, it)
+                },
             )
             // 启动时恢复
             scheduler.handleRestoreFromStore()
