@@ -51,7 +51,7 @@ DownloadBatch reload(DownloadBatch b) => DownloadBatch.fromJson(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  test('native accepts only eight offered IDs in tap order', () {
+  test('native accepts only offered IDs in tap order', () {
     expect(
       nativeDownloadTags([
         8,
@@ -60,7 +60,7 @@ void main() {
         9,
         13,
       ], List.generate(9, (i) => i + 1)).tagIds,
-      [8, 2],
+      [8, 2, 9],
     );
   });
   group('download tag transaction', () {
@@ -200,8 +200,8 @@ void main() {
         expect(reload(b).tagNotice, '2 个标签未添加（每个帖子最多 20 个）');
         expect((await db.readTagCatalog()).tags, hasLength(21));
         expect(
-          (await db.downloadTagCatalog('xhs:a', recentOnly: true)).tags,
-          hasLength(8),
+          (await db.downloadTagCatalog('xhs:a')).tags,
+          hasLength(21),
         );
       },
     );
@@ -209,14 +209,13 @@ void main() {
       'recent choices require real usage and reflect existing links',
       () async {
         final tag = await db.createHistoryTag('unused');
-        expect(
-          (await db.downloadTagCatalog('xhs:a', recentOnly: true)).tags,
-          isEmpty,
-        );
+        final unused = (await db.downloadTagCatalog('xhs:a')).tags.single;
+        expect(unused.id, tag.id);
+        expect(unused.lastUsedAt, isNull);
         await db.setHistoryTags({
           'xhs:a': {tag.id},
         });
-        final recent = await db.downloadTagCatalog('xhs:a', recentOnly: true);
+        final recent = await db.downloadTagCatalog('xhs:a');
         expect(recent.tags.single.id, tag.id);
         expect(recent.byPost['xhs:a']!.single.id, tag.id);
       },

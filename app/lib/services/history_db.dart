@@ -1784,6 +1784,13 @@ class HistoryDb {
       isShadowInstance: dbPath != null && dbPath != _defaultKey,
     );
     if (dbPath == null) {
+      try {
+        // Tags restored before build 213 have no time of use.
+        await _fillTagUseTimes(db);
+      } catch (error) {
+        // It only affects their order; the next start tries again.
+        DevLog.write('HIST', 'tag_use_times failed type=${error.runtimeType}');
+      }
       unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
       DevLog.write(
         'HIST',

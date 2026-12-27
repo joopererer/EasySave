@@ -41,7 +41,7 @@ class NativeTagPlusTest {
             val strip = bar.getChildAt(1) as HorizontalScrollView
             val row = strip.getChildAt(0) as LinearLayout
             row.getChildAt(0).performClick()
-            assertEquals(2, bar.childCount)
+            assertEquals(3, bar.childCount)
             assertEquals(5, row.childCount)
             val matches = arrayListOf<View>()
             panel.findViewsWithText(matches, "＋", View.FIND_VIEWS_WITH_TEXT)

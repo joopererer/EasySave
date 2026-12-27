@@ -25,6 +25,49 @@ Future<void> _deleteOrphanPostTags(DatabaseExecutor db) => db.execute(
   'OR post_key NOT IN (SELECT $_historyPostKeySql FROM history_records)',
 );
 
+/// Gives tags without a time of use the latest time one of their posts was
+/// saved. Restored tags come without one. Tags of no post stay without.
+Future<void> _fillTagUseTimes(DatabaseExecutor db) async {
+  final rows = await db.rawQuery(
+    'SELECT tags.id AS tag_id, history_records.created_at AS created_at, '
+    'history_records.files_json AS files_json FROM tags '
+    'JOIN post_tags ON post_tags.tag_id = tags.id '
+    'JOIN history_records ON $_historyPostKeySql = post_tags.post_key '
+    'WHERE COALESCE(tags.last_used_at, 0) <= 0',
+  );
+  final latest = <int, int>{};
+  for (final row in rows) {
+    final id = row['tag_id'] as int;
+    final time = max(
+      (row['created_at'] as num).toInt(),
+      _latestFileSave(row['files_json'] as String?),
+    );
+    if (time > (latest[id] ?? 0)) latest[id] = time;
+  }
+  for (final entry in latest.entries) {
+    await db.rawUpdate(
+      'UPDATE tags SET last_used_at = ? '
+      'WHERE id = ? AND COALESCE(last_used_at, 0) <= 0',
+      [entry.value, entry.key],
+    );
+  }
+}
+
+int _latestFileSave(String? filesJson) {
+  if (filesJson == null) return 0;
+  try {
+    var latest = 0;
+    for (final file in jsonDecode(filesJson) as List) {
+      final time = (file as Map)['saved_at'];
+      if (time is num && time > latest) latest = time.toInt();
+    }
+    return latest;
+  } catch (_) {
+    // The time of the post itself is still known.
+    return 0;
+  }
+}
+
 Future<int> _hardDeleteHistoryPost(Transaction txn, int id) async {
   final rows = await txn.rawQuery(
     'SELECT $_historyPostKeySql AS post_key FROM history_records WHERE id = ?',
@@ -193,17 +236,16 @@ void logDownloadTags(
 }
 
 extension HistoryDbTags on HistoryDb {
+  /// Every tag, the last used first. Tags without a time of use follow, by the
+  /// number of their posts.
   Future<HistoryTagCatalog> downloadTagCatalog(
-    String key, {
-    bool recentOnly = false,
-  }) async => _db.transaction((txn) async {
-    final tags = (await txn.query(
-      'tags',
-      where: recentOnly
-          ? 'last_used_at IS NOT NULL AND last_used_at > 0'
-          : null,
-      orderBy: 'last_used_at DESC, id DESC',
-      limit: recentOnly ? 8 : null,
+    String key,
+  ) async => _db.transaction((txn) async {
+    final tags = (await txn.rawQuery(
+      'SELECT tags.* FROM tags LEFT JOIN '
+      '(SELECT tag_id, COUNT(*) AS posts FROM post_tags GROUP BY tag_id) used '
+      'ON used.tag_id = tags.id ORDER BY COALESCE(tags.last_used_at, 0) DESC, '
+      'COALESCE(used.posts, 0) DESC, tags.id DESC',
     )).map(HistoryTag._fromRow).toList();
     final ids = (await txn.query(
       'post_tags',
@@ -714,5 +756,6 @@ Future<Set<String>> _restoreTags(
       changed.add(post);
     }
   }
+  await _fillTagUseTimes(txn);
   return changed;
 }

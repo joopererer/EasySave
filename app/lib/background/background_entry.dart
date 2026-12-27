@@ -108,9 +108,15 @@ typedef _Selection = ({List<int> indices, List<int> tagIds});
 Completer<_Selection?>? _selectCompleter;
 
 DownloadTagDraft nativeDownloadTags(List<int> ids, Iterable<int> offered) {
-  final allowed = offered.take(8).toSet();
+  final allowed = offered.toSet();
   return DownloadTagDraft.fromChoices(ids.where(allowed.contains).toSet());
 }
+
+/// What to tell about the tags of [batch]. Tags that were left out are told
+/// even with [toasts] off: nothing else would show it.
+String? downloadTagToast(DownloadBatch batch, {required bool toasts}) =>
+    toasts || batch.skippedTags > 0 ? batch.tagNotice : null;
+
 ParsedPost? _activeSelectPost;
 final Map<int, PreviewHdCancelToken> _bubbleHdTokens = {};
 final _bubblePublished = <int, PreviewHdEntry>{};
@@ -781,21 +787,22 @@ Future<void> _handleSubmit(
         } // else (real panel items construction)
         _bubblePublished.clear();
         _activeSelectPost = post;
-        final recent = <Map<String,Object>>[];
+        // Every tag; the panel shows those of the post first.
+        final offeredTags = <Map<String,Object>>[];
         if (testPanelItems == null) {
           try {
             final key = DriveBackupCoordinator.postKey(post.platform, post.id);
-            final catalog = await (await HistoryDb.instance()).downloadTagCatalog(key, recentOnly:true);
+            final catalog = await (await HistoryDb.instance()).downloadTagCatalog(key);
             final linked = {for (final t in catalog.byPost[key] ?? <HistoryTag>[]) t.id};
             for (final tag in catalog.tags) {
-              recent.add({'id':tag.id,'name':tag.name,'linked':linked.contains(tag.id)});
+              offeredTags.add({'id':tag.id,'name':tag.name,'linked':linked.contains(tag.id)});
             }
           } catch (_) {
             await _log(channel, 'SELECT reason=tag_read_failed');
           }
         }
         await _invoke(channel, 'showSelectPanel', {
-          if (recent.isNotEmpty) 'recentTags':recent,
+          if (offeredTags.isNotEmpty) 'recentTags':offeredTags,
           'stickyPreview': settings.bubblePreviewSticky,
           'postUrl': url,
           'postTitle': post.title,
@@ -812,7 +819,7 @@ Future<void> _handleSubmit(
             final selection = await completer.future;
             _selectCompleter = null;
             final tags = nativeDownloadTags(selection?.tagIds ?? [],
-                recent.where((e)=>e['linked']!=true).map((e)=>e['id'] as int));
+                offeredTags.where((e)=>e['linked']!=true).map((e)=>e['id'] as int));
             if (tags.order.isEmpty || selection == null || selection.indices.isEmpty) {
               await _invoke(channel, 'unmountSelectPanel');
             }
@@ -1020,9 +1027,8 @@ Future<void> _awaitBatchAndNotify(
         await Future<void>.delayed(const Duration(milliseconds: 200));
       }
     }
-    if (toasts && batch.tagNotice != null) {
-      await _toast(channel, batch.tagNotice!);
-    }
+    final tagToast = downloadTagToast(batch, toasts: toasts);
+    if (tagToast != null) await _toast(channel, tagToast);
     final ok = batch.itemDone;
     failed = batch.itemFailed;
     final secs = DateTime.now().difference(started).inSeconds;
