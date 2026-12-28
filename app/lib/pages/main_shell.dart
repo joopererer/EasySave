@@ -16,6 +16,7 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
+import '../services/post_jump.dart';
 import '../services/selection_bar_style.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
@@ -57,6 +58,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.parseError.addListener(_consumeHostError);
     HostBridge.openRequest.addListener(_consumeHostOpen);
     HostBridge.openRoute.addListener(_consumeHostRoute);
+    PostJump.request.addListener(_consumePostJump);
     DownloadManager.instance.onBatchSuccess.addListener(_checkBackupFolderHint);
     // A cold-start error may already be present before the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -77,6 +79,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.parseError.removeListener(_consumeHostError);
     HostBridge.openRequest.removeListener(_consumeHostOpen);
     HostBridge.openRoute.removeListener(_consumeHostRoute);
+    PostJump.request.removeListener(_consumePostJump);
     DownloadManager.instance.onBatchSuccess.removeListener(_checkBackupFolderHint);
     super.dispose();
   }
@@ -145,6 +148,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.openRequest.value = null;
     _select(0);
     parsePage.showExternalUrl(url);
+  }
+
+  /// Goes back to the saved page and shows the post a queue asked for.
+  void _consumePostJump() {
+    final post = PostJump.request.value;
+    if (post == null || !mounted) return;
+    PostJump.request.value = null;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    _select(1);
+    unawaited(_historyKey.currentState?.showPost(post.platform, post.postId));
   }
 
   void _consumeHostRoute() {

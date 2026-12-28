@@ -43,6 +43,7 @@ class HistoryPostLookup {
     this.removed = false,
     this.resolving = false,
     this.issue,
+    this.cached,
   });
 
   final HistoryLookupKind kind;
@@ -64,6 +65,10 @@ class HistoryPostLookup {
   final bool resolving;
   final HistoryLookupIssue? issue;
 
+  /// Whether the post of a short link was already known on this device. Null
+  /// for every other input.
+  final bool? cached;
+
   /// A link, or an ID that is saved, leaves nothing for the text search.
   bool get replacesTextSearch =>
       link != null || (exactId && records.isNotEmpty);
@@ -78,6 +83,7 @@ class HistoryPostLookup {
         removed: removed,
         resolving: resolving,
         issue: issue,
+        cached: cached,
       );
 }
 
@@ -122,8 +128,12 @@ Future<HistoryPostLookup> lookupHistoryPost(
   final isShort = site.shortLink(Uri.parse(link)) != null;
   final kind = isShort ? HistoryLookupKind.shortLink : HistoryLookupKind.link;
 
-  Future<HistoryPostLookup> found(String platform, String postId) async =>
-      HistoryPostLookup(
+  Future<HistoryPostLookup> found(
+    String platform,
+    String postId, {
+    bool cached = true,
+  }) async => HistoryPostLookup(
+        cached: isShort ? cached : null,
         kind: kind,
         link: link,
         platform: SiteRegistry.current.canonicalId(platform),
@@ -147,6 +157,7 @@ Future<HistoryPostLookup> lookupHistoryPost(
     link: link,
     platform: site.id,
     issue: issue,
+    cached: false,
   );
   if (!(online ?? await NetworkStatus.instance.hasNetwork())) {
     return failed(HistoryLookupIssue.offline);
@@ -166,7 +177,7 @@ Future<HistoryPostLookup> lookupHistoryPost(
     final post = target == link ? null : postIdentityOfUrl(target);
     if (post == null) return failed(HistoryLookupIssue.unresolved);
     await db.rememberResolvedLink(link, post.platform, post.postId);
-    return found(post.platform, post.postId);
+    return found(post.platform, post.postId, cached: false);
   } catch (error) {
     DevLog.write('HIST', 'search short link failed: ${error.runtimeType}');
     // The time limit of a connection and the one of the whole request end in
@@ -216,10 +227,17 @@ Future<HistoryPostLookup> _lookupId(String value, HistoryDb db) async {
   );
 }
 
-/// Only what kind of search it was: no link, ID or search word.
-void logHistorySearch(HistoryPostLookup lookup, int results) => DevLog.write(
-  'HIST',
-  'search platform=${lookup.platform ?? '-'} match=${lookup.kind.logName} '
-      'results=$results'
-      '${lookup.issue == null ? '' : ' issue=${lookup.issue!.name}'}',
-);
+/// Only what kind of search it was: no link, ID or search word. [online] is
+/// what the system said about the network when the search started.
+void logHistorySearch(HistoryPostLookup lookup, int results, {bool? online}) =>
+    DevLog.write(
+      'HIST',
+      [
+        'search platform=${lookup.platform ?? '-'}',
+        'match=${lookup.kind.logName}',
+        'results=$results',
+        if (lookup.issue case final issue?) 'issue=${issue.name}',
+        if (lookup.cached case final cached?) 'cache=${cached ? 'hit' : 'miss'}',
+        if (online != null) 'sys=${online ? 'online' : 'offline'}',
+      ].join(' '),
+    );

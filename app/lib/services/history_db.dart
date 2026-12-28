@@ -1057,6 +1057,13 @@ class HistoryDb {
     return record == null || record.isDeleted ? null : record;
   }
 
+  /// The open history of the app, null before it is opened.
+  static HistoryDb? get ready => _readyInstances[_defaultKey];
+
+  /// The key [postsByIds] returns a post under.
+  static String queueKey(String platform, String postId) =>
+      _postKey(platform, postId);
+
   static List<HistoryFile> knownSavedFiles(String platform, String postId) {
     final record =
         _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
@@ -2907,6 +2914,25 @@ class HistoryDb {
           SiteRegistry.current.sameSite(row['platform'] as String, platform))
         HistoryRecord.fromMap(row),
   ];
+
+  /// Saved posts with these IDs, deleted ones included, by [queueKey].
+  Future<Map<String, HistoryRecord>> postsByIds(Iterable<String> postIds) async {
+    final ids = {for (final id in postIds) id.toLowerCase()}.toList();
+    final found = <String, HistoryRecord>{};
+    for (var start = 0; start < ids.length; start += 500) {
+      final part = ids.sublist(start, min(start + 500, ids.length));
+      final rows = await _db.query(
+        'history_records',
+        where: 'LOWER(post_id) IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      );
+      for (final row in rows) {
+        final record = HistoryRecord.fromMap(row);
+        found[_postKey(record.platform, record.postId)] = record;
+      }
+    }
+    return found;
+  }
 
   /// Whether the record of this post was deleted for good.
   Future<bool> isPostRemoved(String postId, {String? platform}) async {

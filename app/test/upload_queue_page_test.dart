@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:easysave/pages/upload_queue_page.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/widgets/drive_backup_badge.dart';
+import 'package:easysave/widgets/shared.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -176,7 +177,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
 
     expect(find.text('上传队列'), findsOneWidget);
-    expect(find.text('XHS · p_up'), findsOneWidget);
+    expect(find.text('无标题'), findsOneWidget);
+    expect(find.byType(PlatformTag), findsOneWidget);
+    expect(find.text('p_up'), findsOneWidget);
     expect(find.text('已完成 (1)'), findsOneWidget);
     expect(find.text('全部暂停'), findsOneWidget);
 
@@ -232,6 +235,8 @@ void main() {
     await tester.pumpAndSettle();
 
     // Single failed item removal
+    await tester.tap(find.byTooltip('展开').first);
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('移除').first);
     await tester.pumpAndSettle();
     expect(gw.cancelCalls, ['xhs:p_fail_1#1:main']);
@@ -309,6 +314,8 @@ void main() {
     // The post JSON task is inside the collapsed "已完成" section.
     await tester.tap(find.text('已完成 (1)'));
     await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('展开'));
+    await tester.pumpAndSettle();
 
     expect(find.text('帖子信息'), findsOneWidget);
     expect(find.textContaining('帖子信息 · 已备份'), findsOneWidget);
@@ -349,6 +356,8 @@ void main() {
     );
     addTearDown(gateway.dispose);
     await tester.pumpWidget(MaterialApp(home: UploadQueuePage(gateway: gateway)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('展开'));
     await tester.pumpAndSettle();
     // Nothing is running, so there is nothing to pause or to cancel.
     expect(find.text('全部暂停'), findsNothing);

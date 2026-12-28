@@ -481,7 +481,8 @@ void main() {
         expect(find.textContaining('下载中 42% · 0/1 项'), findsOneWidget);
 
         // Expand batch tile to verify item row
-        await tester.tap(find.text('Post pct1'));
+        expect(find.text('Post pct1'), findsOneWidget);
+        await tester.tap(find.byTooltip('展开'));
         await tester.pumpAndSettle();
         expect(find.text('下载中 42%'), findsOneWidget);
 

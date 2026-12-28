@@ -4,21 +4,9 @@ import 'package:flutter/material.dart';
 
 import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
-import '../theme/app_theme.dart';
+import '../services/history_io.dart' show RefreshCoalescer;
 import '../widgets/drive_backup_badge.dart';
-import '../widgets/history_cards.dart' show formatSavedAt;
-
-String? _queueTime(DriveUploadJobStatus job) {
-  final time = job.state.isTerminal
-      ? job.completedAt ?? job.updatedAt
-      : job.addedAt;
-  if (time <= 0) return null;
-  final date = DateTime.fromMillisecondsSinceEpoch(time);
-  final minutes = DateTime.now().difference(date).inMinutes;
-  if (minutes <= 0) return '刚刚';
-  if (minutes < 60) return '$minutes 分钟前';
-  return formatSavedAt(date);
-}
+import '../widgets/transfer_queue.dart';
 
 class UploadPostGroup {
   UploadPostGroup({
@@ -192,64 +180,138 @@ class UploadQueuePage extends StatefulWidget {
   State<UploadQueuePage> createState() => _UploadQueuePageState();
 }
 
+/// The upload cannot go on before the user acts.
+bool _blocks(String? pausedReason) =>
+    pausedReason == 'needs_reauth' || pausedReason == 'storage_quota_exceeded';
+
+/// The section a file belongs to, see docs/tasks/build218-plan.md.
+QueueSection uploadSectionOf(DriveBackupState state, {String? pausedReason}) =>
+    switch (state) {
+      DriveBackupState.uploading ||
+      DriveBackupState.verifying ||
+      DriveBackupState.restoring => QueueSection.active,
+      DriveBackupState.queued ||
+      DriveBackupState.waitingNetwork ||
+      DriveBackupState.waitingWifi =>
+        _blocks(pausedReason) ? QueueSection.attention : QueueSection.waiting,
+      DriveBackupState.failed ||
+      DriveBackupState.cloudMissing => QueueSection.attention,
+      DriveBackupState.done ||
+      DriveBackupState.cloudOnly ||
+      DriveBackupState.unchecked ||
+      DriveBackupState.skipped ||
+      DriveBackupState.cancelled ||
+      DriveBackupState.none => QueueSection.done,
+    };
+
+typedef _UploadSummary = ({
+  String? pausedReason,
+  bool unfinished,
+  bool failed,
+  bool completed,
+});
+
 class _UploadQueuePageState extends State<UploadQueuePage> {
-  List<DriveUploadJobStatus> _jobs = const [];
+  final _queue = TransferQueueController();
+  final _records = QueuePostRecords();
+  final _summary = ValueNotifier<_UploadSummary>((
+    pausedReason: null,
+    unfinished: false,
+    failed: false,
+    completed: false,
+  ));
+
+  /// The post groups in view, by key.
+  Map<String, UploadPostGroup> _groups = const {};
   String? _pausedReason;
   bool _loading = true;
-  bool _completedExpanded = false;
+  int _revision = 0;
+  int _shown = 0;
   StreamSubscription<DriveUploadEvent>? _sub;
+  late final _refresh = RefreshCoalescer(
+    () => unawaited(_load()),
+    quiet: const Duration(milliseconds: 200),
+    maxWait: const Duration(milliseconds: 500),
+  );
 
   @override
   void initState() {
     super.initState();
-    _load();
+    unawaited(_load());
     _sub = widget.gateway.progressEvents.listen(_onEvent);
   }
 
   @override
   void dispose() {
     _sub?.cancel();
+    _refresh.dispose();
+    _queue.dispose();
+    _summary.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
+    final revision = ++_revision;
     try {
       final jobs = await widget.gateway.snapshot();
       final status = await widget.gateway.getQueueStatus();
-      if (!mounted) return;
-      setState(() {
-        _jobs = jobs;
-        _pausedReason = status.pausedReason;
-        _loading = false;
-      });
+      // Only an answer that a later one overtook is dropped.
+      if (!mounted || revision < _shown) return;
+      _shown = revision;
+      _pausedReason = status.pausedReason;
+      _show(jobs);
+      final found = await _records.load([
+        for (final group in _groups.values)
+          (platform: group.platform, postId: group.postId),
+      ]);
+      if (found && mounted && revision == _shown) _show(jobs);
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _loading = false);
+      // The queue keeps what it shows; the next event reads it again.
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
+  }
+
+  void _show(List<DriveUploadJobStatus> jobs) {
+    final grouped = groupAndSortUploadJobs(jobs);
+    final groups = [...grouped.activeGroups, ...grouped.completedGroups];
+    _groups = {for (final group in groups) group.key: group};
+    _summary.value = (
+      pausedReason: _pausedReason,
+      unfinished: jobs.any((j) => !j.state.isTerminal),
+      failed: jobs.any((j) => j.state == DriveBackupState.failed),
+      completed: grouped.completedGroups.isNotEmpty,
+    );
+    _queue.update([for (final group in groups) _view(group)]);
   }
 
   void _onEvent(DriveUploadEvent event) {
     if (event.type == 'job_progress' && event.assetId.isNotEmpty) {
-      final idx = _jobs.indexWhere((j) => j.assetId == event.assetId);
-      if (idx >= 0 && mounted) {
-        final cur = _jobs[idx];
-        final updated = cur.copyWith(
-          expectedSize: event.totalBytes > 0 ? event.totalBytes : cur.expectedSize,
+      for (final group in _groups.values) {
+        final index = group.jobs.indexWhere((j) => j.assetId == event.assetId);
+        if (index < 0) continue;
+        final job = group.jobs[index];
+        group.jobs[index] = job.copyWith(
+          expectedSize: event.totalBytes > 0
+              ? event.totalBytes
+              : job.expectedSize,
           uploadedBytes: event.uploadedBytes,
         );
-        setState(() {
-          _jobs = List.of(_jobs)..[idx] = updated;
-        });
+        _queue.updateGroup(_view(group));
+        break;
       }
       return;
     }
-    unawaited(_load());
+    _refresh.request();
   }
 
   Future<void> _rebackupGroup(UploadPostGroup group) async {
     Map<String, dynamic> res;
     try {
-      res = await widget.gateway.rebackupMissing(platform: group.platform, postId: group.postId);
+      res = await widget.gateway.rebackupMissing(
+        platform: group.platform,
+        postId: group.postId,
+      );
     } catch (_) {
       res = const <String, dynamic>{};
     }
@@ -263,6 +325,176 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _onAction(QueueOp op, String groupKey, String? fileId) async {
+    final group = _groups[groupKey];
+    if (group == null) return;
+    if (op == QueueOp.rebackup) return _rebackupGroup(group);
+    final gateway = widget.gateway;
+    for (final job in [...group.jobs]) {
+      if (fileId != null && job.assetId != fileId) continue;
+      final state = job.state;
+      switch (op) {
+        case QueueOp.retry when state == DriveBackupState.failed:
+          await gateway.retry(job.assetId);
+        case QueueOp.cancel when !state.isTerminal:
+          await gateway.cancel(job.assetId);
+        case QueueOp.remove
+            when state == DriveBackupState.failed ||
+                state == DriveBackupState.cloudMissing:
+          await gateway.cancel(job.assetId);
+        default:
+      }
+    }
+    await _load();
+  }
+
+  // ------------------------------------------------------------ what is shown
+
+  QueueGroupView _view(UploadPostGroup group) {
+    final record = _records[(platform: group.platform, postId: group.postId)];
+    final files = [
+      for (final job in group.jobs) _fileView(job, siblings: group.jobs),
+    ];
+    final section = QueueSection.of(files.map((file) => file.section));
+    final media = group.jobs.where((job) => !job.isPostJson).toList();
+    final items = {for (final job in media) job.itemIndex};
+    bool complete(DriveUploadJobStatus job) =>
+        job.state == DriveBackupState.done ||
+        job.state == DriveBackupState.cloudOnly;
+    final open = {
+      for (final job in media)
+        if (!complete(job)) job.itemIndex,
+    };
+    final failed = {
+      for (final job in media)
+        if (job.state == DriveBackupState.failed) job.itemIndex,
+    };
+    final progress = media.isEmpty
+        ? null
+        : media.fold(0.0, (sum, job) => sum + (complete(job) ? 1 : _ratio(job))) /
+              media.length;
+    final differs = section == QueueSection.done &&
+        group.jobs.any((job) => job.differsFromCloud);
+
+    // The states of the section decide the label, not those of other files.
+    final leading = DriveBackupCoordinator.aggregateStates([
+      for (final job in group.jobs)
+        if (uploadSectionOf(job.state, pausedReason: _pausedReason) == section)
+          job.state,
+    ]);
+    final label = differs
+        ? '与云端不一致'
+        : _groupLabel(
+            leading == DriveBackupState.none ? group.worstState : leading,
+          );
+    final active = group.jobs.any((j) => !j.state.isTerminal);
+    final hasFailed = group.jobs.any((j) => j.state == DriveBackupState.failed);
+    final missing = group.jobs.any(
+      (j) => j.state == DriveBackupState.cloudMissing,
+    );
+    return QueueGroupView(
+      key: group.key,
+      platform: group.platform,
+      postId: group.postId,
+      title: queuePostTitle([record?.title, record?.authorName]),
+      record: record,
+      postUrl: record?.postUrl,
+      section: section,
+      warning: differs,
+      status: queueStatusLine(
+        section == QueueSection.active && progress != null
+            ? '$label ${(progress * 100).floor()}%'
+            : label,
+        done: items.difference(open).length,
+        total: items.length,
+        failed: failed.length,
+      ),
+      progress: active ? progress : null,
+      files: files,
+      actions: [
+        if (missing) queueAction(QueueOp.rebackup, '重新备份'),
+        if (hasFailed) queueAction(QueueOp.retry, '重试整组'),
+        if (active)
+          queueAction(QueueOp.cancel, '取消整组')
+        else if (hasFailed || missing)
+          queueAction(QueueOp.remove, '移除整组'),
+      ],
+    );
+  }
+
+  String _groupLabel(DriveBackupState state) => switch (state) {
+    DriveBackupState.skipped => '已跳过',
+    DriveBackupState.queued ||
+    DriveBackupState.waitingNetwork ||
+    DriveBackupState.waitingWifi when _pausedReason == 'user' => '已暂停',
+    DriveBackupState.queued ||
+    DriveBackupState.waitingNetwork ||
+    DriveBackupState.waitingWifi => DriveBackupBadge.labelFor(
+      state,
+      pausedReason: _pausedReason,
+    ),
+    _ => DriveBackupBadge.labelFor(state),
+  };
+
+  static double _ratio(DriveUploadJobStatus job) =>
+      job.state == DriveBackupState.verifying
+      ? 1
+      : job.state == DriveBackupState.uploading && job.expectedSize > 0
+      ? (job.uploadedBytes / job.expectedSize).clamp(0.0, 1.0)
+      : 0;
+
+  QueueFileView _fileView(
+    DriveUploadJobStatus job, {
+    required List<DriveUploadJobStatus> siblings,
+  }) {
+    final state = job.state;
+    final isVideo = job.mimeType.startsWith('video/');
+    final isLive =
+        !job.isPostJson &&
+        siblings.any(
+          (other) =>
+              !other.isPostJson &&
+              other.itemIndex == job.itemIndex &&
+              other.assetId != job.assetId &&
+              other.mimeType.startsWith('video/') != isVideo,
+        );
+    final missing = state == DriveBackupState.cloudMissing;
+    return QueueFileView(
+      id: job.assetId,
+      title: job.isPostJson
+          ? '帖子信息'
+          : [
+              '第 ${job.itemIndex} 项',
+              if (job.role == 'xmp')
+                '来源信息'
+              else if (isLive)
+                isVideo ? '实况视频' : '实况图片',
+            ].join(' · '),
+      status: _statusOf(job),
+      section: uploadSectionOf(state, pausedReason: _pausedReason),
+      warning: job.differsFromCloud,
+      icon: job.isPostJson || job.role == 'xmp'
+          ? Icons.description_outlined
+          : isVideo
+          ? Icons.videocam_outlined
+          : Icons.image_outlined,
+      itemIndex: job.isPostJson || job.role == 'xmp' ? null : job.itemIndex,
+      progress: state == DriveBackupState.uploading && job.expectedSize > 0
+          ? _ratio(job)
+          : null,
+      time: state.isTerminal ? job.completedAt ?? job.updatedAt : job.addedAt,
+      fileName: job.fileName.isNotEmpty ? job.fileName : null,
+      tapOp: missing ? QueueOp.rebackup : null,
+      actions: [
+        if (state == DriveBackupState.failed) queueAction(QueueOp.retry, '重试'),
+        if (!state.isTerminal)
+          queueAction(QueueOp.cancel, '取消')
+        else if (state == DriveBackupState.failed || missing)
+          queueAction(QueueOp.remove, '移除'),
+      ],
+    );
+  }
+
   static String _formatBytes(int bytes) {
     const kb = 1024.0;
     const mb = kb * 1024.0;
@@ -273,28 +505,23 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     return '$bytes B';
   }
 
-  String _subtitleFor(DriveUploadJobStatus job) {
+  String _statusOf(DriveUploadJobStatus job) {
     if (job.isPostJson) {
       // build 110: the posts JSON task is shown as one "帖子信息" row.
-      return '帖子信息 · ${DriveBackupBadge.labelFor(job.state, pausedReason: _pausedReason)}';
+      return '帖子信息 · ${_groupLabel(job.state)}';
     }
     switch (job.state) {
       case DriveBackupState.uploading:
         final pct = job.expectedSize > 0
-            ? ' ${(job.uploadedBytes * 100 / job.expectedSize).clamp(0, 100).toStringAsFixed(0)}%'
+            ? ' ${(_ratio(job) * 100).toStringAsFixed(0)}%'
             : '';
         return '上传中$pct · ${_formatBytes(job.uploadedBytes)} / ${_formatBytes(job.expectedSize)}';
       case DriveBackupState.verifying:
         return '校验中…';
-      case DriveBackupState.waitingNetwork:
-        return '等待网络';
-      case DriveBackupState.waitingWifi:
-        return '等待 Wi-Fi';
       case DriveBackupState.queued:
-        if (_pausedReason == 'needs_reauth') return '需要重新授权';
-        if (_pausedReason == 'storage_quota_exceeded') return 'Drive 空间不足';
-        if (_pausedReason == 'user') return '已暂停';
-        return '排队中';
+      case DriveBackupState.waitingNetwork:
+      case DriveBackupState.waitingWifi:
+        return _groupLabel(job.state);
       case DriveBackupState.failed:
         return '失败：${job.reason ?? '未知错误'}';
       case DriveBackupState.done:
@@ -318,297 +545,110 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final grouped = groupAndSortUploadJobs(_jobs);
-    final activeGroups = grouped.activeGroups;
-    final completedGroups = grouped.completedGroups;
+  // ------------------------------------------------------------------- build
 
-    final hasQueuedOrActive = _jobs.any((j) => !j.state.isTerminal);
-    final hasFailed = _jobs.any((j) => j.state == DriveBackupState.failed);
-    final isPausedByUser = _pausedReason == 'user';
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('上传队列'),
-        actions: [
-          if (hasQueuedOrActive)
-            TextButton(
-              onPressed: () async {
-                if (isPausedByUser) {
-                  await widget.gateway.resumeQueue();
-                } else {
-                  await widget.gateway.pauseQueue('user');
-                }
-                await _load();
-              },
-              child: Text(isPausedByUser ? '全部继续' : '全部暂停'),
-            ),
-          PopupMenuButton<String>(
-            onSelected: (action) async {
-              switch (action) {
-                case 'cancel_all':
-                  await widget.gateway.cancelAllQueued();
-                case 'retry_failed':
-                  await widget.gateway.retryAllFailed();
-                case 'remove_failed':
-                  await widget.gateway.removeAllFailed();
-                case 'clear_completed':
-                  await widget.gateway.clearCompleted();
-              }
-              await _load();
-            },
-            itemBuilder: (_) => [
-              if (hasQueuedOrActive)
-                const PopupMenuItem(value: 'cancel_all', child: Text('取消全部排队')),
-              if (hasFailed) ...[
-                const PopupMenuItem(value: 'retry_failed', child: Text('重试全部失败')),
-                const PopupMenuItem(value: 'remove_failed', child: Text('移除全部失败')),
-              ],
-              if (completedGroups.isNotEmpty)
-                const PopupMenuItem(value: 'clear_completed', child: Text('清除已完成')),
-            ],
-          ),
-        ],
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : (activeGroups.isEmpty && completedGroups.isEmpty)
-              ? Center(
-                  child: Text(
-                    '暂无上传任务',
-                    style: TextStyle(color: cs.onSurfaceVariant),
-                  ),
-                )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    if (_pausedReason != null)
-                      Card(
-                        color: cs.surfaceContainerHighest,
-                        margin: const EdgeInsets.only(bottom: 12),
-                        child: ListTile(
-                          leading: Icon(Icons.pause_circle_outline, color: cs.primary),
-                          title: Text(
-                            _pausedReason == 'needs_reauth'
-                                ? '需要重新授权'
-                                : _pausedReason == 'storage_quota_exceeded'
-                                    ? 'Drive 空间不足，已暂停'
-                                    : '队列已暂停',
-                          ),
-                          trailing: TextButton(
-                            onPressed: () async {
-                              await widget.gateway.resumeQueue();
-                              await _load();
-                            },
-                            child: const Text('恢复'),
-                          ),
-                        ),
-                      ),
-                    for (final group in activeGroups) _buildGroupCard(group),
-                    if (completedGroups.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Card(
-                        child: ExpansionTile(
-                          initiallyExpanded: _completedExpanded,
-                          onExpansionChanged: (v) => setState(() => _completedExpanded = v),
-                          title: Text(
-                            '已完成 (${completedGroups.length})',
-                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                          ),
-                          children: [
-                            for (final group in completedGroups)
-                              _buildGroupCard(group, embedded: true),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-    );
-  }
-
-  Widget _buildGroupCard(UploadPostGroup group, {bool embedded = false}) {
-    final cs = Theme.of(context).colorScheme;
-    final differs = group.worstState == DriveBackupState.skipped &&
-        group.jobs.any((job) => job.differsFromCloud);
-    final stateColor = differs
-        ? DriveBackupBadge.kFailedOrange
-        : DriveBackupBadge.colorFor(group.worstState, context, onDark: false);
-    final hasGroupActive = group.jobs.any((j) => !j.state.isTerminal);
-    final hasGroupFailed = group.jobs.any((j) => j.state == DriveBackupState.failed);
-    final hasGroupMissing = group.jobs.any((j) => j.state == DriveBackupState.cloudMissing);
-
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 8, 6),
-          child: Row(
-            children: [
-              DriveBackupBadge(state: group.worstState),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '${group.platform.toUpperCase()} · ${group.postId}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
-                ),
-              ),
-              Text(
-                differs
-                    ? '与云端不一致'
-                    : DriveBackupBadge.labelFor(group.worstState, pausedReason: _pausedReason),
-                style: TextStyle(fontSize: 12, color: stateColor, fontWeight: FontWeight.w500),
-              ),
-              if (hasGroupMissing)
-                IconButton(
-                  tooltip: '重新备份',
-                  icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                  onPressed: () => _rebackupGroup(group),
-                ),
-              if (hasGroupFailed)
-                IconButton(
-                  tooltip: '重试整组',
-                  icon: const Icon(Icons.refresh, size: 18),
-                  onPressed: () async {
-                    for (final j in group.jobs) {
-                      if (j.state == DriveBackupState.failed) {
-                        await widget.gateway.retry(j.assetId);
-                      }
-                    }
-                    await _load();
-                  },
-                ),
-              if (hasGroupFailed || hasGroupMissing)
-                IconButton(
-                  tooltip: '移除整组',
-                  icon: const Icon(Icons.delete_outline, size: 18),
-                  onPressed: () async {
-                    for (final j in group.jobs) {
-                      if (j.state == DriveBackupState.failed ||
-                          j.state == DriveBackupState.cloudMissing) {
-                        await widget.gateway.cancel(j.assetId);
-                      }
-                    }
-                    await _load();
-                  },
-                ),
-              if (hasGroupActive)
-                IconButton(
-                  tooltip: '取消整组',
-                  icon: const Icon(Icons.close, size: 18),
-                  onPressed: () async {
-                    for (final j in group.jobs) {
-                      if (!j.state.isTerminal) {
-                        await widget.gateway.cancel(j.assetId);
-                      }
-                    }
-                    await _load();
-                  },
-                ),
-            ],
-          ),
-        ),
-        for (final job in group.jobs) ...[
-          const Divider(height: 1),
-          ListTile(
-            dense: true,
-            onTap: job.state == DriveBackupState.cloudMissing
-                ? () => _rebackupGroup(group)
-                : null,
-            leading: Icon(
-              job.isPostJson
-                  ? Icons.description_outlined
-                  : (job.role == 'xmp'
-                      ? Icons.description_outlined
-                      : (job.mimeType.startsWith('video/')
-                          ? Icons.videocam_outlined
-                          : Icons.image_outlined)),
-              size: 20,
-              color: DriveBackupBadge.colorFor(job.state, context, onDark: false),
-            ),
-            title: Text(
-              job.isPostJson
-                  ? '帖子信息'
-                  : (job.fileName.isNotEmpty ? job.fileName : job.assetId),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            subtitle: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(_subtitleFor(job), style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
-                if (job.state == DriveBackupState.uploading && job.expectedSize > 0)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: LinearProgressIndicator(
-                      value: (job.uploadedBytes / job.expectedSize).clamp(0.0, 1.0),
-                      minHeight: 3,
-                      color: AppTokens.primary,
-                    ),
-                  ),
-              ],
-            ),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_queueTime(job) case final time?)
-                  Text(time, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
-                if (!job.state.isTerminal)
-                  IconButton(
-                    tooltip: '取消',
-                    icon: const Icon(Icons.close, size: 18),
-                    onPressed: () async {
-                      await widget.gateway.cancel(job.assetId);
-                      await _load();
-                    },
-                  )
-                else if (job.state == DriveBackupState.cloudMissing)
-                  IconButton(
-                    tooltip: '移除',
-                    icon: const Icon(Icons.close, size: 18),
-                    onPressed: () async {
-                      await widget.gateway.cancel(job.assetId);
-                      await _load();
-                    },
-                  )
-                else if (job.state == DriveBackupState.failed)
-                  Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: '重试',
-                            icon: const Icon(Icons.refresh, size: 18),
-                            onPressed: () async {
-                              await widget.gateway.retry(job.assetId);
-                              await _load();
-                            },
-                          ),
-                          IconButton(
-                            tooltip: '移除',
-                            icon: const Icon(Icons.close, size: 18),
-                            onPressed: () async {
-                              await widget.gateway.cancel(job.assetId);
-                              await _load();
-                            },
-                          ),
-                        ],
-                      ),
-              ],
-            ),
-          ),
-        ],
+  Widget _menu(_UploadSummary summary) => PopupMenuButton<String>(
+    tooltip: '上传队列操作',
+    onSelected: (action) async {
+      switch (action) {
+        case 'cancel_all':
+          await widget.gateway.cancelAllQueued();
+        case 'retry_failed':
+          await widget.gateway.retryAllFailed();
+        case 'remove_failed':
+          await widget.gateway.removeAllFailed();
+        case 'clear_completed':
+          await widget.gateway.clearCompleted();
+      }
+      await _load();
+    },
+    itemBuilder: (_) => [
+      if (summary.unfinished)
+        const PopupMenuItem(value: 'cancel_all', child: Text('取消全部排队')),
+      if (summary.failed) ...[
+        const PopupMenuItem(value: 'retry_failed', child: Text('重试全部失败')),
+        const PopupMenuItem(value: 'remove_failed', child: Text('移除全部失败')),
       ],
-    );
+      if (summary.completed)
+        const PopupMenuItem(value: 'clear_completed', child: Text('清除已完成')),
+    ],
+  );
 
-    if (embedded) return content;
+  Widget _pausedCard(String reason) {
+    final cs = Theme.of(context).colorScheme;
     return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: content,
+      color: cs.surfaceContainerHighest,
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      child: ListTile(
+        leading: Icon(Icons.pause_circle_outline, color: cs.primary),
+        title: Text(switch (reason) {
+          'needs_reauth' => '需要重新授权',
+          'storage_quota_exceeded' => 'Drive 空间不足，已暂停',
+          _ => '队列已暂停',
+        }),
+        trailing: TextButton(
+          onPressed: () async {
+            await widget.gateway.resumeQueue();
+            await _load();
+          },
+          child: const Text('恢复'),
+        ),
+      ),
     );
   }
-}
 
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('上传队列'),
+      actions: [
+        ValueListenableBuilder(
+          valueListenable: _summary,
+          builder: (context, summary, _) {
+            final paused = summary.pausedReason == 'user';
+            return Row(
+              children: [
+                if (summary.unfinished)
+                  TextButton(
+                    onPressed: () async {
+                      if (paused) {
+                        await widget.gateway.resumeQueue();
+                      } else {
+                        await widget.gateway.pauseQueue('user');
+                      }
+                      await _load();
+                    },
+                    child: Text(paused ? '全部继续' : '全部暂停'),
+                  ),
+                _menu(summary),
+              ],
+            );
+          },
+        ),
+      ],
+    ),
+    body: _loading
+        ? const Center(child: CircularProgressIndicator())
+        : Column(
+            children: [
+              ValueListenableBuilder(
+                valueListenable: _summary,
+                builder: (context, summary, _) {
+                  final reason = summary.pausedReason;
+                  return reason == null || _queue.isEmpty
+                      ? const SizedBox.shrink()
+                      : _pausedCard(reason);
+                },
+              ),
+              Expanded(
+                child: TransferQueueView(
+                  controller: _queue,
+                  emptyText: '暂无上传任务',
+                  onAction: (op, group, file) =>
+                      unawaited(_onAction(op, group, file)),
+                ),
+              ),
+            ],
+          ),
+  );
+}

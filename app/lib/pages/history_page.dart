@@ -647,6 +647,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   bool _searchOpen = false;
   String _query = '';
   final _searchController = TextEditingController();
+
+  /// Whether the search field takes the focus, and the keyboard, when it opens.
+  bool _focusSearch = true;
   Timer? _searchDebounce;
   int _searchRevision = 0;
   HistorySearchScope _searchScope = HistorySearchScope.all;
@@ -1599,6 +1602,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Future<void> _runSearch(String value, int revision) async {
     bool current() => mounted && _searchOpen && revision == _searchRevision;
     if (!current()) return;
+    // Only for the log line, which waits for it. The results do not.
+    final online = NetworkStatus.instance.hasNetwork();
     final input = classifyHistoryInput(value);
     // A word is searched at once. A post with this very ID is added on top.
     if (!input.exact) _applySearchQuery(value, null);
@@ -1622,7 +1627,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _applySearchQuery(value, lookup);
       }
     }
-    logHistorySearch(lookup, _filtered.length);
+    final results = _filtered.length;
+    unawaited(
+      online.then((online) => logHistorySearch(lookup, results, online: online)),
+    );
   }
 
   /// Reads the searched post again after a change. A short link is not opened
@@ -1688,6 +1696,190 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     });
     unawaited(_reload());
     _afterPositionKeyChange();
+  }
+
+  // ------------------------------------------------------------ post jumps
+
+  int _jumpRevision = 0;
+
+  /// While the list jumps to a post: the rows around it, and the height the
+  /// others are given. The list lays out every row it passes in one frame, so
+  /// real ones would hold it up for as long as hundreds of rows take to build.
+  ({Set<String> real, double height})? _jumpRows;
+
+  /// Shows one post in the post view and highlights it (v1.20 build 218).
+  /// Filters and the search are only cleared when they hide it. A post that is
+  /// deleted or unknown opens the search for its ID instead.
+  Future<void> showPost(String platform, String postId) async {
+    final jump = ++_jumpRevision;
+    final postKey = DriveBackupCoordinator.postKey(platform, postId);
+    bool shown() => _filtered.any((record) => record.postKey == postKey);
+    var record = _loadedRecord(postKey);
+    if (record == null) {
+      // The page may not have read the post yet.
+      await _reload();
+      if (!mounted || jump != _jumpRevision) return;
+      _structuralTimer?.cancel();
+      _flushStructuralRecords();
+      record = _loadedRecord(postKey);
+    }
+    if (_selectionMode) {
+      if (_view == HistoryView.posts && record != null && shown()) {
+        return _revealPost(record, jump);
+      }
+      _showJumpHint('请先退出多选，再查看该帖子');
+      return;
+    }
+    if (record == null || record.isDeleted) {
+      _searchPostId(postId);
+      return;
+    }
+    if (_view != HistoryView.posts) {
+      _rememberScrollNow();
+      _beginModeSwitch(HistoryView.posts);
+      setState(() => _view = HistoryView.posts);
+      _updateItemCount();
+    }
+    if (!shown()) {
+      _clearFilters();
+      _showJumpHint('已清除筛选以显示该帖子');
+    }
+    await _revealPost(record, jump);
+  }
+
+  void _showJumpHint(String text) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(text)));
+
+  void _searchPostId(String postId) {
+    _rememberScrollNow();
+    if (_view != HistoryView.posts) _beginModeSwitch(HistoryView.posts);
+    setState(() {
+      _view = HistoryView.posts;
+      _searchOpen = true;
+      // Nobody is typing here.
+      _focusSearch = false;
+      _resetSearch();
+      _searchController.text = postId;
+    });
+    unawaited(_refreshSearchTags());
+    _afterPositionKeyChange();
+    _updateItemCount();
+    _searchInputChanged(postId);
+  }
+
+  /// Scrolls to [record] and highlights it.
+  ///
+  /// Only the cards near the viewport and the first one of each group exist,
+  /// so the place of any other post is not known. It is estimated from the
+  /// nearest cards before and after it. Every jump builds nearer ones, until
+  /// the card itself exists and can be placed exactly.
+  Future<void> _revealPost(HistoryRecord record, int jump) async {
+    try {
+      await _scrollToPost(record, jump);
+    } finally {
+      if (mounted && jump == _jumpRevision && _jumpRows != null) {
+        setState(() => _jumpRows = null);
+      }
+    }
+  }
+
+  Future<void> _scrollToPost(HistoryRecord record, int jump) async {
+    final target = _postKey(record);
+    var placed = false;
+    for (var frame = 0; frame < 60 && !placed; frame++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || jump != _jumpRevision || _view != HistoryView.posts) {
+        return;
+      }
+      if (_loading ||
+          _pendingScroll != null ||
+          !_activeAttached ||
+          !_activeController.position.hasContentDimensions) {
+        continue;
+      }
+      final order = {
+        for (final (index, post) in [
+          for (final group in _groupPosts(_filtered)) ...group.posts,
+        ].indexed)
+          _postKey(post): index,
+      };
+      final wanted = order[target];
+      if (wanted == null) return;
+      final position = _activeController.position;
+      final viewport = position.viewportDimension;
+      // Below the pinned date, with a part of the post before it in view.
+      final margin = viewport * 0.15;
+      double? topOf(String key) => _anchorTarget(
+        _PendingScroll(offset: 0, anchorKey: key, anchorDelta: margin),
+      );
+      final exact = topOf(target);
+      double destination;
+      if (exact != null) {
+        destination = exact;
+      } else {
+        var before = (index: 0, top: 0.0);
+        var after = (index: order.length, top: position.maxScrollExtent);
+        for (final MapEntry(:key, value: index) in order.entries) {
+          final nearer = index < wanted
+              ? index >= before.index
+              : index < after.index;
+          if (!nearer || !_anchors.containsKey(key)) continue;
+          final top = topOf(key);
+          if (top == null) continue;
+          if (index < wanted) {
+            before = (index: index, top: top);
+          } else {
+            after = (index: index, top: top);
+          }
+        }
+        destination =
+            before.top +
+            (after.top - before.top) *
+                (wanted - before.index) /
+                (after.index - before.index);
+        // The estimate is where the list already is, and the card is still
+        // missing: it is just outside, in the other column.
+        if ((destination - position.pixels).abs() <= 1) {
+          destination += frame.isEven ? viewport / 2 : -viewport / 2;
+        }
+      }
+      destination = destination.clamp(0.0, position.maxScrollExtent);
+      placed = exact != null && (position.pixels - destination).abs() <= 1;
+      if (placed) break;
+      if (_jumpRows == null &&
+          (_searchOpen || _layout == HistoryLayout.list) &&
+          (destination - position.pixels).abs() > viewport * 2) {
+        final height = _builtRowHeight(order.keys);
+        if (height != null) {
+          final around = (viewport / height).ceil() + 2;
+          setState(() {
+            _jumpRows = (
+              real: {
+                for (final MapEntry(:key, value: index) in order.entries)
+                  if ((index - wanted).abs() <= around) key,
+              },
+              height: height,
+            );
+          });
+        }
+      }
+      _activeController.jumpTo(destination);
+    }
+    if (!placed) return;
+    _scrollMemory.remember(_positionKey, _activeController.position.pixels);
+    _updateScrollMetrics();
+    _highlight({record.postId});
+  }
+
+  double? _builtRowHeight(Iterable<String> keys) {
+    for (final key in keys) {
+      final box = _anchors[key]?.currentContext?.findRenderObject();
+      if (box is RenderBox && box.hasSize && box.size.height > 0) {
+        return box.size.height;
+      }
+    }
+    return null;
   }
 
   // ------------------------------------------------------- scroll positions
@@ -1785,11 +1977,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   void _consumePendingNewPosts() {
     if (_pendingNewPostIds.isEmpty) return;
+    final posts = Set<String>.from(_pendingNewPostIds);
+    _pendingNewPostIds.clear();
+    _highlight(posts);
+  }
+
+  void _highlight(Set<String> postIds) {
     _highlightTimer?.cancel();
-    setState(() {
-      _highlightedPostIds = Set<String>.from(_pendingNewPostIds);
-      _pendingNewPostIds.clear();
-    });
+    setState(() => _highlightedPostIds = postIds);
     _highlightTimer = Timer(const Duration(milliseconds: 1500), () {
       if (!mounted) return;
       setState(() {
@@ -4640,6 +4835,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   void _toggleSearch() {
     setState(() {
       _searchOpen = !_searchOpen;
+      _focusSearch = true;
       if (!_searchOpen) {
         _resetSearch();
       } else if (_view == HistoryView.creators ||
@@ -4681,7 +4877,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         height: 42,
                         child: TextField(
                           controller: _searchController,
-                          autofocus: true,
+                          autofocus: _focusSearch,
                           onChanged: _searchInputChanged,
                           style: const TextStyle(fontSize: 13),
                           textAlignVertical: TextAlignVertical.center,
@@ -5732,8 +5928,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   ),
                   sliver: SliverList(
                     delegate: SliverChildBuilderDelegate((context, index) {
+                      final record = groups[gi].posts[index];
+                      if (_jumpRows case final rows?
+                          when !rows.real.contains(_postKey(record))) {
+                        return _anchored(
+                          _postKey(record),
+                          record.createdAt,
+                          SizedBox(height: rows.height),
+                        );
+                      }
                       return _postListRow(
-                        groups[gi].posts[index],
+                        record,
                         first: gi == 0 && index == 0,
                       );
                     }, childCount: groups[gi].posts.length),
