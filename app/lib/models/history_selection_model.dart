@@ -7,6 +7,7 @@ enum HistorySelectionActionKind {
   freeSpace,
   redownload,
   recoverDeleted,
+  favorite,
   tag,
   delete,
 }
@@ -21,6 +22,7 @@ IconData historySelectionActionIcon(HistorySelectionActionKind kind) =>
       HistorySelectionActionKind.redownload => Icons.refresh,
       HistorySelectionActionKind.recoverDeleted =>
         Icons.restore_from_trash_outlined,
+      HistorySelectionActionKind.favorite => Icons.star_outline_rounded,
       HistorySelectionActionKind.tag => Icons.label_outline,
       HistorySelectionActionKind.delete => Icons.delete_outline,
     };
@@ -33,6 +35,7 @@ String historySelectionActionLabel(HistorySelectionActionKind kind) =>
       HistorySelectionActionKind.download => '下载到本机',
       HistorySelectionActionKind.redownload => '重下',
       HistorySelectionActionKind.recoverDeleted => '找回',
+      HistorySelectionActionKind.favorite => '收藏',
       HistorySelectionActionKind.tag => '标签',
       HistorySelectionActionKind.delete => '删除',
     };
@@ -75,6 +78,7 @@ class HistorySelectionModel {
     required this.allActions,
   });
 
+  /// 收藏 comes right before 标签, in models that were told about favourites.
   static const List<HistorySelectionActionKind> globalOrder = [
     HistorySelectionActionKind.share,
     HistorySelectionActionKind.backup,
@@ -105,6 +109,10 @@ class HistorySelectionModel {
     required List<int> redownloadIndices,
     required List<int> recoverDeletedIndices,
     List<int>? tagPostIndices,
+    /// The posts the favourite action applies to; null leaves it out.
+    List<int>? favoriteIndices,
+    /// Every selected post is a favourite: the action removes the mark.
+    bool allFavorite = false,
   }) {
     if (totalSelectedCount <= 0) {
       return HistorySelectionModel(
@@ -130,14 +138,16 @@ class HistorySelectionModel {
       bool? enabledOverride,
       int? Function(int count)? badgeOverride,
       bool countPosts = false,
+      String? label,
+      IconData? icon,
     }) {
       final frozen = List<int>.unmodifiable(indices);
       final count = frozen.length;
       final enabled = enabledOverride ?? count > 0;
       return HistorySelectionActionItem(
         kind: kind,
-        label: historySelectionActionLabel(kind),
-        icon: historySelectionActionIcon(kind),
+        label: label ?? historySelectionActionLabel(kind),
+        icon: icon ?? historySelectionActionIcon(kind),
         targetIndices: frozen,
         badgeCount: badgeOverride != null
             ? badgeOverride(count)
@@ -165,6 +175,15 @@ class HistorySelectionModel {
             postMode && showDeleted && recoverDeletedIndices.isNotEmpty,
         badgeOverride: (postMode && showDeleted) ? null : (_) => null,
       ),
+      if (favoriteIndices != null)
+        buildItem(
+          HistorySelectionActionKind.favorite,
+          favoriteIndices,
+          label: allFavorite ? '取消收藏' : null,
+          icon: allFavorite ? Icons.star_rounded : null,
+          badgeOverride: (_) => null,
+          countPosts: true,
+        ),
       buildItem(
         HistorySelectionActionKind.tag,
         tagPostIndices ?? allIndices,

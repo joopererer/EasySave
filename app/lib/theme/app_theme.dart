@@ -25,6 +25,7 @@ abstract final class AppTokens {
       Color(0xFF1A8A7D),
       Color(0xFF2EC4B6),
     ),
+    HistorySelectionActionKind.favorite: favorite,
     HistorySelectionActionKind.tag: tagPurple,
     HistorySelectionActionKind.delete: (primary, primary),
   };
@@ -66,6 +67,9 @@ abstract final class AppTokens {
 
   static const cardRadius = 24.0;
   static const thumbRadius = 16.0;
+
+  /// The star of a favourite (v1.20): light theme, then dark theme and media.
+  static const favorite = (Color(0xFFC98A00), Color(0xFFFFC93C));
 
   // ── Tag palette (v1.17) ──────────────────────────────────────────
   // Light-theme values first, then dark-theme values.

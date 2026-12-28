@@ -239,6 +239,9 @@ String autoFreeKinds(Iterable<({bool live, bool video})> items) {
   ].join(' · ');
 }
 
+/// The post is a favourite, which automatic release never touches.
+const autoFreeFavorite = 'favorite';
+
 /// Why a release left a group on the phone.
 String autoFreeSkipText(String? code) => switch (code) {
   'user_cancelled' => '你在系统确认中选择了取消',
@@ -252,6 +255,7 @@ String autoFreeSkipText(String? code) => switch (code) {
   'album_unknown' => '无法确认相册状态',
   'not_backed_up' => '尚未备份到 Google Drive',
   'backup_changed' => '内容或备份在确认后有变化',
+  autoFreeFavorite => '已收藏，自动释放会跳过',
   'rule_changed' ||
   'account_changed' ||
   'disconnected' ||
@@ -441,6 +445,7 @@ class AutoFreeService {
     final records = await db.getByIds({
       for (final row in rows) row['record_id'] as int,
     });
+    final favorites = await db.favoritePostKeys();
     final items = <({HistoryRecord record, FreeSpaceCandidateItem item})>[];
     final blocked = <AutoFreeBlockedItem>[];
     final assets = <Map<String, Object?>>[];
@@ -448,6 +453,7 @@ class AutoFreeService {
       final record = records[group.first['record_id']];
       final index = group.first['item_index'] as int;
       if (record == null || record.isDeleted) continue;
+      if (favorites.contains(record.postKey)) continue;
       final files = [
         for (final file in record.files)
           if (file.itemIndex == index && file.status == FileStatus.found) file,
@@ -607,6 +613,7 @@ class AutoFreeService {
       final now = nowMs ?? _clock();
       stage = 'candidates';
       final marks = await db.autoFreeBlocked(account);
+      final favorites = await db.favoritePostKeys();
       final jobs = await _snapshotLoader();
       final byAsset = {for (final job in jobs) job.assetId: job};
       final activePosts = await _activePostLoader();
@@ -641,7 +648,10 @@ class AutoFreeService {
       final blockedRows = <Map<String, Object?>>[];
       final cleared = <String>{};
       // The uploader left these alone, because Drive has another version.
-      blocked.addAll(await _differing(db, jobs, only));
+      blocked.addAll([
+        for (final item in await _differing(db, jobs, only))
+          if (!favorites.contains(item.record.postKey)) item,
+      ]);
       // A limited check starts somewhere else each time, so posts that keep
       // failing cannot use up every run.
       final posts = candidates?.posts ?? const [];
@@ -654,7 +664,8 @@ class AutoFreeService {
           return const AutoFreeScanResult.invalidated('cancelled');
         }
         final record = post.record;
-        if (activePosts.contains(record.postKey) ||
+        if (favorites.contains(record.postKey) ||
+            activePosts.contains(record.postKey) ||
             record.files.any(
               (file) => restoring(
                 DriveBackupCoordinator.assetIdForFile(record, file),

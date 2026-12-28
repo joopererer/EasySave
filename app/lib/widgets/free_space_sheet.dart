@@ -112,6 +112,7 @@ Future<bool> showFreeSpaceConfirmDialog(
   required int fileCount,
   required int estimatedBytes,
   String? partialNotice,
+  int favoriteItems = 0,
 }) async {
   final mb = formatFreeSpaceMb(estimatedBytes);
   final leadText = (partialNotice != null && partialNotice.isNotEmpty)
@@ -126,6 +127,14 @@ Future<bool> showFreeSpaceConfirmDialog(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(leadText),
+          if (favoriteItems > 0) ...[
+            const SizedBox(height: 8),
+            Text(
+              '其中 $favoriteItems 项已收藏',
+              key: const Key('free_space_favorite_notice'),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
           if (partialNotice != null && partialNotice.isNotEmpty) ...[
             const SizedBox(height: 8),
             const Text('Google Drive 中的备份会保留；'),
@@ -171,6 +180,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
   required int fileCount,
   required int estimatedBytes,
   String? partialNotice,
+  int favoriteItems = 0,
   Set<int>? onlyItemIndices,
   Map<int, Set<int>>? onlyItemIndicesByRecordId,
   FreeSpaceRunner? runner,
@@ -183,6 +193,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
     fileCount: fileCount,
     estimatedBytes: estimatedBytes,
     partialNotice: partialNotice,
+    favoriteItems: favoriteItems,
   );
   if (!confirmed || !context.mounted) return null;
 

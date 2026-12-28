@@ -65,6 +65,7 @@ import '../widgets/history_cards.dart';
 import '../widgets/raster_scene.dart';
 import '../widgets/history_search_widgets.dart';
 import '../widgets/history_selection_bars.dart';
+import '../widgets/favorite_star.dart';
 import '../widgets/tag_batch_sheet.dart';
 import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
@@ -634,6 +635,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String _platform = 'all';
   BackupStatusFilter _backupFilter = BackupStatusFilter.all;
   bool _showDeleted = false;
+  bool _onlyFavorites = false;
   String? _author;
 
   bool _selectionMode = false;
@@ -1186,6 +1188,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && !_searchOpen) unawaited(_refreshSearchTags());
         });
+      } else if (!_searchOpen) {
+        // A download from the bubble or a restore writes tags without a tag
+        // change of its own.
+        unawaited(_refreshSearchTags(onlyIfChanged: true));
       }
       // Reads are serialised (one refresh at a time), so a delete older than
       // this read has served its purpose and can no longer be needed.
@@ -1421,6 +1427,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
       if (!_matchesBackupFilter(r)) return false;
       if (_author != null && (r.authorName ?? '') != _author) return false;
+      if (_onlyFavorites && !_searchTags.isFavorite(r.postKey)) return false;
       return true;
     }).toList();
   }
@@ -1447,12 +1454,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     };
   }
 
-  Future<void> _refreshSearchTags({bool rebuild = true}) async {
+  Future<void> _refreshSearchTags({
+    bool rebuild = true,
+    bool onlyIfChanged = false,
+  }) async {
     final revision = ++_tagReadRevision;
     try {
       final tags = await (await HistoryDb.instance()).readTagCatalog();
       if (!mounted || revision != _tagReadRevision) return;
       if (_searchTags.tags.isEmpty && tags.tags.isEmpty) return;
+      if (onlyIfChanged && tags.sameLinksAs(_searchTags)) return;
       void update() {
         _searchTags = tags;
         _selectedSearchTags = _selectedSearchTags.intersection({
@@ -1524,6 +1535,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _platform = 'all';
       _backupFilter = BackupStatusFilter.all;
       _showDeleted = false;
+      _onlyFavorites = false;
       _author = null;
       _searchOpen = false;
       _resetSearch();
@@ -1541,7 +1553,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     view: _view.name,
     author: _author,
     platform: _platform,
-    backup: _backupFilter.name,
+    backup: _onlyFavorites ? '${_backupFilter.name}|fav' : _backupFilter.name,
     query: _selectedSearchTags.isEmpty && _searchScope == HistorySearchScope.all
         ? _query
         : '$_query|${_searchScope.name}|${(_selectedSearchTags.toList()..sort()).join(",")}',
@@ -2214,6 +2226,25 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     if (targetRecords.isEmpty || fileCount == 0 || !mounted) return;
 
+    var favoriteItems = 0;
+    try {
+      final favorites = await (await HistoryDb.instance()).favoritePostKeys();
+      for (final r in targetRecords) {
+        if (!favorites.contains(r.postKey)) continue;
+        final items = onlyItemIndicesByRecordId?[r.id ?? 0] ?? onlyItemIndices;
+        favoriteItems += {
+          for (final file in _freeableEstimateForRecord(
+            r,
+            onlyItemIndices: items,
+          ).files)
+            file.itemIndex,
+        }.length;
+      }
+    } catch (error) {
+      DevLog.write('FREE', 'read favourites: ${error.runtimeType}');
+    }
+    if (!mounted) return;
+
     String? partialNotice;
     if (totalSelectedPostCount != null &&
         totalSelectedPostCount > targetRecords.length) {
@@ -2229,6 +2260,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       fileCount: fileCount,
       estimatedBytes: estimatedBytes,
       partialNotice: partialNotice,
+      favoriteItems: favoriteItems,
       onlyItemIndices: onlyItemIndices,
       runner:
           (
@@ -3911,6 +3943,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
     }
 
+    final postIndices = selectionPostIndices(
+      targets.map((target) => target.record.postKey),
+    );
+    final allFavorite =
+        postIndices.isNotEmpty &&
+        postIndices.every(
+          (i) => _searchTags.isFavorite(targets[i].record.postKey),
+        );
     final model = HistorySelectionModel.fromIndices(
       totalSelectedCount: targets.length,
       postMode: _view != HistoryView.all,
@@ -3921,9 +3961,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       downloadIndices: downloadIndices,
       redownloadIndices: redownloadIndices,
       recoverDeletedIndices: recoverDeletedIndices,
-      tagPostIndices: selectionPostIndices(
-        targets.map((target) => target.record.postKey),
-      ),
+      tagPostIndices: postIndices,
+      favoriteIndices: allFavorite
+          ? postIndices
+          : [
+              for (final i in postIndices)
+                if (!_searchTags.isFavorite(targets[i].record.postKey)) i,
+            ],
+      allFavorite: allFavorite,
     );
 
     void dispatch(HistorySelectionActionKind kind, List<int> indices) {
@@ -3961,7 +4006,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         moreActions: [
           ...historySelectionMoreActionsFromModel(model),
           for (final item in model.allActions)
-            if (item.kind == HistorySelectionActionKind.tag)
+            if (item.kind == HistorySelectionActionKind.tag ||
+                item.kind == HistorySelectionActionKind.favorite)
               HistorySelectionAction.fromModelItem(item),
         ],
         onAction: (action) => dispatch(action.kind, action.targetIndices),
@@ -3982,6 +4028,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       if (!records.contains(target.record)) records.add(target.record);
     }
     final totalPosts = _view != HistoryView.all ? totalSelectedCount : null;
+    // Read before the selection ends: the button said which of the two it does.
+    final markFavorite = !records.every(
+      (record) => _searchTags.isFavorite(record.postKey),
+    );
     _exitSelection();
     switch (kind) {
       case HistorySelectionActionKind.download:
@@ -4078,6 +4128,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         for (final record in records) {
           await _recoverRecord(record);
         }
+      case HistorySelectionActionKind.favorite:
+        await changeFavorite(context, {
+          for (final record in records) record.postKey,
+        }, favorite: markFavorite);
       case HistorySelectionActionKind.tag:
         await TagBatchSheet.show(context, records);
       case HistorySelectionActionKind.delete:
@@ -4322,6 +4376,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _afterPositionKeyChange();
           },
         ),
+      if (_onlyFavorites)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_favorites'),
+          label: '只看收藏',
+          onClear: _toggleOnlyFavorites,
+        ),
       if (_showDeleted)
         HistoryFilterTag(
           key: const ValueKey('filter_tag_deleted'),
@@ -4335,6 +4395,27 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         ),
     ];
     return HistoryFilterBar(tags: tags);
+  }
+
+  void _toggleOnlyFavorites() {
+    setState(() => _onlyFavorites = !_onlyFavorites);
+    if (_onlyFavorites) unawaited(_refreshSearchTags());
+    _afterPositionKeyChange();
+    _updateItemCount();
+  }
+
+  final Set<String> _changingFavorites = {};
+
+  Future<void> _toggleFavorite(HistoryRecord record) async {
+    if (!_changingFavorites.add(record.postKey)) return;
+    try {
+      await changeFavorite(context, {
+        record.postKey,
+      }, favorite: !_searchTags.isFavorite(record.postKey));
+      if (mounted) await _refreshSearchTags(onlyIfChanged: true);
+    } finally {
+      _changingFavorites.remove(record.postKey);
+    }
   }
 
   void _toggleSearch() {
@@ -4527,6 +4608,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           _afterPositionKeyChange();
           return;
         }
+        if (v == '__toggle_favorites__') {
+          _toggleOnlyFavorites();
+          return;
+        }
         if (v is BackupStatusFilter && v != _backupFilter) {
           setState(() => _backupFilter = v);
           _afterPositionKeyChange();
@@ -4539,6 +4624,26 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             child: Text(f == _backupFilter ? '${f.label}（当前）' : f.label),
           ),
         const PopupMenuDivider(),
+        PopupMenuItem<Object>(
+          key: const ValueKey('toggle_only_favorites'),
+          value: '__toggle_favorites__',
+          child: Semantics(
+            checked: _onlyFavorites,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 28,
+                  child: Center(
+                    child: FavoriteStar(favorite: _onlyFavorites, size: 20),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(_onlyFavorites ? '只看收藏（当前）' : '只看收藏'),
+              ],
+            ),
+          ),
+        ),
         PopupMenuItem<Object>(
           key: const ValueKey('toggle_show_deleted'),
           value: '__toggle_deleted__',
@@ -4569,7 +4674,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       ],
       child: _toolbarButtonInner(
         icon: Icons.cloud_outlined,
-        active: _backupFilter != BackupStatusFilter.all || _showDeleted,
+        active:
+            _backupFilter != BackupStatusFilter.all ||
+            _showDeleted ||
+            _onlyFavorites,
       ),
     );
   }
@@ -4643,11 +4751,27 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return local ? FileStatus.found : null;
   }
 
-  Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
-    return _withDeletedBadge(record, card);
+  /// Whether [_withDeletedBadge] puts a badge into the bottom right corner.
+  bool _hasCornerBadge(HistoryRecord record) =>
+      !record.isDeleted &&
+      (partialCloudOnlyItemCount(record) > 0 ||
+          (_showDeleted && record.files.any(isDeletedHistoryFile)));
+
+  Widget _wrapDeletedCard(
+    HistoryRecord record,
+    Widget card, {
+    bool star = false,
+  }) {
+    return _withDeletedBadge(record, card, star: star);
   }
 
-  Widget _withDeletedBadge(HistoryRecord record, Widget card) {
+  /// [star]: the corner belongs to the favourite star, the badge moves beside
+  /// it.
+  Widget _withDeletedBadge(
+    HistoryRecord record,
+    Widget card, {
+    bool star = false,
+  }) {
     final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
     final showDeletedBadge = _showDeleted && deletedFileCount > 0;
     final cloudOnlyCount = partialCloudOnlyItemCount(record);
@@ -4676,8 +4800,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         children: [
           card,
           Positioned(
-            right: 8,
-            bottom: 8,
+            right: star ? 5 + FavoriteStarButton.extent : 8,
+            bottom: star ? 16 : 8,
             child: IgnorePointer(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -5160,11 +5284,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                             WaterfallPostCard(
                                               key: ValueKey('wf-${record.id}'),
                                               record: record,
-                                              tagCount:
-                                                  _searchTags
-                                                      .byPost[record.postKey]
-                                                      ?.length ??
-                                                  0,
+                                              tagCount: _searchTags
+                                                  .shownTags(record.postKey)
+                                                  .length,
+                                              favorite: _searchTags.isFavorite(
+                                                record.postKey,
+                                              ),
+                                              onToggleFavorite: record.isDeleted
+                                                  ? null
+                                                  : () =>
+                                                        _toggleFavorite(record),
                                               showDeleted: _showDeleted,
                                               selectionMode: _selectionMode,
                                               selected: _selected.contains(key),
@@ -5214,6 +5343,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                               onToggleSelect: () =>
                                                   _toggleSelection(key),
                                             ),
+                                            star:
+                                                !_selectionMode &&
+                                                dl.progress == null &&
+                                                !_recordFailed(record),
                                           );
                                         },
                                       ),
@@ -5333,12 +5466,23 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                                   record,
                                                   ListPostRow(
                                                     record: record,
-                                                    tagCount:
-                                                        _searchTags
-                                                            .byPost[record
-                                                                .postKey]
-                                                            ?.length ??
-                                                        0,
+                                                    tagCount: _searchTags
+                                                        .shownTags(
+                                                          record.postKey,
+                                                        )
+                                                        .length,
+                                                    favorite: _searchTags
+                                                        .isFavorite(
+                                                          record.postKey,
+                                                        ),
+                                                    onToggleFavorite:
+                                                        record.isDeleted
+                                                        ? null
+                                                        : () => _toggleFavorite(
+                                                            record,
+                                                          ),
+                                                    cornerBadge:
+                                                        _hasCornerBadge(record),
                                                     searchMatches: _searchOpen
                                                         ? _searchResults[record
                                                                       .postKey]
@@ -5560,6 +5704,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             itemIndex: ref.itemIndex,
             selectionMode: _selectionMode,
             selected: _selected.contains(key),
+            favorite: _searchTags.isFavorite(ref.record.postKey),
             isDeleted: _showDeleted && isDeletedItem,
             canRecover: canRecoverItem,
             onRecover: (_showDeleted && isDeletedItem && ref.record.id != null)

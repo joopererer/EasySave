@@ -48,6 +48,7 @@ import 'viewer_gestures.dart';
 import 'ai_label_badge.dart';
 import 'drive_backup_badge.dart';
 import 'cloud_thumbnail.dart';
+import 'favorite_star.dart';
 import 'tag_batch_sheet.dart';
 
 /// How many live photos started their motion clip (v1.11 batch 3).
@@ -2332,6 +2333,7 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
   }
 
   int _tagCount = 0;
+  bool _favorite = false;
 
   Future<void> _refreshTagCount() async {
     final post = widget.tagPost;
@@ -2339,10 +2341,32 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
     try {
       final catalog = await (await HistoryDb.instance()).readTagCatalog();
       if (mounted && widget.tagPost?.postKey == post.postKey) {
-        setState(() => _tagCount = catalog.byPost[post.postKey]?.length ?? 0);
+        setState(() {
+          _tagCount = catalog.shownTags(post.postKey).length;
+          _favorite = catalog.isFavorite(post.postKey);
+        });
       }
     } catch (error) {
       DevLog.write('HIST', 'read gallery tag count: $error');
+    }
+  }
+
+  bool _changingFavorite = false;
+
+  Future<void> _toggleFavorite(HistoryRecord post) async {
+    if (_changingFavorite) return;
+    _changingFavorite = true;
+    try {
+      await changeFavorite(
+        context,
+        {post.postKey},
+        favorite: !_favorite,
+        onChanged: () {
+          if (mounted) unawaited(_refreshTagCount());
+        },
+      );
+    } finally {
+      _changingFavorite = false;
     }
   }
 
@@ -2870,6 +2894,14 @@ class _GalleryBrowserPageState extends State<GalleryBrowserPage> {
                           source: widget.aiLabelSource,
                           onMedia: true,
                         ),
+                        if (widget.tagPost case final HistoryRecord post
+                            when !_selectionMode)
+                          FavoriteStarButton(
+                            key: const ValueKey('gallery_favorite'),
+                            favorite: _favorite,
+                            onMedia: true,
+                            onToggle: () => _toggleFavorite(post),
+                          ),
                         if (widget.tagPost case final HistoryRecord post)
                           Builder(
                             builder: (_) {

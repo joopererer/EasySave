@@ -359,6 +359,7 @@ extension HistoryDbAutoFree on HistoryDb {
     );
     if (items.isEmpty) return null;
     final ids = {for (final item in items) item['record_id'] as int}.toList();
+    final favorites = await favoritePostKeys();
     final present = <int, Set<String>>{};
     for (var i = 0; i < ids.length; i += 500) {
       final part = ids.skip(i).take(500).toList();
@@ -369,6 +370,8 @@ extension HistoryDbAutoFree on HistoryDb {
         whereArgs: part,
       )) {
         final record = HistoryRecord.fromMap(row);
+        // Marked as a favourite since the check.
+        if (favorites.contains(record.postKey)) continue;
         present[record.id!] = {
           for (final file in record.files)
             if (file.status == FileStatus.found && file.mediaId != null)

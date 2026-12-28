@@ -8,6 +8,7 @@ import '../models/history_selection_model.dart';
 import '../services/history_db.dart';
 import '../services/history_text_normalization.dart';
 import '../theme/app_theme.dart';
+import '../widgets/favorite_star.dart';
 
 class TagManagementPage extends StatefulWidget {
   const TagManagementPage({super.key, this.database});
@@ -21,6 +22,8 @@ class TagManagementPage extends StatefulWidget {
   @override
   State<TagManagementPage> createState() => _TagManagementPageState();
 }
+
+const _favoriteNameTaken = '「收藏」是内置标签，不能改成或合并到这个名字';
 
 class _TagManagementPageState extends State<TagManagementPage> {
   late final _database = widget.database == null
@@ -60,6 +63,10 @@ class _TagManagementPageState extends State<TagManagementPage> {
       name = normalizeHistoryTagName(_name.text);
     } on ArgumentError {
       setState(() => _nameError = '名称须为 1–20 个字，且不能包含 # 或 @');
+      return;
+    }
+    if (historyTagKey(name) == historyFavoriteTag) {
+      setState(() => _nameError = _favoriteNameTaken);
       return;
     }
     await _modify(
@@ -183,11 +190,17 @@ class _TagManagementPageState extends State<TagManagementPage> {
                                   ),
                                   child: Row(
                                     children: [
-                                      Icon(
-                                        Icons.label_outline,
-                                        size: 16,
-                                        color: purple,
-                                      ),
+                                      if (tag.isFavorite)
+                                        const FavoriteStar(
+                                          favorite: true,
+                                          size: 16,
+                                        )
+                                      else
+                                        Icon(
+                                          Icons.label_outline,
+                                          size: 16,
+                                          color: purple,
+                                        ),
                                       const SizedBox(width: 10),
                                       Expanded(
                                         child: Text(
@@ -206,19 +219,34 @@ class _TagManagementPageState extends State<TagManagementPage> {
                                         ),
                                       ),
                                       const SizedBox(width: 10),
-                                      _action(
-                                        '重命名',
-                                        colors.onSurfaceVariant,
-                                        _busy ? null : () => _edit(tag),
-                                      ),
-                                      _action(
-                                        '删除',
-                                        AppTokens.selectionActionColor(
-                                          context,
-                                          HistorySelectionActionKind.delete,
+                                      if (tag.isFavorite)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 10,
+                                          ),
+                                          child: Text(
+                                            '内置',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              color: colors.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        )
+                                      else ...[
+                                        _action(
+                                          '重命名',
+                                          colors.onSurfaceVariant,
+                                          _busy ? null : () => _edit(tag),
                                         ),
-                                        _busy ? null : () => _delete(tag),
-                                      ),
+                                        _action(
+                                          '删除',
+                                          AppTokens.selectionActionColor(
+                                            context,
+                                            HistorySelectionActionKind.delete,
+                                          ),
+                                          _busy ? null : () => _delete(tag),
+                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),
@@ -242,7 +270,9 @@ class _TagManagementPageState extends State<TagManagementPage> {
         .firstOrNull;
     final count = catalog.activeCounts[tag.id] ?? 0;
     var hint = '修改后会更新 $count 个帖子';
-    if (target != null) {
+    if (key == historyFavoriteTag) {
+      hint = _favoriteNameTaken;
+    } else if (target != null) {
       final overlap = catalog.byPost.entries
           .where(
             (entry) =>

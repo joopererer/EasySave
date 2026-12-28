@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 
+import '../core/dev_log.dart';
 import '../services/free_space_service.dart';
+import '../services/history_db.dart';
 import '../services/gallery_locator_service.dart';
 import '../widgets/free_space_sheet.dart';
 
@@ -160,8 +162,22 @@ class _FreeSpacePageState extends State<FreeSpacePage> {
             if (p.record.id != null)
               p.record.id!: {for (final i in p.items) i.itemIndex},
         };
+        var favoriteItems = 0;
+        try {
+          final favorites = await (await HistoryDb.instance())
+              .favoritePostKeys();
+          for (final p in selected) {
+            if (favorites.contains(p.record.postKey)) {
+              favoriteItems += p.itemCount;
+            }
+          }
+        } catch (error) {
+          DevLog.write('FREE', 'read favourites: ${error.runtimeType}');
+        }
+        if (!mounted) return;
         await runFreeSpaceUiFlow(
           context,
+          favoriteItems: favoriteItems,
           records: [for (final p in selected) p.record],
           fileCount: totalFiles,
           estimatedBytes: totalBytes,

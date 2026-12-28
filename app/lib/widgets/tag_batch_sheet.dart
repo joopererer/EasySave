@@ -63,6 +63,9 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
   final _input = TextEditingController();
   final _edits = <int, bool>{};
   var _saving = false;
+
+  /// 收藏 was chosen before any post had it; saving creates the tag.
+  var _newFavorite = false;
   String? _saveError;
   Set<String> _transactionLimit = const {};
 
@@ -83,10 +86,10 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
     null => _initial.values.where((tags) => tags.contains(id)).length,
   };
 
-  Set<String> _overLimit(Map<int, bool> edits, bool creating) => {
+  Set<String> _overLimit(Map<int, bool> edits, int creating) => {
     ..._transactionLimit,
     for (final entry in _initial.entries)
-      if (_projectedCount(entry.value, edits) + (creating ? 1 : 0) >
+      if (_projectedCount(entry.value, edits) + creating >
           historyTagLimit)
         entry.key,
   };
@@ -107,7 +110,7 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
     _transactionLimit = const {};
   }
 
-  Future<void> _save(Map<int, bool> edits, String? newName) async {
+  Future<void> _save(Map<int, bool> edits, Set<String> newNames) async {
     if (_saving) return;
     setState(() {
       _saving = true;
@@ -124,7 +127,7 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
           for (final edit in edits.entries)
             if (edit.key > 0 && !edit.value) edit.key,
         },
-        newNames: [if (newName != null) newName],
+        newNames: newNames,
       );
       if (mounted) Navigator.of(context).pop(count);
     } on HistoryTagLimitException catch (error) {
@@ -158,10 +161,11 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
       }
     }
     final edits = {..._edits, if (match != null) match.id: true};
-    final overLimit = _overLimit(edits, newName != null);
+    final newNames = {?newName, if (_newFavorite) historyFavoriteTag};
+    final overLimit = _overLimit(edits, newNames.length);
     final submit = _saving || nameError != null || overLimit.isNotEmpty
         ? null
-        : () => _save(edits, newName);
+        : () => _save(edits, newNames);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final textSecondary = colors.onSurfaceVariant;
@@ -235,6 +239,9 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
+                      if (!tags.any((tag) => tag.isFavorite) &&
+                          historyFavoriteTag.contains(query))
+                        _buildNewFavorite(),
                       for (final tag in tags)
                         if (tag.normalizedName.contains(query))
                           _buildTagCapsule(tag),
@@ -344,6 +351,31 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
     );
   }
 
+  Widget _buildNewFavorite() {
+    final toggle = _saving
+        ? null
+        : () => setState(() {
+            _newFavorite = !_newFavorite;
+            _saveError = null;
+            _transactionLimit = const {};
+          });
+    return Semantics(
+      key: const ValueKey('tag_batch_favorite'),
+      label: '$historyFavoriteTag，${_newFavorite ? '全部有' : '都没有'}',
+      checked: _newFavorite,
+      onTap: toggle,
+      excludeSemantics: true,
+      child: TagCapsule(
+        name: historyFavoriteTag,
+        star: true,
+        all: _newFavorite,
+        count: _newFavorite ? _total : 0,
+        total: _total,
+        toggle: toggle,
+      ),
+    );
+  }
+
   Widget _buildTagCapsule(HistoryTag tag) {
     final count = _count(tag.id);
     final all = count == _total;
@@ -363,6 +395,7 @@ class _TagBatchSheetState extends State<TagBatchSheet> {
       excludeSemantics: true,
       child: TagCapsule(
         name: tag.name,
+        star: tag.isFavorite,
         all: all,
         mixed: mixed,
         count: count,

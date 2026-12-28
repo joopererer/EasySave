@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
+import 'favorite_star.dart';
 
 class TagCapsule extends StatelessWidget {
   const TagCapsule({
@@ -10,11 +11,15 @@ class TagCapsule extends StatelessWidget {
     this.mixed = false,
     this.count = 0,
     this.total = 1,
+    this.star = false,
   });
   final String name;
   final bool all, mixed;
   final int count, total;
   final VoidCallback? toggle;
+
+  /// The built-in 收藏 tag shows its star.
+  final bool star;
 
   @override
   Widget build(BuildContext context) {
@@ -48,6 +53,8 @@ class TagCapsule extends StatelessWidget {
             children: [
               if (all || mixed)
                 Icon(all ? Icons.check : Icons.remove, size: 13, color: fg),
+              if (star)
+                FavoriteStar(favorite: all || mixed, size: 14, onMedia: all),
               Flexible(
                 child: Text(
                   name,

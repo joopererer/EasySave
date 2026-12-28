@@ -4,6 +4,7 @@ import '../models/history_selection_model.dart';
 import '../services/history_db.dart';
 import '../services/history_search.dart';
 import '../theme/app_theme.dart';
+import 'favorite_star.dart';
 
 class HistorySearchFacets extends StatelessWidget {
   const HistorySearchFacets({
@@ -107,6 +108,14 @@ class HistorySearchFacets extends StatelessWidget {
                                 ),
                                 child: Row(
                                   children: [
+                                    if (tag.isFavorite) ...[
+                                      FavoriteStar(
+                                        favorite: true,
+                                        size: 14,
+                                        onMedia: selectedTags.contains(tag.id),
+                                      ),
+                                      const SizedBox(width: 3),
+                                    ],
                                     Text(tag.name),
                                     const SizedBox(width: 4),
                                     Opacity(

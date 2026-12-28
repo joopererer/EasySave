@@ -303,12 +303,16 @@ class SelectPanelView(
         val density = resources.displayMetrics.density
         val chips = linkedMapOf<Long, TextView>()
         val linkedTags = mutableSetOf<Long>()
+        var favoriteTag: Long? = null
         for (raw in tags) {
             val item = raw as? Map<*, *> ?: continue
             val id = (item["id"] as? Number)?.toLong() ?: continue
             val name = item["name"] as? String ?: continue
-            if (id <= 0 || name.isBlank() || id in chips) continue
+            // The favourite tag may not exist yet; its id is then not positive.
+            val favorite = item["favorite"] == true
+            if ((id <= 0 && !favorite) || name.isBlank() || id in chips) continue
             val linked = item["linked"] == true
+            if (favorite) favoriteTag = id
             if (linked) linkedTags.add(id)
             chips[id] = TextView(context).apply {
                 textSize = 13f
@@ -318,7 +322,7 @@ class SelectPanelView(
                 fun refresh() {
                     val checked = linked || id in pickedTags
                     isSelected = checked
-                    text = name
+                    text = if (favorite) "⭐ $name" else name
                     compoundDrawablePadding = dp(6)
                     setCompoundDrawablesRelative(if (checked) tagCheckmark() else null, null, null, null)
                     contentDescription = if (linked) "$name，已添加" else name
@@ -388,7 +392,9 @@ class SelectPanelView(
                     list.scrollTo(0, 0)
                 } else {
                     // What was picked further down stays in sight.
-                    fillRow(chips.keys.sortedBy { if (it in linkedTags) 0 else if (it in pickedTags) 1 else 2 })
+                    fillRow(chips.keys.sortedBy {
+                        if (it == favoriteTag) 0 else if (it in linkedTags) 1 else if (it in pickedTags) 2 else 3
+                    })
                     strip.scrollTo(0, 0)
                 }
                 if (list.parent == null) sheet.addView(list, sheet.indexOfChild(downloadBtn),
@@ -414,6 +420,61 @@ class SelectPanelView(
         }
         sheet.addView(tagBar, sheet.indexOfChild(downloadBtn),
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(30)).apply { topMargin = dp(8) })
+        expandTags = {
+            if (list.visibility != View.VISIBLE) toggle.performClick()
+            list.maxHeight = resources.displayMetrics.heightPixels / 2
+            tagBar.visibility = View.GONE
+        }
+    }
+
+    private var expandTags: (() -> Unit)? = null
+
+    /**
+     * Long press on 全部下载: only the tags, all of them in rows. Everything is
+     * downloaded on confirmation; cancelling or a tap outside does nothing.
+     */
+    fun showTagsOnly() {
+        val sheet = downloadBtn.parent as LinearLayout
+        expandTags?.invoke()
+        val title = postTitleView.parent as View
+        for (i in 0 until sheet.childCount) {
+            val child = sheet.getChildAt(i)
+            if (i > 0 && child !== title && child !is TagListView && child !== downloadBtn) {
+                child.visibility = View.GONE
+            }
+        }
+        // A tap between the chips stays in the sheet.
+        sheet.isClickable = true
+        sheet.addView(TextView(context).apply {
+            text = "选择要加上的标签，确认后下载全部内容"
+            setTextColor(0x99FFFFFF.toInt())
+            textSize = 13f
+            setPadding(0, 0, 0, dp(4))
+        }, sheet.indexOfChild(title) + 1)
+        val buttons = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val place = downloadBtn.layoutParams
+        val at = sheet.indexOfChild(downloadBtn)
+        sheet.removeView(downloadBtn)
+        buttons.addView(TextView(context).apply {
+            text = "取消"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            background = GradientDrawable().apply {
+                cornerRadius = dp(25).toFloat()
+                setStroke(dp(1), 0x66FFFFFF)
+            }
+            setOnClickListener { finish(null) }
+        }, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        downloadBtn.text = "开始下载"
+        downloadBtn.isEnabled = true
+        downloadBtn.setOnClickListener { finish(emptyList()) }
+        buttons.addView(downloadBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 2f).apply {
+            marginStart = dp(10)
+        })
+        sheet.addView(buttons, at, place)
+        sheet.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        requestFocus()
     }
 
     private lateinit var downloadBtn: TextView
@@ -2292,7 +2353,10 @@ internal fun videoFitScale(
 
 /** Tags the post has already come first; the order is kept otherwise. */
 internal fun orderedRecentTags(tags: List<*>) =
-    tags.sortedByDescending { (it as? Map<*, *>)?.get("linked") == true }
+    tags.sortedBy {
+        val tag = it as? Map<*, *>
+        if (tag?.get("favorite") == true) 0 else if (tag?.get("linked") == true) 1 else 2
+    }
 
 private val PANEL_BACKGROUND = 0xFF1C1B1A.toInt()
 
@@ -2334,7 +2398,13 @@ internal class TagFlowLayout(context: Context, private val gap: Int) : android.v
 }
 
 /** Scrolls once the tags need more than [maxHeight]. */
-internal class TagListView(context: Context, private val maxHeight: Int) : ScrollView(context) {
+internal class TagListView(context: Context, maxHeight: Int) : ScrollView(context) {
+    var maxHeight = maxHeight
+        set(value) {
+            field = value
+            requestLayout()
+        }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = super.onMeasure(
         widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
 }

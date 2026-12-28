@@ -96,6 +96,10 @@ Future<DownloadBatch> Function(
 })?
 backgroundStartBatchForTesting;
 
+/// Told the tags of a batch that [backgroundStartBatchForTesting] starts.
+@visibleForTesting
+void Function(DownloadTagDraft tags)? backgroundBatchTagsForTesting;
+
 /// When set, the select-mode flow uses this to produce panel items instead of
 /// going through the real gallery-lookup + media-policy construction (which
 /// requires native plugins unavailable in unit tests).
@@ -109,7 +113,50 @@ Completer<_Selection?>? _selectCompleter;
 
 DownloadTagDraft nativeDownloadTags(List<int> ids, Iterable<int> offered) {
   final allowed = offered.toSet();
-  return DownloadTagDraft.fromChoices(ids.where(allowed.contains).toSet());
+  return DownloadTagDraft.fromChoices([
+    for (final id in ids.where(allowed.contains).toSet())
+      if (id == newFavoriteTagId) historyFavoriteTag else id,
+  ]);
+}
+
+/// 收藏 in the native panel while no post has it yet: picking it creates the
+/// tag together with the link.
+const newFavoriteTagId = -1;
+
+/// The tags the native panel offers for a post: 收藏 first, then every tag by
+/// its last use. [markLinked] shows the ones the post already has as added.
+Future<List<Map<String, Object>>> _offeredTags(
+  MethodChannel channel,
+  String key, {
+  bool markLinked = true,
+}) async {
+  final offered = <Map<String, Object>>[];
+  try {
+    final catalog = await (await HistoryDb.instance()).downloadTagCatalog(key);
+    final linked = {
+      if (markLinked)
+        for (final tag in catalog.byPost[key] ?? const <HistoryTag>[]) tag.id,
+    };
+    for (final tag in catalog.tags) {
+      offered.add({
+        'id': tag.id,
+        'name': tag.name,
+        'linked': linked.contains(tag.id),
+        if (tag.isFavorite) 'favorite': true,
+      });
+    }
+  } catch (_) {
+    await _log(channel, 'SELECT reason=tag_read_failed');
+  }
+  if (!offered.any((tag) => tag['favorite'] == true)) {
+    offered.insert(0, {
+      'id': newFavoriteTagId,
+      'name': historyFavoriteTag,
+      'linked': false,
+      'favorite': true,
+    });
+  }
+  return offered;
 }
 
 /// What to tell about the tags of [batch]. Tags that were left out are told
@@ -344,6 +391,7 @@ Future<DownloadBatch> _startBatch(
 }) {
   final injected = backgroundStartBatchForTesting;
   if (injected != null) {
+    backgroundBatchTagsForTesting?.call(tags);
     return injected(post, indices, settings, onBatchReady: onBatchReady);
   }
   final author = post.author.name ?? '';
@@ -585,6 +633,10 @@ Future<void> _handleSubmit(
   );
 
   var anyStarted = false;
+  // 长按"全部下载": asked once per submit, for every link in the text.
+  final asksTags = mode == 'all_tags';
+  DownloadTagDraft? chosenTags;
+  var tagsCancelled = false;
   for (final raw in urls) {
     final url = raw.trim();
     if (url.isEmpty) continue;
@@ -630,7 +682,8 @@ Future<void> _handleSubmit(
         await _invoke(channel, 'idle');
         continue;
       }
-      if (mode == 'select') {
+      final tagsOnly = asksTags && chosenTags == null && post.items.isNotEmpty;
+      if (mode == 'select' || tagsOnly) {
         if (post.items.isEmpty) {
           await _notify(channel, '该帖子没有可保存的内容');
           break;
@@ -639,7 +692,9 @@ Future<void> _handleSubmit(
         _selectCompleter = completer;
         List<Map<String, Object?>> panelItems;
         final testPanelItems = backgroundSelectPanelItemsForTesting;
-        if (testPanelItems != null) {
+        if (tagsOnly) {
+          panelItems = const [];
+        } else if (testPanelItems != null) {
           panelItems = testPanelItems(post);
         } else {
         // Which items of this post were already downloaded (so the panel can
@@ -788,21 +843,17 @@ Future<void> _handleSubmit(
         _bubblePublished.clear();
         _activeSelectPost = post;
         // Every tag; the panel shows those of the post first.
-        final offeredTags = <Map<String,Object>>[];
-        if (testPanelItems == null) {
-          try {
-            final key = DriveBackupCoordinator.postKey(post.platform, post.id);
-            final catalog = await (await HistoryDb.instance()).downloadTagCatalog(key);
-            final linked = {for (final t in catalog.byPost[key] ?? <HistoryTag>[]) t.id};
-            for (final tag in catalog.tags) {
-              offeredTags.add({'id':tag.id,'name':tag.name,'linked':linked.contains(tag.id)});
-            }
-          } catch (_) {
-            await _log(channel, 'SELECT reason=tag_read_failed');
-          }
-        }
+        final offeredTags = !tagsOnly && testPanelItems != null
+            ? const <Map<String, Object>>[]
+            : await _offeredTags(
+                channel,
+                DriveBackupCoordinator.postKey(post.platform, post.id),
+                // One answer serves every link, so nothing counts as added.
+                markLinked: urls.length == 1 || !tagsOnly,
+              );
         await _invoke(channel, 'showSelectPanel', {
           if (offeredTags.isNotEmpty) 'recentTags':offeredTags,
+          if (tagsOnly) 'tagsOnly': true,
           'stickyPreview': settings.bubblePreviewSticky,
           'postUrl': url,
           'postTitle': post.title,
@@ -814,16 +865,24 @@ Future<void> _handleSubmit(
           const Duration(seconds: 20),
           (_) => _invoke(channel, 'keepAlive'),
         );
+        var cancelled = false;
         try {
           while (true) {
             final selection = await completer.future;
             _selectCompleter = null;
             final tags = nativeDownloadTags(selection?.tagIds ?? [],
                 offeredTags.where((e)=>e['linked']!=true).map((e)=>e['id'] as int));
-            if (tags.order.isEmpty || selection == null || selection.indices.isEmpty) {
+            final indices = selection == null
+                ? const <int>[]
+                : tagsOnly
+                ? [for (var i = 0; i < post.items.length; i++) i]
+                : selection.indices;
+            if (tags.order.isEmpty || indices.isEmpty) {
               await _invoke(channel, 'unmountSelectPanel');
             }
-            if (selection == null || selection.indices.isEmpty) {
+            if (indices.isEmpty) {
+              cancelled = true;
+              tagsCancelled = tagsOnly;
               await _log(channel, 'SELECT cancelled');
               await _tile(channel, false, null);
               await _bubble(channel, false, 0, 0, null, false);
@@ -831,9 +890,10 @@ Future<void> _handleSubmit(
               break;
             }
             try {
-              await _beginBatch(channel,post,selection.indices,settings,started,url,toasts,
-                selected:true,tags:tags);
+              await _beginBatch(channel,post,indices,settings,started,url,toasts,
+                selected:!tagsOnly,tags:tags);
               anyStarted = true;
+              if (tagsOnly) chosenTags = tags;
               break;
             } catch (error) {
               if (tags.order.isEmpty) rethrow;
@@ -851,6 +911,9 @@ Future<void> _handleSubmit(
           _selectCompleter = null;
           _activeSelectPost = null;
         }
+        // Nothing was started for a cancelled panel, so the rest of the links
+        // is left alone too.
+        if (tagsOnly && !cancelled) continue;
         break;
       }
       if (post.items.isEmpty) {
@@ -870,6 +933,7 @@ Future<void> _handleSubmit(
         url,
         toasts,
         selected: false,
+        tags: chosenTags ?? DownloadTagDraft.empty,
       );
       anyStarted = true;
       unawaited(clearBubbleLinkActive(url));
@@ -959,7 +1023,7 @@ Future<void> _handleSubmit(
     }
   }
 
-  if (!anyStarted) {
+  if (!anyStarted && !tagsCancelled) {
     await _tile(channel, false, null);
     await _bubble(channel, false, 0, 0, null, true);
     await _invoke(channel, 'idle');

@@ -20,6 +20,7 @@ import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/history_search.dart';
 import '../services/site_registry.dart';
+import 'favorite_star.dart';
 import 'history_search_widgets.dart';
 import '../services/frame_timing_log.dart';
 import '../services/live_pairs.dart';
@@ -1136,6 +1137,8 @@ class WaterfallPostCard extends StatelessWidget {
     super.key,
     required this.record,
     this.tagCount = 0,
+    this.favorite = false,
+    this.onToggleFavorite,
     required this.onTap,
     this.selectionMode = false,
     this.selected = false,
@@ -1163,6 +1166,10 @@ class WaterfallPostCard extends StatelessWidget {
 
   final HistoryRecord record;
   final int tagCount;
+  final bool favorite;
+
+  /// Null when this card offers no star.
+  final VoidCallback? onToggleFavorite;
   final VoidCallback onTap;
   final bool selectionMode;
   final bool selected;
@@ -1210,6 +1217,9 @@ class WaterfallPostCard extends StatelessWidget {
     );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final radius = BorderRadius.circular(20);
+    final toggleFavorite = selectionMode || downloadProgress != null
+        ? null
+        : onToggleFavorite;
 
     return GestureDetector(
       onTap: selectionMode ? onToggleSelect : onTap,
@@ -1258,7 +1268,10 @@ class WaterfallPostCard extends StatelessWidget {
                         padding: EdgeInsets.fromLTRB(
                           10,
                           22,
-                          10,
+                          // The title never runs under the star.
+                          toggleFavorite != null
+                              ? FavoriteStarButton.extent
+                              : 10,
                           tagCount > 0 ? 22 : 10,
                         ),
                         decoration: probe.gradient
@@ -1316,6 +1329,17 @@ class WaterfallPostCard extends StatelessWidget {
                         left: 4,
                         bottom: downloadProgress == null ? 4 : 48,
                         child: _PostTagCount(tagCount),
+                      ),
+                    if (toggleFavorite != null)
+                      Positioned(
+                        right: 0,
+                        bottom: 0,
+                        child: FavoriteStarButton(
+                          key: ValueKey('favorite_${record.id}'),
+                          favorite: favorite,
+                          onMedia: true,
+                          onToggle: toggleFavorite,
+                        ),
                       ),
                     if (downloadProgress != null)
                       Positioned(
@@ -1451,6 +1475,8 @@ class ListPostRow extends StatelessWidget {
     super.key,
     required this.record,
     this.tagCount = 0,
+    this.favorite = false,
+    this.onToggleFavorite,
     this.searchMatches,
     this.searchTags = const [],
     required this.onTap,
@@ -1477,10 +1503,15 @@ class ListPostRow extends StatelessWidget {
     this.driveBackupState,
     this.driveBackupProgress,
     this.showDeleted = false,
+    this.cornerBadge = false,
   });
 
   final HistoryRecord record;
   final int tagCount;
+  final bool favorite;
+
+  /// Null when this card offers no star.
+  final VoidCallback? onToggleFavorite;
   final List<HistoryFieldMatch>? searchMatches;
   final List<HistoryTag> searchTags;
   final VoidCallback onTap;
@@ -1511,6 +1542,9 @@ class ListPostRow extends StatelessWidget {
   final DriveBackupState? driveBackupState;
   final double? driveBackupProgress;
   final bool showDeleted;
+
+  /// A badge covers the bottom right corner; the actions stay above it.
+  final bool cornerBadge;
 
   @override
   Widget build(BuildContext context) {
@@ -1693,29 +1727,49 @@ class ListPostRow extends StatelessWidget {
               ),
               if (!selectionMode && !searching) ...[
                 const SizedBox(width: 4),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 18,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 32,
-                    height: 32,
-                  ),
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.refresh),
-                  tooltip: '重新解析',
-                  onPressed: onReparse,
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 18,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 32,
-                    height: 32,
-                  ),
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.open_in_new),
-                  tooltip: '打开原帖',
-                  onPressed: onOpenOriginal,
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (onToggleFavorite != null && downloadProgress == null)
+                      FavoriteStarButton(
+                        key: ValueKey('favorite_${record.id}'),
+                        favorite: favorite,
+                        onToggle: onToggleFavorite!,
+                      ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          iconSize: 18,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 32,
+                            height: 32,
+                          ),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.refresh),
+                          tooltip: '重新解析',
+                          onPressed: onReparse,
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          iconSize: 18,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 32,
+                            height: 32,
+                          ),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.open_in_new),
+                          tooltip: '打开原帖',
+                          onPressed: onOpenOriginal,
+                        ),
+                      ],
+                    ),
+                    if (cornerBadge &&
+                        onToggleFavorite != null &&
+                        downloadProgress == null)
+                      const SizedBox(height: 14),
+                  ],
                 ),
               ],
             ],
@@ -1858,6 +1912,7 @@ class AllMediaCard extends StatelessWidget {
     this.searchLayout = false,
     this.filenameMatch = false,
     this.selected = false,
+    this.favorite = false,
     this.onLongPress,
     this.onToggleSelect,
     this.isDeleted = false,
@@ -1876,6 +1931,9 @@ class AllMediaCard extends StatelessWidget {
   final VoidCallback? onToggleSelect;
   final bool isDeleted;
   final bool canRecover;
+
+  /// Shown only; the star of a single picture cannot be tapped.
+  final bool favorite;
   final VoidCallback? onRecover;
 
   @override
@@ -1961,6 +2019,21 @@ class AllMediaCard extends StatelessWidget {
                     },
                   ),
                 ),
+              if (favorite && !(isDeleted && onRecover != null))
+                Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: IgnorePointer(
+                    child: Semantics(
+                      label: '已收藏',
+                      child: const FavoriteStar(
+                        favorite: true,
+                        size: 18,
+                        onMedia: true,
+                      ),
+                    ),
+                  ),
+                ),
               if (badge != null)
                 Positioned(
                   top: 6,
@@ -2011,7 +2084,7 @@ class AllMediaCard extends StatelessWidget {
                   record.aiLabel == null)
                 Positioned(
                   left: 4,
-                  right: 4,
+                  right: favorite ? 26 : 4,
                   bottom: 4,
                   child: Align(
                     alignment: Alignment.centerLeft,
