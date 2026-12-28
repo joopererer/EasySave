@@ -25,6 +25,11 @@
   两轮的 `summary.txt` 都以 `ALL_OK` 结尾才算通过。运行期间不要改任何文件。
 - `summary.txt` 中的 `delete_database_timeouts` 是测试收尾时删除临时数据库超时的次数。
   不为 0 说明有数据库打开停在半路，要写进报告并继续追查，即使该轮通过。
+- 原生测试和 APK 构建之后，脚本各执行一次 `gradlew --stop`，让 Flutter 测试开始时没有
+  空闲的 Gradle 守护进程占内存（James 2026-12-28 决定）。它会停掉
+  `D:\dev-cache\gradle` 下同版本的所有守护进程，门禁期间不要用这个目录跑其他构建。
+  门禁之外自己启动的构建，结束后也要执行 `gradlew --stop`，不要强制结束进程。
+- `summary.txt` 在每轮开始和结束时记录可用内存 `free_memory_gb`。
 - 不要擅自修改门禁规则或超时上限，先报告。
 
 ## Git Commit Rules
