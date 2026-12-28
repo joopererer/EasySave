@@ -13,6 +13,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 /// Native side of the pipeline. The claim always succeeds, like the real one
 /// does a minute after the first engine took it.
 class _Service extends TransferClient {
@@ -251,10 +253,7 @@ void main() {
   }
 
   Future<void> until(bool Function() ready, String what) async {
-    for (var i = 0; i < 300 && !ready(); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 10));
-    }
-    expect(ready(), isTrue, reason: what);
+    await waitFor(ready, description: what);
   }
 
   bool logged(String text) => DevLog.recentLines(

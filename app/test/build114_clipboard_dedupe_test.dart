@@ -18,6 +18,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -26,14 +28,27 @@ void main() {
   late HistoryDb db;
   String? clipboardText;
 
+  int promptedSkips() => DevLog.recentLines(200)
+      .where((l) => l.contains('[CLIP] skip reason=alreadyPrompted'))
+      .length;
+
   Future<void> settle(WidgetTester tester, {bool Function()? until}) async {
-    for (var i = 0; i < 40; i++) {
-      await tester.pump(const Duration(milliseconds: 25));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+    if (until != null) {
+      await pumpUntilUi(
+        tester,
+        description: 'the clipboard check has its result',
+        ready: until,
+        frameDuration: const Duration(milliseconds: 25),
       );
-      await tester.pump(const Duration(milliseconds: 25));
-      if (until != null && until()) break;
+    } else {
+      // An empty clipboard ends the check without any sign.
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 25));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
     }
     await tester.pump(const Duration(milliseconds: 200));
   }
@@ -235,11 +250,13 @@ void main() {
       expect(find.text('检测到剪贴板链接'), findsNothing);
 
       // Returning in the same session does not re-prompt.
-      await returnToApp(tester);
+      var before = promptedSkips();
+      await returnToApp(tester, until: () => promptedSkips() > before);
       expect(find.text('检测到剪贴板链接'), findsNothing);
 
       // Simulated app restart: brand new ParsePage state (fresh _lastLink and
       // _promptedClips in memory) with the same persisted SharedPreferences.
+      before = promptedSkips();
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       await tester.pumpWidget(
@@ -249,9 +266,7 @@ void main() {
       );
       await settle(
         tester,
-        until: () => DevLog.recentLines(200).any(
-          (l) => l.contains('[CLIP] skip reason=alreadyPrompted'),
-        ),
+        until: () => promptedSkips() > before,
       );
 
       expect(find.text('检测到剪贴板链接'), findsNothing);

@@ -13,6 +13,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _Movie extends VideoPlayerController {
   _Movie() : super.file(File('unused.mp4'));
   @override
@@ -146,12 +148,12 @@ void main() {
         )
         .any((image) => image.image != null);
     final grid = find.byType(PreviewItemCover);
-    for (var i = 0; i < 100 && !painted(grid); i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump();
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'the grid shows its picture',
+      ready: () => painted(grid),
+      frameDuration: const Duration(milliseconds: 20),
+    );
     expect(painted(grid), isTrue);
 
     // From here on nothing can be read any more: only the grid's own picture

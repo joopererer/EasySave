@@ -14,6 +14,8 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/network_status.dart';
 import 'package:easysave/services/transfer_client.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _FakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
@@ -263,9 +265,10 @@ void main() {
         fileSize: 2048,
       ),
     );
-    for (var i = 0; i < 40 && !batch.historyWritten; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    }
+    await waitFor(
+      () => batch.historyWritten,
+      description: 'the history is written',
+    );
     fakeClient.controller.add(
       TransferStateChangeEvent(
         jobId: transferJobId,
@@ -274,6 +277,7 @@ void main() {
         retryCount: 0,
       ),
     );
+    // Nothing reports a second settlement that does not happen.
     await Future<void>.delayed(const Duration(milliseconds: 100));
 
     expect(legacyEnqueueCalls, 0);

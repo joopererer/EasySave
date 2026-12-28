@@ -26,6 +26,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _drive = MethodChannel('easysave/drive');
 
 HistoryRecord _post(String id, List<HistoryFile> files) => HistoryRecord(
@@ -263,12 +265,12 @@ void main() {
         ),
       );
       Future<void> until(Finder finder) async {
-        for (var i = 0; i < 100 && finder.evaluate().isEmpty; i++) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 20)),
-          );
-          await tester.pump(const Duration(milliseconds: 20));
-        }
+        await pumpUntilUi(
+          tester,
+          description: '$finder',
+          ready: () => finder.evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         expect(finder, findsOneWidget);
       }
 

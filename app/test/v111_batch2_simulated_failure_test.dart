@@ -22,6 +22,8 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/delete_when_released.dart';
+
 const _postId = '2118566677374022101';
 
 class _FakePaths extends PathProviderPlatform {
@@ -70,8 +72,7 @@ void main() {
     PathProviderPlatform.instance = _FakePaths(support.path);
   });
   tearDownAll(() async {
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    if (await support.exists()) await support.delete(recursive: true);
+    await deleteWhenReleased(support);
   });
 
   setUp(() async {

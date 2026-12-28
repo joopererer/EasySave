@@ -14,6 +14,8 @@ import 'package:easysave/services/media_delete_service.dart';
 import 'package:easysave/services/transfer_client.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _FakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
@@ -200,6 +202,11 @@ void main() {
         retryCount: 0,
       ),
     );
+    await waitFor(
+      () => newBatch.jobs.single.transferState == 'done',
+      description: 'the state change is taken in',
+    );
+    // Nothing reports a write that does not happen.
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(newBatch.historyWritten, isFalse);
 
@@ -213,9 +220,10 @@ void main() {
         fileSize: 1048576,
       ),
     );
-    for (var i = 0; i < 40 && !newBatch.historyWritten; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
+    await waitFor(
+      () => newBatch.historyWritten,
+      description: 'the history is written',
+    );
 
     final newRec = await testDb.getByPostId(newPost.id);
     expect(newRec, isNotNull);
