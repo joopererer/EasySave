@@ -353,6 +353,7 @@ class ResaveDuringDeleteTest {
         sched.awaitActorIdle()
         assertEquals(DriveJobState.DONE, jobs.getJob(asset)!!.state)
         assertEquals("2", jobs.getJob(asset)!!.mediaId)
+        // Nothing reports a question or an upload that does not happen.
         Thread.sleep(200)
         assertEquals(emptyList<String>(), drive.requests.toList())
     }
@@ -370,6 +371,7 @@ class ResaveDuringDeleteTest {
             val sched = scheduler()
             sched.enqueue(listOf(media(asset)))
             sched.awaitActorIdle()
+            // Nothing reports a question or an upload that does not happen.
             Thread.sleep(200)
             sched.awaitActorIdle()
             assertTrue(jobs.getJob(asset)!!.awaitsCopy)
@@ -384,6 +386,7 @@ class ResaveDuringDeleteTest {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val restarted = scheduler()
             assertTrue(jobs.getJob(asset)!!.awaitsCopy)
+            // Nothing reports a question or an upload that does not happen.
             Thread.sleep(200)
             end()
             restarted.send(DriveSchedulerEvent.NetworkChanged(true))
@@ -443,6 +446,7 @@ class ResaveDuringDeleteTest {
         val sched = scheduler()
         sched.enqueue(saved)
         waitFor("not asked") { drive.requests.size == 1 }
+        // Nothing reports a question or an upload that does not happen.
         Thread.sleep(200)
         sched.awaitActorIdle()
         assertTrue(saved.all { jobs.getJob(it.assetId)!!.awaitsCopy })

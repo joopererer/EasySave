@@ -536,6 +536,7 @@ void main() {
         runs++;
         await txn.insert('auto_free_run', {'a': 'z'});
       });
+      // Nothing reports a write that is still waiting.
       await Future<void>.delayed(const Duration(milliseconds: 200));
       expect(runs, 0);
     });
@@ -555,6 +556,7 @@ void main() {
         waiting.rawDelete("DELETE FROM auto_free_run WHERE a = 'none'"),
         waiting.execute('CREATE TABLE other(a TEXT)'),
       ]);
+      // Nothing reports a write that is still waiting.
       await Future<void>.delayed(const Duration(milliseconds: 200));
       expect(await txn.query('auto_free_run'), hasLength(4));
     });

@@ -626,7 +626,8 @@ void main() {
     );
 
     await coordinator.ensureInitialized();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // The event is taken in and answered within these turns: no timer follows.
+    await pumpEventQueue();
     expect(snapshots, 1);
     coordinator.dispose();
   });

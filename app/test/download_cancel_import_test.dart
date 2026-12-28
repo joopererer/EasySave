@@ -30,6 +30,7 @@ void main() {
     final cancel = DownloadManager.instance.cancelJob(batch, job).then((_) {
       cancelReturned = true;
     });
+    // Nothing reports that the cancel has not returned.
     await Future<void>.delayed(const Duration(milliseconds: 10));
     expect(cancelReturned, isFalse);
     job

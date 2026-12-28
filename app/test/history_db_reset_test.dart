@@ -35,6 +35,7 @@ void main() {
         await pumpEventQueue();
         final connection = await factory.connections.first;
         if (reopened) {
+          // Nothing reports that a connection was left alone.
           await Future<void>.delayed(const Duration(milliseconds: 100));
         } else {
           // Nothing reports the close, and a busy machine takes longer for it.
