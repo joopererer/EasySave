@@ -112,7 +112,7 @@ Future<bool> showFreeSpaceConfirmDialog(
   required int fileCount,
   required int estimatedBytes,
   String? partialNotice,
-  int favoriteItems = 0,
+  int favoriteFiles = 0,
 }) async {
   final mb = formatFreeSpaceMb(estimatedBytes);
   final leadText = (partialNotice != null && partialNotice.isNotEmpty)
@@ -127,10 +127,10 @@ Future<bool> showFreeSpaceConfirmDialog(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(leadText),
-          if (favoriteItems > 0) ...[
+          if (favoriteFiles > 0) ...[
             const SizedBox(height: 8),
             Text(
-              '其中 $favoriteItems 项已收藏',
+              '其中 $favoriteFiles 个文件属于已收藏的帖子',
               key: const Key('free_space_favorite_notice'),
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
@@ -180,7 +180,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
   required int fileCount,
   required int estimatedBytes,
   String? partialNotice,
-  int favoriteItems = 0,
+  int favoriteFiles = 0,
   Set<int>? onlyItemIndices,
   Map<int, Set<int>>? onlyItemIndicesByRecordId,
   FreeSpaceRunner? runner,
@@ -193,7 +193,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
     fileCount: fileCount,
     estimatedBytes: estimatedBytes,
     partialNotice: partialNotice,
-    favoriteItems: favoriteItems,
+    favoriteFiles: favoriteFiles,
   );
   if (!confirmed || !context.mounted) return null;
 

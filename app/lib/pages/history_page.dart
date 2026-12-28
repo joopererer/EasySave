@@ -688,6 +688,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Post IDs for new items received while the user was away from the top (v1.12.1 Item D).
   final Set<String> _pendingNewPostIds = {};
 
+  /// Every post read so far, with the time it was saved. Only one that is not
+  /// here, or that was saved again since, is new content.
+  final Map<String, DateTime> _knownPosts = {};
+
+  /// Whether the records shown, and the latest ones read, include deleted
+  /// ones. When this changes, the read shows another list, not new content.
+  bool _shownWithDeleted = false;
+  bool _readWithDeleted = false;
+
   /// Post IDs currently receiving a 1.5s subtle visual highlight after returning to top (v1.12.1 Item D).
   Set<String> _highlightedPostIds = {};
   Timer? _highlightTimer;
@@ -1160,10 +1169,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Only a read that started before a delete committed can still return the
     // deleted rows (v1.11 build 59).
     final readStartedAt = DateTime.now();
+    final withDeleted = _showDeleted;
     try {
       final records = await retryHistoryRead(
         () => HistoryDb.instance().then(
-          (db) => _showDeleted
+          (db) => withDeleted
               ? db.getAllIncludingDeletedReadOnly()
               : db.recent(limit: 10000),
         ),
@@ -1172,13 +1182,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       if (!mounted) return;
       if (_searchOpen) await _refreshSearchTags(rebuild: false);
       if (!mounted) return;
-      final newRecords = _showDeleted
+      final newRecords = withDeleted
           ? records
           : dropDeletedRecords(
               records,
               ids: _suppressedIds(readStartedAt),
               postKeys: _suppressedPostKeys(readStartedAt),
             );
+      _readWithDeleted = withDeleted;
       FrameTimingLog.instance.work(
         'apply_records',
         () => _applyRecords(newRecords),
@@ -1238,6 +1249,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Same posts in the same order: swap the records without a grid rebuild
     // and notify only the cards whose content changed.
     _records = newRecords;
+    _noteKnownPosts(newRecords);
     if (_loading || _dbError != null || _searchOpen) {
       setState(() {
         _loading = false;
@@ -1246,6 +1258,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     _syncRecordStates(newRecords);
     _updateItemCount();
+  }
+
+  /// Takes [read] as the new baseline and returns the posts that are new
+  /// content. Deleted posts and posts that only came back into the list, by
+  /// 显示已删除 or by undoing a deletion, are not.
+  Set<String> _noteKnownPosts(List<HistoryRecord> read) {
+    final sameList = _shownWithDeleted == _readWithDeleted;
+    _shownWithDeleted = _readWithDeleted;
+    final added = <String>{};
+    for (final record in read) {
+      final known = _knownPosts[record.postId];
+      if (known != null && !record.createdAt.isAfter(known)) continue;
+      _knownPosts[record.postId] = record.createdAt;
+      if (sameList && !record.isDeleted) added.add(record.postId);
+    }
+    return added;
   }
 
   /// Keeps one notifier per post and moves only the changed ones, so a card
@@ -1299,11 +1327,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _pendingStructuralRecords = null;
     if (!mounted || newRecords == null) return;
     _lastStructuralFlush = DateTime.now();
-    final oldPostIds = _records.map((r) => r.postId).toSet();
-    final addedPostIds = newRecords
-        .map((r) => r.postId)
-        .toSet()
-        .difference(oldPostIds);
+    final addedPostIds = _noteKnownPosts(
+      newRecords,
+    ).difference({for (final r in _records) r.postId});
     final hadRecordsBefore = _records.isNotEmpty;
     final offset = _activeOffset;
     final isAwayFromTop = _isAwayFromTop(offset);
@@ -2105,8 +2131,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String _postKey(HistoryRecord r) => 'p${r.id}';
   String _mediaKey(HistoryRecord r, int itemIndex) => 'm${r.id}:$itemIndex';
 
+  /// A search row wraps its text anew beside the checkbox and gets another
+  /// height. Holds the first row where it is; other rows keep their height.
+  void _holdSearchRows() {
+    if (!_searchOpen || _view != HistoryView.posts || !_activeAttached) return;
+    final anchor = _captureAnchor();
+    if (anchor == null) return;
+    _scheduleScroll(
+      _activeOffset,
+      anchorKey: anchor.key,
+      anchorDelta: anchor.top,
+    );
+  }
+
   void _enterSelection(String key) {
     HapticFeedback.mediumImpact();
+    _holdSearchRows();
     setState(() {
       _selectionMode = true;
       _selected
@@ -2226,19 +2266,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     if (targetRecords.isEmpty || fileCount == 0 || !mounted) return;
 
-    var favoriteItems = 0;
+    var favoriteFiles = 0;
     try {
       final favorites = await (await HistoryDb.instance()).favoritePostKeys();
       for (final r in targetRecords) {
         if (!favorites.contains(r.postKey)) continue;
         final items = onlyItemIndicesByRecordId?[r.id ?? 0] ?? onlyItemIndices;
-        favoriteItems += {
-          for (final file in _freeableEstimateForRecord(
-            r,
-            onlyItemIndices: items,
-          ).files)
-            file.itemIndex,
-        }.length;
+        favoriteFiles += _freeableEstimateForRecord(
+          r,
+          onlyItemIndices: items,
+        ).fileCount;
       }
     } catch (error) {
       DevLog.write('FREE', 'read favourites: ${error.runtimeType}');
@@ -2260,7 +2297,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       fileCount: fileCount,
       estimatedBytes: estimatedBytes,
       partialNotice: partialNotice,
-      favoriteItems: favoriteItems,
+      favoriteFiles: favoriteFiles,
       onlyItemIndices: onlyItemIndices,
       runner:
           (
@@ -2367,6 +2404,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   void _exitSelection() {
+    _holdSearchRows();
     setState(() {
       _selectionMode = false;
       _selectionPanelOverlap = 0;
@@ -4760,66 +4798,53 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   Widget _wrapDeletedCard(
     HistoryRecord record,
     Widget card, {
-    bool star = false,
+    bool badges = true,
   }) {
-    return _withDeletedBadge(record, card, star: star);
+    return _withDeletedBadge(record, card, badges: badges);
   }
 
-  /// [star]: the corner belongs to the favourite star, the badge moves beside
-  /// it.
+  /// What the badges of a post that is only partly on the phone say.
+  List<Widget> _partialBadges(HistoryRecord record) {
+    if (record.isDeleted) return const [];
+    final deleted = _showDeleted
+        ? record.files.where(isDeletedHistoryFile).length
+        : 0;
+    final cloudOnly = partialCloudOnlyItemCount(record);
+    return [
+      if (cloudOnly > 0)
+        PartialFilesBadge(
+          key: Key('cloud_only_files_badge_${record.postId}'),
+          text: '含 $cloudOnly 项仅在云端',
+        ),
+      if (deleted > 0)
+        PartialFilesBadge(
+          key: Key('deleted_files_badge_${record.postId}'),
+          text: '含 $deleted 个已删除',
+        ),
+    ];
+  }
+
+  /// [badges]: false when the card places its [_partialBadges] itself.
   Widget _withDeletedBadge(
     HistoryRecord record,
     Widget card, {
-    bool star = false,
+    bool badges = true,
   }) {
-    final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
-    final showDeletedBadge = _showDeleted && deletedFileCount > 0;
-    final cloudOnlyCount = partialCloudOnlyItemCount(record);
-    if (!record.isDeleted && !showDeletedBadge && cloudOnlyCount == 0) {
-      return card;
-    }
     if (!record.isDeleted) {
-      Widget buildOverlayBadge(Key key, String text) => Container(
-        key: key,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.65),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Text(
-          text,
-          style: const TextStyle(
-            color: Colors.white70,
-            fontSize: 10,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-      );
-
+      final partial = badges ? _partialBadges(record) : const <Widget>[];
+      if (partial.isEmpty) return card;
       return Stack(
         children: [
           card,
           Positioned(
-            right: star ? 5 + FavoriteStarButton.extent : 8,
-            bottom: star ? 16 : 8,
+            right: 8,
+            bottom: 8,
             child: IgnorePointer(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (cloudOnlyCount > 0)
-                    buildOverlayBadge(
-                      Key('cloud_only_files_badge_${record.postId}'),
-                      '含 $cloudOnlyCount 项仅在云端',
-                    ),
-                  if (cloudOnlyCount > 0 && showDeletedBadge)
-                    const SizedBox(height: 4),
-                  if (showDeletedBadge)
-                    buildOverlayBadge(
-                      Key('deleted_files_badge_${record.postId}'),
-                      '含 $deletedFileCount 个已删除',
-                    ),
-                ],
+                spacing: 4,
+                children: partial,
               ),
             ),
           ),
@@ -5284,6 +5309,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                             WaterfallPostCard(
                                               key: ValueKey('wf-${record.id}'),
                                               record: record,
+                                              partialBadges: _partialBadges(
+                                                record,
+                                              ),
                                               tagCount: _searchTags
                                                   .shownTags(record.postKey)
                                                   .length,
@@ -5343,10 +5371,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                               onToggleSelect: () =>
                                                   _toggleSelection(key),
                                             ),
-                                            star:
-                                                !_selectionMode &&
-                                                dl.progress == null &&
-                                                !_recordFailed(record),
+                                            badges: false,
                                           );
                                         },
                                       ),

@@ -1132,12 +1132,37 @@ class HistThumbRef {
 
 /// Post card for the 帖子 waterfall: cover keeps its original ratio, with a
 /// soft stacked shadow, multi-count / type badges and a bottom gradient label.
+/// Says that part of a post is only in the cloud or deleted.
+class PartialFilesBadge extends StatelessWidget {
+  const PartialFilesBadge({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+    decoration: BoxDecoration(
+      color: Colors.black.withValues(alpha: 0.65),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: Text(
+      text,
+      style: const TextStyle(
+        color: Colors.white70,
+        fontSize: 10,
+        fontWeight: FontWeight.w500,
+      ),
+    ),
+  );
+}
+
 class WaterfallPostCard extends StatelessWidget {
   const WaterfallPostCard({
     super.key,
     required this.record,
     this.tagCount = 0,
     this.favorite = false,
+    this.partialBadges = const [],
     this.onToggleFavorite,
     required this.onTap,
     this.selectionMode = false,
@@ -1167,6 +1192,9 @@ class WaterfallPostCard extends StatelessWidget {
   final HistoryRecord record;
   final int tagCount;
   final bool favorite;
+
+  /// Shown above the title, never over it.
+  final List<Widget> partialBadges;
 
   /// Null when this card offers no star.
   final VoidCallback? onToggleFavorite;
@@ -1268,10 +1296,7 @@ class WaterfallPostCard extends StatelessWidget {
                         padding: EdgeInsets.fromLTRB(
                           10,
                           22,
-                          // The title never runs under the star.
-                          toggleFavorite != null
-                              ? FavoriteStarButton.extent
-                              : 10,
+                          10,
                           tagCount > 0 ? 22 : 10,
                         ),
                         decoration: probe.gradient
@@ -1289,6 +1314,8 @@ class WaterfallPostCard extends StatelessWidget {
                           children: [
                             Wrap(
                               crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: partialBadges.isEmpty ? 0 : 4,
+                              runSpacing: partialBadges.isEmpty ? 0 : 4,
                               children: [
                                 PlatformTag(
                                   platform: record.platform,
@@ -1299,17 +1326,32 @@ class WaterfallPostCard extends StatelessWidget {
                                   source: record.aiLabelSource,
                                   onMedia: true,
                                 ),
+                                ...partialBadges,
                               ],
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                            Padding(
+                              // The title never runs under the star.
+                              padding: EdgeInsets.only(
+                                right: toggleFavorite != null
+                                    ? FavoriteStarButton.extent - 10
+                                    : 0,
+                              ),
+                              child: Text(
+                                title,
+                                // A wide cover makes a low card, without room
+                                // for the badges and two lines.
+                                maxLines:
+                                    partialBadges.isNotEmpty &&
+                                        aspectRatioFor(cover) > 1
+                                    ? 1
+                                    : 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ],
@@ -1546,6 +1588,10 @@ class ListPostRow extends StatelessWidget {
   /// A badge covers the bottom right corner; the actions stay above it.
   final bool cornerBadge;
 
+  static const _buttonExtent = 40.0;
+  static const _actionsWidth = 2 * _buttonExtent;
+  static const _checkboxExtent = 36.0;
+
   @override
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
@@ -1562,6 +1608,11 @@ class ListPostRow extends StatelessWidget {
     final radius = BorderRadius.circular(searching ? 14 : AppTokens.cardRadius);
     final thumbRadius = BorderRadius.circular(searching ? 10 : 16);
     final thumbSize = searching ? 64.0 : 76.0;
+    final showStar = onToggleFavorite != null && downloadProgress == null;
+    final actionsHeight =
+        _buttonExtent +
+        (showStar ? FavoriteStarButton.extent : 0) +
+        (showStar && cornerBadge ? 14 : 0);
 
     return Card(
       margin: EdgeInsets.zero,
@@ -1579,7 +1630,7 @@ class ListPostRow extends StatelessWidget {
             children: [
               if (selectionMode) ...[
                 _RowCheckbox(selected: selected),
-                const SizedBox(width: 12),
+                const SizedBox(width: _checkboxExtent - _RowCheckbox.size),
               ],
               ClipRRect(
                 borderRadius: thumbRadius,
@@ -1725,51 +1776,58 @@ class ListPostRow extends StatelessWidget {
                         ],
                       ),
               ),
+              // Selecting must not move the list: the space of the actions stays,
+              // less the width the checkbox took, so the title wraps the same
+              // and the row keeps its height.
+              if (selectionMode && !searching)
+                SizedBox(
+                  width: 4 + _actionsWidth - _checkboxExtent,
+                  height: actionsHeight,
+                ),
               if (!selectionMode && !searching) ...[
                 const SizedBox(width: 4),
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (onToggleFavorite != null && downloadProgress == null)
-                      FavoriteStarButton(
-                        key: ValueKey('favorite_${record.id}'),
-                        favorite: favorite,
-                        onToggle: onToggleFavorite!,
+                SizedBox(
+                  width: _actionsWidth,
+                  height: actionsHeight,
+                  child: Column(
+                    children: [
+                      if (showStar)
+                        FavoriteStarButton(
+                          key: ValueKey('favorite_${record.id}'),
+                          favorite: favorite,
+                          onToggle: onToggleFavorite!,
+                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 18,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 32,
+                            ),
+                            padding: EdgeInsets.zero,
+                            icon: const Icon(Icons.refresh),
+                            tooltip: '重新解析',
+                            onPressed: onReparse,
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 18,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 32,
+                            ),
+                            padding: EdgeInsets.zero,
+                            icon: const Icon(Icons.open_in_new),
+                            tooltip: '打开原帖',
+                            onPressed: onOpenOriginal,
+                          ),
+                        ],
                       ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          iconSize: 18,
-                          constraints: const BoxConstraints.tightFor(
-                            width: 32,
-                            height: 32,
-                          ),
-                          padding: EdgeInsets.zero,
-                          icon: const Icon(Icons.refresh),
-                          tooltip: '重新解析',
-                          onPressed: onReparse,
-                        ),
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          iconSize: 18,
-                          constraints: const BoxConstraints.tightFor(
-                            width: 32,
-                            height: 32,
-                          ),
-                          padding: EdgeInsets.zero,
-                          icon: const Icon(Icons.open_in_new),
-                          tooltip: '打开原帖',
-                          onPressed: onOpenOriginal,
-                        ),
-                      ],
-                    ),
-                    if (cornerBadge &&
-                        onToggleFavorite != null &&
-                        downloadProgress == null)
-                      const SizedBox(height: 14),
-                  ],
+                    ],
+                  ),
                 ),
               ],
             ],
@@ -1881,11 +1939,13 @@ class _RowCheckbox extends StatelessWidget {
   const _RowCheckbox({required this.selected});
   final bool selected;
 
+  static const size = 24.0;
+
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 24,
-      height: 24,
+      width: size,
+      height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         color: selected ? AppTokens.primary : Colors.transparent,

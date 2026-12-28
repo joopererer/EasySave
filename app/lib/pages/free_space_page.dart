@@ -162,13 +162,13 @@ class _FreeSpacePageState extends State<FreeSpacePage> {
             if (p.record.id != null)
               p.record.id!: {for (final i in p.items) i.itemIndex},
         };
-        var favoriteItems = 0;
+        var favoriteFiles = 0;
         try {
           final favorites = await (await HistoryDb.instance())
               .favoritePostKeys();
           for (final p in selected) {
             if (favorites.contains(p.record.postKey)) {
-              favoriteItems += p.itemCount;
+              favoriteFiles += p.fileCount;
             }
           }
         } catch (error) {
@@ -177,7 +177,7 @@ class _FreeSpacePageState extends State<FreeSpacePage> {
         if (!mounted) return;
         await runFreeSpaceUiFlow(
           context,
-          favoriteItems: favoriteItems,
+          favoriteFiles: favoriteFiles,
           records: [for (final p in selected) p.record],
           fileCount: totalFiles,
           estimatedBytes: totalBytes,

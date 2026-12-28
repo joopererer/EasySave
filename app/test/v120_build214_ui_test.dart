@@ -601,7 +601,7 @@ void main() {
                 context,
                 fileCount: 5,
                 estimatedBytes: 100,
-                favoriteItems: favorites,
+                favoriteFiles: favorites,
               ),
               child: const Text('释放空间'),
             ),
@@ -613,12 +613,12 @@ void main() {
     }
 
     await ask(2);
-    expect(find.text('其中 2 项已收藏'), findsOneWidget);
+    expect(find.text('其中 2 个文件属于已收藏的帖子'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(answer, isFalse);
     await ask(0);
-    expect(find.textContaining('项已收藏'), findsNothing);
+    expect(find.textContaining('已收藏的帖子'), findsNothing);
     await tester.tap(find.widgetWithText(FilledButton, '释放'));
     await tester.pumpAndSettle();
     expect(answer, isTrue);
