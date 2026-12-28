@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() {
@@ -50,6 +52,12 @@ void main() {
       ));
     });
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the not-original badge is shown',
+      ready: () => find.text('非原图').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     for (var i = 0; i < 12; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump();

@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() {
@@ -75,9 +77,16 @@ void main() {
         (_) async => 0,
       );
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await tester.runAsync(() async {
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-      });
+      await pumpUntilUi(
+        tester,
+        description: 'all posts are read',
+        ready: () =>
+            tester
+                .state<HistoryPageState>(find.byType(HistoryPage))
+                .recordCountForTesting ==
+            3,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('canonical-platform-filter')));
       await tester.pumpAndSettle();

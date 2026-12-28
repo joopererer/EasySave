@@ -13,6 +13,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() {
@@ -115,9 +117,12 @@ void main() {
         );
       });
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-      await tester.runAsync(() async {
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-      });
+      await pumpUntilUi(
+        tester,
+        description: 'the saved post is shown',
+        ready: () => find.text('Open saved media').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Open saved media'));
       // Inspect the real pushed route without waiting for a native player or

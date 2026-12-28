@@ -23,6 +23,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 HistoryRecord _post(String id, {int files = 1}) => HistoryRecord(
   platform: 'xhs',
   postId: id,
@@ -53,11 +55,17 @@ Future<void> _settle(WidgetTester tester, {int steps = 10}) async {
 
 /// Waits for a change that depends on real database work, then lets the
 /// animations finish. The caller still asserts the result.
-Future<void> _until(WidgetTester tester, bool Function() ready) async {
-  final watch = Stopwatch()..start();
-  while (!ready() && watch.elapsed < const Duration(seconds: 30)) {
-    await _settle(tester, steps: 1);
-  }
+Future<void> _until(
+  WidgetTester tester,
+  String description,
+  bool Function() ready,
+) async {
+  await pumpUntilUi(
+    tester,
+    description: description,
+    ready: ready,
+    frameDuration: const Duration(milliseconds: 40),
+  );
   await _settle(tester);
 }
 
@@ -130,8 +138,7 @@ void main() {
   Future<void> openPage(WidgetTester tester) async {
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
     await _until(
-      tester,
-      () => find.byType(FavoriteStarButton).evaluate().isNotEmpty,
+      tester, 'the saved posts are shown', () => find.byType(FavoriteStarButton).evaluate().isNotEmpty,
     );
   }
 
@@ -158,8 +165,7 @@ void main() {
       Future<void> tap(Finder target, bool on, [String? notice]) async {
         await tester.tap(target);
         await _until(
-          tester,
-          () =>
+          tester, 'the star is ${on ? 'set' : 'cleared'}', () =>
               starIs(tester, ids['A'], on) && (notice == null || shows(notice)),
         );
       }
@@ -303,6 +309,12 @@ void main() {
         newNames: ['旅行'],
       ),
     );
+    await pumpUntilUi(
+      tester,
+      description: 'the tag count is shown',
+      ready: () => card().tagCount == 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(card().tagCount, 1);
   });
@@ -314,6 +326,12 @@ void main() {
     await openPage(tester);
     Future<void> selectAll() async {
       await tester.longPress(find.byKey(ValueKey('wf-${ids['A']}')));
+      await pumpUntilUi(
+        tester,
+        description: 'selecting hides the stars',
+        ready: () => find.byType(FavoriteStarButton).evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       for (final id in ['B', 'C']) {
         await tester.tap(find.byKey(ValueKey('wf-${ids[id]}')));
@@ -330,26 +348,25 @@ void main() {
     );
     await tester.tap(action);
     await _until(
-      tester,
-      () => shows('撤销') && starIs(tester, ids['A'], true),
+      tester, 'the batch is marked', () => shows('撤销') && starIs(tester, ids['A'], true),
     );
     expect(await marked(tester), {'xhs:A', 'xhs:B', 'xhs:C'});
     expect(find.textContaining('已收藏 '), findsOneWidget);
     await tester.tap(find.text('撤销'));
-    await _until(tester, () => starIs(tester, ids['A'], false));
+    await _until(tester, 'the batch is undone', () => starIs(tester, ids['A'], false));
     expect(await marked(tester), {'xhs:B'});
 
     await tester.runAsync(
       () => db.setHistoryFavorite({'xhs:A', 'xhs:C'}, favorite: true),
     );
-    await _until(tester, () => starIs(tester, ids['A'], true));
+    await _until(tester, 'the marks reach the page', () => starIs(tester, ids['A'], true));
     await selectAll();
     expect(
       find.descendant(of: action, matching: find.text('取消收藏')),
       findsOneWidget,
     );
     await tester.tap(action);
-    await _until(tester, () => shows('已取消收藏 3 个帖子'));
+    await _until(tester, 'the batch is unmarked', () => shows('已取消收藏 3 个帖子'));
     expect(await marked(tester), isEmpty);
     expect(find.text('已取消收藏 3 个帖子'), findsOneWidget);
   });
@@ -405,12 +422,24 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('toggle_only_favorites')));
+    await pumpUntilUi(
+      tester,
+      description: 'only the favourite is shown',
+      ready: () => find.byType(WaterfallPostCard).evaluate().length == 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.byType(WaterfallPostCard), findsOneWidget);
     expect(find.byKey(ValueKey('wf-${ids['B']}')), findsOneWidget);
     expect(find.byKey(const ValueKey('filter_tag_favorites')), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('view_switcher_all')));
+    await pumpUntilUi(
+      tester,
+      description: 'the media of the favourite are shown',
+      ready: () => find.byType(AllMediaCard).evaluate().length == 2,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.byType(AllMediaCard), findsNWidgets(2));
     for (final card in tester.widgetList<AllMediaCard>(
@@ -423,15 +452,20 @@ void main() {
     expect(find.byType(FavoriteStar), findsNWidgets(2));
 
     await tester.tap(find.byKey(const ValueKey('view_switcher_posts')));
+    await pumpUntilUi(
+      tester,
+      description: 'the favourite is shown again',
+      ready: () => star(ids['B']).evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     await tester.tap(star(ids['B']));
     await _until(
-      tester,
-      () => shows('撤销') && star(ids['B']).evaluate().isEmpty,
+      tester, 'the post leaves the list', () => shows('撤销') && star(ids['B']).evaluate().isEmpty,
     );
     expect(find.byType(WaterfallPostCard), findsNothing);
     await tester.tap(find.text('撤销'));
-    await _until(tester, () => starIs(tester, ids['B'], true));
+    await _until(tester, 'the post is back', () => starIs(tester, ids['B'], true));
     expect(find.byKey(ValueKey('wf-${ids['B']}')), findsOneWidget);
 
     await tester.tap(
@@ -439,6 +473,12 @@ void main() {
         of: find.byKey(const ValueKey('filter_tag_favorites')),
         matching: find.byIcon(Icons.close),
       ),
+    );
+    await pumpUntilUi(
+      tester,
+      description: 'every post is shown again',
+      ready: () => find.byType(WaterfallPostCard).evaluate().length == 3,
+      frameDuration: const Duration(milliseconds: 20),
     );
     await _settle(tester);
     expect(find.byType(WaterfallPostCard), findsNWidgets(3));
@@ -456,7 +496,7 @@ void main() {
         DownloadTagDraft.fromChoices(['收藏']),
       ),
     );
-    await _until(tester, () => starIs(tester, ids['A'], true));
+    await _until(tester, 'the mark of the other engine is shown', () => starIs(tester, ids['A'], true));
     expect(filled(tester, ids['A']), isTrue);
   });
 
@@ -478,6 +518,13 @@ void main() {
         ),
       ),
     );
+    await pumpUntilUi(
+      tester,
+      description: 'the star is shown',
+      ready: () =>
+          find.byKey(const ValueKey('gallery_favorite')).evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     final button = find.byKey(const ValueKey('gallery_favorite'));
     final tags = find.byKey(const ValueKey('gallery_edit_tags'));
@@ -487,13 +534,13 @@ void main() {
     );
     bool on() => tester.widget<FavoriteStarButton>(button).favorite;
     await tester.tap(button);
-    await _until(tester, () => on() && shows('撤销'));
+    await _until(tester, 'the star is set', () => on() && shows('撤销'));
     expect(await marked(tester), {'xhs:A'});
     expect(tester.widget<FavoriteStarButton>(button).favorite, isTrue);
     expect(find.text('已收藏'), findsOneWidget);
     expect(find.byTooltip('标签'), findsOneWidget, reason: 'not counted');
     await tester.tap(find.text('撤销'));
-    await _until(tester, () => !on());
+    await _until(tester, 'the star is cleared', () => !on());
     expect(tester.widget<FavoriteStarButton>(button).favorite, isFalse);
   });
 
@@ -514,6 +561,12 @@ void main() {
       ),
     );
     await tester.tap(find.text('打开'));
+    await pumpUntilUi(
+      tester,
+      description: 'the tag sheet has read the tags',
+      ready: () => find.byType(TagCapsule).evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     final capsules = tester
         .widgetList<TagCapsule>(find.byType(TagCapsule))
@@ -523,6 +576,12 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('tag_batch_favorite')));
     await tester.pump();
     await tester.tap(find.text('完成'));
+    await pumpUntilUi(
+      tester,
+      description: 'the tag sheet is saved and closed',
+      ready: () => find.byType(TagBatchSheet).evaluate().isEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(await marked(tester), {'xhs:A'});
   });
@@ -572,6 +631,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(home: TagManagementPage(database: db)),
     );
+    await pumpUntilUi(
+      tester,
+      description: 'the tags are listed',
+      ready: () => find.text('内置').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.text('内置'), findsOneWidget);
     expect(find.text('重命名'), findsOneWidget);
@@ -585,6 +650,7 @@ void main() {
     await tester.pump();
     expect(find.textContaining('「收藏」是内置标签'), findsOneWidget);
     await tester.tap(find.text('合并'));
+    // The name is taken: nothing reports a merge that does not happen.
     await _settle(tester);
     final names = (await tester.runAsync(db.readTagCatalog))!.tags;
     expect(names.map((t) => t.name), ['收藏', '旅行']);

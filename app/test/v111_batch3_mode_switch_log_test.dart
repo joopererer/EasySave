@@ -16,12 +16,15 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/host_bridge.dart';
 import 'package:easysave/services/perf_trace.dart';
 import 'package:easysave/services/thumbnail_diagnostics.dart';
+import 'package:easysave/widgets/history_cards.dart';
 import 'package:easysave/widgets/verified_asset_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/pump_until_ui.dart';
 
 const int _postCount = 30;
 const String _png =
@@ -106,6 +109,11 @@ Future<void> pumpHistory(WidgetTester tester) async {
     }
   });
   await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+  await pumpUntilUi(
+    tester,
+    description: 'the saved posts are shown',
+    ready: () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+  );
   await settle(tester);
 }
 
@@ -140,6 +148,11 @@ void main() {
     await pumpHistory(tester);
 
     await tester.tap(find.byKey(const ValueKey('view_switcher_creators')));
+    await pumpUntilUi(
+      tester,
+      description: 'the switch is logged',
+      ready: () => switchLines().isNotEmpty,
+    );
     await settle(tester);
 
     final lines = switchLines();
@@ -172,6 +185,11 @@ void main() {
     expect(ThumbnailDiagnostics.instance.inflight, greaterThan(0));
 
     await tester.tap(find.byKey(const ValueKey('view_switcher_creators')));
+    await pumpUntilUi(
+      tester,
+      description: 'the switch is logged',
+      ready: () => switchLines().isNotEmpty,
+    );
     await settle(tester);
 
     expect(switchLines(), hasLength(1));
@@ -184,8 +202,18 @@ void main() {
     await pumpHistory(tester);
 
     await tester.tap(find.byKey(const ValueKey('view_switcher_creators')));
+    await pumpUntilUi(
+      tester,
+      description: 'the first switch is logged',
+      ready: () => switchLines().isNotEmpty,
+    );
     await settle(tester);
     await tester.tap(find.byKey(const ValueKey('view_switcher_all')));
+    await pumpUntilUi(
+      tester,
+      description: 'the second switch is logged',
+      ready: () => switchLines().length > 1,
+    );
     await settle(tester);
 
     final lines = switchLines();

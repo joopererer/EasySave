@@ -13,6 +13,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 HistoryRecord _post(
   String id, {
   String? title,
@@ -157,6 +159,14 @@ void main() {
         await db.upsert(_post('two', title: 'Other'));
       });
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'both posts are read',
+        ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting == 2,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 10; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),

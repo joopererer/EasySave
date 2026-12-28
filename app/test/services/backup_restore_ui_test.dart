@@ -17,6 +17,8 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/settings.dart';
 import 'package:easysave/widgets/restore_preview_sheet.dart';
 
+import '../support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -251,9 +253,12 @@ void main() {
 
       final backupBtnFinder = find.byKey(const Key('manual_backup_btn'));
       await tester.tap(backupBtnFinder);
-      await tester.runAsync(() async {
-        await Future.delayed(const Duration(milliseconds: 100));
-      });
+      await pumpUntilUi(
+        tester,
+        description: 'the empty backup is asked about',
+        ready: () => find.text('当前没有任何记录，备份将是空的，确定要导出吗？').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await tester.pumpAndSettle();
 
       // Confirmation dialog should appear

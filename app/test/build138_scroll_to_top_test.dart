@@ -21,6 +21,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _mediaChannel = MethodChannel('easysave/media');
 const _driveChannel = MethodChannel('easysave/drive');
 const _driveEventChannel = MethodChannel('easysave/drive/events');
@@ -194,6 +196,14 @@ void main() {
     addTearDown(tester.view.reset);
 
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'all posts are read',
+      ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting == 80,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     for (var i = 0; i < 12; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
       await tester.pump(const Duration(milliseconds: 50));

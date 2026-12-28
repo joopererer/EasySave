@@ -14,6 +14,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 String _backup(int posts) => jsonEncode(BackupData(
   exportedAt: '2026-11-07T10:00:00+01:00',
   settings: BackupSettings(),
@@ -126,10 +128,22 @@ void main() {
     }
 
     await tester.pumpWidget(const MaterialApp(home: BackupRestorePage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the page is ready',
+      ready: () => find.text('从文件恢复').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle();
     final button = find.byWidgetPredicate((w) => w is FilledButton &&
         (w.child is Text) && ((w.child as Text).data == '从文件恢复' || (w.child as Text).data == '恢复中…'));
     await tester.tap(button);
+    await pumpUntilUi(
+      tester,
+      description: 'the preview is open',
+      ready: () => find.text('确认恢复').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle();
 
     // The preview sheet is open: the flow is running, a second tap is blocked.
@@ -140,11 +154,17 @@ void main() {
 
     await tester.tap(find.text('确认恢复'));
     var sawProgress = false;
-    for (var i = 0; i < 100 && find.text('恢复结果').evaluate().isEmpty; i++) {
-      if (find.byType(RestoreProgressDialog).evaluate().isNotEmpty) sawProgress = true;
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-      await tester.pump(const Duration(milliseconds: 20));
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'the restore result is shown',
+      ready: () {
+        if (find.byType(RestoreProgressDialog).evaluate().isNotEmpty) {
+          sawProgress = true;
+        }
+        return find.text('恢复结果').evaluate().isNotEmpty;
+      },
+      frameDuration: const Duration(milliseconds: 20),
+    );
     expect(sawProgress, isTrue, reason: 'progress is visible while restoring');
     expect(find.text('恢复结果'), findsOneWidget);
     expect(find.textContaining('恢复帖子：3 个'), findsOneWidget);

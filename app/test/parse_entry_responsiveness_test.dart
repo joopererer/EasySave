@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _PreviewPushCounter extends NavigatorObserver {
   int previews = 0;
   @override
@@ -110,6 +112,11 @@ void main() {
       history.complete(ready);
       // FFI replies arrive on a real isolate, outside WidgetTester's fake
       // clock. Drain each SQL round trip without a wall-clock latency bound.
+      await pumpUntilUi(
+        tester,
+        description: 'the preview is pushed',
+        ready: () => observer.previews > 0,
+      );
       for (var i = 0; i < 10; i++) {
         await tester.pump();
         await tester.runAsync(() async {

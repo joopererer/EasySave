@@ -22,6 +22,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _mediaChannel = MethodChannel('easysave/media');
 const _driveChannel = MethodChannel('easysave/drive');
 const _driveEventChannel = MethodChannel('easysave/drive/events');
@@ -316,10 +318,22 @@ void main() {
     });
 
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the lost post is shown',
+      ready: () => find.text('丢失的帖子').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 12);
 
     // Long-press on the lost post enters multi-select directly.
     await tester.longPress(find.text('丢失的帖子'));
+    await pumpUntilUi(
+      tester,
+      description: 'one post is selected',
+      ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 6);
     expect(find.byType(HistorySelectionBar), findsOneWidget);
     expect(find.text('已选 1 项'), findsOneWidget);
@@ -341,6 +355,12 @@ void main() {
     // Adding a post that is still on the device enables share and backup
     // with corner badges for the one post they apply to.
     await tester.tap(find.text('本机还在的帖子'));
+    await pumpUntilUi(
+      tester,
+      description: 'two posts are selected',
+      ready: () => find.text('已选 2 项').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 6);
     expect(find.text('已选 2 项'), findsOneWidget);
     expect(

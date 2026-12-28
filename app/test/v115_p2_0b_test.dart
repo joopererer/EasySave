@@ -21,6 +21,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -575,6 +577,14 @@ void main() {
         });
 
         await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+        await pumpUntilUi(
+          tester,
+          description: 'all posts are read',
+          ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting > 0,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await pumpAndSettleHistory(tester);
 
         // Scroll unfiltered list down so scroll memory captures a non-zero offset.
@@ -594,6 +604,12 @@ void main() {
 
         // 1) 已备份 -> only Backed Up XHS Post; scroll jumped back to 0.
         await selectBackupFilter('已备份');
+        await pumpUntilUi(
+          tester,
+          description: '1 posts match the filter',
+          ready: () => state.filteredCountForTesting == 1,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         expect(find.byKey(const ValueKey('filter_tag_backup')), findsOneWidget);
         expect(find.text('备份：'), findsOneWidget);
         expect(state.filteredCountForTesting, 1);
@@ -603,6 +619,12 @@ void main() {
 
         // 2) 未备份 -> Unbacked IG Post + 8 Filler Posts = 9.
         await selectBackupFilter('未备份');
+        await pumpUntilUi(
+          tester,
+          description: '9 posts match the filter',
+          ready: () => state.filteredCountForTesting == 9,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         expect(state.filteredCountForTesting, 9);
         expect(find.text('Unbacked IG Post'), findsOneWidget);
         expect(find.text('Backed Up XHS Post'), findsNothing);
@@ -610,12 +632,24 @@ void main() {
 
         // 3) 云端缺失 -> Missing XHS Post only.
         await selectBackupFilter('云端缺失');
+        await pumpUntilUi(
+          tester,
+          description: '1 posts match the filter',
+          ready: () => state.filteredCountForTesting == 1,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         expect(state.filteredCountForTesting, 1);
         expect(find.text('Missing XHS Post'), findsOneWidget);
         expect(find.text('Backed Up XHS Post'), findsNothing);
 
         // 4) 仅在云端 -> Cloud Only TikTok Post only.
         await selectBackupFilter('仅在云端');
+        await pumpUntilUi(
+          tester,
+          description: '1 posts match the filter',
+          ready: () => state.filteredCountForTesting == 1,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         expect(state.filteredCountForTesting, 1);
         expect(find.text('Cloud Only TikTok Post'), findsOneWidget);
         expect(find.text('Backed Up XHS Post'), findsNothing);
@@ -633,6 +667,12 @@ void main() {
           matching: find.byIcon(Icons.close),
         );
         await tester.tap(clearIcon);
+        await pumpUntilUi(
+          tester,
+          description: '12 posts match the filter',
+          ready: () => state.filteredCountForTesting == 12,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await pumpAndSettleHistory(tester);
         expect(find.byKey(const ValueKey('filter_tag_backup')), findsNothing);
         expect(state.filteredCountForTesting, 12);
@@ -644,6 +684,12 @@ void main() {
         await tester.tap(find.text('小红书').last);
         await pumpAndSettleHistory(tester);
         await selectBackupFilter('云端缺失');
+        await pumpUntilUi(
+          tester,
+          description: '1 posts match the filter',
+          ready: () => state.filteredCountForTesting == 1,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         expect(find.byKey(const ValueKey('filter_tag_platform')), findsOneWidget);
         expect(find.byKey(const ValueKey('filter_tag_backup')), findsOneWidget);
         expect(state.filteredCountForTesting, 1);
@@ -655,6 +701,12 @@ void main() {
             of: find.byKey(const ValueKey('filter_tag_backup')),
             matching: find.byIcon(Icons.close),
           ),
+        );
+        await pumpUntilUi(
+          tester,
+          description: '10 posts match the filter',
+          ready: () => state.filteredCountForTesting == 10,
+          frameDuration: const Duration(milliseconds: 20),
         );
         await pumpAndSettleHistory(tester);
         expect(find.byKey(const ValueKey('filter_tag_backup')), findsNothing);

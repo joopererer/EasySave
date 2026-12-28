@@ -29,6 +29,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const int _postCount = 200;
 
 AssetEntity _asset(String id) => AssetEntity(
@@ -157,6 +159,13 @@ void main() {
     ];
 
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the visible cards are built and ask for their thumbnails',
+      ready: () => builtIds().isNotEmpty &&
+          ThumbnailDiagnostics.instance.inflight == builtIds().length,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle();
 
     final first = builtIds();
