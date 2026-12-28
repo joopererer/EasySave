@@ -27,6 +27,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const int _postCount = 30;
 
 HistoryRecord _record(
@@ -149,6 +151,12 @@ void main() {
       }
     });
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the saved posts are shown',
+      ready: () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester);
     return tester.state<HistoryPageState>(find.byType(HistoryPage));
   }
@@ -253,6 +261,13 @@ void main() {
       );
     });
     HostBridge.historyRevision.value++;
+    await pumpUntilUi(
+      tester,
+      description: 'the hidden mode owes a rebuild',
+      ready: () =>
+          state.pendingModeUpdatesForTesting.contains(HistoryView.creators),
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester);
 
     expect(

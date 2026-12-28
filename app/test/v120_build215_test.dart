@@ -12,6 +12,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _titles = [
   '',
   '短标题',
@@ -60,11 +62,17 @@ Future<void> _settle(WidgetTester tester, {int steps = 10}) async {
 }
 
 /// Waits for real database work, then for the animations. The caller asserts.
-Future<void> _until(WidgetTester tester, bool Function() ready) async {
-  final watch = Stopwatch()..start();
-  while (!ready() && watch.elapsed < const Duration(seconds: 30)) {
-    await _settle(tester, steps: 1);
-  }
+Future<void> _until(
+  WidgetTester tester,
+  String description,
+  bool Function() ready,
+) async {
+  await pumpUntilUi(
+    tester,
+    description: description,
+    ready: ready,
+    frameDuration: const Duration(milliseconds: 40),
+  );
   await _settle(tester);
 }
 
@@ -111,7 +119,7 @@ void main() {
     });
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
     final page = tester.state<HistoryPageState>(find.byType(HistoryPage));
-    await _until(tester, () => page.recordCountForTesting > 0);
+    await _until(tester, 'the saved posts are read', () => page.recordCountForTesting > 0);
     return page;
   }
 
@@ -201,8 +209,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
       await _until(
-        tester,
-        () => find.byType(PartialFilesBadge).evaluate().isNotEmpty,
+        tester, 'the badges are shown', () => find.byType(PartialFilesBadge).evaluate().isNotEmpty,
       );
       void check() {
         for (final (i, title) in _titles.indexed) {
@@ -220,6 +227,12 @@ void main() {
 
       check();
       await tester.longPress(find.text('短标题'));
+      await pumpUntilUi(
+        tester,
+        description: 'the post is selected',
+        ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       check();
     });
@@ -273,7 +286,7 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 20));
           page.scrollToForTesting(1500);
-          await _until(tester, () => page.recordCountForTesting == count);
+          await _until(tester, 'the page lists $count posts', () => page.recordCountForTesting == count);
           expect(page.recordCountForTesting, count);
           expect(notice(tester), 0, reason: '$count');
           await scrollAway(tester, page);
@@ -303,7 +316,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('backup-status-filter')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
-      await _until(tester, () => page.recordCountForTesting == 60);
+      await _until(tester, 'the deleted posts are listed', () => page.recordCountForTesting == 60);
       await scrollAway(tester, page);
       await tester.runAsync(
         () => db.upsert(
@@ -312,7 +325,7 @@ void main() {
           source: 'test',
         ),
       );
-      await _until(tester, () => notice(tester) == 1);
+      await _until(tester, 'the new post is announced', () => notice(tester) == 1);
       expect(notice(tester), 1);
       expect(find.textContaining('有 1 条新内容'), findsOneWidget);
     });
@@ -324,14 +337,14 @@ void main() {
       await scrollAway(tester, page);
       final post = (await tester.runAsync(() => db.getByPostId('p1')))!;
       await tester.runAsync(() => db.delete(post.id!));
-      await _until(tester, () => page.recordCountForTesting == 39);
+      await _until(tester, 'the deleted post is gone', () => page.recordCountForTesting == 39);
       await tester.runAsync(() => db.unhideRestoredRecord(post.id!));
-      await _until(tester, () => page.recordCountForTesting == 40);
+      await _until(tester, 'the post is back', () => page.recordCountForTesting == 40);
       expect(page.recordCountForTesting, 40);
       expect(notice(tester), 0);
 
       await tester.runAsync(() => db.delete(post.id!));
-      await _until(tester, () => page.recordCountForTesting == 39);
+      await _until(tester, 'the deleted post is gone', () => page.recordCountForTesting == 39);
       await tester.runAsync(
         () => db.upsert(
           _post('p1', at: DateTime(2026, 12, 3)),
@@ -340,7 +353,7 @@ void main() {
           source: 'test',
         ),
       );
-      await _until(tester, () => notice(tester) == 1);
+      await _until(tester, 'the new save is announced', () => notice(tester) == 1);
       expect(find.textContaining('有 1 条新内容'), findsOneWidget);
     });
   });
@@ -413,12 +426,24 @@ void main() {
     testWidgets('search results hold the first row', (tester) async {
       final page = await open(tester, posts());
       await tester.tap(find.byTooltip('搜索'));
+      await pumpUntilUi(
+        tester,
+        description: 'the search results are shown',
+        ready: () => find.byType(ListPostRow).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       page.scrollToForTesting(3000);
       await _settle(tester);
       final first = page.firstVisibleKeyForTesting!;
       final top = page.itemPlacementForTesting(first)!.$1;
       await tester.longPress(find.byType(ListPostRow).hitTestable().at(1));
+      await pumpUntilUi(
+        tester,
+        description: 'the post is selected',
+        ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(page.itemPlacementForTesting(first)!.$1, closeTo(top, 1));
       await tester.binding.handlePopRoute();

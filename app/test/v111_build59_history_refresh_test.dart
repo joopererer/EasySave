@@ -39,6 +39,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const int _postCount = 12;
 
 HistoryRecord _record(
@@ -294,6 +296,12 @@ void main() {
         }
       });
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the saved posts are shown',
+        ready: () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       return tester.state<HistoryPageState>(find.byType(HistoryPage));
     }
@@ -360,6 +368,12 @@ void main() {
         newId = (await db.getByPostId('post-999'))!.id!;
       });
       await returnToTheApp(tester);
+      await pumpUntilUi(
+        tester,
+        description: 'the resume read shows post-999',
+        ready: () => find.text('Post 999').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
 
       expect(
         state.recordsForTesting.map((r) => r.postId),
@@ -396,17 +410,14 @@ void main() {
         // Cross the structural refresh window, then let SQLite and any
         // subsequently scheduled frame callbacks finish within the deadline.
         await tester.pump(const Duration(milliseconds: 501));
-        final deadline = tester.binding.clock.fromNowBy(
-          const Duration(seconds: 5),
+        await pumpUntilUi(
+          tester,
+          description: 'post-500 is ${present ? 'shown' : 'gone'}',
+          ready: () =>
+              state.postGroupsForTesting.any((e) => e.postId == 'post-500') ==
+              present,
+          frameDuration: const Duration(milliseconds: 20),
         );
-        while (state.postGroupsForTesting.any((e) => e.postId == 'post-500') !=
-                present &&
-            tester.binding.clock.now().isBefore(deadline)) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 20)),
-          );
-          await tester.pump(const Duration(milliseconds: 20));
-        }
         await tester.pump();
       }
 
@@ -468,16 +479,12 @@ void main() {
       );
       HostBridge.historyRevision.value++;
       await tester.pump(const Duration(milliseconds: 501));
-      final deadline = tester.binding.clock.fromNowBy(
-        const Duration(seconds: 5),
+      await pumpUntilUi(
+        tester,
+        description: 'Post 777 is shown',
+        ready: () => find.text('Post 777').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
       );
-      while (find.text('Post 777').evaluate().isEmpty &&
-          tester.binding.clock.now().isBefore(deadline)) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump(const Duration(milliseconds: 20));
-      }
 
       expect(find.text('Post 777'), findsOneWidget);
       expect(

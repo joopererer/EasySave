@@ -13,6 +13,8 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/selection_bar_style.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -391,19 +393,44 @@ void main() {
       });
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the post is shown',
+        ready: () => find.text('待删测试帖').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, steps: 12);
 
       // Long-press the post row enters multi-select directly; tap delete.
       await tester.longPress(find.text('待删测试帖'));
+      await pumpUntilUi(
+        tester,
+        description: 'the post is selected',
+        ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, steps: 6);
       expect(find.text('已选 1 项'), findsOneWidget);
       expect(find.byKey(const Key('selection_more_btn')), findsOneWidget);
       await tester.tap(find.text('删除'));
+      await pumpUntilUi(
+        tester,
+        description: 'the confirmation is open',
+        ready: () => find.textContaining('删除 1 条记录').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, steps: 8);
 
       // Confirm deletion in the bottom sheet without checking Drive backup removal.
       expect(find.textContaining('删除 1 条记录'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await pumpUntilUi(
+        tester,
+        description: 'the deletion is reported to the host and can be undone',
+        ready: () => calls.any((c) => c.method == 'markPostsLocalDeleted') &&
+            find.text('撤销').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, steps: 10);
 
       final markCalls = calls.where((c) => c.method == 'markPostsLocalDeleted').toList();
@@ -417,6 +444,12 @@ void main() {
 
       // Tap Undo on SnackBar -> clearPostsLocalDeleted is invoked.
       await tester.tap(find.text('撤销'));
+      await pumpUntilUi(
+        tester,
+        description: 'the undo is reported to the host',
+        ready: () => calls.any((c) => c.method == 'clearPostsLocalDeleted'),
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, steps: 10);
 
       final clearCalls = calls.where((c) => c.method == 'clearPostsLocalDeleted').toList();

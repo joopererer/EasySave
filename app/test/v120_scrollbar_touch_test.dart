@@ -22,6 +22,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _channels = [
   MethodChannel('easysave/media'),
   MethodChannel('easysave/drive'),
@@ -123,6 +125,13 @@ Future<void> _openPage(WidgetTester tester) async {
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+  await pumpUntilUi(
+    tester,
+    description: 'all posts are read and shown',
+    ready: () => _page(tester).recordCountForTesting == 40 &&
+        find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await _settle(tester);
 }
 
@@ -140,6 +149,12 @@ Future<void> _showThumbAtTop(WidgetTester tester) async {
 
 Future<void> _select(WidgetTester tester) async {
   await tester.longPress(find.byType(WaterfallPostCard).first);
+  await pumpUntilUi(
+    tester,
+    description: 'the first post is selected',
+    ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await _settle(tester, rounds: 4);
   expect(find.text('已选 1 项'), findsOneWidget);
 }
@@ -252,10 +267,22 @@ void main() {
       final button = tester.getRect(find.byKey(Key(key)));
       // The lower edge of the button is the part closest to the thumb.
       await tester.tapAt(Offset(button.center.dx, button.bottom - 2));
+      await pumpUntilUi(
+        tester,
+        description: 'the queue page is open',
+        ready: () => find.byType(type).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester, rounds: 25);
       expect(find.byType(type), findsOneWidget, reason: key);
       expect(find.text('删除').hitTestable(), findsNothing, reason: key);
       tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+      await pumpUntilUi(
+        tester,
+        description: 'the queue page is closed',
+        ready: () => find.byType(type).evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester, rounds: 25);
       expect(find.byType(type), findsNothing);
       expect(find.text('已选 40 项'), findsOneWidget);
@@ -274,6 +301,13 @@ void main() {
     final page = _page(tester);
 
     await tester.tap(find.text('下载到本机'));
+    await pumpUntilUi(
+      tester,
+      description: 'the restore is announced and the selection ends',
+      ready: () => find.byType(SnackBar).evaluate().isNotEmpty &&
+          find.text('已选 1 项').evaluate().isEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
 
     expect(find.text('已选 1 项'), findsNothing);

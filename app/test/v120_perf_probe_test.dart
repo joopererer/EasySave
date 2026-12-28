@@ -22,6 +22,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _channels = [
   MethodChannel('easysave/media'),
   MethodChannel('easysave/drive'),
@@ -124,6 +126,13 @@ Future<void> _openPage(WidgetTester tester, {String view = 'posts'}) async {
   tester.view.devicePixelRatio = 2.75;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+  await pumpUntilUi(
+    tester,
+    description: 'all posts are read and shown',
+    ready: () => (tester.state(find.byType(HistoryPage)) as dynamic).recordCountForTesting == 40 &&
+        find.byType(HistoryThumb).evaluate().isNotEmpty,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await _settle(tester);
 }
 
@@ -243,6 +252,13 @@ void main() {
         source: 'test',
       );
     });
+    await pumpUntilUi(
+      tester,
+      description: 'the page has read the changed post',
+      ready: () => log.countForTesting('refresh_db') > 0 &&
+          log.countForTesting('trigger_notify-upsert') > 0,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester, rounds: 25);
     debugPrint(
       'MEASURE one_upsert refresh_db=${log.countForTesting('refresh_db')} '

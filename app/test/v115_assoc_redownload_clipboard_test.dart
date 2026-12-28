@@ -20,6 +20,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -468,6 +470,12 @@ void main() {
       });
 
       await tester.pumpWidget(const MaterialApp(home: MainShell()));
+      await pumpUntilUi(
+        tester,
+        description: 'the shell is open',
+        ready: () => find.text('已保存').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settleUi(tester);
       await tester.tap(find.text('已保存'), warnIfMissed: false);
       await settleUi(tester);
@@ -477,8 +485,15 @@ void main() {
       DevLog.resetRecentForTesting();
       await tester.runAsync(() async {
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        await Future<void>.delayed(const Duration(milliseconds: 120));
       });
+      await pumpUntilUi(
+        tester,
+        description: 'the clipboard check is logged',
+        ready: () => DevLog.recentLines(
+              200,
+            ).any((l) => l.contains('[CLIP] skip reason=inQueue')),
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settleUi(tester);
 
       // Must NOT show the clipboard prompt over HistoryPage.

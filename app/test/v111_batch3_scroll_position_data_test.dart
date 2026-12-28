@@ -12,6 +12,7 @@ import 'package:easysave/services/thumbnail_diagnostics.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/pump_until_ui.dart';
 import 'support/scroll_position_support.dart';
 
 const _postCount = scrollPostCount;
@@ -57,6 +58,13 @@ void main() {
       });
       HostBridge.historyRevision.value++;
       unawaited(page.reload());
+      await pumpUntilUi(
+        tester,
+        description: 'the new record reached the page and the anchor is laid out',
+        ready: () => page.recordCountForTesting > _postCount &&
+            page.itemPlacementForTesting(anchorKey) != null,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, frames: 16);
 
       expect(
@@ -111,21 +119,19 @@ void main() {
       // Cross the page's 500 ms structural refresh window. SQLite runs on
       // real time, so yield to it while advancing any late refresh timers.
       await tester.pump(const Duration(milliseconds: 501));
-      final deadline = tester.binding.clock.fromNowBy(
-        const Duration(seconds: 5),
+      await pumpUntilUi(
+        tester,
+        description: 'the page shows the two records that are left',
+        ready: () => page.recordCountForTesting == 2,
+        frameDuration: const Duration(milliseconds: 20),
       );
-      while (page.recordCountForTesting != 2 &&
-          tester.binding.clock.now().isBefore(deadline)) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump(const Duration(milliseconds: 20));
-      }
       // Scroll restoration retries the missing anchor in post-frame callbacks.
-      while (page.scrollOffsetForTesting != 0 &&
-          tester.binding.clock.now().isBefore(deadline)) {
-        await tester.pump(const Duration(milliseconds: 16));
-      }
+      await pumpUntilUi(
+        tester,
+        description: 'the list is at the top',
+        ready: () => page.scrollOffsetForTesting == 0,
+        frameDuration: const Duration(milliseconds: 16),
+      );
 
       expect(
         page.recordCountForTesting,

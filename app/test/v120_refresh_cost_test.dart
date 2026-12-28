@@ -20,6 +20,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _channels = [
   MethodChannel('easysave/media'),
   MethodChannel('easysave/drive'),
@@ -143,6 +145,13 @@ Future<HistoryDb> _openPage(WidgetTester tester) async {
   tester.view.devicePixelRatio = 2.75;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+  await pumpUntilUi(
+    tester,
+    description: 'all posts are read and shown',
+    ready: () => (tester.state(find.byType(HistoryPage)) as dynamic).recordCountForTesting == 40 &&
+        find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await _settle(tester);
   return db;
 }
@@ -388,7 +397,10 @@ void main() {
       db.addListener(() => db.recent().then((r) => left = r.length));
       await delete(records.take(5).toList());
       await historyBackgroundSettled();
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await waitFor(
+        () => left == 1,
+        description: 'the listener has read what is left',
+      );
       expect(reasons, ['delete count=5']);
       expect(left, 1);
     });
@@ -414,6 +426,13 @@ void main() {
     final db = await _openPage(tester);
     final log = FrameTimingLog.instance..setCountingForTesting(true);
     db.notifyChanged('test');
+    await pumpUntilUi(
+      tester,
+      description: 'the page has read the history again',
+      ready: () => log.countForTesting('refresh_db') > 0,
+      frameDuration: const Duration(milliseconds: 20),
+    );
+    await waitForHistoryCatalogTransactions(tester);
     await _settle(tester);
     expect(log.countForTesting('refresh_db'), 1);
     expect(log.gridsForTesting, 0);
@@ -431,6 +450,12 @@ void main() {
         source: 'test',
       ),
     );
+    await pumpUntilUi(
+      tester,
+      description: 'the changed title is shown',
+      ready: () => find.textContaining('changed').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.textContaining('changed'), findsWidgets);
     expect(log.gridsForTesting, 0);
@@ -443,6 +468,12 @@ void main() {
     for (var i = 0; i < 10; i++) {
       db.notifyChanged('test');
     }
+    await pumpUntilUi(
+      tester,
+      description: 'the page has read the history again',
+      ready: () => log.countForTesting('refresh_db') > 0,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(log.countForTesting('refresh_db'), inInclusiveRange(1, 2));
   });
@@ -452,6 +483,12 @@ void main() {
   ) async {
     final db = await _openPage(tester);
     await tester.longPress(find.byType(WaterfallPostCard).first);
+    await pumpUntilUi(
+      tester,
+      description: 'the first post is selected',
+      ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     for (var i = 1; i < 3; i++) {
       final card = tester.getRect(find.byType(WaterfallPostCard).at(i));
@@ -461,9 +498,23 @@ void main() {
     }
     expect(find.text('已选 3 项'), findsOneWidget);
     await tester.tap(find.text('删除').hitTestable().last);
+    await pumpUntilUi(
+      tester,
+      description: 'the confirmation is open',
+      ready: () =>
+          find.widgetWithText(FilledButton, '删除').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     final log = FrameTimingLog.instance..setCountingForTesting(true);
     await tester.tap(find.widgetWithText(FilledButton, '删除').last);
+    await pumpUntilUi(
+      tester,
+      description: 'the deleted posts are gone from the page',
+      ready: () =>
+          (tester.state(find.byType(HistoryPage)) as dynamic).recordCountForTesting == 37,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester, rounds: 30);
 
     final left = (await tester.runAsync(db.recent))!;
