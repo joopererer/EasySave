@@ -528,8 +528,17 @@ void main() {
       await tester.tap(find.text('保存'));
       await pumpUntilUi(
         tester,
-        description: 'the new name is shown',
-        ready: () => find.text('TRAVEL').evaluate().isNotEmpty,
+        description: 'the renaming ends and the tag shows its new name',
+        // The input shows the new name before it is saved.
+        ready: () =>
+            find
+                .byKey(const ValueKey('rename_history_tag_input'))
+                .evaluate()
+                .isEmpty &&
+            find
+                .descendant(of: sourceTile, matching: find.text('TRAVEL'))
+                .evaluate()
+                .isNotEmpty,
         frameDuration: const Duration(milliseconds: 20),
       );
       await _settle(tester);

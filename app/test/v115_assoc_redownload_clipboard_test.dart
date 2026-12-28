@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/core/models.dart';
+import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/pages/main_shell.dart';
 import 'package:easysave/services/clipboard_guard.dart';
 import 'package:easysave/services/download_claims.dart';
@@ -459,6 +460,19 @@ void main() {
         ],
       );
       await tester.runAsync(() async {
+        // Without a saved post the welcome dialog covers the tabs, and the
+        // saved page never opens.
+        final db = await HistoryDb.instance();
+        await db.upsert(
+          HistoryRecord(
+            platform: 'xhs',
+            postId: 'saved_page_1',
+            postUrl: 'https://www.xiaohongshu.com/explore/saved_page_1',
+            title: 'Saved Page Post',
+            fileCount: 1,
+            createdAt: DateTime(2026, 12, 3),
+          ),
+        );
         final prefs = await SharedPreferences.getInstance();
         await prefs.setStringList('easysave_batches', [bubbleBatch.batchId]);
         await prefs.setString(
@@ -477,7 +491,19 @@ void main() {
         frameDuration: const Duration(milliseconds: 20),
       );
       await settleUi(tester);
-      await tester.tap(find.text('已保存'), warnIfMissed: false);
+      await tester.tap(find.text('已保存'));
+      await pumpUntilUi(
+        tester,
+        description: 'the saved page is open and shows its post',
+        ready: () => find
+            .descendant(
+              of: find.byType(HistoryPage),
+              matching: find.text('Saved Page Post'),
+            )
+            .evaluate()
+            .isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settleUi(tester);
 
       // Now place the bubble-downloading short link into the clipboard and return to app.

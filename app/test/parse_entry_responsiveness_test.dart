@@ -102,6 +102,9 @@ void main() {
   });
 
   testWidgets('five rapid parse taps claim one operation and push exactly one preview', (tester) async {
+    // The preview must not open before the last tap: from then on it covers the
+    // button and the other taps miss.
+    holdCacheProbe = true;
     final observer = await showEntry(tester);
     try {
       for (var i = 0; i < 5; i++) {
@@ -110,6 +113,7 @@ void main() {
       await tester.pump();
       expect(history.isCompleted, isFalse);
       history.complete(ready);
+      cacheProbe.complete();
       // FFI replies arrive on a real isolate, outside WidgetTester's fake
       // clock. Drain each SQL round trip without a wall-clock latency bound.
       await pumpUntilUi(

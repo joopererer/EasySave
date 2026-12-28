@@ -506,6 +506,16 @@ void main() {
       });
 
       await tester.pumpWidget(const MaterialApp(home: MainShell()));
+      await pumpUntilUi(
+        tester,
+        // The saved page is built behind the parse page.
+        description: 'the shell has read the saved post',
+        ready: () => find
+            .text('Saved Title', skipOffstage: false)
+            .evaluate()
+            .isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 6; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 25)),
@@ -516,6 +526,12 @@ void main() {
       expect(find.text('历史'), findsNothing);
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the saved page shows its post',
+        ready: () => find.text('Saved Title').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 6; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 25)),
