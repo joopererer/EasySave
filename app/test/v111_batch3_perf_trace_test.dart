@@ -26,6 +26,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _postUrl = 'https://www.xiaohongshu.com/explore/2118566677374022101';
 
 class _LocalAsset extends AssetEntity {
@@ -144,7 +146,10 @@ void main() {
         probe.firstFrame();
         expect(_lines, isEmpty, reason: 'still inside the window');
 
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await waitFor(
+          () => _lines.isNotEmpty,
+          description: 'the deadline writes the line',
+        );
 
         expect(_lines, hasLength(1));
         expect(_lines.single, contains('timed_out=1'));
@@ -234,11 +239,12 @@ void main() {
           ),
         ),
       );
-      await tester.runAsync(() async {
-        await tester.pump();
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-        await tester.pump();
-      });
+      await pumpUntilUi(
+        tester,
+        description: 'the viewer writes its line',
+        ready: () => _lines.any((l) => l.startsWith('ViewerImage ')),
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await tester.pumpAndSettle();
 
       final line = _lines.where((l) => l.startsWith('ViewerImage ')).toList();

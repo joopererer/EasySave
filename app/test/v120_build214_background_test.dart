@@ -118,10 +118,15 @@ void main() {
   Iterable<MethodCall> named(String method) =>
       calls.where((call) => call.method == method);
 
+  /// Ends when the engine is through with the whole request.
+  late Future<void> submitted;
+
   Future<Map<Object?, Object?>> longPress([List<String> urls = const [_link]]) async {
-    unawaited(
-      send('submit', {'mode': 'all_tags', 'urls': urls, 'source': 'bubble'}),
-    );
+    submitted = send('submit', {
+      'mode': 'all_tags',
+      'urls': urls,
+      'source': 'bubble',
+    });
     await waitFor(
       () => named('showSelectPanel').isNotEmpty,
       description: 'tag panel is shown',
@@ -176,7 +181,8 @@ void main() {
     await longPress([_link, _second]);
     await send('selectResult', null);
     await waitFor(() => named('idle').isNotEmpty, description: 'idle');
-    await Future<void>.delayed(const Duration(milliseconds: 200));
+    // Every link has had its turn by then.
+    await submitted.timeout(const Duration(seconds: 10));
     expect(started, isEmpty);
     expect(named('showSelectPanel'), hasLength(1));
     expect((await db.readTagCatalog()).tags, isEmpty);
@@ -214,7 +220,10 @@ void main() {
       description: 'panel stays',
     );
     expect(started, isEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await waitFor(
+      () => named('toast').isNotEmpty,
+      description: 'the panel says why it stays',
+    );
     await send('selectResult', answer);
     await waitFor(() => started.isNotEmpty, description: 'second try starts');
   });

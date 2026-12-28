@@ -18,6 +18,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _postUrl = 'https://www.xiaohongshu.com/explore/2118566677374022101';
 
 AssetEntity _asset(String id) => AssetEntity(
@@ -484,9 +486,13 @@ void main() {
     await _selectPage(tester, 2, 411);
     await tester.runAsync(() async {
       await tester.tap(find.byKey(const Key('share_item')));
-      await Future<void>.delayed(const Duration(milliseconds: 300));
     });
-    await tester.pump();
+    await pumpUntilUi(
+      tester,
+      description: 'the files are shared',
+      ready: () => _sharePlatform.calls.isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.textContaining('不在本机'), findsWidgets);

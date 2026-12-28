@@ -11,6 +11,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
+import 'support/pump_until_ui.dart';
+
 /// Serves ten bytes. [cut] holds the first full transfer after four of them.
 class _Server extends http.BaseClient {
   final requests = <http.BaseRequest>[];
@@ -76,6 +78,7 @@ void main() {
   String? metered;
   late List<PreviewHold> asked;
   late List<Completer<void>> answers;
+  var received = 0;
 
   final policy = MediaRequestPolicy(
     SiteRegistry.builtinById('x')!,
@@ -98,6 +101,7 @@ void main() {
     metered = null;
     asked = [];
     answers = [];
+    received = 0;
     status.resetForTesting();
     messenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, 'active');
@@ -124,19 +128,13 @@ void main() {
     file,
     cancelled: cancelled,
     settle: Duration.zero,
+    onProgress: (progress) => received = progress.receivedBytes,
     ask: (hold) {
       asked.add(hold);
       answers.add(Completer());
       return answers.last.future;
     },
   );
-
-  Future<void> until(bool Function() condition) async {
-    for (var i = 0; i < 200 && !condition(); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 5));
-    }
-    expect(condition(), isTrue);
-  }
 
   test('an unmetered network never asks', () async {
     await start();
@@ -148,7 +146,10 @@ void main() {
   test('a metered network asks with the size before any download', () async {
     metered = '101';
     final done = start();
-    await until(() => asked.isNotEmpty);
+    await waitFor(
+      () => asked.isNotEmpty,
+      description: 'the first question',
+    );
     expect(asked.single.metered, isTrue);
     expect(asked.single.totalBytes, 10);
     expect(server.rangeHeaders, ['bytes=0-0']);
@@ -160,7 +161,10 @@ void main() {
 
     // Consent was for that download only.
     final again = start();
-    await until(() => asked.length == 2);
+    await waitFor(
+      () => asked.length == 2,
+      description: 'the second question',
+    );
     answers.last.complete();
     await again;
   });
@@ -168,10 +172,16 @@ void main() {
   test('consent does not cover another metered network', () async {
     metered = '101';
     final done = start();
-    await until(() => asked.isNotEmpty);
+    await waitFor(
+      () => asked.isNotEmpty,
+      description: 'the first question',
+    );
     switchTo(isOnline: true, network: '102');
     answers.single.complete();
-    await until(() => asked.length == 2);
+    await waitFor(
+      () => asked.length == 2,
+      description: 'the second question',
+    );
     answers.last.complete();
     await done;
   });
@@ -195,13 +205,20 @@ void main() {
   test('moving to a metered network pauses, then goes on where it was', () async {
     server.cut = StreamController();
     final done = start();
-    await until(() => server.requests.isNotEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await waitFor(
+      () => server.requests.isNotEmpty,
+      description: 'the first request',
+    );
+    await waitFor(() => received == 4, description: 'four bytes have arrived');
     switchTo(isOnline: true, network: '101');
-    await until(() => asked.isNotEmpty);
+    await waitFor(
+      () => asked.isNotEmpty,
+      description: 'the first question',
+    );
     expect(asked.single.metered, isTrue);
     expect(asked.single.receivedBytes, 4);
     expect(asked.single.totalBytes, 10);
+    // Nothing reports a request that is not sent.
     await Future<void>.delayed(const Duration(milliseconds: 30));
     expect(server.requests, hasLength(1), reason: 'waits for the answer');
     answers.single.complete();
@@ -214,14 +231,23 @@ void main() {
   test('Wi-Fi lost first, mobile data later: still asks', () async {
     final body = server.cut = StreamController();
     final done = start();
-    await until(() => server.requests.isNotEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await waitFor(
+      () => server.requests.isNotEmpty,
+      description: 'the first request',
+    );
+    await waitFor(() => received == 4, description: 'four bytes have arrived');
     switchTo(isOnline: false);
     body.addError(http.ClientException('synthetic'));
-    await until(() => asked.isNotEmpty);
+    await waitFor(
+      () => asked.isNotEmpty,
+      description: 'the first question',
+    );
     expect(asked.single.metered, isFalse);
     switchTo(isOnline: true, network: '101');
-    await until(() => asked.length == 2);
+    await waitFor(
+      () => asked.length == 2,
+      description: 'the second question',
+    );
     expect(asked.last.metered, isTrue);
     expect(asked.last.receivedBytes, 4);
     expect(server.requests, hasLength(1));
@@ -235,10 +261,16 @@ void main() {
       ..ranges = false
       ..cut = StreamController();
     final done = start();
-    await until(() => server.requests.isNotEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await waitFor(
+      () => server.requests.isNotEmpty,
+      description: 'the first request',
+    );
+    await waitFor(() => received == 4, description: 'four bytes have arrived');
     switchTo(isOnline: true, network: '101');
-    await until(() => asked.isNotEmpty);
+    await waitFor(
+      () => asked.isNotEmpty,
+      description: 'the first question',
+    );
     expect(asked.single.receivedBytes, 0);
     answers.single.complete();
     await done;
@@ -249,8 +281,11 @@ void main() {
   test('a failure on a working network is still a failure', () async {
     final body = server.cut = StreamController();
     final done = expectLater(start(), throwsA(isA<http.ClientException>()));
-    await until(() => server.requests.isNotEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await waitFor(
+      () => server.requests.isNotEmpty,
+      description: 'the first request',
+    );
+    await waitFor(() => received == 4, description: 'four bytes have arrived');
     body.addError(http.ClientException('synthetic'));
     await done;
     expect(asked, isEmpty);
@@ -259,7 +294,10 @@ void main() {
   test('leaving the page ends the wait', () async {
     metered = '101';
     final done = expectLater(start(), throwsA(isA<PreviewCancelled>()));
-    await until(() => asked.isNotEmpty);
+    await waitFor(
+      () => asked.isNotEmpty,
+      description: 'the first question',
+    );
     answers.single.completeError(const PreviewCancelled());
     await done;
     expect(server.rangeHeaders, ['bytes=0-0']);

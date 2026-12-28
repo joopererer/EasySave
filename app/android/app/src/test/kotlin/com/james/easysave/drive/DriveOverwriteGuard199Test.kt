@@ -22,6 +22,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Media already on Drive is never replaced, however an upload gets queued. */
@@ -85,7 +86,12 @@ class DriveOverwriteGuard199Test {
 
     private class Jobs : DriveJobStore {
         val map = ConcurrentHashMap<String, DriveUploadJob>()
-        override fun upsertJob(job: DriveUploadJob) { map[job.assetId] = job }
+        /** Counts how often a job was taken up, to tell a new run from the old result. */
+        val runs = AtomicInteger()
+        override fun upsertJob(job: DriveUploadJob) {
+            map[job.assetId] = job
+            if (!job.state.isTerminal) runs.incrementAndGet()
+        }
         override fun getJob(assetId: String) = map[assetId]
         override fun getAllJobs() = map.values.toList()
         override fun deleteJob(assetId: String) { map.remove(assetId) }
@@ -167,6 +173,16 @@ class DriveOverwriteGuard199Test {
         fileName = "a.jpg", mimeType = "image/jpeg", downloadedAt = 1L, expectedSize = 1L, state = state,
     )
 
+    /** The end of a run that began after [runs] had this value. */
+    private fun endedAfter(runs: Int): DriveUploadJob {
+        val end = System.currentTimeMillis() + 10_000
+        while (jobs.runs.get() == runs) {
+            if (System.currentTimeMillis() > end) throw AssertionError("not taken up again: ${jobs.getJob(asset)?.state}")
+            Thread.sleep(10)
+        }
+        return ended()
+    }
+
     private fun ended(): DriveUploadJob {
         val end = System.currentTimeMillis() + 10_000
         while (System.currentTimeMillis() < end) {
@@ -223,9 +239,9 @@ class DriveOverwriteGuard199Test {
     fun `rebuilt history queues the file under a new media id`() = runBlocking {
         jobs.upsertJob(job("1", DriveJobState.SKIPPED).copy(reason = "local_smaller", driveFileId = "cloud"))
         local["77"] = ByteArray(300) { 2 }
+        val runs = jobs.runs.get()
         scheduler().enqueue(listOf(job("77")))
-        Thread.sleep(200)
-        assertEquals("local_smaller", ended().reason)
+        assertEquals("local_smaller", endedAfter(runs).reason)
         assertCloudUntouched()
     }
 
@@ -234,9 +250,9 @@ class DriveOverwriteGuard199Test {
         for (state in listOf(DriveJobState.SKIPPED, DriveJobState.FAILED, DriveJobState.CLOUD_MISSING)) {
             jobs.upsertJob(job(state = state))
             local["1"] = ByteArray(300) { 2 }
+            val runs = jobs.runs.get()
             scheduler().retry(asset)
-            Thread.sleep(200)
-            assertEquals(DriveJobState.SKIPPED, ended().state)
+            assertEquals(DriveJobState.SKIPPED, endedAfter(runs).state)
             assertCloudUntouched()
         }
     }
@@ -246,9 +262,9 @@ class DriveOverwriteGuard199Test {
         drive.files.getValue("cloud").trashed = true
         local["1"] = ByteArray(300) { 2 }
         jobs.upsertJob(job(state = DriveJobState.CLOUD_MISSING))
+        val runs = jobs.runs.get()
         scheduler().retry(asset)
-        Thread.sleep(200)
-        val result = ended()
+        val result = endedAfter(runs)
         assertEquals("${result.reason}", DriveJobState.DONE, result.state)
         assertTrue(result.driveFileId != "cloud")
         assertEquals(emptyList<String>(), drive.updates)

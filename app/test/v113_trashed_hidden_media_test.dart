@@ -15,6 +15,8 @@ import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -407,7 +409,7 @@ void main() {
       ],
     );
     logOpenNoViewable(rec);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await waitFor(() => diagnosed, description: 'the media check is asked for');
     expect(diagnosed, isTrue);
     final logs = DevLog.recentLines(20);
     expect(logs.any((l) => l.contains('open_no_viewable post=${DevLog.shortHash(rec.postId)} files=1')), isTrue);

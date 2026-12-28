@@ -12,6 +12,8 @@ import 'package:easysave/services/media_request_policy.dart';
 import 'package:easysave/services/parse_service.dart';
 import 'package:easysave/services/transfer_client.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _BubbleFakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
@@ -356,7 +358,10 @@ void main() {
     final jobId = batch.jobs.single.transferJobId!;
 
     fakeClient.controller.add(TransferReresolveRequiredEvent(jobId: jobId));
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await waitFor(
+      () => fakeClient.updatedUrls.isNotEmpty,
+      description: 'the new address is handed over',
+    );
 
     expect(fakeClient.updatedUrls, hasLength(1));
     expect(fakeClient.updatedUrls.single['jobId'], jobId);

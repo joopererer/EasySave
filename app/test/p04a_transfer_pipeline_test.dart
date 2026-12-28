@@ -12,6 +12,8 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/parse_service.dart';
 import 'package:easysave/services/transfer_client.dart';
 
+import 'support/pump_until_ui.dart';
+
 Future<void> observeJobState(
   DownloadManager manager,
   DownloadJob job,
@@ -321,7 +323,10 @@ void main() {
         fileSize: 1000,
         relativePath: 'Pictures/EasySave/',
       ));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await waitFor(
+        () => batch.historyWritten && fakeClient.ackedHistory.isNotEmpty,
+        description: 'the history is written and confirmed',
+      );
 
       expect(batch.isTerminal, isTrue);
       expect(batch.historyWritten, isTrue);
@@ -421,7 +426,10 @@ void main() {
         fileSize: 200,
         relativePath: 'Pictures/EasySave/',
       ));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await waitFor(
+        () async => (await testDb.getByPostId('live_post_1'))?.files.length == 2,
+        description: 'both halves are recorded',
+      );
 
       final rec = await testDb.getByPostId('live_post_1');
       expect(rec, isNotNull);
@@ -465,9 +473,16 @@ void main() {
           reason: 'http_404',
           retryCount: 0,
         ));
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await waitFor(
+          () =>
+              batch.isTerminal || fakeClient.enqueued.last['jobId'] != curId,
+          description: 'the next address is tried or the batch ends',
+        );
       }
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await waitFor(
+        () async => (await testDb.getByPostId('partial_post_1'))?.downloadError != null,
+        description: 'the partial result is recorded',
+      );
 
       expect(job1, isNotEmpty);
       expect(batch.isTerminal, isTrue);
@@ -512,7 +527,10 @@ void main() {
       final jobId = fakeClient.enqueued.single['jobId'] as String;
 
       fakeClient.controller.add(TransferReresolveRequiredEvent(jobId: jobId));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await waitFor(
+        () => fakeClient.updatedUrls.isNotEmpty,
+        description: 'the new address is handed over',
+      );
 
       expect(fakeClient.updatedUrls.length, 1);
       expect(fakeClient.updatedUrls.single['jobId'], jobId);

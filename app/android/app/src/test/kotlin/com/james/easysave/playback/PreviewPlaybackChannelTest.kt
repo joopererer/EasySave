@@ -145,6 +145,7 @@ class PreviewPlaybackChannelTest {
         }
     }
 
+    /** For what must not happen: nothing reports a request that is not sent. */
     private fun rest(millis: Long = 400) {
         val end = System.currentTimeMillis() + millis
         while (System.currentTimeMillis() < end) {
@@ -255,8 +256,9 @@ class PreviewPlaybackChannelTest {
     @Test fun aPartialCopyNamesWhatIsLeft() {
         network(free = true)
         open(load = false, key = "x|2|0")
-        until("a block") { PlaybackCache.previews(activity).session("preview", "x|2|0").coverage().first > 0 }
-        rest()
+        until("a whole block") {
+            PlaybackCache.previews(activity).session("preview", "x|2|0").coverage().first >= PlaybackCache.BLOCK
+        }
         call("release")
         network(free = false)
         messenger.events.clear()
@@ -269,7 +271,7 @@ class PreviewPlaybackChannelTest {
     @Test fun memoryPressureTakesOnlyAnIdlePlayerInFront() {
         network(free = true)
         open(load = false)
-        rest()
+        until("three seconds") { loaded() >= 3L * 44100 * 4 }
         channel.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         val released = messenger.events.any { it["released"] == "memory" }
         assertEquals(TrimState.of(true, false, false)

@@ -8,6 +8,8 @@ import 'package:easysave/services/drive_backup_state.dart';
 import 'package:easysave/services/drive_upload_service.dart';
 import 'package:easysave/services/history_db.dart';
 
+import 'support/pump_until_ui.dart';
+
 HistoryRecord _makeRecord({String platform = 'xhs', String postId = 'p1'}) {
   return HistoryRecord(
     id: 1,
@@ -146,7 +148,12 @@ void main() {
         nativeMs: 1700000000123,
       ),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 30));
+    await waitFor(
+      () => DevLog.recentLines(80).any(
+        (l) => l.contains('[DRIVE] badge_card post='),
+      ),
+      description: 'the card has followed the event',
+    );
 
     expect(coord.statusForRecord(_makeRecord()), DriveBackupState.done);
     final line = DevLog.recentLines(80).firstWhere(

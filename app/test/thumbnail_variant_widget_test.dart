@@ -5,6 +5,8 @@ import 'package:easysave/widgets/shared.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   testWidgets(
@@ -46,11 +48,15 @@ void main() {
             ),
           ),
         );
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        CdnImage shown() =>
+            tester.widget<Image>(find.byType(Image)).image as CdnImage;
+        await pumpUntilUi(
+          tester,
+          description: 'the shared cache is asked for the picture',
+          ready: () => keys.contains(opaquePreviewKey(shown().cacheIdentity)),
+          frameDuration: const Duration(milliseconds: 20),
         );
-        await tester.pump();
-        return tester.widget<Image>(find.byType(Image)).image as CdnImage;
+        return shown();
       }
 
       final thumb = await render(false);

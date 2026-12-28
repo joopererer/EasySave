@@ -16,6 +16,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _postId = '2118566677374022101';
 
 AssetEntity _asset(String id) => AssetEntity(
@@ -172,6 +174,12 @@ void main() {
           ),
         ),
       );
+      await pumpUntilUi(
+        tester,
+        description: 'the missing item is shown',
+        ready: () => find.text('不在本机').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
 
       expect(find.text('不在本机'), findsOneWidget);
@@ -182,10 +190,22 @@ void main() {
       expect(find.text('补下缺失(2)'), findsOneWidget);
 
       await tester.tap(find.text('重新下载这张'));
+      await pumpUntilUi(
+        tester,
+        description: 'one item is asked for',
+        ready: () => asked.isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(asked, {1}, reason: 'one item, by its original index');
 
       await tester.tap(find.text('补下缺失(2)'));
+      await pumpUntilUi(
+        tester,
+        description: 'the whole set is asked for',
+        ready: () => asked.length == 2,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(asked, {1, 2}, reason: 'the whole missing set at once');
       await tester.pumpWidget(const SizedBox.shrink());
@@ -213,6 +233,12 @@ void main() {
             onRedownloadItems: (indices) async => null,
           ),
         ),
+      );
+      await pumpUntilUi(
+        tester,
+        description: 'the missing item is shown',
+        ready: () => find.text('不在本机').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
       );
       await settle(tester);
       expect(find.text('不在本机'), findsOneWidget);
@@ -249,15 +275,33 @@ void main() {
           ),
         ),
       );
+      await pumpUntilUi(
+        tester,
+        description: 'the first item is shown',
+        ready: () => find.text('1 / 3').evaluate().length == 2,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(find.text('1 / 3'), findsNWidgets(2));
 
       await tester.tap(find.byKey(const Key('delete_item')));
+      await pumpUntilUi(
+        tester,
+        description: 'the choice is shown',
+        ready: () => find.text('仅删除记录').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(find.text('仅删除记录'), findsOneWidget);
       expect(find.text('同时删除相册文件'), findsOneWidget);
 
       await tester.tap(find.text('仅删除记录'));
+      await pumpUntilUi(
+        tester,
+        description: 'the item is gone',
+        ready: () => deletions == 1 && find.text('1 / 2').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(deletions, 1);
       // The browser lost one item, so the next one reads 1 / 2, not 1 / 3; the
@@ -268,6 +312,13 @@ void main() {
 
       expect(find.text('撤销'), findsOneWidget);
       await tester.tap(find.text('撤销'));
+      await pumpUntilUi(
+        tester,
+        description: 'the item is back',
+        ready: () => undoable == 1 &&
+          find.text('1 / 3').evaluate().length == 2,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(undoable, 1);
       expect(find.text('1 / 3'), findsNWidgets(2),
@@ -295,10 +346,29 @@ void main() {
           ),
         ),
       );
+      await pumpUntilUi(
+        tester,
+        description: 'the viewer is open',
+        ready: () => find.byKey(const Key('delete_item')).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       await tester.tap(find.byKey(const Key('delete_item')));
+      await pumpUntilUi(
+        tester,
+        description: 'the choice is shown',
+        ready: () => find.text('仅删除记录').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       await tester.tap(find.text('同时删除相册文件'));
+      await pumpUntilUi(
+        tester,
+        description: 'the message is shown',
+        ready: () =>
+            find.text('相册文件未删除（已取消或系统不允许），已仅删除记录').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(
         find.text('相册文件未删除（已取消或系统不允许），已仅删除记录'),
