@@ -13,9 +13,19 @@
 // say "等待网络…联网后自动继续" instead of an unexplained spinner.
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' show ClientException;
+
+/// Whether [error] means that a server could not be reached. A timeout is not
+/// included: a slow server causes it as well.
+bool isNetworkError(Object error) =>
+    error is SocketException ||
+    error is HttpException ||
+    error is TlsException ||
+    error is ClientException;
 
 /// One reading of the active network, for transfers that may cost money.
 class ActiveNetwork {
@@ -60,6 +70,19 @@ class NetworkStatus extends ChangeNotifier {
     }
     metered.value = network.metered;
     return network;
+  }
+
+  /// Asks the system now whether there is any network to try. [online] may lag
+  /// behind right after a switch, such as turning on airplane mode.
+  Future<bool> hasNetwork() async {
+    try {
+      final state = await _channel.invokeMapMethod<String, Object?>('active');
+      return state?['connected'] != false;
+    } on MissingPluginException {
+      return _online;
+    } catch (_) {
+      return true;
+    }
   }
 
   /// Whether the system currently has a validated connection.

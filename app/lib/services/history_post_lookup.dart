@@ -1,6 +1,9 @@
 // Finding one saved post by its link or ID in the search of the saved page
 // (v1.20 build 216).
 
+import 'dart:async';
+import 'dart:io';
+
 import '../core/dev_log.dart';
 import 'clipboard_guard.dart';
 import 'history_db.dart';
@@ -22,10 +25,11 @@ enum HistoryLookupKind {
 }
 
 enum HistoryLookupIssue {
-  /// The short link has to be opened to know its post, and there is no network.
+  /// The short link has to be opened to know its post, and its site cannot be
+  /// reached.
   offline,
 
-  /// The short link could not be opened, or leads to no post.
+  /// The site answered without naming a post, or took too long.
   unresolved,
 }
 
@@ -144,7 +148,7 @@ Future<HistoryPostLookup> lookupHistoryPost(
     platform: site.id,
     issue: issue,
   );
-  if (!(online ?? NetworkStatus.instance.online)) {
+  if (!(online ?? await NetworkStatus.instance.hasNetwork())) {
     return failed(HistoryLookupIssue.offline);
   }
   onResolving?.call(
@@ -165,7 +169,17 @@ Future<HistoryPostLookup> lookupHistoryPost(
     return found(post.platform, post.postId);
   } catch (error) {
     DevLog.write('HIST', 'search short link failed: ${error.runtimeType}');
-    return failed(HistoryLookupIssue.unresolved);
+    // The time limit of a connection and the one of the whole request end in
+    // different errors. Both say nothing about the network, so it is asked.
+    final timedOut =
+        error is TimeoutException ||
+        (error is SocketException && error.message.contains('timed out'));
+    final offline = timedOut
+        ? !(await NetworkStatus.instance.query()).online
+        : isNetworkError(error);
+    return failed(
+      offline ? HistoryLookupIssue.offline : HistoryLookupIssue.unresolved,
+    );
   }
 }
 

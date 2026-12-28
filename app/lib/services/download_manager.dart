@@ -9606,6 +9606,7 @@ class DownloadManager extends ChangeNotifier {
         );
       }
       if (error.code == ParseErrorCode.timeout ||
+          error.code == ParseErrorCode.network ||
           error.message.contains('超时') ||
           error.message.contains('网络')) {
         return (message: '网络问题，请检查网络后重试', errorCode: networkFailureCode);

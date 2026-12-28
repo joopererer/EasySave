@@ -130,6 +130,11 @@ ErrorCopy errorCopyFor(String code) {
         message: '网络超时，请检查网络后重试',
         action: ErrorAction.retry,
       );
+    case ParseErrorCode.network:
+      return const ErrorCopy(
+        message: '网络不可用，请检查网络连接',
+        action: ErrorAction.retry,
+      );
     default:
       return const ErrorCopy(message: '解析失败，请重试', action: ErrorAction.retry);
   }

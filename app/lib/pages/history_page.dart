@@ -2771,6 +2771,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ),
             ),
           );
+        } else if (e is ParseFailure && e.code == ParseErrorCode.network) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text('网络不可用，已使用本地记录打开预览'),
+              action: SnackBarAction(
+                label: '重试',
+                onPressed: () {
+                  if (mounted) unawaited(_reparse(record));
+                },
+              ),
+            ),
+          );
         }
         return;
       }

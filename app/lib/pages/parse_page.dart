@@ -1094,6 +1094,8 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   }
 
   bool _shouldOfferLoginForUnclassifiedError(String code, String url) {
+    // A login cannot help while the site is out of reach.
+    if (code == ParseErrorCode.network) return false;
     final platform = platformFromUrl(url);
     if (platform == null || !const {'xhs', 'instagram', 'x'}.contains(platform)) {
       return false;
@@ -1458,6 +1460,18 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
                   if (loggedIn == true && mounted) {
                     await _reparseRecord(record);
                   }
+                },
+              ),
+            ),
+          );
+        } else if (e is ParseFailure && e.code == ParseErrorCode.network) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text('网络不可用，已使用本地记录打开预览'),
+              action: SnackBarAction(
+                label: '重试',
+                onPressed: () {
+                  if (mounted) unawaited(_reparseRecord(record));
                 },
               ),
             ),
