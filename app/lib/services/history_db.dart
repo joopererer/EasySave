@@ -2859,12 +2859,74 @@ class HistoryDb {
     final uri = Uri.tryParse(link);
     final site = SiteRegistry.current.byId(post.platform);
     if (uri == null || site?.shortLink(uri) == null) return;
-    await _db.insert('resolved_post_links', {
-      'link_key': linkKey(link),
-      'platform': post.platform,
-      'post_id': post.id,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await rememberResolvedLink(link, post.platform, post.id);
   }
+
+  /// Keeps which post a short link leads to.
+  Future<void> rememberResolvedLink(
+    String link,
+    String platform,
+    String postId,
+  ) => _db.insert('resolved_post_links', {
+    'link_key': linkKey(link),
+    'platform': platform,
+    'post_id': postId,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// The post a short link leads to, whether it is saved or not.
+  Future<({String platform, String postId})?> resolvedPostOf(
+    String link,
+  ) async {
+    final rows = await _db.query(
+      'resolved_post_links',
+      where: 'link_key = ?',
+      whereArgs: [linkKey(link)],
+      limit: 1,
+    );
+    return rows.isEmpty
+        ? null
+        : (
+            platform: rows.single['platform'] as String,
+            postId: rows.single['post_id'] as String,
+          );
+  }
+
+  /// Saved posts with exactly this ID, deleted ones included. Only hex IDs
+  /// ignore case: Instagram has posts whose IDs differ in nothing else.
+  Future<List<HistoryRecord>> findPostsById(
+    String postId, {
+    String? platform,
+  }) async => [
+    for (final row in await _db.query(
+      'history_records',
+      where: _postIdWhere(postId),
+      whereArgs: [postId],
+      orderBy: 'created_at DESC, id DESC',
+    ))
+      if (platform == null ||
+          SiteRegistry.current.sameSite(row['platform'] as String, platform))
+        HistoryRecord.fromMap(row),
+  ];
+
+  /// Whether the record of this post was deleted for good.
+  Future<bool> isPostRemoved(String postId, {String? platform}) async {
+    final rows = await _db.query(
+      'removed_posts',
+      columns: ['platform'],
+      where: _postIdWhere(postId),
+      whereArgs: [postId],
+    );
+    return rows.any(
+      (row) =>
+          platform == null ||
+          SiteRegistry.current.sameSite(row['platform'] as String, platform),
+    );
+  }
+
+  static final _hexId = RegExp(r'^[0-9a-fA-F]{24}$');
+
+  static String _postIdWhere(String postId) =>
+      _hexId.hasMatch(postId) ? 'LOWER(post_id) = LOWER(?)' : 'post_id = ?';
 
   Future<HistoryRecord?> findRecordByLink(
     String link, {

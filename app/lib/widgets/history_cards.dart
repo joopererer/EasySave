@@ -12,6 +12,7 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
 import '../pages/download_queue_page.dart';
+import '../models/history_selection_model.dart';
 import '../services/auth.dart' show platformLabel;
 import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
@@ -2223,53 +2224,7 @@ class CreatorCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(20),
-            child: AspectRatio(
-              aspectRatio: 1,
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.isNotEmpty ? thumbs[0] : null,
-                          ),
-                        ),
-                        const SizedBox(width: 1),
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.length > 1 ? thumbs[1] : null,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 1),
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.length > 2 ? thumbs[2] : null,
-                          ),
-                        ),
-                        const SizedBox(width: 1),
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.length > 3 ? thumbs[3] : null,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          _CoverGrid(thumbs),
           const SizedBox(height: 8),
           Text(
             authorName.isEmpty ? '未知作者' : authorName,
@@ -2303,9 +2258,153 @@ class CreatorCard extends StatelessWidget {
   }
 }
 
+/// The rounded 2x2 covers of a creator or a tag.
+class _CoverGrid extends StatelessWidget {
+  const _CoverGrid(this.thumbs, {this.showDeleted = false});
+
+  final List<HistThumbRef> thumbs;
+  final bool showDeleted;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: AspectRatio(
+          aspectRatio: 1,
+          child: Column(
+            children: [
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.isNotEmpty ? thumbs[0] : null,
+                      ),
+                    ),
+                    const SizedBox(width: 1),
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.length > 1 ? thumbs[1] : null,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 1),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.length > 2 ? thumbs[2] : null,
+                      ),
+                    ),
+                    const SizedBox(width: 1),
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.length > 3 ? thumbs[3] : null,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+}
+
+/// Tag card for the 标签 view: covers of the newest posts, name and count.
+class TagCard extends StatelessWidget {
+  const TagCard({
+    super.key,
+    required this.name,
+    required this.postCount,
+    required this.thumbs,
+    required this.onTap,
+    this.onLongPress,
+    this.favorite = false,
+    this.untagged = false,
+    this.showDeleted = false,
+  });
+
+  final String name;
+  final int postCount;
+
+  /// One picture per post.
+  final List<HistThumbRef> thumbs;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final bool favorite;
+  final bool untagged;
+  final bool showDeleted;
+
+  @override
+  Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _CoverGrid(thumbs, showDeleted: showDeleted),
+          const SizedBox(height: 8),
+          Row(
+            spacing: 4,
+            children: [
+              if (favorite)
+                const FavoriteStar(favorite: true, size: 16)
+              else
+                Icon(
+                  untagged ? Icons.label_off_outlined : Icons.label_outline,
+                  size: 16,
+                  color: untagged
+                      ? AppTokens.textSecondary
+                      : AppTokens.selectionActionColor(
+                          context,
+                          HistorySelectionActionKind.tag,
+                        ),
+                ),
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '$postCount 个帖子',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTokens.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CreatorCell extends StatelessWidget {
-  const _CreatorCell({required this.ref});
+  const _CreatorCell({required this.ref, this.showDeleted = false});
   final HistThumbRef? ref;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
@@ -2318,6 +2417,7 @@ class _CreatorCell extends StatelessWidget {
       itemIndex: r.itemIndex,
       fit: BoxFit.cover,
       brokenIconSize: 16,
+      showDeleted: showDeleted,
       // A cell of the 2×2 grid: the small tier, shared with the thumbnail
       // strip and the parse page (v1.11 batch 3).
       thumbnailSize: LocalThumbnailTiers.small,

@@ -32,9 +32,11 @@ class HistoryScrollKey {
     required this.sort,
     required this.creatorSort,
     required this.creatorSortDescending,
+    this.tag,
+    this.tagSort = '',
   });
 
-  /// `posts`, `all` or `creators`.
+  /// `posts`, `all`, `creators` or `tags`.
   final String view;
   final String? author;
   final String platform;
@@ -44,9 +46,17 @@ class HistoryScrollKey {
   final String creatorSort;
   final bool creatorSortDescending;
 
-  /// No author, no platform, no backup filter, no search: the list as it opened.
+  /// The tag the posts are filtered by, null without one.
+  final int? tag;
+
+  /// Order of the 标签 view, direction included.
+  final String tagSort;
+
+  /// No author, no tag, no platform, no backup filter, no search: the list as
+  /// it opened.
   bool get unfiltered =>
       author == null &&
+      tag == null &&
       platform == 'all' &&
       backup == 'all' &&
       query.trim().isEmpty;
@@ -56,7 +66,8 @@ class HistoryScrollKey {
   String get id =>
       '$view\u0000${author ?? ''}\u0000$platform\u0000$backup\u0000'
       '${query.trim().toLowerCase()}\u0000$sort\u0000'
-      '$creatorSort\u0000${creatorSortDescending ? 1 : 0}';
+      '$creatorSort\u0000${creatorSortDescending ? 1 : 0}\u0000'
+      '${tag ?? ''}\u0000$tagSort';
 
   @override
   bool operator ==(Object other) => other is HistoryScrollKey && other.id == id;

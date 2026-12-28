@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'badge_style.dart';
 import 'creator_sort.dart';
+import 'history_tag_groups.dart';
 import 'image_format_preference.dart';
 import 'selection_bar_style.dart';
 
@@ -13,7 +14,7 @@ import 'selection_bar_style.dart';
 const bool kDefaultManualResumeOnlyOnDisconnect = false;
 
 /// History page view modes (ui-spec §2.4.1).
-enum HistoryView { posts, all, creators }
+enum HistoryView { posts, all, creators, tags }
 
 /// Posts-view layout (ui-spec §2.4.3 / §2.4.4).
 enum HistoryLayout { waterfall, list }
@@ -75,6 +76,10 @@ class AppSettings {
   /// across launches. 最近保存 descending is the default.
   CreatorSort creatorSort = CreatorSortState.defaults.mode;
   bool creatorSortDescending = CreatorSortState.defaults.descending;
+
+  /// 标签 view ordering (v1.20 build 216), remembered like the 创作者 one.
+  TagSort tagSort = TagSortState.defaults.mode;
+  bool tagSortDescending = TagSortState.defaults.descending;
 
   /// User-chosen directory tree URI for external automatic backups (v1.8).
   String? backupTreeUri;
@@ -190,6 +195,13 @@ class AppSettings {
       ..creatorSortDescending =
           prefs.getBool('creatorSortDescending') ??
               CreatorSortState.defaults.descending
+      ..tagSort = _enumFromName(
+        TagSort.values,
+        prefs.getString('tagSort'),
+        TagSortState.defaults.mode,
+      )
+      ..tagSortDescending =
+          prefs.getBool('tagSortDescending') ?? TagSortState.defaults.descending
       ..saveProvenanceInImages = prefs.getBool('saveProvenanceInImages') ?? true
       ..usedAlbumNames = List<String>.from(
         prefs.getStringList('usedAlbumNames') ?? const <String>[],
@@ -243,6 +255,8 @@ class AppSettings {
     await prefs.setString('imageFormat', imageFormat.name);
     await prefs.setString('creatorSort', creatorSort.name);
     await prefs.setBool('creatorSortDescending', creatorSortDescending);
+    await prefs.setString('tagSort', tagSort.name);
+    await prefs.setBool('tagSortDescending', tagSortDescending);
     await prefs.setBool('saveProvenanceInImages', saveProvenanceInImages);
     await prefs.setStringList('usedAlbumNames', usedAlbumNames);
     // The backup folder is only ever forgotten by clearBackupFolder(). A

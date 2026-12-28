@@ -6,9 +6,9 @@ import '../services/drive_upload_service.dart';
 
 import '../models/history_selection_model.dart';
 import '../services/history_db.dart';
-import '../services/history_text_normalization.dart';
 import '../theme/app_theme.dart';
 import '../widgets/favorite_star.dart';
+import '../widgets/tag_actions.dart';
 
 class TagManagementPage extends StatefulWidget {
   const TagManagementPage({super.key, this.database});
@@ -22,8 +22,6 @@ class TagManagementPage extends StatefulWidget {
   @override
   State<TagManagementPage> createState() => _TagManagementPageState();
 }
-
-const _favoriteNameTaken = '「收藏」是内置标签，不能改成或合并到这个名字';
 
 class _TagManagementPageState extends State<TagManagementPage> {
   late final _database = widget.database == null
@@ -58,75 +56,35 @@ class _TagManagementPageState extends State<TagManagementPage> {
 
   Future<void> _rename(HistoryTag tag, HistoryTag? target) async {
     if (_busy) return;
-    final String name;
-    try {
-      name = normalizeHistoryTagName(_name.text);
-    } on ArgumentError {
-      setState(() => _nameError = '名称须为 1–20 个字，且不能包含 # 或 @');
-      return;
-    }
-    if (historyTagKey(name) == historyFavoriteTag) {
-      setState(() => _nameError = _favoriteNameTaken);
+    final error = tagNameError(_name.text);
+    if (error != null) {
+      setState(() => _nameError = error);
       return;
     }
     await _modify(
-      (db) => db.renameHistoryTag(tag.id, name, merge: target != null),
+      (db) => db.renameHistoryTag(tag.id, _name.text, merge: target != null),
     );
   }
 
   Future<void> _delete(HistoryTag tag) async {
-    final confirmed = await _confirm(
-      title: '删除标签',
-      message: '删除「${tag.name}」，并从所有帖子中移除该标签？',
-      action: '删除',
-    );
+    final confirmed = await confirmTagDelete(context, tag);
     if (!mounted || !confirmed) return;
     await _modify((db) => db.deleteHistoryTag(tag.id));
   }
 
-  Future<bool> _confirm({
-    required String title,
-    required String message,
-    required String action,
-  }) async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(title),
-          content: Text(message),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(action),
-            ),
-          ],
-        ),
-      ) ??
-      false;
-
   Future<void> _modify(Future<void> Function(HistoryDb) change) async {
     setState(() => _busy = true);
-    try {
-      await change(await _database);
-      if (mounted) {
-        setState(() {
-          _editingId = null;
-          _catalog = _readCatalog();
-        });
+    final db = await _database;
+    if (!mounted) return;
+    final changed = await changeTags(context, db, change);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (changed) {
+        _editingId = null;
+        _catalog = _readCatalog();
       }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('标签更新失败，请重试')));
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    });
   }
 
   @override
@@ -264,26 +222,7 @@ class _TagManagementPageState extends State<TagManagementPage> {
 
   Widget _editor(HistoryTagCatalog catalog, HistoryTag tag, Color purple) {
     final colors = Theme.of(context).colorScheme;
-    final key = historyTagKey(_name.text);
-    final target = catalog.tags
-        .where((other) => other.id != tag.id && other.normalizedName == key)
-        .firstOrNull;
-    final count = catalog.activeCounts[tag.id] ?? 0;
-    var hint = '修改后会更新 $count 个帖子';
-    if (key == historyFavoriteTag) {
-      hint = _favoriteNameTaken;
-    } else if (target != null) {
-      final overlap = catalog.byPost.entries
-          .where(
-            (entry) =>
-                entry.value.any((value) => value.id == tag.id) &&
-                entry.value.any((value) => value.id == target.id) &&
-                catalog.activePostKeys.contains(entry.key),
-          )
-          .length;
-      final total = count + (catalog.activeCounts[target.id] ?? 0) - overlap;
-      hint = '「${target.name}」已存在，保存后两个标签会合并（共 $total 个帖子）';
-    }
+    final (:target, :hint) = tagRenamePreview(catalog, tag, _name.text);
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 10, 10, 12),
       child: Column(
