@@ -149,6 +149,10 @@ void main() {
       expect(lookups, 1);
       expect(observer.previews, 1);
       expect(find.byType(PreviewPage), findsOneWidget);
+      // Let the reads that waited for the history finish. Left on the stopped
+      // test clock, they keep the database from closing.
+      history.complete(ready);
+      await waitForHistoryCatalogTransactions(tester);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 300));
