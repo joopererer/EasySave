@@ -1710,7 +1710,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Shows one post in the post view and highlights it (v1.20 build 218).
   /// Filters and the search are only cleared when they hide it. A post that is
   /// deleted or unknown opens the search for its ID instead.
-  Future<void> showPost(String platform, String postId) async {
+  /// Says how it ended, for the log: `ok`, `not_found` (the search opened),
+  /// `selecting` (the selection was kept) or `cancelled` (a later jump, or the
+  /// page went away).
+  Future<String> showPost(String platform, String postId) async {
     final jump = ++_jumpRevision;
     final postKey = DriveBackupCoordinator.postKey(platform, postId);
     bool shown() => _filtered.any((record) => record.postKey == postKey);
@@ -1718,7 +1721,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (record == null) {
       // The page may not have read the post yet.
       await _reload();
-      if (!mounted || jump != _jumpRevision) return;
+      if (!mounted || jump != _jumpRevision) return 'cancelled';
       _structuralTimer?.cancel();
       _flushStructuralRecords();
       record = _loadedRecord(postKey);
@@ -1728,11 +1731,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         return _revealPost(record, jump);
       }
       _showJumpHint('请先退出多选，再查看该帖子');
-      return;
+      return 'selecting';
     }
     if (record == null || record.isDeleted) {
       _searchPostId(postId);
-      return;
+      return 'not_found';
     }
     if (_view != HistoryView.posts) {
       _rememberScrollNow();
@@ -1744,7 +1747,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _clearFilters();
       _showJumpHint('已清除筛选以显示该帖子');
     }
-    await _revealPost(record, jump);
+    return _revealPost(record, jump);
   }
 
   void _showJumpHint(String text) => ScaffoldMessenger.of(context)
@@ -1774,9 +1777,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// so the place of any other post is not known. It is estimated from the
   /// nearest cards before and after it. Every jump builds nearer ones, until
   /// the card itself exists and can be placed exactly.
-  Future<void> _revealPost(HistoryRecord record, int jump) async {
+  Future<String> _revealPost(HistoryRecord record, int jump) async {
     try {
       await _scrollToPost(record, jump);
+      return mounted && jump == _jumpRevision ? 'ok' : 'cancelled';
     } finally {
       if (mounted && jump == _jumpRevision && _jumpRows != null) {
         setState(() => _jumpRows = null);

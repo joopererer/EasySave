@@ -14,6 +14,7 @@ import '../services/download_manager.dart';
 import '../services/history_db.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/post_jump.dart';
+import '../services/queue_log.dart';
 import '../theme/app_theme.dart';
 import 'download_tags.dart';
 import 'drive_backup_badge.dart';
@@ -278,7 +279,8 @@ class TransferQueueController extends ChangeNotifier {
     final old = _groups[group.key]?.value;
     if (old == null) return;
     _apply(group);
-    if (old.section != group.section || old.files.length != group.files.length) {
+    if (old.section != group.section ||
+        old.files.length != group.files.length) {
       _layout();
     }
   }
@@ -384,11 +386,13 @@ class _QuietNotifier<T> extends ValueNotifier<T> {
 class TransferQueueView extends StatefulWidget {
   const TransferQueueView({
     super.key,
+    required this.queue,
     required this.controller,
     required this.emptyText,
     required this.onAction,
   });
 
+  final QueueLog queue;
   final TransferQueueController controller;
   final String emptyText;
 
@@ -434,9 +438,8 @@ class _TransferQueueViewState extends State<TransferQueueView> {
         itemCount: rows.length,
         findChildIndexCallback: (key) =>
             key is ValueKey<String> ? positions[key.value] : null,
-        itemBuilder: (context, index) => _built[rows[index]] ??= _row(
-          rows[index],
-        ),
+        itemBuilder: (context, index) =>
+            _built[rows[index]] ??= _row(rows[index]),
       );
     },
   );
@@ -459,6 +462,7 @@ class _TransferQueueViewState extends State<TransferQueueView> {
         builder: (context, group, _) {
           TransferQueueView.onRowBuilt?.call(row.id);
           return _GroupCard(
+            queue: widget.queue,
             group: group,
             open: row.open,
             last: row.last,
@@ -473,6 +477,7 @@ class _TransferQueueViewState extends State<TransferQueueView> {
         builder: (context, file, _) {
           TransferQueueView.onRowBuilt?.call(row.id);
           return _FileRow(
+            queue: widget.queue,
             group: controller._groups[row.group]?.value,
             file: file,
             last: row.last,
@@ -576,6 +581,7 @@ class _CardPiece extends StatelessWidget {
 
 class _GroupCard extends StatelessWidget {
   const _GroupCard({
+    required this.queue,
     required this.group,
     required this.open,
     required this.last,
@@ -583,6 +589,7 @@ class _GroupCard extends StatelessWidget {
     required this.onAction,
   });
 
+  final QueueLog queue;
   final QueueGroupView group;
   final bool open;
   final bool last;
@@ -601,8 +608,10 @@ class _GroupCard extends StatelessWidget {
     return _CardPiece(
       first: true,
       last: last,
-      onTap: hasPost ? () => PostJump.to(group.platform, group.postId) : null,
-      onLongPress: hasPost ? () => _showCopyMenu(context, group) : null,
+      onTap: hasPost
+          ? () => PostJump.to(group.platform, group.postId, queue: queue)
+          : null,
+      onLongPress: hasPost ? () => _showCopyMenu(context, queue, group) : null,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
         child: Column(
@@ -709,12 +718,14 @@ class _GroupCard extends StatelessWidget {
 
 class _FileRow extends StatelessWidget {
   const _FileRow({
+    required this.queue,
     required this.group,
     required this.file,
     required this.last,
     required this.onAction,
   });
 
+  final QueueLog queue;
   final QueueGroupView? group;
   final QueueFileView file;
   final bool last;
@@ -731,10 +742,10 @@ class _FileRow extends StatelessWidget {
       onTap: tapOp != null
           ? () => onAction(tapOp)
           : hasPost
-          ? () => PostJump.to(group.platform, group.postId)
+          ? () => PostJump.to(group.platform, group.postId, queue: queue)
           : null,
       onLongPress: hasPost || file.fileName != null
-          ? () => _showCopyMenu(context, group, fileName: file.fileName)
+          ? () => _showCopyMenu(context, queue, group, fileName: file.fileName)
           : null,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -796,7 +807,8 @@ class _FileRow extends StatelessWidget {
                       ),
                     ),
                   ),
-                for (final action in file.actions) _ActionIcon(action, onAction),
+                for (final action in file.actions)
+                  _ActionIcon(action, onAction),
               ],
             ),
           ),
@@ -911,54 +923,62 @@ class _Thumb extends StatelessWidget {
   }
 }
 
-void _showCopyMenu(
+Future<void> _showCopyMenu(
   BuildContext context,
+  QueueLog queue,
   QueueGroupView? group, {
   String? fileName,
-}) {
+}) async {
   final messenger = ScaffoldMessenger.of(context);
   final link = group?.postUrl?.trim() ?? '';
-  unawaited(
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheet) {
-        Widget entry(IconData icon, String label, String value, String copied) =>
-            ListTile(
-              leading: Icon(icon),
-              title: Text(label),
-              subtitle: Text(
-                value,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+  final chosen = await showModalBottomSheet<bool>(
+    context: context,
+    showDragHandle: true,
+    builder: (sheet) {
+      Widget entry(
+        String action,
+        IconData icon,
+        String label,
+        String value,
+        String copied,
+      ) => ListTile(
+        leading: Icon(icon),
+        title: Text(label),
+        subtitle: Text(value, maxLines: 2, overflow: TextOverflow.ellipsis),
+        onTap: () async {
+          Navigator.pop(sheet, true);
+          try {
+            await Clipboard.setData(ClipboardData(text: value));
+          } catch (_) {
+            queue.write(action, 'failed');
+            rethrow;
+          }
+          queue.write(action, 'ok');
+          messenger.showSnackBar(SnackBar(content: Text(copied)));
+        },
+      );
+      return SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (fileName != null && fileName.isNotEmpty)
+              entry(
+                'copy_name',
+                Icons.insert_drive_file_outlined,
+                '复制文件名',
+                fileName,
+                '文件名已复制',
               ),
-              onTap: () async {
-                Navigator.pop(sheet);
-                await Clipboard.setData(ClipboardData(text: value));
-                messenger.showSnackBar(SnackBar(content: Text(copied)));
-              },
-            );
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (fileName != null && fileName.isNotEmpty)
-                entry(
-                  Icons.insert_drive_file_outlined,
-                  '复制文件名',
-                  fileName,
-                  '文件名已复制',
-                ),
-              if (group != null && group.postId.isNotEmpty)
-                entry(Icons.tag, '复制帖子 ID', group.postId, '帖子 ID 已复制'),
-              if (link.isNotEmpty)
-                entry(Icons.link, '复制原帖链接', link, '链接已复制'),
-            ],
-          ),
-        );
-      },
-    ),
+            if (group != null && group.postId.isNotEmpty)
+              entry('copy_id', Icons.tag, '复制帖子 ID', group.postId, '帖子 ID 已复制'),
+            if (link.isNotEmpty)
+              entry('copy_link', Icons.link, '复制原帖链接', link, '链接已复制'),
+          ],
+        ),
+      );
+    },
   );
+  if (chosen != true) queue.write('copy', 'cancelled');
 }
 
 /// The posts of a queue by their key. The loaded history answers at once;

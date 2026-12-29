@@ -17,6 +17,7 @@ import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
 import '../services/post_jump.dart';
+import '../services/queue_log.dart';
 import '../services/selection_bar_style.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
@@ -157,7 +158,21 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     PostJump.request.value = null;
     Navigator.of(context).popUntil((route) => route.isFirst);
     _select(1);
-    unawaited(_historyKey.currentState?.showPost(post.platform, post.postId));
+    unawaited(_showQueuePost(post.platform, post.postId, PostJump.from));
+  }
+
+  Future<void> _showQueuePost(
+    String platform,
+    String postId,
+    QueueLog queue,
+  ) async {
+    var result = 'failed';
+    try {
+      result = await _historyKey.currentState?.showPost(platform, postId) ??
+          result;
+    } finally {
+      queue.write('jump', result);
+    }
   }
 
   void _consumeHostRoute() {

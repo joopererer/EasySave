@@ -1,11 +1,10 @@
 import 'dart:async';
 
-// Mine tab: account group, download settings, other.
+// Mine tab: the settings in groups, and their search. [MineItem] lists them.
 
 import 'dart:io';
 
-import 'package:flutter/foundation.dart'
-    show kDebugMode, visibleForTesting;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -37,6 +36,7 @@ import '../services/settings.dart';
 import '../services/frame_timing_log.dart';
 import '../services/tile_service.dart';
 import '../services/update_service.dart';
+import 'auto_free_settings_page.dart';
 import 'backup_restore_page.dart';
 import 'cloud_backup_page.dart';
 import 'storage_usage_page.dart';
@@ -44,6 +44,7 @@ import 'tag_management_page.dart';
 import 'failure_log_page.dart';
 import 'login_page.dart';
 import 'raster_probe_page.dart';
+import 'settings_search.dart';
 import 'transfer_self_check_page.dart';
 import 'transfer_new_pipeline_page.dart';
 
@@ -172,6 +173,15 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   Set<String> _lastExpired = const {};
   bool _pendingBubbleEnable = false;
   int _tagCount = 0;
+  bool _searching = false;
+  final _searchText = TextEditingController();
+  bool _advancedOpen = false;
+  int _autoFreeVisits = 0;
+  final _places = <MineItem, GlobalKey>{};
+
+  /// The setting a search result just led to.
+  MineItem? _marked;
+  Timer? _markTimer;
   static const _playback = MethodChannel('easysave/playback');
   int? _playbackBytes;
   int _cacheRequest = 0;
@@ -213,6 +223,8 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _markTimer?.cancel();
+    _searchText.dispose();
     BubbleService.stateTick.removeListener(_onBubbleTick);
     LoginExpiredBus.expired.removeListener(_onExpired);
     super.dispose();
@@ -367,9 +379,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
     setState(() => _settings.developerOptionsVisible = show);
     await _saveSettings();
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(show ? '已开启开发者选项' : '已隐藏开发者选项')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(show ? '已开启开发者选项' : '已隐藏开发者选项')));
   }
 
   Future<void> _pickSelectionBarStyle() async {
@@ -479,10 +491,7 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
             ),
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
-            child: Text(
-              '目前仅对小红书图片生效',
-              style: TextStyle(fontSize: 12),
-            ),
+            child: Text('目前仅对小红书图片生效', style: TextStyle(fontSize: 12)),
           ),
         ],
       ),
@@ -957,13 +966,166 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('我的')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+  Widget build(BuildContext context) => PopScope(
+    // The shell keeps this page alive behind the other tabs.
+    canPop: !_searching || !widget.isActive,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop) _closeSearch();
+    },
+    child: Scaffold(
+      appBar: _searching
+          ? _searchBar()
+          : AppBar(
+              title: const Text('我的'),
+              actions: [
+                IconButton(
+                  key: const Key('mine_search'),
+                  tooltip: '搜索设置',
+                  icon: const Icon(Icons.search),
+                  onPressed: () => setState(() => _searching = true),
+                ),
+              ],
+            ),
+      body: Stack(
+        fit: StackFit.expand,
         children: [
-          const _GroupTitle('账号'),
+          // Keeps its place while the results cover it.
+          Offstage(offstage: _searching, child: _settingsList()),
+          if (_searching)
+            ValueListenableBuilder(
+              valueListenable: _searchText,
+              builder: (context, value, _) => SettingsResults(
+                query: value.text,
+                shown: _isShown,
+                onOpen: _openHit,
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+
+  AppBar _searchBar() => AppBar(
+    leading: BackButton(onPressed: _closeSearch),
+    title: TextField(
+      controller: _searchText,
+      autofocus: true,
+      textInputAction: TextInputAction.search,
+      decoration: const InputDecoration(
+        hintText: '搜索设置',
+        border: InputBorder.none,
+      ),
+    ),
+    actions: [
+      IconButton(
+        tooltip: '清除',
+        icon: const Icon(Icons.close),
+        onPressed: _searchText.clear,
+      ),
+    ],
+  );
+
+  void _closeSearch() {
+    _searchText.clear();
+    setState(() => _searching = false);
+  }
+
+  /// Whether the page shows [item] now, or would with 高级 unfolded.
+  bool _isShown(MineItem item) => switch (item) {
+    MineItem.parserCheck ||
+    MineItem.autoFreeRun ||
+    MineItem.autoFreeLow ||
+    MineItem.revisionScan =>
+      _settings.developerOptionsVisible && showParserCheckEntry(_version),
+    MineItem.rasterProbe =>
+      _settings.developerOptionsVisible && _settings.recordFrameTiming,
+    _ =>
+      item.section != MineSection.developer ||
+          _settings.developerOptionsVisible,
+  };
+
+  Future<void> _openCloudBackup() async {
+    await Navigator.of(
+      context,
+    ).push<void>(MaterialPageRoute(builder: (_) => const CloudBackupPage()));
+    await _load();
+  }
+
+  Future<void> _openLocalBackup() async {
+    await Navigator.of(
+      context,
+    ).push<void>(MaterialPageRoute(builder: (_) => const BackupRestorePage()));
+    await _load();
+  }
+
+  Future<void> _openStorageUsage() => Navigator.of(
+    context,
+  ).push<void>(MaterialPageRoute(builder: (_) => const StorageUsagePage()));
+
+  Future<void> _openHit(SettingsHit hit) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (hit.item case final item?) return _reveal(item);
+    // The results stay for the way back.
+    switch (hit.page) {
+      case MineItem.cloudBackup:
+        await _openCloudBackup();
+      case MineItem.autoFree:
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(builder: (_) => const AutoFreeSettingsPage()),
+        );
+        // The summary reads its state again.
+        if (mounted) setState(() => _autoFreeVisits++);
+      case MineItem.localBackup:
+        await _openLocalBackup();
+      case MineItem.storageUsage:
+        await _openStorageUsage();
+      default:
+    }
+  }
+
+  /// Shows [item] on the page and marks it. It is not tapped: the user decides
+  /// what to do with it.
+  Future<void> _reveal(MineItem item) async {
+    _closeSearch();
+    if (item.section == MineSection.advanced) {
+      setState(() => _advancedOpen = true);
+    }
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    final place = _places[item]?.currentContext;
+    if (place == null || !place.mounted) return;
+    unawaited(Scrollable.ensureVisible(place, alignment: 0.3));
+    _markTimer?.cancel();
+    setState(() => _marked = item);
+    _markTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _marked = null);
+    });
+  }
+
+  Widget _spot(MineItem item, Widget child) => AnimatedContainer(
+    key: _places[item] ??= GlobalKey(debugLabel: item.name),
+    duration: const Duration(milliseconds: 200),
+    foregroundDecoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(
+        color: _marked == item
+            ? Theme.of(context).colorScheme.primary
+            : Colors.transparent,
+        width: 2,
+      ),
+    ),
+    child: child,
+  );
+
+  // Not lazy: the search jumps to any of them.
+  Widget _settingsList() => SingleChildScrollView(
+    padding: const EdgeInsets.all(16),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _GroupTitle(MineSection.accounts.title),
+        _spot(
+          MineItem.accounts,
           Card(
             child: Column(
               children: [
@@ -985,7 +1147,8 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       title: Text(platformLabel(platform)),
                       subtitle: _loginSubtitle(platform),
                       trailing:
-                          platform == 'xhs' && _xhsStatus == SessionStatus.unknown
+                          platform == 'xhs' &&
+                              _xhsStatus == SessionStatus.unknown
                           // A session cookie exists but its page state could
                           // not be read: re-check this platform only, or log in.
                           ? Wrap(
@@ -993,8 +1156,14 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                                 TextButton(
                                   onPressed: () async {
                                     setState(() => _checking.add(platform));
-                                    try { await _refreshPlatform(platform); }
-                                    finally { if (mounted) setState(() => _checking.remove(platform)); }
+                                    try {
+                                      await _refreshPlatform(platform);
+                                    } finally {
+                                      if (mounted)
+                                        setState(
+                                          () => _checking.remove(platform),
+                                        );
+                                    }
                                   },
                                   child: const Text('重新检查'),
                                 ),
@@ -1030,23 +1199,72 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
               ],
             ),
           ),
-          const _GroupTitle('标签'),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.label_outline),
-              title: const Text('标签管理'),
-              subtitle: Text('$_tagCount 个标签'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () async {
-                await TagManagementPage.open(context);
-                if (mounted) await _loadTagCount();
-              },
-            ),
+        ),
+        _GroupTitle(MineSection.cloud.title),
+        Card(
+          child: Column(
+            children: [
+              _spot(
+                MineItem.cloudBackup,
+                ListTile(
+                  key: const Key('mine_cloud_backup_entry'),
+                  leading: const CloudPhotoBackupIcon(),
+                  title: const Text('云备份与释放'),
+                  subtitle: const Text('自动备份到 Google Drive'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _openCloudBackup,
+                ),
+              ),
+              _spot(
+                MineItem.autoFree,
+                AutoFreeSummaryTile(
+                  key: ValueKey(_autoFreeVisits),
+                  active: widget.isActive,
+                ),
+              ),
+              _spot(
+                MineItem.storageUsage,
+                ListTile(
+                  title: const Text('存储占用明细'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _openStorageUsage,
+                ),
+              ),
+            ],
           ),
-          const _GroupTitle('下载设置'),
-          Card(
-            child: Column(
-              children: [
+        ),
+        _GroupTitle(MineSection.download.title),
+        Card(
+          child: Column(
+            children: [
+              _spot(
+                MineItem.imageFormat,
+                ListTile(
+                  key: const ValueKey('image_format_setting'),
+                  title: const Text('图片格式'),
+                  subtitle: Text(
+                    '${_settings.imageFormat.label} · '
+                    '${_settings.imageFormat.description}\n'
+                    '目前仅对小红书图片生效',
+                  ),
+                  isThreeLine: true,
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _pickImageFormat,
+                ),
+              ),
+              _spot(
+                MineItem.clipboard,
+                SwitchListTile(
+                  title: const Text('自动检测剪贴板'),
+                  value: _settings.autoClipboard,
+                  onChanged: (v) async {
+                    setState(() => _settings.autoClipboard = v);
+                    await _saveSettings();
+                  },
+                ),
+              ),
+              _spot(
+                MineItem.albumName,
                 ListTile(
                   title: const Text('相册名称'),
                   subtitle: Text(_settings.effectiveAlbumNames.join(' / ')),
@@ -1062,31 +1280,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     },
                   ),
                 ),
-                ListTile(
-                  title: const Text('文件名格式'),
-                  subtitle: const Text('帖子ID_序号.扩展名'),
-                ),
-                ListTile(
-                  key: const ValueKey('image_format_setting'),
-                  title: const Text('图片格式'),
-                  subtitle: Text(
-                    '${_settings.imageFormat.label} · '
-                    '${_settings.imageFormat.description}\n'
-                    '目前仅对小红书图片生效',
-                  ),
-                  isThreeLine: true,
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: _pickImageFormat,
-                ),
-                SwitchListTile(
-                  title: const Text('保存来源信息（图片和视频）'),
-                  subtitle: const Text('下载的图片和视频中会记录来源链接、作者和标题，方便以后整理和溯源'),
-                  value: _settings.saveProvenanceInImages,
-                  onChanged: (v) async {
-                    setState(() => _settings.saveProvenanceInImages = v);
-                    await _saveSettings();
-                  },
-                ),
+              ),
+              _spot(
+                MineItem.captionTxt,
                 SwitchListTile(
                   title: const Text('同时保存文案为 txt'),
                   value: _settings.saveCaptionTxt,
@@ -1095,51 +1291,53 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     await _saveSettings();
                   },
                 ),
-                SwitchListTile(
-                  title: const Text('自动检测剪贴板'),
-                  value: _settings.autoClipboard,
-                  onChanged: (v) async {
-                    setState(() => _settings.autoClipboard = v);
-                    await _saveSettings();
-                  },
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
-          const _GroupTitle('快捷入口'),
-          Card(
-            child: Column(
-              children: [
-                SwitchListTile(
-                  title: const Text('悬浮球'),
-                  subtitle: Text(
-                    _settings.bubbleEnabled
-                        ? '已开启，可拖动吸附到屏幕边缘'
-                        : '复制链接后点气泡即可后台下载',
-                  ),
-                  value: _settings.bubbleEnabled,
-                  onChanged: _toggleBubble,
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Text(
-                    '点气泡后，长按“全部下载”可以先选标签再下载。',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Theme.of(context).colorScheme.outline,
+        ),
+        _GroupTitle(MineSection.shortcuts.title),
+        Card(
+          child: Column(
+            children: [
+              _spot(
+                MineItem.bubble,
+                Column(
+                  children: [
+                    SwitchListTile(
+                      title: const Text('悬浮球'),
+                      subtitle: Text(
+                        _settings.bubbleEnabled
+                            ? '已开启，可拖动吸附到屏幕边缘'
+                            : '复制链接后点气泡即可后台下载',
+                      ),
+                      value: _settings.bubbleEnabled,
+                      onChanged: _toggleBubble,
                     ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Text(
-                    '部分手机（如 MIUI）需在系统设置中允许 EasySave 自启动，重启手机后悬浮球才会自动出现；否则打开一次 EasySave 即可恢复。',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Theme.of(context).colorScheme.outline,
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                      child: Text(
+                        '点气泡后，长按“全部下载”可以先选标签再下载。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.outline,
+                        ),
+                      ),
                     ),
-                  ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                      child: Text(
+                        '部分手机（如 MIUI）需在系统设置中允许 EasySave 自启动，重启手机后悬浮球才会自动出现；否则打开一次 EasySave 即可恢复。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.outline,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              _spot(
+                MineItem.bubbleHide,
                 SwitchListTile(
                   title: const Text('闲置时贴边隐藏'),
                   subtitle: Text(
@@ -1156,6 +1354,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         }
                       : null,
                 ),
+              ),
+              _spot(
+                MineItem.bubblePreview,
                 SwitchListTile(
                   title: const Text('大图预览常驻'),
                   subtitle: Text(
@@ -1171,6 +1372,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         }
                       : null,
                 ),
+              ),
+              _spot(
+                MineItem.backgroundToast,
                 SwitchListTile(
                   title: const Text('后台下载结果提示'),
                   subtitle: const Text('用 Toast 显示准备、开始、结果'),
@@ -1180,34 +1384,37 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     await _saveSettings();
                   },
                 ),
+              ),
+              _spot(
+                MineItem.controlTile,
                 ListTile(
                   title: const Text('添加到控制中心'),
                   subtitle: const Text('复制链接后点磁贴即可后台下载'),
                   onTap: _addTileToControlCenter,
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-          const _GroupTitle('其他'),
-          Card(
-            child: Column(
-              children: [
+        ),
+        _GroupTitle(MineSection.library.title),
+        Card(
+          child: Column(
+            children: [
+              _spot(
+                MineItem.tags,
                 ListTile(
-                  key: const Key('mine_cloud_backup_entry'),
-                  leading: const CloudPhotoBackupIcon(),
-                  title: const Text('云备份与释放'),
-                  subtitle: const Text('自动备份到 Google Drive'),
+                  leading: const Icon(Icons.label_outline),
+                  title: const Text('标签管理'),
+                  subtitle: Text('$_tagCount 个标签'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () async {
-                    await Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const CloudBackupPage(),
-                      ),
-                    );
-                    await _load();
+                    await TagManagementPage.open(context);
+                    if (mounted) await _loadTagCount();
                   },
                 ),
-                AutoFreeSummaryTile(active: widget.isActive),
+              ),
+              _spot(
+                MineItem.localBackup,
                 ListTile(
                   leading: const Icon(Icons.import_export),
                   title: const Text('本地备份与恢复'),
@@ -1217,59 +1424,104 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         : '导出备份文件，或从文件恢复',
                   ),
                   trailing: const Icon(Icons.chevron_right),
-                  onTap: () async {
-                    await Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const BackupRestorePage(),
-                      ),
-                    );
-                    await _load();
-                  },
+                  onTap: _openLocalBackup,
                 ),
-                ListTile(
-                  title: const Text('从相册重建历史'),
-                  subtitle: const Text('扫描相册中的图片，读取来源信息'),
-                  onTap: _rebuildHistory,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Column(
+            children: [
+              ListTile(
+                key: const Key('mine_advanced'),
+                title: Text(MineSection.advanced.title),
+                subtitle: const Text('来源信息、重建历史、缓存、日志'),
+                trailing: Icon(
+                  _advancedOpen ? Icons.expand_less : Icons.expand_more,
                 ),
-                ListTile(
-                  title: const Text('为旧文件补写来源信息'),
-                  subtitle: const Text('为已保存但没有来源信息的文件写入元数据'),
-                  onTap: _backfillMetadata,
-                ),
-                ListTile(
-                  title: const Text('存储占用明细'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const StorageUsagePage()),
+                onTap: () => setState(() => _advancedOpen = !_advancedOpen),
+              ),
+              if (_advancedOpen) ...[
+                const _SubTitle('来源信息与历史'),
+                _spot(
+                  MineItem.provenance,
+                  SwitchListTile(
+                    title: const Text('保存来源信息（图片和视频）'),
+                    subtitle: const Text('下载的图片和视频中会记录来源链接、作者和标题，方便以后整理和溯源'),
+                    value: _settings.saveProvenanceInImages,
+                    onChanged: (v) async {
+                      setState(() => _settings.saveProvenanceInImages = v);
+                      await _saveSettings();
+                    },
                   ),
                 ),
-                ListTile(title: const Text('清除缓存'), onTap: _clearCache),
-                ListTile(
-                  title: const Text('清除视频播放缓存'),
-                  subtitle: Text(_playbackBytes == null
-                      ? '上限 128 MiB'
-                      : '已用 ${_formatBytes(_playbackBytes!)} · 上限 128 MiB'),
-                  onTap: () => _refreshPlaybackCache(clear: true),
+                _spot(
+                  MineItem.fileName,
+                  ListTile(
+                    title: const Text('文件名格式'),
+                    subtitle: const Text('帖子ID_序号.扩展名'),
+                  ),
                 ),
-                ListTile(
-                  title: const Text('导出日志'),
-                  subtitle: const Text('调试用：把脱敏后的运行日志复制到可读取目录'),
-                  onTap: _exportLog,
+                _spot(
+                  MineItem.rebuildHistory,
+                  ListTile(
+                    title: const Text('从相册重建历史'),
+                    subtitle: const Text('扫描相册中的图片，读取来源信息'),
+                    onTap: _rebuildHistory,
+                  ),
                 ),
-                ListTile(
-                  key: const Key('failure_logs_entry'),
-                  title: const Text('下载失败日志'),
-                  subtitle: const Text('下载批次失败时自动保存的脱敏日志，可查看与导出'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => openFailureLogs(context),
+                _spot(
+                  MineItem.backfill,
+                  ListTile(
+                    title: const Text('为旧文件补写来源信息'),
+                    subtitle: const Text('为已保存但没有来源信息的文件写入元数据'),
+                    onTap: _backfillMetadata,
+                  ),
                 ),
-                ListTile(title: const Text('清空日志'), onTap: _clearLog),
-                // Developer switch for the failure-snapshot path (v1.11 batch
-                // 2, moved into 开发者选项 in batch 4): the next download batch
-                // fails its first file on purpose, once, so a real device can
-                // produce a snapshot on demand. The flag is persisted, so the
-                // engine that starts the download (main UI, bubble or share)
-                // sees it too.
+                const _SubTitle('缓存'),
+                _spot(
+                  MineItem.clearCache,
+                  ListTile(title: const Text('清除缓存'), onTap: _clearCache),
+                ),
+                _spot(
+                  MineItem.clearPlayback,
+                  ListTile(
+                    title: const Text('清除视频播放缓存'),
+                    subtitle: Text(
+                      _playbackBytes == null
+                          ? '上限 128 MiB'
+                          : '已用 ${_formatBytes(_playbackBytes!)} · 上限 128 MiB',
+                    ),
+                    onTap: () => _refreshPlaybackCache(clear: true),
+                  ),
+                ),
+                const _SubTitle('日志'),
+                _spot(
+                  MineItem.failureLogs,
+                  ListTile(
+                    key: const Key('failure_logs_entry'),
+                    title: const Text('下载失败日志'),
+                    subtitle: const Text('下载批次失败时自动保存的脱敏日志，可查看与导出'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => openFailureLogs(context),
+                  ),
+                ),
+                _spot(
+                  MineItem.clearLog,
+                  ListTile(title: const Text('清空日志'), onTap: _clearLog),
+                ),
+              ],
+            ],
+          ),
+        ),
+        _GroupTitle(MineSection.about.title),
+        Card(
+          child: Column(
+            children: [
+              _spot(
+                MineItem.version,
                 ListTile(
                   key: const Key('version_entry'),
                   title: const Text('版本号'),
@@ -1280,6 +1532,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                   ),
                   onTap: _onVersionTap,
                 ),
+              ),
+              _spot(
+                MineItem.parserVersion,
                 ListTile(
                   title: const Text('解析器版本'),
                   subtitle: Text(
@@ -1305,20 +1560,31 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     },
                   ),
                 ),
-              ],
-            ),
+              ),
+              _spot(
+                MineItem.exportLog,
+                ListTile(
+                  title: const Text('导出日志'),
+                  subtitle: const Text('调试用：把脱敏后的运行日志复制到可读取目录'),
+                  onTap: _exportLog,
+                ),
+              ),
+            ],
           ),
-          if (_settings.developerOptionsVisible) ...[
-            const _GroupTitle('开发者选项'),
-            Card(
-              child: Column(
-                children: [
-                  ListTile(
-                    title: const Text('开发者选项'),
-                    subtitle: const Text('连点版本号七次可隐藏此分组'),
-                    dense: true,
-                  ),
-                  if (showParserCheckEntry(_version))
+        ),
+        if (_settings.developerOptionsVisible) ...[
+          _GroupTitle(MineSection.developer.title),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  title: const Text('开发者选项'),
+                  subtitle: const Text('连点版本号七次可隐藏此分组'),
+                  dense: true,
+                ),
+                if (showParserCheckEntry(_version))
+                  _spot(
+                    MineItem.parserCheck,
                     ListTile(
                       key: const Key('dev_parser_check'),
                       title: const Text('立即检查解析器更新'),
@@ -1326,19 +1592,28 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       enabled: !_checkingParser,
                       onTap: _checkParserNow,
                     ),
-                  if (showParserCheckEntry(_version)) ...[
+                  ),
+                if (showParserCheckEntry(_version)) ...[
+                  _spot(
+                    MineItem.autoFreeRun,
                     ListTile(
                       key: const Key('dev_auto_free_run'),
                       title: const Text('立即运行后台检查'),
                       subtitle: const Text('自动释放提醒：跳过调度和冷却，仅开发包可见'),
                       onTap: () => _runAutoFree(simulateLow: false),
                     ),
+                  ),
+                  _spot(
+                    MineItem.autoFreeLow,
                     ListTile(
                       key: const Key('dev_auto_free_low'),
                       title: const Text('模拟低空间触发'),
                       subtitle: const Text('自动释放提醒：假定空间不足，遵守 24 小时冷却，仅开发包可见'),
                       onTap: () => _runAutoFree(simulateLow: true),
                     ),
+                  ),
+                  _spot(
+                    MineItem.revisionScan,
                     ListTile(
                       key: const Key('dev_revision_scan'),
                       title: const Text('检查云端文件历史版本'),
@@ -1346,7 +1621,10 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       enabled: _revisionScan != _scanningRevisions,
                       onTap: _scanRevisions,
                     ),
-                  ],
+                  ),
+                ],
+                _spot(
+                  MineItem.frameTiming,
                   SwitchListTile(
                     title: const Text('记录帧耗时'),
                     value: _settings.recordFrameTiming,
@@ -1356,7 +1634,10 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       await _saveSettings();
                     },
                   ),
-                  if (_settings.recordFrameTiming)
+                ),
+                if (_settings.recordFrameTiming)
+                  _spot(
+                    MineItem.rasterProbe,
                     ListTile(
                       key: const Key('dev_raster_probe'),
                       title: const Text('光栅化对照'),
@@ -1372,6 +1653,12 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         if (mounted) setState(() {});
                       },
                     ),
+                  ),
+                    // The next download batch fails its first file on purpose,
+                    // once, so that a phone can produce a failure snapshot. The
+                    // flag is stored, so every engine that starts one sees it.
+                _spot(
+                  MineItem.simulateFailure,
                   SwitchListTile(
                     key: const Key('simulate_download_failure'),
                     title: const Text('下一次下载模拟失败'),
@@ -1389,6 +1676,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       setState(() {});
                     },
                   ),
+                ),
+                _spot(
+                  MineItem.manualResume,
                   SwitchListTile(
                     key: const Key('manual_resume_only_on_disconnect'),
                     title: const Text('断网不自动续传（停在「点继续」）'),
@@ -1398,10 +1688,15 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     ),
                     value: _settings.manualResumeOnlyOnDisconnect,
                     onChanged: (on) async {
-                      setState(() => _settings.manualResumeOnlyOnDisconnect = on);
+                      setState(
+                        () => _settings.manualResumeOnlyOnDisconnect = on,
+                      );
                       await _saveSettings();
                     },
                   ),
+                ),
+                _spot(
+                  MineItem.legacyPipeline,
                   SwitchListTile(
                     key: const Key('use_new_transfer_pipeline_switch'),
                     title: const Text('使用旧下载链路（回退用）'),
@@ -1410,13 +1705,14 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                     ),
                     value: _settings.useLegacyPipeline,
                     onChanged: (useLegacy) async {
-                      setState(
-                        () => _settings.useLegacyPipeline = useLegacy,
-                      );
+                      setState(() => _settings.useLegacyPipeline = useLegacy);
                       await _saveSettings();
                     },
                   ),
-                  // build 105: three cloud-backup badge designs, switched live.
+                ),
+                // build 105: three cloud-backup badge designs, switched live.
+                _spot(
+                  MineItem.badgeStyle,
                   ListTile(
                     key: const Key('backup_badge_style_tile'),
                     title: const Text('备份角标样式'),
@@ -1424,13 +1720,11 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
-                          switch (_settings.backupBadgeStyle) {
-                            BadgeStyle.a => 'A · 白云 + 彩色符号',
-                            BadgeStyle.b => 'B · 整朵云着色（默认）',
-                            BadgeStyle.c => 'C · 实心圆标',
-                          },
-                        ),
+                        Text(switch (_settings.backupBadgeStyle) {
+                          BadgeStyle.a => 'A · 白云 + 彩色符号',
+                          BadgeStyle.b => 'B · 整朵云着色（默认）',
+                          BadgeStyle.c => 'C · 实心圆标',
+                        }),
                         const SizedBox(height: 6),
                         const Wrap(
                           spacing: 6,
@@ -1438,7 +1732,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                           children: [
                             DriveBackupBadge(state: DriveBackupState.done),
                             DriveBackupBadge(state: DriveBackupState.uploading),
-                            DriveBackupBadge(state: DriveBackupState.cloudMissing),
+                            DriveBackupBadge(
+                              state: DriveBackupState.cloudMissing,
+                            ),
                             DriveBackupBadge(state: DriveBackupState.cloudOnly),
                             DriveBackupBadge(state: DriveBackupState.restoring),
                           ],
@@ -1466,17 +1762,27 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       },
                     ),
                   ),
+                ),
+                _spot(
+                  MineItem.selectionBar,
                   ListTile(
                     key: const Key('selection_bar_style_tile'),
                     title: const Text('多选操作栏方案'),
-                    subtitle: Text(selectionBarStyleTitle(_settings.selectionBarStyle)),
+                    subtitle: Text(
+                      selectionBarStyleTitle(_settings.selectionBarStyle),
+                    ),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: _pickSelectionBarStyle,
                   ),
+                ),
+                _spot(
+                  MineItem.transferCheck,
                   ListTile(
                     key: const Key('transfer_service_self_check'),
                     title: const Text('传输服务自检'),
-                    subtitle: const Text('入队 3 个 FakeWorker 任务并实时查看 [XFER] 转移日志'),
+                    subtitle: const Text(
+                      '入队 3 个 FakeWorker 任务并实时查看 [XFER] 转移日志',
+                    ),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () {
                       Navigator.of(context).push(
@@ -1486,10 +1792,15 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       );
                     },
                   ),
+                ),
+                _spot(
+                  MineItem.transferTest,
                   ListTile(
                     key: const Key('transfer_new_pipeline_test'),
                     title: const Text('新链路下载测试'),
-                    subtitle: const Text('使用 OkHttp 与续传协议下载小红书或 IG 媒体到 transfers/'),
+                    subtitle: const Text(
+                      '使用 OkHttp 与续传协议下载小红书或 IG 媒体到 transfers/',
+                    ),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () {
                       Navigator.of(context).push(
@@ -1499,6 +1810,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                       );
                     },
                   ),
+                ),
+                _spot(
+                  MineItem.restoreDryRun,
                   ListTile(
                     key: const Key('restore_dryrun_tile'),
                     title: const Text('恢复预演（只读）'),
@@ -1516,27 +1830,30 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         : const Icon(Icons.play_arrow_outlined),
                     onTap: _runningRestoreDryRun ? null : _runRestoreDryRun,
                   ),
-                  if (_restoreDryRunError != null)
-                    Padding(
-                      key: const Key('restore_dryrun_error'),
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          _restoreDryRunError!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                            fontSize: 12,
-                          ),
+                ),
+                if (_restoreDryRunError != null)
+                  Padding(
+                    key: const Key('restore_dryrun_error'),
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        _restoreDryRunError!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                          fontSize: 12,
                         ),
                       ),
                     ),
-                  if (_restoreDryRunResult != null)
-                    _RestoreDryRunStatsPanel(
-                      key: const Key('restore_dryrun_stats'),
-                      result: _restoreDryRunResult!,
-                      formatBytes: _formatBytes,
-                    ),
+                  ),
+                if (_restoreDryRunResult != null)
+                  _RestoreDryRunStatsPanel(
+                    key: const Key('restore_dryrun_stats'),
+                    result: _restoreDryRunResult!,
+                    formatBytes: _formatBytes,
+                  ),
+                _spot(
+                  MineItem.restoreShadow,
                   ListTile(
                     key: const Key('restore_shadow_button'),
                     leading: const Icon(Icons.layers_outlined),
@@ -1555,34 +1872,34 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
                         : const Icon(Icons.play_arrow_outlined),
                     onTap: _runningShadowRestore ? null : _runShadowRestore,
                   ),
-                  if (_shadowRestoreError != null)
-                    Padding(
-                      key: const Key('restore_shadow_error'),
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          _shadowRestoreError!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                            fontSize: 12,
-                          ),
+                ),
+                if (_shadowRestoreError != null)
+                  Padding(
+                    key: const Key('restore_shadow_error'),
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        _shadowRestoreError!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                          fontSize: 12,
                         ),
                       ),
                     ),
-                  if (_shadowRestoreReport != null)
-                    _ShadowRestoreDiffPanel(
-                      key: const Key('restore_shadow_stats'),
-                      report: _shadowRestoreReport!,
-                    ),
-                ],
-              ),
+                  ),
+                if (_shadowRestoreReport != null)
+                  _ShadowRestoreDiffPanel(
+                    key: const Key('restore_shadow_stats'),
+                    report: _shadowRestoreReport!,
+                  ),
+              ],
             ),
-          ],
+          ),
         ],
-      ),
-    );
-  }
+      ],
+    ),
+  );
 
   Future<void> _runRestoreDryRun() async {
     setState(() {
@@ -1722,7 +2039,9 @@ class _RestoreDryRunStatsPanel extends StatelessWidget {
         width: double.infinity,
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          color: theme.colorScheme.surfaceContainerHighest.withValues(
+            alpha: 0.45,
+          ),
           borderRadius: BorderRadius.circular(12),
         ),
         child: Column(
@@ -1823,7 +2142,9 @@ class _ShadowRestoreDiffPanel extends StatelessWidget {
         width: double.infinity,
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          color: theme.colorScheme.surfaceContainerHighest.withValues(
+            alpha: 0.45,
+          ),
           borderRadius: BorderRadius.circular(12),
         ),
         child: Column(
@@ -1908,4 +2229,25 @@ class _GroupTitle extends StatelessWidget {
       ),
     );
   }
+}
+
+class _SubTitle extends StatelessWidget {
+  const _SubTitle(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: AlignmentDirectional.centerStart,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 12,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+    ),
+  );
 }

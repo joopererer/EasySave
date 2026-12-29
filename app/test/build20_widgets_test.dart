@@ -65,6 +65,14 @@ void main() {
       );
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
+        find.byKey(const Key('mine_advanced')),
+        400,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('mine_advanced')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
         find.text('清空日志'),
         400,
         scrollable: find.byType(Scrollable).first,

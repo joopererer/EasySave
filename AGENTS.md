@@ -8,7 +8,7 @@
 - 禁止读取剪贴板，禁止读取其他 Agent / IDE 的会话记录目录
   （brains、transcripts 等），禁止扫描仓库外的磁盘目录。
   找不到需要的文档时停下来问我，不要全盘搜索。
-- 磁盘空间不足时停下报告，由 James 清理；不得压缩、移动、删除或修改仓库内外任何文件的属性（本任务临时目录 `D:\dev-cache\tmp\<task>\` 内自己生成的文件除外）
+- 磁盘剩余低于 5 GB 时停下报告，不得启动门禁或构建，由 James 清理；不得压缩、移动、删除或修改仓库内外任何文件的属性（本任务临时目录 `D:\dev-cache\tmp\<task>\` 内自己生成的文件除外）
 
 ## Validation Gates
 
@@ -30,6 +30,8 @@
   `D:\dev-cache\gradle` 下同版本的所有守护进程，门禁期间不要用这个目录跑其他构建。
   门禁之外自己启动的构建，结束后也要执行 `gradlew --stop`，不要强制结束进程。
 - `summary.txt` 在每轮开始和结束时记录可用内存 `free_memory_gb`。
+- 同一个项目里不要同时运行两个 `flutter test` 进程。两个进程都要复制 `sqlite3.dll`，
+  后一个会报 `PathExistsException` 并崩溃，没有测试结果。
 - 不要擅自修改门禁规则或超时上限，先报告。
 
 ## Git Commit Rules

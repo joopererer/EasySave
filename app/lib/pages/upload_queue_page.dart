@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
+import '../services/queue_log.dart';
 import '../services/history_io.dart' show RefreshCoalescer;
 import '../widgets/drive_backup_badge.dart';
 import '../widgets/transfer_queue.dart';
@@ -52,7 +53,7 @@ int _bucketOrder(DriveBackupState state) {
 /// Groups [jobs] by post (`platform:postId`) and sorts groups into:
 /// in-progress -> queued -> waiting -> failed -> completed (latest 50).
 ({List<UploadPostGroup> activeGroups, List<UploadPostGroup> completedGroups})
-    groupAndSortUploadJobs(List<DriveUploadJobStatus> jobs) {
+groupAndSortUploadJobs(List<DriveUploadJobStatus> jobs) {
   final grouped = <String, List<DriveUploadJobStatus>>{};
   for (final job in jobs) {
     if (job.state == DriveBackupState.cancelled) continue;
@@ -66,18 +67,20 @@ int _bucketOrder(DriveBackupState state) {
   final completed = <UploadPostGroup>[];
 
   for (final entry in grouped.entries) {
-    final list = entry.value..sort((a, b) => a.itemIndex.compareTo(b.itemIndex));
+    final list = entry.value
+      ..sort((a, b) => a.itemIndex.compareTo(b.itemIndex));
     final first = list.first;
     final states = list.map((j) => j.state);
     final worst = DriveBackupCoordinator.aggregateStates(states);
     final differs = list.any((job) => job.differsFromCloud);
     final effectiveWorst =
-        differs && (worst == DriveBackupState.none || worst == DriveBackupState.done)
+        differs &&
+            (worst == DriveBackupState.none || worst == DriveBackupState.done)
         ? DriveBackupState.skipped
         : worst == DriveBackupState.none
         ? (list.any((j) => j.state == DriveBackupState.done)
-            ? DriveBackupState.done
-            : list.first.state)
+              ? DriveBackupState.done
+              : list.first.state)
         : worst;
     final group = UploadPostGroup(
       platform: first.platform,
@@ -93,23 +96,30 @@ int _bucketOrder(DriveBackupState state) {
   }
 
   active.sort((a, b) {
-    final cmp = _bucketOrder(a.worstState).compareTo(_bucketOrder(b.worstState));
+    final cmp = _bucketOrder(
+      a.worstState,
+    ).compareTo(_bucketOrder(b.worstState));
     if (cmp != 0) return cmp;
-    final aTs = a.jobs.map((j) => j.downloadedAt).fold(0, (p, c) => c > p ? c : p);
-    final bTs = b.jobs.map((j) => j.downloadedAt).fold(0, (p, c) => c > p ? c : p);
+    final aTs = a.jobs
+        .map((j) => j.downloadedAt)
+        .fold(0, (p, c) => c > p ? c : p);
+    final bTs = b.jobs
+        .map((j) => j.downloadedAt)
+        .fold(0, (p, c) => c > p ? c : p);
     return bTs.compareTo(aTs);
   });
 
   completed.sort((a, b) {
-    final aTs = a.jobs.map((j) => j.downloadedAt).fold(0, (p, c) => c > p ? c : p);
-    final bTs = b.jobs.map((j) => j.downloadedAt).fold(0, (p, c) => c > p ? c : p);
+    final aTs = a.jobs
+        .map((j) => j.downloadedAt)
+        .fold(0, (p, c) => c > p ? c : p);
+    final bTs = b.jobs
+        .map((j) => j.downloadedAt)
+        .fold(0, (p, c) => c > p ? c : p);
     return bTs.compareTo(aTs);
   });
 
-  return (
-    activeGroups: active,
-    completedGroups: completed.take(50).toList(),
-  );
+  return (activeGroups: active, completedGroups: completed.take(50).toList());
 }
 
 abstract class UploadQueueGateway {
@@ -124,23 +134,30 @@ abstract class UploadQueueGateway {
   Future<int> retryAllFailed();
   Future<void> removeAllFailed();
   Future<int> clearCompleted();
-  Future<Map<String, dynamic>> rebackupMissing({required String platform, String? postId});
+  Future<Map<String, dynamic>> rebackupMissing({
+    required String platform,
+    String? postId,
+  });
 }
 
 class DefaultUploadQueueGateway implements UploadQueueGateway {
   const DefaultUploadQueueGateway();
 
   @override
-  Future<List<DriveUploadJobStatus>> snapshot() => DriveUploadService.snapshot();
+  Future<List<DriveUploadJobStatus>> snapshot() =>
+      DriveUploadService.snapshot();
 
   @override
-  Future<DriveQueueStatus> getQueueStatus() => DriveUploadService.getQueueStatus();
+  Future<DriveQueueStatus> getQueueStatus() =>
+      DriveUploadService.getQueueStatus();
 
   @override
-  Stream<DriveUploadEvent> get progressEvents => DriveBackupCoordinator.instance.progressEvents;
+  Stream<DriveUploadEvent> get progressEvents =>
+      DriveBackupCoordinator.instance.progressEvents;
 
   @override
-  Future<void> pauseQueue(String reason) => DriveUploadService.pauseQueue(reason);
+  Future<void> pauseQueue(String reason) =>
+      DriveUploadService.pauseQueue(reason);
 
   @override
   Future<void> resumeQueue() => DriveUploadService.resumeQueue();
@@ -164,8 +181,10 @@ class DefaultUploadQueueGateway implements UploadQueueGateway {
   Future<int> clearCompleted() => DriveUploadService.clearCompleted();
 
   @override
-  Future<Map<String, dynamic>> rebackupMissing({required String platform, String? postId}) =>
-      DriveUploadService.rebackupMissing(platform: platform, postId: postId);
+  Future<Map<String, dynamic>> rebackupMissing({
+    required String platform,
+    String? postId,
+  }) => DriveUploadService.rebackupMissing(platform: platform, postId: postId);
 }
 
 class UploadQueuePage extends StatefulWidget {
@@ -307,6 +326,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
 
   Future<void> _rebackupGroup(UploadPostGroup group) async {
     Map<String, dynamic> res;
+    var failed = false;
     try {
       res = await widget.gateway.rebackupMissing(
         platform: group.platform,
@@ -314,22 +334,55 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
       );
     } catch (_) {
       res = const <String, dynamic>{};
+      failed = true;
     }
-    await _load();
-    if (!mounted) return;
     final enqueued = (res['enqueued'] as num?)?.toInt() ?? 0;
     final targets = (res['targets'] as num?)?.toInt() ?? 0;
+    QueueLog.upload.write(
+      QueueOp.rebackup.name,
+      failed
+          ? 'failed'
+          : enqueued > 0
+          ? 'ok'
+          : targets == 0
+          ? 'nothing'
+          : 'not_found',
+    );
+    await _load();
+    if (!mounted) return;
     final message = enqueued > 0
         ? '已重新加入备份队列（$enqueued 个文件）'
         : (targets == 0 ? '没有需要补传的文件' : '本机和云端都没有这个文件');
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// Does [action] and logs how it ended: whatever it answers, or `ok`.
+  Future<void> _logged(String name, Future<String?> Function() action) async {
+    var result = 'failed';
+    try {
+      result = await action() ?? 'ok';
+    } finally {
+      QueueLog.upload.write(name, result);
+    }
+    await _load();
   }
 
   Future<void> _onAction(QueueOp op, String groupKey, String? fileId) async {
     final group = _groups[groupKey];
-    if (group == null) return;
+    if (group == null) return QueueLog.upload.write(op.name, 'not_found');
     if (op == QueueOp.rebackup) return _rebackupGroup(group);
+    await _logged(op.name, () => _apply(op, group, fileId));
+  }
+
+  Future<String?> _apply(
+    QueueOp op,
+    UploadPostGroup group,
+    String? fileId,
+  ) async {
     final gateway = widget.gateway;
+    var done = false;
     for (final job in [...group.jobs]) {
       if (fileId != null && job.assetId != fileId) continue;
       final state = job.state;
@@ -343,9 +396,11 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
                 state == DriveBackupState.cloudMissing:
           await gateway.cancel(job.assetId);
         default:
+          continue;
       }
+      done = true;
     }
-    await _load();
+    return done ? null : 'not_found';
   }
 
   // ------------------------------------------------------------ what is shown
@@ -371,9 +426,13 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     };
     final progress = media.isEmpty
         ? null
-        : media.fold(0.0, (sum, job) => sum + (complete(job) ? 1 : _ratio(job))) /
+        : media.fold(
+                0.0,
+                (sum, job) => sum + (complete(job) ? 1 : _ratio(job)),
+              ) /
               media.length;
-    final differs = section == QueueSection.done &&
+    final differs =
+        section == QueueSection.done &&
         group.jobs.any((job) => job.differsFromCloud);
 
     // The states of the section decide the label, not those of other files.
@@ -549,7 +608,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
 
   Widget _menu(_UploadSummary summary) => PopupMenuButton<String>(
     tooltip: '上传队列操作',
-    onSelected: (action) async {
+    onSelected: (action) => _logged(action, () async {
       switch (action) {
         case 'cancel_all':
           await widget.gateway.cancelAllQueued();
@@ -560,8 +619,8 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
         case 'clear_completed':
           await widget.gateway.clearCompleted();
       }
-      await _load();
-    },
+      return null;
+    }),
     itemBuilder: (_) => [
       if (summary.unfinished)
         const PopupMenuItem(value: 'cancel_all', child: Text('取消全部排队')),
@@ -587,10 +646,10 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           _ => '队列已暂停',
         }),
         trailing: TextButton(
-          onPressed: () async {
+          onPressed: () => _logged('resume_all', () async {
             await widget.gateway.resumeQueue();
-            await _load();
-          },
+            return null;
+          }),
           child: const Text('恢复'),
         ),
       ),
@@ -610,14 +669,15 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
               children: [
                 if (summary.unfinished)
                   TextButton(
-                    onPressed: () async {
-                      if (paused) {
-                        await widget.gateway.resumeQueue();
-                      } else {
-                        await widget.gateway.pauseQueue('user');
-                      }
-                      await _load();
-                    },
+                    onPressed: () =>
+                        _logged(paused ? 'resume_all' : 'pause_all', () async {
+                          if (paused) {
+                            await widget.gateway.resumeQueue();
+                          } else {
+                            await widget.gateway.pauseQueue('user');
+                          }
+                          return null;
+                        }),
                     child: Text(paused ? '全部继续' : '全部暂停'),
                   ),
                 _menu(summary),
@@ -642,6 +702,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
               ),
               Expanded(
                 child: TransferQueueView(
+                  queue: QueueLog.upload,
                   controller: _queue,
                   emptyText: '暂无上传任务',
                   onAction: (op, group, file) =>

@@ -19,6 +19,7 @@ import '../services/parse_service.dart';
 import '../services/settings.dart';
 import '../services/transfer_client.dart';
 import '../services/unfinished_downloads.dart';
+import '../services/queue_log.dart';
 import '../widgets/transfer_queue.dart';
 
 /// Media items of a batch, decoded from its stored `itemsJson`; used to show
@@ -125,9 +126,8 @@ class _Post {
 
   Iterable<DownloadBatch> get openBatches =>
       batches.where((batch) => !batch.isTerminal);
-  Iterable<TransferJobSnapshot> get openRestores => restores.where(
-    (job) => _Entry.task(job).unfinished,
-  );
+  Iterable<TransferJobSnapshot> get openRestores =>
+      restores.where((job) => _Entry.task(job).unfinished);
 
   bool get unfinished =>
       openBatches.isNotEmpty || openRestores.isNotEmpty || detached.isNotEmpty;
@@ -221,8 +221,7 @@ downloadFileStatus(DownloadJob job, {bool stalled = false}) {
     DownloadStatusKind.userPaused => QueueSection.waiting,
     // These two go on by themselves.
     DownloadStatusKind.interrupted
-        when status.label.startsWith('自动重试') ||
-            status.label.contains('等待网络') =>
+        when status.label.startsWith('自动重试') || status.label.contains('等待网络') =>
       QueueSection.waiting,
     DownloadStatusKind.interrupted ||
     DownloadStatusKind.storageFull ||
@@ -377,10 +376,11 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     final ids = {for (final batch in _batches) batch.batchId};
     _items.removeWhere((id, _) => !ids.contains(id));
     // Newest first; the key decides between posts of the same time.
-    final order = posts.values.toList()..sort((a, b) {
-      final byTime = b.startedAt.compareTo(a.startedAt);
-      return byTime != 0 ? byTime : a.key.compareTo(b.key);
-    });
+    final order = posts.values.toList()
+      ..sort((a, b) {
+        final byTime = b.startedAt.compareTo(a.startedAt);
+        return byTime != 0 ? byTime : a.key.compareTo(b.key);
+      });
     _posts = posts;
     _queue.update([for (final post in order) _view(post)]);
   }
@@ -398,9 +398,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
   QueueGroupView _view(_Post post) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final record = _records[(platform: post.platform, postId: post.postId)];
-    final covers = [
-      for (final batch in post.batches) ..._itemsOf(batch),
-    ];
+    final covers = [for (final batch in post.batches) ..._itemsOf(batch)];
     final shown = [
       for (final entry in post.files) (entry, _fileView(entry, covers, now)),
     ];
@@ -420,8 +418,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     final section = QueueSection.of(shown.map((file) => file.$2.section));
     final progress = counted.isEmpty
         ? 0.0
-        : counted.fold(0.0, (sum, entry) => sum + entry.ratio) /
-              counted.length;
+        : counted.fold(0.0, (sum, entry) => sum + entry.ratio) / counted.length;
     final parked = {for (final task in _downloads.paused) task.jobId: task};
     final checkpoints = <TransferJobSnapshot>{
       ...post.detached,
@@ -578,11 +575,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     final again = post.detached.any(_canDownloadAgain);
     return [
       if (resume)
-        queueAction(
-          QueueOp.resume,
-          '继续下载',
-          label: storageFull ? '清理后继续' : '继续',
-        )
+        queueAction(QueueOp.resume, '继续下载', label: storageFull ? '清理后继续' : '继续')
       else if (pausable)
         queueAction(QueueOp.pause, '暂停下载'),
       if (_retryable(post).isNotEmpty) queueAction(QueueOp.retry, '重试'),
@@ -608,8 +601,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
   /// The failed files a retry can help.
   List<_Entry> _retryable(_Post post) => [
     for (final entry in post.files)
-      if (entry.failed &&
-          !(entry.isRestore && _hasMissingMember(entry.task!)))
+      if (entry.failed && !(entry.isRestore && _hasMissingMember(entry.task!)))
         entry,
   ];
 
@@ -625,10 +617,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     return QueueFileView(
       id: entry.fileId,
       title: [
-        if (index > 0)
-          '第 $index 项'
-        else
-          fallback.isEmpty ? '文件' : fallback,
+        if (index > 0) '第 $index 项' else fallback.isEmpty ? '文件' : fallback,
         if (isLive) entry.isImage ? '实况图片' : '实况视频',
       ].join(' · '),
       status: status != null
@@ -731,6 +720,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
   }
 
   Future<void> _clearTerminal({required bool failed}) => _run(
+    failed ? 'remove_failed' : 'clear_completed',
     () => _hide(
       batches: [
         for (final batch in _batches)
@@ -743,11 +733,14 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     ),
   );
 
-  Future<void> _run(Future<void> Function() action) async {
-    if (_busy) return;
+  /// Does [action] and logs how it ended. False means that the native side
+  /// refused it.
+  Future<void> _run(String name, Future<Object?> Function() action) async {
+    if (_busy) return QueueLog.download.write(name, 'busy');
     setState(() => _busy = true);
+    var result = 'failed';
     try {
-      await action();
+      result = await action() == false ? 'refused' : 'ok';
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -755,56 +748,64 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
         ).showSnackBar(SnackBar(content: Text('操作失败：$e')));
       }
     } finally {
+      QueueLog.download.write(name, result);
       if (mounted) setState(() => _busy = false);
       await _refresh();
     }
   }
 
-  Future<bool> _confirm({
+  Future<bool> _confirm(
+    String name, {
     required String title,
     required String content,
     required String action,
     required String keep,
-  }) async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(title),
-          content: Text(content),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(keep),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(action),
-            ),
-          ],
-        ),
-      ) ==
-      true;
+  }) async {
+    final ok =
+        await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(title),
+            content: Text(content),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(keep),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(action),
+              ),
+            ],
+          ),
+        ) ==
+        true;
+    if (!ok) QueueLog.download.write(name, 'cancelled');
+    return ok;
+  }
 
   Future<void> _onAction(QueueOp op, String groupKey, String? fileId) async {
     final post = _posts[groupKey];
-    if (post == null || _busy) return;
+    if (_busy) return QueueLog.download.write(op.name, 'busy');
+    if (post == null) return QueueLog.download.write(op.name, 'not_found');
     if (fileId != null) {
       final entry = post.files
           .where((entry) => entry.fileId == fileId)
           .firstOrNull;
-      if (entry != null) await _onFileAction(op, entry);
-      return;
+      if (entry == null) return QueueLog.download.write(op.name, 'not_found');
+      return _onFileAction(op, entry);
     }
     switch (op) {
       case QueueOp.pause:
-        await _run(() async {
+        await _run(op.name, () async {
           final now = DateTime.now().millisecondsSinceEpoch;
           for (final batch in post.batches) {
             if (_canPause(batch, now)) await _manager.pauseBatch(batch);
           }
+          return null;
         });
       case QueueOp.resume:
-        await _run(() async {
+        await _run(op.name, () async {
           final now = DateTime.now().millisecondsSinceEpoch;
           for (final batch in post.batches) {
             if (!_canResume(batch, now)) continue;
@@ -814,9 +815,10 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
               await _manager.resumeBatch(batch);
             }
           }
+          return null;
         });
       case QueueOp.retry:
-        await _run(() => _retry(_retryable(post)));
+        await _run(op.name, () => _retry(_retryable(post)));
       case QueueOp.cancel:
         await _cancelPost(post);
       case QueueOp.remove:
@@ -837,9 +839,10 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     final task = entry.task;
     switch (op) {
       case QueueOp.retry:
-        await _run(() => _retry([entry]));
+        await _run(op.name, () => _retry([entry]));
       case QueueOp.cancel:
         final ok = await _confirm(
+          op.name,
           title: '取消下载？',
           content: '取消并删除已下载部分？',
           action: '取消并删除',
@@ -847,6 +850,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
         );
         if (!ok) return;
         await _run(
+          op.name,
           () => task != null
               ? _transfer.cancel(task.jobId)
               : _manager.cancelJob(
@@ -856,23 +860,24 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
                 ),
         );
       case QueueOp.remove when task != null:
-        await _run(() => _hide(restores: [task]));
+        await _run(op.name, () => _hide(restores: [task]));
       case QueueOp.discard || QueueOp.redownload when task != null:
         await _handleDetached([task], again: op == QueueOp.redownload);
       default:
     }
   }
 
-  Future<void> _retry(List<_Entry> entries) async {
+  Future<bool> _retry(List<_Entry> entries) async {
+    var accepted = true;
     final keys = <String, Set<String>>{};
     for (final entry in entries) {
       if (entry.task case final task?) {
-        await _transfer.retry(task.jobId);
+        accepted &= await _transfer.retry(task.jobId);
       } else {
         (keys[entry.batch!.batchId] ??= {}).add(entry.job!.key);
       }
     }
-    if (keys.isEmpty) return;
+    if (keys.isEmpty) return accepted;
     // Read again: the page shares finished batches with later refreshes.
     for (final batch in await _manager.liveBatches()) {
       final wanted = keys[batch.batchId];
@@ -890,6 +895,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
         if (wanted.contains(job.key)) await _manager.retryJob(owned, job);
       }
     }
+    return accepted;
   }
 
   Future<void> _cancelPost(_Post post) async {
@@ -900,14 +906,15 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     final paused =
         batches.isNotEmpty && batches.every((batch) => batch.isPaused);
     final ok = await _confirm(
+      QueueOp.cancel.name,
       title: '取消下载？',
-      content:
-          '取消并删除${withFailures ? '未完成项和失败项的' : ''}已下载部分？已保存到相册的文件不受影响。',
+      content: '取消并删除${withFailures ? '未完成项和失败项的' : ''}已下载部分？已保存到相册的文件不受影响。',
       action: paused ? '取消并删除已下载部分' : '取消并删除',
       keep: '取消',
     );
     if (!ok) return;
-    await _run(() async {
+    await _run(QueueOp.cancel.name, () async {
+      var accepted = true;
       for (final batch in batches) {
         if (batch.usesNewTransferPipeline && batch.failedCount > 0) {
           await _manager.cancelBatch(batch);
@@ -916,9 +923,10 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
         await _manager.removeBatch(batch, source: 'queue_remove');
       }
       for (final job in post.openRestores) {
-        await _transfer.cancel(job.jobId);
+        accepted &= await _transfer.cancel(job.jobId);
       }
       await _discard(post.detached);
+      return accepted;
     });
   }
 
@@ -928,6 +936,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
         .where((b) => b.usesNewTransferPipeline && b.failedCount > 0)
         .toList();
     final ok = await _confirm(
+      QueueOp.remove.name,
       title: '删除下载记录？',
       content:
           '只删除队列记录，不会删除已保存到相册的文件。'
@@ -936,11 +945,12 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       keep: '取消',
     );
     if (!ok) return;
-    await _run(() async {
+    await _run(QueueOp.remove.name, () async {
       for (final batch in failed) {
         await _manager.discardFailedDownloads(batch);
       }
       await _hide(batches: batches, restores: post.restores);
+      return null;
     });
   }
 
@@ -970,7 +980,9 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     required bool again,
   }) async {
     final label = again ? '重新下载' : '取消并释放空间';
+    final name = (again ? QueueOp.redownload : QueueOp.discard).name;
     final ok = await _confirm(
+      name,
       title: '$label？',
       content:
           '${again ? "将重新解析原帖并从头下载，新任务建立后删除旧断点。" : "将取消任务并删除已下载部分，无法继续。"}${tasks.any((task) => task.pairId != null) ? "同组实况文件会一起处理。" : ""}已保存到相册的文件不受影响。',
@@ -978,14 +990,17 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       keep: '返回',
     );
     if (!ok || !mounted) return;
-    await _run(() async {
+    await _run(name, () async {
       try {
-        if (!again) return await _discard(tasks);
+        if (!again) {
+          await _discard(tasks);
+          return null;
+        }
         var success = true;
         for (final task in _onePerPair(tasks)) {
           success &= await _downloadAgain(task);
         }
-        if (success) return;
+        if (success) return null;
       } catch (_) {}
       throw StateError('任务已变化或操作失败，请刷新下载队列核对');
     });
@@ -1012,8 +1027,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
       );
       return batch.jobs.isNotEmpty &&
           batch.jobs.every(
-            (j) =>
-                j.state != JobState.failed && j.state != JobState.canceled,
+            (j) => j.state != JobState.failed && j.state != JobState.canceled,
           );
     },
     discard: _transfer.discardDownload,
@@ -1021,12 +1035,15 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
 
   Future<void> _cancelAll() async {
     final ok = await _confirm(
+      'cancel_all',
       title: '全部取消？',
       content: '取消并删除所有任务已下载部分？',
       action: '全部取消',
       keep: '保留',
     );
-    if (ok) await _run(() => _manager.cancelAll(source: 'queue_all'));
+    if (ok) {
+      await _run('cancel_all', () => _manager.cancelAll(source: 'queue_all'));
+    }
   }
 
   // ------------------------------------------------------------------- build
@@ -1037,9 +1054,8 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     onSelected: (action) => unawaited(switch (action) {
       'cancel_all' => _cancelAll(),
       'retry_failed' => _run(
-        () => _retry([
-          for (final post in _posts.values) ..._retryable(post),
-        ]),
+        'retry_failed',
+        () => _retry([for (final post in _posts.values) ..._retryable(post)]),
       ),
       'clear_failed' => _clearTerminal(failed: true),
       _ => _clearTerminal(failed: false),
@@ -1060,6 +1076,7 @@ class _DownloadQueuePageState extends State<DownloadQueuePage> {
     body: _loading
         ? const Center(child: CircularProgressIndicator())
         : TransferQueueView(
+            queue: QueueLog.download,
             controller: _queue,
             emptyText: '没有正在下载的任务',
             onAction: (op, group, file) =>
