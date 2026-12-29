@@ -189,13 +189,14 @@ void main() {
       return null;
     });
   });
-  tearDown(() {
+  tearDown(() async {
     TransferQueueView.onRowBuilt = null;
     _messenger.setMockMethodCallHandler(_transfer, null);
     _messenger.setMockMethodCallHandler(SystemChannels.platform, null);
     manager.clearBatchesForTesting();
     NetworkStatus.instance.resetForTesting();
-    HistoryDb.resetInstanceForTesting();
+    // The next test must not be given a database that is still closing.
+    await HistoryDb.resetInstanceForTesting();
   });
 
   Future<void> save(WidgetTester tester, List<HistoryRecord> records) async {
