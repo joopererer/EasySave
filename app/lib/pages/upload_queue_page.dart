@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
+import '../services/post_jump.dart';
 import '../services/queue_log.dart';
 import '../services/history_io.dart' show RefreshCoalescer;
 import '../widgets/drive_backup_badge.dart';
@@ -358,6 +359,26 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
+  /// Leaves the queue for the page of the post, where the user picks the files.
+  void _redownload(UploadPostGroup group) {
+    final link = _linkOf(group);
+    QueueLog.upload.write(
+      QueueOp.redownload.name,
+      link == null ? 'not_found' : 'ok',
+    );
+    if (link != null) PostJump.redownload.value = link;
+  }
+
+  String? _linkOf(UploadPostGroup group) {
+    final record = _records[(platform: group.platform, postId: group.postId)];
+    final link = record?.postUrl.trim() ?? '';
+    return link.isEmpty ? null : link;
+  }
+
+  /// Neither on the phone nor on Drive.
+  static bool _isLost(DriveUploadJobStatus job) =>
+      job.state == DriveBackupState.cloudMissing && job.localMissing;
+
   /// Does [action] and logs how it ended: whatever it answers, or `ok`.
   Future<void> _logged(String name, Future<String?> Function() action) async {
     var result = 'failed';
@@ -373,6 +394,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     final group = _groups[groupKey];
     if (group == null) return QueueLog.upload.write(op.name, 'not_found');
     if (op == QueueOp.rebackup) return _rebackupGroup(group);
+    if (op == QueueOp.redownload) return _redownload(group);
     await _logged(op.name, () => _apply(op, group, fileId));
   }
 
@@ -451,6 +473,10 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
     final missing = group.jobs.any(
       (j) => j.state == DriveBackupState.cloudMissing,
     );
+    final lost = group.jobs.any(_isLost);
+    final canBackUp = group.jobs.any(
+      (j) => j.state == DriveBackupState.cloudMissing && !j.localMissing,
+    );
     return QueueGroupView(
       key: group.key,
       platform: group.platform,
@@ -470,8 +496,11 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
       ),
       progress: active ? progress : null,
       files: files,
+      detail: lost ? '如果文件在 Drive 回收站，恢复后点“立即检查”' : null,
       actions: [
-        if (missing) queueAction(QueueOp.rebackup, '重新备份'),
+        if (lost && _linkOf(group) != null)
+          queueAction(QueueOp.redownload, '从原帖重新下载', label: '从原帖重新下载'),
+        if (canBackUp) queueAction(QueueOp.rebackup, '重新备份'),
         if (hasFailed) queueAction(QueueOp.retry, '重试整组'),
         if (active)
           queueAction(QueueOp.cancel, '取消整组')
@@ -543,7 +572,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
           : null,
       time: state.isTerminal ? job.completedAt ?? job.updatedAt : job.addedAt,
       fileName: job.fileName.isNotEmpty ? job.fileName : null,
-      tapOp: missing ? QueueOp.rebackup : null,
+      tapOp: missing && !job.localMissing ? QueueOp.rebackup : null,
       actions: [
         if (state == DriveBackupState.failed) queueAction(QueueOp.retry, '重试'),
         if (!state.isTerminal)
@@ -593,7 +622,7 @@ class _UploadQueuePageState extends State<UploadQueuePage> {
       case DriveBackupState.unchecked:
         return '待核对 · 正在后台与云端文件比对';
       case DriveBackupState.cloudMissing:
-        return '云端缺失 · 点击重新备份';
+        return _isLost(job) ? '本机和云端都没有这个文件' : '云端缺失 · 点击重新备份';
       case DriveBackupState.cloudOnly:
         return '仅在云端 · 可按需下载回相册';
       case DriveBackupState.restoring:

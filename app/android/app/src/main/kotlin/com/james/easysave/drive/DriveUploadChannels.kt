@@ -144,6 +144,8 @@ object DriveUploadChannels {
             val auth = DriveAuthManager.getInstance(appContext)
             auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
         }
+        val hidden = setDeletedMissing(store, sched, posts, emptyList(), deleted = true)
+        if (hidden > 0) DriveLog.missingHidden(hidden)
 
         var marked = 0
         var enqueued = 0
@@ -174,6 +176,26 @@ object DriveUploadChannels {
         return marked to enqueued
     }
 
+    /** Hides the missing backups of [posts] and [assetIds] from the queue, or shows them again. */
+    private fun setDeletedMissing(
+        store: DriveUploadStore,
+        sched: DriveUploadScheduler?,
+        posts: List<Pair<String, String>>,
+        assetIds: Collection<String>,
+        deleted: Boolean,
+    ): Int {
+        val keys = posts.mapTo(HashSet()) { (platform, postId) -> NativePostJsonBuilder.postKey(platform, postId) }
+        val targets = (sched?.jobs?.values?.toList() ?: store.getAllJobs()).filter {
+            it.state == DriveJobState.CLOUD_MISSING &&
+                (it.assetId in assetIds ||
+                    // An undo brings the post back, not a file that was deleted on its own.
+                    NativePostJsonBuilder.postKey(it.platform, it.postId) in keys && (deleted || it.localDeletedAt == null))
+        }
+        if (targets.isEmpty()) return 0
+        if (sched != null) return sched.setDeletedMissing(targets.map { it.assetId }, deleted)
+        return targets.mapNotNull { it.withDeletedMissing(deleted) }.onEach(store::upsertJob).size
+    }
+
     /**
      * v1.15 P2-0a: clears `localDeleted` markers on whole posts (e.g. SnackBar undo)
      * and queues `content_changed` post JSON rewrites for any affected posts.
@@ -196,6 +218,7 @@ object DriveUploadChannels {
         } else {
             schedulerOverride
         }
+        setDeletedMissing(store, sched, posts, assetIds, deleted = false)
         val clearedPosts = LinkedHashMap<String, Pair<String, String>>()
         for ((rawPlatform, rawPostId) in posts) {
             val platform = rawPlatform.trim().lowercase()
@@ -958,7 +981,7 @@ object DriveUploadChannels {
                     } catch (_: Exception) {
                         null
                     }
-                    val list = jobs?.map { jobToMap(it) }
+                    val list = jobs?.map { jobToMap(it, appContext) }
                     mainHandler.post {
                         if (list == null) result.error("snapshot_failed", null, null)
                         else result.success(list)
@@ -1534,6 +1557,8 @@ object DriveUploadChannels {
                             scheduler.jobs[assetId] = cur.copy(localDeletedAt = now)
                         }
                     }
+                    val hidden = scheduler.setDeletedMissing(assetIds, true)
+                    if (hidden > 0) DriveLog.missingHidden(hidden)
                     mainHandler.post {
                         result.success(mapOf("marked" to marked))
                     }
@@ -1750,13 +1775,15 @@ object DriveUploadChannels {
                 }
             }
             "snapshot" -> {
-                val list = scheduler.snapshot().map { jobToMap(it) }
-                result.success(list)
+                scope.launch(Dispatchers.IO) {
+                    val list = scheduler.snapshot().map { jobToMap(it, context) }
+                    mainHandler.post { result.success(list) }
+                }
             }
             "getQueueStatus" -> {
                 scope.launch(Dispatchers.IO) {
                     try {
-                        val list = scheduler.snapshot().map { jobToMap(it) }
+                        val list = scheduler.snapshot().map { jobToMap(it, context) }
                         val remoteMedia = DriveUploadStore(context.applicationContext).use { store ->
                             store.getAllRemoteMediaCaches()
                                 .filter { it.assetId.isNotBlank() }
@@ -1944,7 +1971,13 @@ object DriveUploadChannels {
         }
     }
 
-    private fun jobToMap(job: DriveUploadJob): Map<String, Any?> = mapOf(
+    /** Off the main thread: a missing backup in the queue is looked up in the album. */
+    private fun jobToMap(job: DriveUploadJob, context: Context): Map<String, Any?> = mapOf(
+        "localMissing" to (
+            job.state == DriveJobState.CLOUD_MISSING && !job.queueHidden &&
+                job.kind == DriveUploadJob.KIND_MEDIA &&
+                MediaStoreBridge.resolvePresentMedia(context, job.mediaId) == null
+            ),
         "assetId" to job.assetId,
         "mediaId" to job.mediaId,
         "platform" to job.platform,

@@ -369,6 +369,48 @@ class DriveUploadScheduler(
         return next
     }
 
+    /** Not a queue transition either: only a record that is still missing comes back. */
+    override fun markRestored(
+        assetId: String,
+        remote: DriveApiClient.DriveRemoteMedia,
+        reason: String?,
+        deleted: Boolean,
+    ): DriveUploadJob? {
+        val cur = jobs[assetId] ?: jobStore.getJob(assetId) ?: return null
+        if (cur.state != DriveJobState.CLOUD_MISSING) return null
+        val now = System.currentTimeMillis()
+        val restored = if (reason == null) {
+            val size = if (remote.size > 0) remote.size else cur.expectedSize
+            cur.copy(
+                state = DriveJobState.DONE,
+                reason = "restored",
+                driveFileId = remote.fileId,
+                md5 = remote.md5Checksum ?: cur.md5,
+                expectedSize = size,
+                uploadedBytes = size,
+                sessionUri = null,
+            )
+        } else {
+            cur.differing(reason, remote)
+        }
+        val next = restored.copy(
+            queueHidden = restored.queueHidden || deleted,
+            updatedAt = now,
+            completedAt = cur.completedAt ?: now,
+        )
+        DriveLog.jobTransition(assetId, cur.role, cur.state.value, next.state.value, next.reason)
+        store(next)
+        return next
+    }
+
+    override fun setDeletedMissing(assetIds: Collection<String>, deleted: Boolean): Int {
+        val changed = assetIds.toSet().mapNotNull { id ->
+            (jobs[id] ?: jobStore.getJob(id))?.withDeletedMissing(deleted)
+        }
+        changed.forEach(::store)
+        return changed.size
+    }
+
     /** The outcome for a job as [checked]; ignored when the job has changed since. */
     override fun settleCheck(checked: DriveUploadJob, reason: String?) {
         val cur = jobs[checked.assetId] ?: jobStore.getJob(checked.assetId) ?: return
@@ -479,7 +521,7 @@ class DriveUploadScheduler(
      */
     fun rebackupMissing(platform: String, postId: String?): Int {
         val targets = jobs.values.filter {
-            it.state == DriveJobState.CLOUD_MISSING &&
+            it.state == DriveJobState.CLOUD_MISSING && !it.deletedMissing &&
                 it.platform == platform &&
                 (postId == null || it.postId == postId)
         }
@@ -514,7 +556,7 @@ class DriveUploadScheduler(
 
     /** Number of CLOUD_MISSING jobs currently held (for re-backup target detection). */
     fun countCloudMissing(platform: String, postId: String?): Int = jobs.values.count {
-        it.state == DriveJobState.CLOUD_MISSING &&
+        it.state == DriveJobState.CLOUD_MISSING && !it.deletedMissing &&
             it.platform == platform &&
             (postId == null || it.postId == postId)
     }
@@ -613,7 +655,9 @@ class DriveUploadScheduler(
             uploadedBytes = uploadedBytes,
             updatedAt = updatedAt,
             completedAt = if (newState.isTerminal) cur.completedAt ?: updatedAt else null,
-            md5 = md5,
+            // Until the file was compared, this is the MD5 of the Drive file. It
+            // must not vouch for the content when that file comes back.
+            md5 = md5.takeUnless { newState == DriveJobState.CLOUD_MISSING && (cur.differs || cur.unchecked) },
             sessionUri = sessionUri,
             // A removed entry that is backed up again is shown again.
             queueHidden = cur.queueHidden && newState.isTerminal,
@@ -804,6 +848,8 @@ class DriveUploadScheduler(
                     if (existing != null && !existing.state.isTerminal) {
                         continue
                     }
+                    // Only a file on the phone can be compared with the one on Drive.
+                    if (existing?.unverified == true && mediaResolver(j.mediaId) == null) continue
                     var deleting = false
                     if (j.kind == DriveUploadJob.KIND_MEDIA) {
                         pendingDeleteOf(j.assetId)?.let { delete ->
@@ -923,7 +969,7 @@ class DriveUploadScheduler(
                 if (cur.state != DriveJobState.FAILED &&
                     cur.state != DriveJobState.SKIPPED &&
                     cur.state != DriveJobState.CANCELLED &&
-                    cur.state != DriveJobState.CLOUD_MISSING
+                    cur.state != DriveJobState.CLOUD_MISSING || cur.unverified
                 ) {
                     return
                 }
@@ -945,7 +991,7 @@ class DriveUploadScheduler(
                     queuePausedReason = null
                 }
                 for (cur in jobs.values.toList()) {
-                    if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED && !cur.unchecked) {
+                    if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED && !cur.unchecked && !cur.unverified) {
                         updateJobState(
                             cur,
                             DriveJobState.QUEUED,

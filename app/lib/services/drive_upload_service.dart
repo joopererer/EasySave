@@ -166,6 +166,7 @@ class DriveUploadJobStatus {
     this.queueHidden = false,
     this.kind = 'media',
     this.md5,
+    this.localMissing = false,
     this.updatedAt = 0,
     this.addedAt = 0,
     this.completedAt,
@@ -214,6 +215,9 @@ class DriveUploadJobStatus {
   /// Drive-reported MD5 of the uploaded bytes (null for the post JSON task).
   final String? md5;
 
+  /// Asked for a missing backup in the queue only: the album has no file either.
+  final bool localMissing;
+
   bool get isPostJson => kind == 'post';
 
   /// Drive has this file with other content, so it was not uploaded.
@@ -250,6 +254,7 @@ class DriveUploadJobStatus {
       queueHidden: map['queueHidden'] as bool? ?? false,
       kind: map['kind'] as String? ?? 'media',
       md5: map['md5'] as String?,
+      localMissing: map['localMissing'] as bool? ?? false,
     );
   }
 
@@ -286,6 +291,7 @@ class DriveUploadJobStatus {
       queueHidden: queueHidden,
       kind: kind,
       md5: md5,
+      localMissing: localMissing,
     );
   }
 }
@@ -911,6 +917,7 @@ String? driveDiffersText(String? reason) => switch (reason) {
   'local_smaller' => '与云端不一致：本地文件较小，云端原文件已保留',
   'local_larger' => '与云端不一致：本地文件较大，云端原文件已保留',
   'local_md5' => '与云端不一致：大小相同但内容不同，云端原文件已保留',
+  'unverified' => '与云端不一致：没有校验信息，无法确认内容，云端原文件已保留',
   _ => null,
 };
 

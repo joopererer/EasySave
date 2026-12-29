@@ -60,6 +60,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.openRequest.addListener(_consumeHostOpen);
     HostBridge.openRoute.addListener(_consumeHostRoute);
     PostJump.request.addListener(_consumePostJump);
+    PostJump.redownload.addListener(_consumePostRedownload);
     DownloadManager.instance.onBatchSuccess.addListener(_checkBackupFolderHint);
     // A cold-start error may already be present before the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -81,6 +82,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.openRequest.removeListener(_consumeHostOpen);
     HostBridge.openRoute.removeListener(_consumeHostRoute);
     PostJump.request.removeListener(_consumePostJump);
+    PostJump.redownload.removeListener(_consumePostRedownload);
     DownloadManager.instance.onBatchSuccess.removeListener(_checkBackupFolderHint);
     super.dispose();
   }
@@ -159,6 +161,19 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     Navigator.of(context).popUntil((route) => route.isFirst);
     _select(1);
     unawaited(_showQueuePost(post.platform, post.postId, PostJump.from));
+  }
+
+  void _consumePostRedownload() {
+    final link = PostJump.redownload.value;
+    if (link == null || !mounted) return;
+    PostJump.redownload.value = null;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    _redownloadPost(link);
+  }
+
+  void _redownloadPost(String link) {
+    _select(0);
+    unawaited(_parseKey.currentState?.redownloadHistoryPost(link));
   }
 
   Future<void> _showQueuePost(
@@ -289,10 +304,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   navigationBottomInset: MediaQuery.paddingOf(context).bottom,
                   navigationBarHeight: _navigationHeight,
                   onGoParse: () => _select(0),
-                  onRedownloadPost: (link) {
-                    _select(0);
-                    unawaited(_parseKey.currentState?.redownloadHistoryPost(link));
-                  },
+                  onRedownloadPost: _redownloadPost,
                   onSelectionModeChanged: (active) {
                     if (mounted) setState(() => _historySelectionMode = active);
                   },

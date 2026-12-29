@@ -17,4 +17,7 @@ class PostJump {
     from = queue;
     request.value = (platform: platform, postId: postId);
   }
+
+  /// The link of a post to open for a download, where the user picks the files.
+  static final ValueNotifier<String?> redownload = ValueNotifier(null);
 }

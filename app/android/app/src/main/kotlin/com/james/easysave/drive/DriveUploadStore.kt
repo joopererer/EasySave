@@ -115,6 +115,16 @@ data class DriveUploadJob(
     /** The cloud has this asset with other content than the phone. */
     val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
 
+    /**
+     * Back on Drive, but nothing is left to compare it with. Like [differs] it is
+     * not backed up, and nothing may be uploaded for it on its own.
+     */
+    val unverified: Boolean get() = differs && reason == UNVERIFIED
+
+    /** The missing backup of a deleted file, out of the queue. */
+    val deletedMissing: Boolean
+        get() = state == DriveJobState.CLOUD_MISSING && queueHidden && reason == DELETED_MISSING
+
     /** The record came back from Drive; the file on the phone is still to be compared with it. */
     val unchecked: Boolean get() = state == DriveJobState.SKIPPED && (reason == PENDING_CHECK || awaitsCopy)
 
@@ -133,11 +143,15 @@ data class DriveUploadJob(
         const val LOCAL_SMALLER = "local_smaller"
         const val LOCAL_LARGER = "local_larger"
         const val LOCAL_MD5 = "local_md5"
+        const val UNVERIFIED = "unverified"
         const val PENDING_CHECK = "pending_check"
         /** A finished record waits for Drive; the second one was still [PENDING_CHECK] before. */
         const val CONFIRM_COPY = "confirm_copy"
         const val CONFIRM_COPY_CHECK = "confirm_copy_check"
-        val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5)
+        val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5, UNVERIFIED)
+
+        /** A missing backup of a deleted file. Hidden from the queue, shown again after an undo. */
+        const val DELETED_MISSING = "local_deleted_cloud_missing"
 
         const val KIND_MEDIA = "media"
         const val KIND_POST = "post"

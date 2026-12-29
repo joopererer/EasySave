@@ -105,6 +105,9 @@ object DriveLog {
         d("[DRIVE] reconcile mode=$mode checked=$checked missing=$missing requeued=$requeued ms=$ms")
     }
 
+    /** Missing backups that left the queue because their file or post was deleted. */
+    fun missingHidden(count: Int) = d("[DRIVE] missing_hidden count=$count reason=post_deleted")
+
     /// build 110: full two-way baseline result line. `drive_listed` is what the
     /// Drive listing returned, `adopted` are Drive-only files re-registered as
     /// done locally, `orphan` are Drive files with no local history row.
