@@ -390,6 +390,8 @@ void main() {
   testWidgets('rapid paging ignores late results and strip retains cover', (
     tester,
   ) async {
+    // Loading the image took more than 10 s in two gates on a busy machine.
+    const longWait = Duration(seconds: 30);
     final bytes = await png(tester);
     final old = Completer<http.Response>();
     final paths = <String>[];
@@ -403,6 +405,7 @@ void main() {
     await tester.pumpWidget(remote(3));
     await pumpUntilUi(
       tester,
+      timeout: longWait,
       description: 'outgoing HD in flight',
       ready: () => paths.contains('/169_0.jpg'),
     );
@@ -415,6 +418,7 @@ void main() {
     await tester.pump();
     await pumpUntilUi(
       tester,
+      timeout: longWait,
       description: 'last HD ready',
       frameDuration: const Duration(milliseconds: 16),
       ready: () =>
@@ -424,6 +428,7 @@ void main() {
     old.complete(http.Response('', 500));
     await pumpUntilUi(
       tester,
+      timeout: longWait,
       description: 'late result cancelled',
       ready: () => completed.any((r) => r.cancelled),
       frameDuration: const Duration(milliseconds: 16),

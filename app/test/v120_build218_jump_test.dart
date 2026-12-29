@@ -256,6 +256,22 @@ void main() {
     expect(tester.testTextInput.isVisible, isFalse);
   });
 
+  testWidgets('a jump to a post that is not there says so (build 219)', (
+    tester,
+  ) async {
+    const hint = '帖子已删除或不在当前列表中';
+    final page = await open(tester, 5, deleted: {2});
+    await show(tester, page, 4);
+    expect(find.text(hint), findsNothing);
+    // Deleted, and never saved.
+    for (final index in [2, 90]) {
+      await show(tester, page, index);
+      expect(find.text(hint), findsOneWidget);
+      final field = tester.widget<TextField>(find.byType(TextField));
+      expect(field.controller!.text, _noteId(index));
+    }
+  });
+
   testWidgets('a selection is kept', (tester) async {
     final page = await open(tester, 40, deleted: {2});
     await tester.longPress(find.text('帖子 39'));

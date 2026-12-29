@@ -1735,6 +1735,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     if (record == null || record.isDeleted) {
       _searchPostId(postId);
+      _showJumpHint('帖子已删除或不在当前列表中');
       return 'not_found';
     }
     if (_view != HistoryView.posts) {

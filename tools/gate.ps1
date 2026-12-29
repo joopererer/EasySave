@@ -32,8 +32,8 @@ $steps = @(
     @{ Name = 'candidate'; Dir = 'extension'; Limit = 600; Command = 'npm run build:candidate' }
     @{ Name = 'extbuild'; Dir = 'extension'; Limit = 600; Command = 'npm run build' }
     @{ Name = 'analyze'; Dir = 'app'; Limit = 600; Command = 'flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings' }
-    # 900 s: decided by James on 2026-12-24.
-    @{ Name = 'flutter'; Dir = 'app'; Limit = 900; Command = 'flutter test --no-pub --file-reporter "json:{out}/flutter.json"' }
+    # 1800 s: decided by James on 2026-12-29, other work often runs meanwhile.
+    @{ Name = 'flutter'; Dir = 'app'; Limit = 1800; Command = 'flutter test --no-pub --file-reporter "json:{out}/flutter.json"' }
     @{ Name = 'android'; Dir = 'app/android'; Limit = 600; Command = '.\gradlew.bat :app:testDebugUnitTest --rerun' }
     @{ Name = 'apk'; Dir = 'app'; Limit = 600; Command = 'flutter build apk --debug --no-pub' }
 )
