@@ -38,6 +38,7 @@ internal fun DriveUploadJob.differing(reason: String, remote: DriveApiClient.Dri
     uploadSuccessFileId = null,
     uploadSuccessMd5 = null,
     uploadSuccessSize = null,
+    needsCheck = false,
 )
 
 /** This missing backup as one of a deleted file, or of a file that is back; null when nothing changes. */
@@ -100,6 +101,12 @@ interface ReconcileJobSink {
 
     /** Ends the comparison of a record that came back from Drive: backed up, or [reason] it differs. */
     fun settleCheck(checked: DriveUploadJob, reason: String?) = Unit
+
+    /**
+     * Ends the comparison of an old backup ([DriveUploadJob.needsCheck]). The
+     * same content only clears the mark; other content is marked and nothing else.
+     */
+    fun settleLegacy(checked: DriveUploadJob, reason: String?) = Unit
 
     /** Marks a finished job as different from Drive (see [DriveUploadJob.DIFFERS]). Never queues it. */
     fun markDiffers(assetId: String, reason: String, remote: DriveApiClient.DriveRemoteMedia): DriveUploadJob? =

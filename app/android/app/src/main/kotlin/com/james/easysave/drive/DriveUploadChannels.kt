@@ -613,11 +613,25 @@ object DriveUploadChannels {
                     }
                 }).run()
                 if (changed) broadcastSnapshotChanged()
+                DriveLegacyCheck(
+                    store, scheduler, { resolveSource(context, it) }, { legacyPause(context, scheduler) },
+                    onSettled = ::broadcastSnapshotChanged,
+                ).run()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
                 DriveLog.w("[DRIVE] adoption_check failed type=${e.javaClass.simpleName}")
             }
+        }
+    }
+
+    /** Why the comparison of old backups has to wait, or null. */
+    private fun legacyPause(context: Context, scheduler: DriveUploadScheduler): String? {
+        val power = com.james.easysave.AutoFree.conditions(context, "check")
+        return when {
+            scheduler.isBusy() || TransferService.isDownloading() -> "transfer"
+            power["batteryLow"] == true && power["charging"] != true -> "battery"
+            else -> null
         }
     }
 
@@ -1067,7 +1081,19 @@ object DriveUploadChannels {
                     }
                 }
             }
-            // Source information was written into a file on the phone.
+            "legacyCheckStatus" -> {
+                val appContext = context.applicationContext
+                scope.launch(Dispatchers.IO) {
+                    val status = DriveLegacyCheck.status ?: try {
+                        DriveLegacyCheck.waiting(
+                            DriveUploadStore(appContext).use { it.getAllJobs() },
+                        ) { MediaStoreBridge.resolvePresentMedia(appContext, it) != null }.size to "idle"
+                    } catch (_: android.database.SQLException) {
+                        0 to "idle"
+                    }
+                    mainHandler.post { result.success(mapOf("left" to status.first, "state" to status.second)) }
+                }
+            }
             "recordMismatches" -> {
                 val files = call.argument<List<*>>("files").orEmpty().mapNotNull { DriveMismatch.of(it) }
                 val cleared = call.argument<List<*>>("cleared").orEmpty().mapNotNull { it as? String }
@@ -1083,6 +1109,7 @@ object DriveUploadChannels {
                     mainHandler.post { result.success(null) }
                 }
             }
+            // Source information was written into a file on the phone.
             "recordContentLink" -> {
                 val appContext = context.applicationContext
                 val link = ContentLink(
@@ -2018,6 +2045,7 @@ object DriveUploadChannels {
         "queueHidden" to job.queueHidden,
         "kind" to job.kind,
         "md5" to job.md5,
+        "needsCheck" to job.needsCheck,
     )
 
     private fun broadcastCatalogProgress(stage: String, completed: Int, total: Int) {

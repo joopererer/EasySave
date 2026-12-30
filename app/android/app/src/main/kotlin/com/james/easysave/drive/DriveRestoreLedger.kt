@@ -49,6 +49,8 @@ internal class DriveRestoreLedger(private val store: DriveUploadStore) {
             mediaId = file.mediaId, updatedAt = System.currentTimeMillis(),
             state = DriveJobState.DONE, driveFileId = source.fileId, reason = null,
             expectedSize = source.size, uploadedBytes = source.size, md5 = source.md5,
+            // The file on the phone was just written from this Drive file.
+            needsCheck = false,
         )
         store.upsertJob(updated)
         return updated

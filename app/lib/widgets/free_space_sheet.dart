@@ -14,6 +14,7 @@ String freeSpaceSkipReasonLabel(String reason, {bool requeued = false}) {
     FreeSpaceSkipReason.cloudTrashed => '云端备份已移入回收站，已保留本机文件$suffix',
     FreeSpaceSkipReason.cloudNotFound => '暂时无法找到云端备份，已保留本机文件$suffix',
     FreeSpaceSkipReason.notBackedUp => '尚未备份到 Google Drive',
+    FreeSpaceSkipReason.pendingCheck => '正在与云端文件核对，完成后可释放',
     FreeSpaceSkipReason.sizeMismatch ||
     FreeSpaceSkipReason.md5Mismatch =>
       '本机文件与云端备份不一致，已保留本机文件',
@@ -43,6 +44,7 @@ Iterable<String> _summaryLines(FreeSpaceSummary summary) sync* {
     FreeSpaceSkipReason.md5Mismatch: '本地与云端不一致',
     FreeSpaceSkipReason.userCancelled: '已取消或未执行',
     FreeSpaceSkipReason.transferInProgress: '正在上传或下载',
+    FreeSpaceSkipReason.pendingCheck: '正在与云端核对',
     FreeSpaceSkipReason.cloudError: '无法确认云端状态',
     FreeSpaceSkipReason.md5Unavailable: '无法校验文件完整性',
     FreeSpaceSkipReason.thumbFailed: '无法生成预览图',

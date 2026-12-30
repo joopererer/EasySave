@@ -427,6 +427,35 @@ class DriveUploadScheduler(
         emitState(next)
     }
 
+    override fun settleLegacy(checked: DriveUploadJob, reason: String?) {
+        val cur = jobs[checked.assetId] ?: jobStore.getJob(checked.assetId) ?: return
+        if (!cur.needsCheck || cur.state != DriveJobState.DONE || cur.mediaId != checked.mediaId ||
+            cur.driveFileId != checked.driveFileId
+        ) {
+            return
+        }
+        if (reason == null) {
+            // Nothing on screen changes, so nobody is told.
+            val next = cur.copy(needsCheck = false)
+            jobs[cur.assetId] = next
+            jobStore.upsertJob(next)
+            return
+        }
+        DriveLog.jobTransition(cur.assetId, cur.role, cur.state.value, DriveJobState.SKIPPED.value, reason)
+        store(
+            cur.copy(
+                state = DriveJobState.SKIPPED,
+                reason = reason,
+                // As Drive has it now, like every other file that differs.
+                md5 = checked.md5,
+                expectedSize = checked.expectedSize,
+                needsCheck = false,
+                queueHidden = false,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
     /**
      * P1-4 reconciliation: re-register a Drive-only file as done locally. The
      * local record was lost (build 106 "清除已完成" deleted done rows), so the
@@ -669,6 +698,8 @@ class DriveUploadScheduler(
             uploadSuccessFileId = if (successAt != null) driveFileId else cur.uploadSuccessFileId.takeIf { preserveReceipt },
             uploadSuccessMd5 = if (successAt != null) md5 else cur.uploadSuccessMd5.takeIf { preserveReceipt },
             uploadSuccessSize = if (successAt != null) uploadedBytes else cur.uploadSuccessSize.takeIf { preserveReceipt },
+            // Uploaded again with a receipt. Without one the check still decides.
+            needsCheck = cur.needsCheck && successAt == null,
         )
         jobs[next.assetId] = next
         jobStore.upsertJob(next)

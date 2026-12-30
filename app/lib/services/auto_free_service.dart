@@ -254,6 +254,7 @@ String autoFreeSkipText(String? code) => switch (code) {
   'not_found_in_album' => '相册中未找到该文件',
   'album_unknown' => '无法确认相册状态',
   'not_backed_up' => '尚未备份到 Google Drive',
+  'pending_check' => '正在与云端文件核对，完成后可释放',
   'backup_changed' => '内容或备份在确认后有变化',
   autoFreeFavorite => '已收藏，自动释放会跳过',
   'rule_changed' ||
@@ -725,6 +726,7 @@ class AutoFreeService {
               dependencies.any(
                 (j) =>
                     j.state != DriveBackupState.done ||
+                    j.needsCheck ||
                     (j.driveFileId?.isEmpty ?? true),
               )) {
             continue;

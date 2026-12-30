@@ -114,7 +114,7 @@ internal fun DriveUploadJob.comparedBySize(localSize: Long): DriveUploadJob = wh
 }
 
 internal fun DriveUploadJob.settled(reason: String?): DriveUploadJob = if (reason == null) {
-    copy(state = DriveJobState.DONE, reason = "adopted", queueHidden = true)
+    copy(state = DriveJobState.DONE, reason = "adopted", queueHidden = true, needsCheck = false)
 } else {
-    copy(state = DriveJobState.SKIPPED, reason = reason, queueHidden = false)
+    copy(state = DriveJobState.SKIPPED, reason = reason, queueHidden = false, needsCheck = false)
 }

@@ -3,7 +3,11 @@ import 'dart:io';
 import 'package:easysave/services/auto_free_service.dart';
 import 'package:easysave/services/drive_prototype_service.dart';
 import 'package:easysave/services/drive_upload_service.dart';
+import 'package:easysave/services/free_space_service.dart';
 import 'package:easysave/services/history_db.dart';
+import 'package:easysave/widgets/free_space_sheet.dart';
+import 'package:easysave/widgets/legacy_check_tile.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -197,5 +201,135 @@ void main() {
         {'assetId': 'a'},
       ], {});
     });
+  });
+
+  group('old backups that wait for the comparison', () {
+    Future<void> waiting(String post, {String role = 'main'}) async {
+      if (role == 'xmp') {
+        final main = jobs.singleWhere((j) => j.assetId == 'xhs:$post#1:main');
+        jobs.add(
+          DriveUploadJobStatus.fromMap({
+            'assetId': 'xhs:$post#1:xmp',
+            'mediaId': 'xmp-$post',
+            'platform': main.platform,
+            'postId': post,
+            'role': 'xmp',
+            'state': 'done',
+            'driveFileId': 'xmp-drive-$post',
+            'fileName': '$post.xmp',
+            'needsCheck': true,
+          }),
+        );
+        return;
+      }
+      final at = jobs.indexWhere((j) => j.assetId == 'xhs:$post#1:main');
+      jobs[at] = DriveUploadJobStatus.fromMap({
+        'assetId': 'xhs:$post#1:main',
+        'mediaId': 'media-$post',
+        'platform': 'xhs',
+        'postId': post,
+        'mimeType': 'image/jpeg',
+        'state': 'done',
+        'driveFileId': 'drive-$post',
+        'fileName': post,
+        'expectedSize': 10,
+        'md5': 'abc',
+        'needsCheck': true,
+      });
+    }
+
+    test('are no candidates, nor blocked, until it is done', () async {
+      await add('a');
+      await add('b');
+      await add('c');
+      await waiting('a');
+      await waiting('b', role: 'xmp');
+      expect((await service.scan(historyDb: db)).posts, 1);
+      expect(recorded.expand((r) => r.files), isEmpty);
+
+      final at = jobs.indexWhere((j) => j.assetId == 'xhs:a#1:main');
+      jobs[at] = DriveUploadJobStatus.fromMap({
+        'assetId': 'xhs:a#1:main',
+        'mediaId': 'media-a',
+        'platform': 'xhs',
+        'postId': 'a',
+        'mimeType': 'image/jpeg',
+        'state': 'done',
+        'driveFileId': 'drive-a',
+        'fileName': 'a',
+        'expectedSize': 10,
+        'md5': 'abc',
+      });
+      expect((await service.scan(historyDb: db)).posts, 2);
+    });
+
+    test('are refused by every release, with the reason', () async {
+      await add('a');
+      await add('b');
+      await waiting('a');
+      await waiting('b', role: 'xmp');
+      Map<String, String> blockers(HistoryRecord record) =>
+          FreeSpaceService.recoveryBlockers(
+            record,
+            1,
+            (asset) => jobs.where((j) => j.assetId == asset).firstOrNull,
+            (_) => false,
+          );
+      final records = {
+        for (final r in await db.getAllActiveForBackup()) r.postId: r,
+      };
+      expect(blockers(records['a']!), {'xhs:a#1:main': 'pending_check'});
+      expect(blockers(records['b']!), {'xhs:b#1:xmp': 'pending_check'});
+      expect(freeSpaceSkipReasonLabel('pending_check'), '正在与云端文件核对，完成后可释放');
+      expect(autoFreeSkipText('pending_check'), '正在与云端文件核对，完成后可释放');
+    });
+
+    test('still count as backed up, and a copy keeps the mark', () async {
+      await add('a');
+      await waiting('a');
+      final job = jobs.firstWhere((j) => j.assetId == 'xhs:a#1:main');
+      expect((job.state, job.needsCheck), (DriveBackupState.done, true));
+      expect(job.copyWith(uploadedBytes: 10).needsCheck, isTrue);
+      expect(DriveUploadJobStatus.fromMap({}).needsCheck, isFalse);
+    });
+  });
+
+  testWidgets('the backup page tells how many are left, until none is', (
+    tester,
+  ) async {
+    var status = (left: 12, state: 'running');
+    var loads = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LegacyCheckTile(
+            load: () async {
+              loads++;
+              return status;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('正在核对旧备份：还剩 12 个，完成前暂不能释放'), findsOneWidget);
+
+    Future<void> next(int left, String state) async {
+      status = (left: left, state: state);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+    }
+
+    await next(9, 'battery');
+    expect(find.textContaining('已暂停（电量低）：还剩 9 个'), findsOneWidget);
+    await next(9, 'transfer');
+    expect(find.textContaining('已暂停（正在上传或下载）：还剩 9 个'), findsOneWidget);
+    await next(2, 'idle');
+    expect(find.text('还有 2 个旧备份等待核对，完成前暂不能释放'), findsOneWidget);
+    await next(0, 'idle');
+    expect(find.byKey(const Key('cloud_legacy_check')), findsNothing);
+    final done = loads;
+    await tester.pump(const Duration(minutes: 1));
+    expect(loads, done, reason: 'nothing left to ask for');
   });
 }

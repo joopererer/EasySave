@@ -76,6 +76,9 @@ class TransferService : Service() {
             }
         }
 
+        /** Without creating anything: false before the first download of this process. */
+        fun isDownloading(): Boolean = (sharedScheduler?.notificationSnapshot?.activeCount ?: 0) > 0
+
         @Synchronized
         fun getOrCreateScheduler(context: Context): TransferScheduler {
             sharedScheduler?.let { return it }

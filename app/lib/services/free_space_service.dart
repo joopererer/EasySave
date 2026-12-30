@@ -114,6 +114,7 @@ class FreeSpaceSkipReason {
   static const stillPresent = 'still_present';
   static const userCancelled = 'user_cancelled';
   static const backupChanged = 'backup_changed';
+  static const pendingCheck = 'pending_check';
 }
 
 enum FreeSpacePhase {
@@ -508,6 +509,8 @@ class FreeSpaceService {
           id.isEmpty || !ids.add(id) ||
           (job.fileName.trim().isEmpty && (file?.filename.trim().isEmpty ?? true))) {
         issues[asset] = FreeSpaceSkipReason.notBackedUp;
+      } else if (job.needsCheck) {
+        issues[asset] = FreeSpaceSkipReason.pendingCheck;
       } else if (kind == RestoreKind.live &&
           job.expectedSize <= 0 && (file?.size ?? 0) <= 0) {
         issues[asset] = FreeSpaceSkipReason.livePairIncomplete;

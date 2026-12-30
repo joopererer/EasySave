@@ -53,7 +53,7 @@ class DriveUploadReceiptMigrationTest {
         val original = context.openOrCreateDatabase(name, 0, null).use(::originalRows)
         DriveUploadStore(context, name).use { store ->
             val db = store.readableDatabase
-            assertEquals(11, db.version)
+            assertEquals(12, db.version)
             assertEquals(original, originalRows(db))
             db.rawQuery("SELECT upload_success_at,upload_success_account,upload_success_file_id,upload_success_md5,upload_success_size FROM drive_upload_jobs", null).use {
                 assertEquals(3, it.count)

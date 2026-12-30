@@ -15,6 +15,7 @@ import '../services/history_db.dart';
 import '../services/settings.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
+import '../widgets/legacy_check_tile.dart';
 import '../services/auto_free_scheduler.dart';
 import 'auto_free_settings_page.dart';
 import 'cloud_restore_page.dart';
@@ -936,6 +937,8 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                     style: TextStyle(color: cs.error, fontSize: 13),
                   ),
                 ],
+                if (widget.gateway is DefaultCloudBackupGateway)
+                  const LegacyCheckTile(),
                 const SizedBox(height: 16),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),

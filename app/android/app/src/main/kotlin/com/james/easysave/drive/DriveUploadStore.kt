@@ -111,6 +111,11 @@ data class DriveUploadJob(
     val uploadSuccessFileId: String? = null,
     val uploadSuccessMd5: String? = null,
     val uploadSuccessSize: Long? = null,
+    /**
+     * An old record without proof of its upload (build 223). It stays backed up,
+     * but the file on the phone may not be released before it was compared.
+     */
+    val needsCheck: Boolean = false,
 ) {
     /** The cloud has this asset with other content than the phone. */
     val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
@@ -317,7 +322,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 11
+        const val DB_VERSION = 12
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -590,7 +595,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 upload_success_account TEXT,
                 upload_success_file_id TEXT,
                 upload_success_md5 TEXT,
-                upload_success_size INTEGER
+                upload_success_size INTEGER,
+                needs_check INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -653,6 +659,32 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             createJobsTable(db)
             addUploadSuccessColumns(db)
         }
+        if (oldVersion < 12) markLegacyBackups(db)
+    }
+
+    /**
+     * Backups without a receipt that fits the Drive file: uploads before v1.19,
+     * and records that came back from Drive. Part of the upgrade, so no reader
+     * ever sees one of them as releasable. A missing one counts too: it may come
+     * back with the MD5 of the Drive file instead of the local one.
+     */
+    private fun markLegacyBackups(db: SQLiteDatabase) {
+        if ("needs_check" !in tableColumns(db, TABLE_JOBS)) {
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN needs_check INTEGER NOT NULL DEFAULT 0")
+        }
+        db.execSQL(
+            """
+            UPDATE $TABLE_JOBS SET needs_check = 1
+            WHERE kind = 'media'
+              AND (state IN ('done', 'cloud_missing')
+                   OR state = 'skipped' AND reason = '${DriveUploadJob.CONFIRM_COPY}')
+              AND NOT COALESCE(
+                upload_success_at > 0
+                AND upload_success_file_id = drive_file_id
+                AND LOWER(upload_success_md5) = LOWER(md5)
+                AND upload_success_size IN (expected_size, uploaded_bytes), 0)
+            """.trimIndent(),
+        )
     }
 
     internal fun addUploadSuccessColumns(db: SQLiteDatabase) {
@@ -830,6 +862,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("upload_success_file_id", job.uploadSuccessFileId)
             put("upload_success_md5", job.uploadSuccessMd5)
             put("upload_success_size", job.uploadSuccessSize)
+            put("needs_check", if (job.needsCheck) 1 else 0)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -1098,6 +1131,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             uploadSuccessSize = cursor.getColumnIndexOrThrow("upload_success_size").let { column ->
                 if (cursor.isNull(column)) null else cursor.getLong(column)
             },
+            needsCheck = cursor.getInt(cursor.getColumnIndexOrThrow("needs_check")) == 1,
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,
             kind = cursor.getString(cursor.getColumnIndexOrThrow("kind"))
                 ?: DriveUploadJob.KIND_MEDIA,

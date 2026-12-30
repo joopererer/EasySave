@@ -167,6 +167,7 @@ class DriveUploadJobStatus {
     this.kind = 'media',
     this.md5,
     this.localMissing = false,
+    this.needsCheck = false,
     this.updatedAt = 0,
     this.addedAt = 0,
     this.completedAt,
@@ -218,6 +219,10 @@ class DriveUploadJobStatus {
   /// Asked for a missing backup in the queue only: the album has no file either.
   final bool localMissing;
 
+  /// An old backup record without proof of its upload. It keeps showing as
+  /// backed up, but its file may not be released before it was compared.
+  final bool needsCheck;
+
   bool get isPostJson => kind == 'post';
 
   /// Drive has this file with other content, so it was not uploaded.
@@ -255,6 +260,7 @@ class DriveUploadJobStatus {
       kind: map['kind'] as String? ?? 'media',
       md5: map['md5'] as String?,
       localMissing: map['localMissing'] as bool? ?? false,
+      needsCheck: map['needsCheck'] as bool? ?? false,
     );
   }
 
@@ -292,6 +298,7 @@ class DriveUploadJobStatus {
       kind: kind,
       md5: md5,
       localMissing: localMissing,
+      needsCheck: needsCheck,
     );
   }
 }
@@ -581,6 +588,22 @@ class DriveUploadService {
         .whereType<Map<Object?, Object?>>()
         .map(DriveUploadJobStatus.fromMap)
         .toList();
+  }
+
+  /// How many old backups on this phone still have to be compared, and whether
+  /// that is `running`, or waiting for the `battery` or a `transfer`.
+  static Future<({int left, String state})> legacyCheckStatus() async {
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'legacyCheckStatus',
+      );
+      return (
+        left: (res?['left'] as num?)?.toInt() ?? 0,
+        state: res?['state'] as String? ?? 'idle',
+      );
+    } catch (_) {
+      return (left: 0, state: 'idle');
+    }
   }
 
   /// Writes the files that differ from their backup to the log and remembers
