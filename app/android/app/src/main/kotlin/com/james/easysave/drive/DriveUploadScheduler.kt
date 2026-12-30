@@ -991,7 +991,9 @@ class DriveUploadScheduler(
                     queuePausedReason = null
                 }
                 for (cur in jobs.values.toList()) {
-                    if (cur.state == DriveJobState.FAILED || cur.state == DriveJobState.SKIPPED && !cur.unchecked && !cur.unverified) {
+                    // Skipped files are handled one by one. Taking one along would
+                    // drop its reason and its link to the file on Drive.
+                    if (cur.state == DriveJobState.FAILED) {
                         updateJobState(
                             cur,
                             DriveJobState.QUEUED,
