@@ -963,6 +963,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             "state = 'cancelled'",
             null,
         )
+        DriveLog.jobsRemoved(deletedCancelled, "cancelled")
         val cutoff = nowMs - maxAgeMs
         val cv = ContentValues().apply {
             put("queue_hidden", 1)

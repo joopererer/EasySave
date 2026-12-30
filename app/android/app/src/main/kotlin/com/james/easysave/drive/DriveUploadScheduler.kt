@@ -189,6 +189,9 @@ class DriveUploadScheduler(
      */
     private val heldPosts = ConcurrentHashMap<String, Long>()
     private val rewriteAfterUpload = ConcurrentHashMap.newKeySet<String>()
+
+    /** Files whose Drive copy was deleted, by post, until its last delete ends. */
+    private val removedByPost = HashMap<String, Int>()
     private var holdTimer: Job? = null
 
     /** Signals that only held post files are left, so their thumbnails can go now. */
@@ -1025,8 +1028,11 @@ class DriveUploadScheduler(
                 queuePausedReason = null
                 heldPosts.clear()
                 rewriteAfterUpload.clear()
+                removedByPost.clear()
+                val known = jobStore.getAllJobs().count { it.kind == DriveUploadJob.KIND_MEDIA }
                 jobs.clear()
                 jobStore.clearAllJobs()
+                DriveLog.jobsRemoved(known, "clear_all")
                 eventListener(
                     DriveUploadProgressEvent(
                         type = "queue_cleared",
@@ -1124,6 +1130,7 @@ class DriveUploadScheduler(
                             }
                         }
                         jobStore.deleteJob(target)
+                        if (!target.startsWith("post:")) removedByPost.merge("${cur.platform}:${cur.postId}", 1, Int::plus)
                     }
                     val receiptAccount = event.uploadSuccessAccount?.takeIf {
                         event.state == DriveJobState.DONE && it == uploadAccountKey()
@@ -1143,6 +1150,15 @@ class DriveUploadScheduler(
                         successAccount = receiptAccount,
                         successAt = event.uploadSuccessAt?.takeIf { receiptAccount != null },
                     )
+                    if (updated.kind == DriveUploadJob.KIND_DELETE && jobs.values.none {
+                            it.kind == DriveUploadJob.KIND_DELETE && !it.state.isTerminal &&
+                                it.platform == updated.platform && it.postId == updated.postId
+                        }
+                    ) {
+                        // One line for the post, not one for each file.
+                        val post = "${updated.platform}:${updated.postId}"
+                        removedByPost.remove(post)?.let { DriveLog.jobsRemoved(it, "drive_delete", post) }
+                    }
                     if (updated.kind == DriveUploadJob.KIND_POST &&
                         rewriteAfterUpload.remove(updated.assetId) &&
                         updated.state == DriveJobState.DONE

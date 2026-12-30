@@ -327,7 +327,7 @@ class DriveChangesReconciler(
     }
 
     private suspend fun runBaseline(start: Long): ReconcileResult {
-        DriveLog.d("[DRIVE] full_reconcile start")
+        DriveLog.event("[DRIVE] full_reconcile start")
         val remote = api.listMediaFilesBaseline(tokenProvider)
         val media = remote.filter { it.kind == DriveUploadJob.KIND_MEDIA && !it.trashed }
         val remoteByKey = media.associateBy { it.assetId }
@@ -396,11 +396,16 @@ class DriveChangesReconciler(
         // A cloud-missing file that is back in the Drive listing (restored from
         // the trash) counts as backed up again.
         var restored = 0
+        var restoredDiffering = 0
         for (job in jobs.filter { it.kind == DriveUploadJob.KIND_MEDIA && it.state == DriveJobState.CLOUD_MISSING }) {
             val back = restore(job, copiesByKey[job.assetId] ?: continue) ?: continue
             restored++
-            if (back.differs) differing++
+            if (back.differs) {
+                differing++
+                restoredDiffering++
+            }
         }
+        logRestored("baseline", restored, restoredDiffering)
         // Missing backups of posts that were deleted before or after the loss.
         val leftOver = jobStore.getAllJobs().filter {
             it.kind == DriveUploadJob.KIND_MEDIA && it.state == DriveJobState.CLOUD_MISSING
@@ -451,7 +456,7 @@ class DriveChangesReconciler(
         )
         if (differing > 0) DriveLog.d("[DRIVE] reconcile_differs mode=baseline count=$differing")
         val checked = jobs.count { it.kind == DriveUploadJob.KIND_MEDIA }
-        DriveLog.d("[DRIVE] full_reconcile done checked=$checked restored=$restored hidden=$hidden ms=$ms")
+        DriveLog.event("[DRIVE] full_reconcile done checked=$checked restored=$restored hidden=$hidden ms=$ms")
         // Every baseline re-runs the posts JSON backfill (idempotent: post jobs
         // de-duplicate by postKey and are the lowest priority in the queue).
         enqueuePostJsonForBackedUpPosts("backfill")
@@ -480,6 +485,8 @@ class DriveChangesReconciler(
             .associateBy { it.driveFileId!! }
         val toMissing = mutableListOf<DriveUploadJob>()
         var differing = 0
+        var restored = 0
+        var restoredDiffering = 0
         val affectedPosts = LinkedHashSet<Pair<String, String>>()
 
         val cache = if (catalogCache != null &&
@@ -561,8 +568,14 @@ class DriveChangesReconciler(
             // Present again (restored from the trash, or re-uploaded elsewhere).
             if (job.state == DriveJobState.CLOUD_MISSING && change.file != null) {
                 val back = restore(job, listOf(change.file))
-                if (back?.differs == true) differing++
-                if (back != null) affectedPosts.add(job.platform to job.postId)
+                if (back?.differs == true) {
+                    differing++
+                    restoredDiffering++
+                }
+                if (back != null) {
+                    restored++
+                    affectedPosts.add(job.platform to job.postId)
+                }
                 DriveLog.change(job.assetId, change.removed, change.trashed, true, if (back?.differs == true) "differs" else "ok")
                 continue
             }
@@ -579,6 +592,7 @@ class DriveChangesReconciler(
             DriveLog.change(job.assetId, change.removed, change.trashed, true, "ok")
         }
 
+        logRestored("changes", restored, restoredDiffering)
         val requeued = processMissing(toMissing)
         if (affectedPosts.isNotEmpty()) {
             postJsonEnqueue?.invoke(affectedPosts.toList(), "content_changed")
@@ -654,6 +668,10 @@ class DriveChangesReconciler(
         ) ?: return null
         DriveLog.d("[DRIVE] restored asset=${DriveLog.shortHash(job.assetId)} result=${if (reason == null) "ok" else "differs"}")
         return back
+    }
+
+    private fun logRestored(mode: String, count: Int, differing: Int) {
+        if (count > 0) DriveLog.event("[DRIVE] restored_total mode=$mode ok=${count - differing} differs=$differing")
     }
 
     private fun readable(local: ResolvedDriveSource): Boolean = try {
