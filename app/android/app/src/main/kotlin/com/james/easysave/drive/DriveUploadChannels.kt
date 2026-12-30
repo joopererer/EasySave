@@ -1068,6 +1068,21 @@ object DriveUploadChannels {
                 }
             }
             // Source information was written into a file on the phone.
+            "recordMismatches" -> {
+                val files = call.argument<List<*>>("files").orEmpty().mapNotNull { DriveMismatch.of(it) }
+                val cleared = call.argument<List<*>>("cleared").orEmpty().mapNotNull { it as? String }
+                val appContext = context.applicationContext
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        DriveUploadStore(appContext).use { recordMismatches(it, files, cleared) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        DriveLog.w("[FREE] blocked_file state=failed type=${e.javaClass.simpleName}")
+                    }
+                    mainHandler.post { result.success(null) }
+                }
+            }
             "recordContentLink" -> {
                 val appContext = context.applicationContext
                 val link = ContentLink(

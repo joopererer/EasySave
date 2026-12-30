@@ -329,6 +329,8 @@ class AutoFreeService {
     Future<List<DriveFileMetadata>> Function(List<String>)? metadataLoader,
     Future<MediaMd5Result> Function(String)? md5Loader,
     Future<({int width, int height})?> Function(String)? frameLoader,
+    Future<void> Function(List<Map<String, String>>, Set<String>)?
+    mismatchRecorder,
     int Function()? clock,
   }) : _authLoader = authLoader ?? DrivePrototypeService.getAuthState,
        _backupEnabled = backupEnabled ?? _defaultBackupEnabled,
@@ -339,6 +341,8 @@ class AutoFreeService {
        _metadataLoader = metadataLoader ?? DriveUploadService.verifyDriveFiles,
        _md5Loader = md5Loader ?? DriveUploadService.computeMediaMd5,
        _frameLoader = frameLoader ?? DriveUploadService.mediaFrame,
+       _mismatchRecorder =
+           mismatchRecorder ?? DriveUploadService.recordMismatches,
        _clock = clock ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   static final instance = AutoFreeService();
@@ -351,6 +355,11 @@ class AutoFreeService {
   final Future<List<DriveFileMetadata>> Function(List<String>) _metadataLoader;
   final Future<MediaMd5Result> Function(String) _md5Loader;
   final Future<({int width, int height})?> Function(String) _frameLoader;
+  final Future<void> Function(
+    List<Map<String, String>> files,
+    Set<String> clearedGroups,
+  )
+  _mismatchRecorder;
   final int Function() _clock;
   bool _scanning = false;
 
@@ -592,6 +601,7 @@ class AutoFreeService {
       stage = 'precondition';
       _mismatches.clear();
       _gaps.clear();
+      _different.clear();
       final live = only == null ? _onPost : null;
       _frames.clear();
       final db = historyDb ?? await HistoryDb.instance();
@@ -652,6 +662,7 @@ class AutoFreeService {
         for (final item in await _differing(db, jobs, only))
           if (!favorites.contains(item.record.postKey)) item,
       ]);
+      _different.removeWhere((group, _) => favorites.contains(group.split('#').first));
       // A limited check starts somewhere else each time, so posts that keep
       // failing cannot use up every run.
       final posts = candidates?.posts ?? const [];
@@ -720,6 +731,26 @@ class AutoFreeService {
           }
           void block(String reason) {
             blocked.add((record: record, item: item, reason: reason));
+            final asset = media.keys.first;
+            _different.update(
+              groupKey,
+              (read) => (
+                asset: read.asset,
+                driveFileId: read.driveFileId,
+                type: read.type,
+                reason: reason,
+                time: read.time,
+                source: read.source,
+              ),
+              ifAbsent: () => (
+                asset: asset,
+                driveFileId: byAsset[asset]!.driveFileId ?? '',
+                type: _typeOf(media[asset]!),
+                reason: reason,
+                time: 'cached',
+                source: 'cached',
+              ),
+            );
             for (final entry in media.entries) {
               blockedRows.add({
                 'group_key': groupKey,
@@ -955,6 +986,18 @@ class AutoFreeService {
       if (only == null) {
         await db.recordAutoFreeScan(account, rule.revision, _clock());
         await db.clearAutoFreeBlocked(account, cleared);
+        await _mismatchRecorder([
+          for (final entry in _different.entries)
+            {
+              'assetId': entry.value.asset,
+              'driveFileId': entry.value.driveFileId,
+              'postKey': entry.key.split('#').first,
+              'type': entry.value.type,
+              'reason': entry.value.reason,
+              'time': entry.value.time,
+              'source': entry.value.source,
+            },
+        ], cleared);
       }
       // A simulated clock must not leave candidates that are not due.
       final runId = nowMs != null || only != null
@@ -1004,6 +1047,23 @@ class AutoFreeService {
       file?.size ??
       (job.expectedSize > 0 ? job.expectedSize : job.uploadedBytes);
 
+  /// The file of each blocked group, for the log. `cached` where this check did
+  /// not read it.
+  final _different =
+      <
+        String,
+        ({
+          String asset,
+          String driveFileId,
+          String type,
+          String reason,
+          String time,
+          String source,
+        })
+      >{};
+
+  static String _typeOf(HistoryFile file) => file.isImage ? 'image' : 'video';
+
   /// Files that differ from their backup, by kind, for the log of a check.
   final _mismatches = <String, int>{};
 
@@ -1039,6 +1099,7 @@ class AutoFreeService {
     Map<int, Set<String>>? only,
   ) async {
     final reasons = <String, String>{};
+    final sources = <String, DriveUploadJobStatus>{};
     for (final job in jobs) {
       if (job.state != DriveBackupState.skipped ||
           driveDiffersText(job.reason) == null) {
@@ -1047,8 +1108,10 @@ class AutoFreeService {
       final group = '${job.platform}:${job.postId}#${job.itemIndex}';
       if (job.role == 'xmp') {
         reasons.putIfAbsent(group, () => 'sidecar_differs');
+        sources.putIfAbsent(group, () => job);
       } else {
         reasons[group] = job.reason!;
+        sources[group] = job;
       }
     }
     if (reasons.isEmpty) return const [];
@@ -1068,6 +1131,19 @@ class AutoFreeService {
               file,
         ];
         if (files.isEmpty) continue;
+        final job = sources[group]!;
+        _different[group] = (
+          asset: job.assetId,
+          driveFileId: job.driveFileId ?? '',
+          type: job.role == 'xmp'
+              ? 'xmp'
+              : job.mimeType.startsWith('video/')
+              ? 'video'
+              : 'image',
+          reason: reason,
+          time: 'cached',
+          source: 'cached',
+        );
         result.add((
           record: record,
           item: _itemOf(index, files),
@@ -1159,6 +1235,17 @@ class AutoFreeService {
                     md5: cloudMd5,
                     size: cloudSize,
                   ))) {
+            _different[job.assetId.substring(
+              0,
+              job.assetId.lastIndexOf(':'),
+            )] = (
+              asset: job.assetId,
+              driveFileId: job.driveFileId!,
+              type: _typeOf(file),
+              reason: differs,
+              time: _modified(local, meta),
+              source: _provenance(local, file).replaceFirst('source_', ''),
+            );
             _mismatches.update(
               '$differs/${_modified(local, meta)}/${_provenance(local, file)}',
               (n) => n + 1,

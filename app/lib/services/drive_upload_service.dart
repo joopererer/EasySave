@@ -583,6 +583,22 @@ class DriveUploadService {
         .toList();
   }
 
+  /// Writes the files that differ from their backup to the log and remembers
+  /// since when. [clearedGroups] (`platform:post#item`) agree again. Only for
+  /// the log: a failure never affects the check.
+  static Future<void> recordMismatches(
+    List<Map<String, String>> files,
+    Set<String> clearedGroups,
+  ) async {
+    if (files.isEmpty && clearedGroups.isEmpty) return;
+    try {
+      await _channel.invokeMethod<void>('recordMismatches', {
+        'files': files,
+        'cleared': clearedGroups.toList(),
+      });
+    } catch (_) {}
+  }
+
   /// P1-4 reconciliation (Drive Changes API). Pass [force] for the manual
   /// "立即检查" button (bypasses the 6-hour throttle).
   static Future<Map<String, dynamic>> reconcile({bool force = false}) async {

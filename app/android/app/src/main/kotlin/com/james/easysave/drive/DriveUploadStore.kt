@@ -339,6 +339,40 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 "original_md5 TEXT NOT NULL, original_size INTEGER NOT NULL, " +
                 "written_md5 TEXT NOT NULL, written_size INTEGER NOT NULL)",
         )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS mismatch_seen(asset_id TEXT PRIMARY KEY, " +
+                "drive_file_id TEXT NOT NULL, first_seen INTEGER NOT NULL)",
+        )
+    }
+
+    /**
+     * Since when [assetId] is known to differ from [driveFileId], and whether
+     * that is new. Another Drive file starts again.
+     */
+    fun mismatchSeen(assetId: String, driveFileId: String, now: Long): Pair<Long, Boolean> {
+        readableDatabase.query(
+            "mismatch_seen", arrayOf("first_seen"), "asset_id = ? AND drive_file_id = ?",
+            arrayOf(assetId, driveFileId), null, null, null,
+        ).use { if (it.moveToFirst()) return it.getLong(0) to false }
+        writableDatabase.insertWithOnConflict(
+            "mismatch_seen",
+            null,
+            ContentValues().apply {
+                put("asset_id", assetId)
+                put("drive_file_id", driveFileId)
+                put("first_seen", now)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        return now to true
+    }
+
+    /** The files of [group] (`platform:post#item`) agree with their backup again. */
+    fun forgetMismatches(group: String) {
+        writableDatabase.delete(
+            "mismatch_seen", "substr(asset_id, 1, ?) = ?",
+            arrayOf((group.length + 1).toString(), "$group:"),
+        )
     }
 
     override fun contentLink(assetId: String): ContentLink? = readableDatabase.query(
