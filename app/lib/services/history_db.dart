@@ -1358,6 +1358,11 @@ class HistoryDb {
   }
 
   static Future<void>? _closingForTesting;
+
+  /// The close that [resetInstanceForTesting] has under way, if any. Unlike a
+  /// reset, reading it closes nothing.
+  @visibleForTesting
+  static Future<void>? get closingForTesting => _closingForTesting;
   static Future<HistoryDb>? _injectedOpening;
 
   /// Old tearDown callbacks don't all await reset. A subsequent open waits
