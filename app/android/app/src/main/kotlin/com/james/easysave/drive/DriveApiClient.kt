@@ -831,6 +831,7 @@ class DriveApiClient(
      * Creates or updates `posts/<platform>_<postId>.json` by [postKey] (never a
      * duplicate): existing -> files.update on the same driveFileId, otherwise a
      * new file in the posts folder. appProperties = kind=post, postKey, schema=2.
+     * Nothing is written when the file on Drive already has this content.
      */
     suspend fun upsertPost(
         postKey: String,
@@ -845,6 +846,13 @@ class DriveApiClient(
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
         val existing = findPostByPostKey(postKey, tokenProvider)
         if (updateOnly && existing == null) throw DriveApiException("post_missing", "Post no longer exists")
+        if (existing?.md5Checksum != null) {
+            val md5 = driveSourceMd5(BytesUploadSource(bytes))
+            if (existing.md5Checksum.equals(md5, ignoreCase = true)) {
+                DriveLog.d("[DRIVE] post_unchanged post=${DriveLog.shortHash(postKey)} bytes=${bytes.size}")
+                return DriveUploadResult(existing.id, md5, bytes.size.toLong())
+            }
+        }
         val folderId = if (existing == null) {
             ensurePostsFolder(tokenProvider, folderCache, verifyCached = true)
         } else {

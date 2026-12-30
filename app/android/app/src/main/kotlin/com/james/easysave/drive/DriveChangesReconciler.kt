@@ -595,7 +595,8 @@ class DriveChangesReconciler(
         logRestored("changes", restored, restoredDiffering)
         val requeued = processMissing(toMissing)
         if (affectedPosts.isNotEmpty()) {
-            postJsonEnqueue?.invoke(affectedPosts.toList(), "content_changed")
+            // Its files, not the post: what is on Drive decides which ones are listed.
+            postJsonEnqueue?.invoke(affectedPosts.toList(), "cloud_state_changed")
         }
 
         val newToken = page.newStartPageToken
