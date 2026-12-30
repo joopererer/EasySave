@@ -40,8 +40,8 @@ data class CatalogSyncResult(
  * - First sync / empty cache / invalid pageToken (`400`/`404`/`410`): lists
  *   `kind=post` and `kind=media` concurrently, downloads only uncached or
  *   changed `(modifiedTime, md5Checksum)` post JSONs with bounded concurrency
- *   (`<= 8`), and seeds the shared `DriveChangesReconciler` `pageToken`.
- * - Subsequent syncs: reuses [DriveChangesReconciler.PREF_START_PAGE_TOKEN]
+ *   (`<= 8`), and sets its [PREF_PAGE_TOKEN].
+ * - Subsequent syncs: reuses its own [PREF_PAGE_TOKEN]
  *   with a single `changes.list` pass handling both `post` and `media` updates,
  *   deletions, and trashed items.
  */
@@ -58,6 +58,17 @@ class DriveCatalogSyncer(
     companion object {
         const val MAX_JSON_FETCH_CONCURRENCY = 8
         const val PREF_CATALOG_CACHE_SEEDED = "drive_catalog_cache_seeded"
+
+        /**
+         * How far this catalog has read the changes on Drive. The check of the
+         * backups has its own marker: a sync does not update the backup states,
+         * so it must not mark a change as read for the check (build 222).
+         */
+        const val PREF_PAGE_TOKEN = "drive_catalog_page_token"
+
+        /** Older versions had one marker for both. The catalog goes on from it once. */
+        fun pageToken(prefs: ReconcilePrefs): String? =
+            prefs.getString(PREF_PAGE_TOKEN) ?: prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN)
     }
 
     private data class PostTarget(
@@ -74,7 +85,7 @@ class DriveCatalogSyncer(
         val startMs = nowMs()
         onProgress(CatalogSyncProgress(stage = "listing"))
 
-        val token = prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN)
+        val token = pageToken(prefs)
         val seeded = prefs.getLong(PREF_CATALOG_CACHE_SEEDED, 0L) == 1L
         val existingPosts = cacheStore.getAllPostCaches()
         val existingMedia = cacheStore.getAllRemoteMediaCaches(includeTrashed = true)
@@ -89,7 +100,9 @@ class DriveCatalogSyncer(
         } catch (e: DriveApiException) {
             if (e.statusCode == 410 || e.statusCode == 404 || e.statusCode == 400) {
                 DriveLog.w("[DRIVE] catalog_sync token_invalid status=${e.statusCode} fallback=full")
-                prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, null)
+                // Blank, not absent: until the catalog has been read again, the marker
+                // of the check must not stand in for it.
+                prefs.putString(PREF_PAGE_TOKEN, "")
                 runFull(startMs, onProgress)
             } else {
                 throw e
@@ -101,12 +114,13 @@ class DriveCatalogSyncer(
         startMs: Long,
         onProgress: (CatalogSyncProgress) -> Unit,
     ): CatalogSyncResult {
+        // Before the listing: what changes meanwhile is then read next time.
+        val startPageToken = api.getStartPageToken(tokenProvider)
         val (postFiles, mediaFiles) = coroutineScope {
             val postsDeferred = async(ioDispatcher) { api.listPostFiles(tokenProvider) }
             val mediaDeferred = async(ioDispatcher) { api.listMediaFilesBaseline(tokenProvider) }
             postsDeferred.await() to mediaDeferred.await()
         }
-        val startPageToken = api.getStartPageToken(tokenProvider)
 
         val activePosts = postFiles
             .filter { !it.trashed && it.fileId.isNotBlank() }
@@ -144,7 +158,7 @@ class DriveCatalogSyncer(
 
         prefs.putLong(PREF_CATALOG_CACHE_SEEDED, 1L)
         if (!startPageToken.isNullOrBlank()) {
-            prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, startPageToken)
+            prefs.putString(PREF_PAGE_TOKEN, startPageToken)
         }
 
         val finalPosts = cacheStore.getAllPostCaches()
@@ -238,7 +252,7 @@ class DriveCatalogSyncer(
 
         val newToken = page.newStartPageToken
         if (!newToken.isNullOrBlank()) {
-            prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, newToken)
+            prefs.putString(PREF_PAGE_TOKEN, newToken)
         }
         prefs.putLong(PREF_CATALOG_CACHE_SEEDED, 1L)
 

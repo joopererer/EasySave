@@ -187,7 +187,7 @@ class DriveCatalogSyncTest {
             assertEquals(0, first.cached)
             assertEquals(count, jsonDownloadCount.get())
             assertEquals(2, listCallCount.get())
-            assertEquals("tok_1", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+            assertEquals("tok_1", prefs.getString(DriveCatalogSyncer.PREF_PAGE_TOKEN))
             assertTrue(events.any { it.stage == "listing" })
             assertTrue(events.any { it.stage == "fetching_json" && it.completed == count && it.total == count })
             assertEquals(count, store.getAllPostCaches().size)
@@ -207,7 +207,7 @@ class DriveCatalogSyncTest {
             assertEquals(prevDownloads, jsonDownloadCount.get())
             assertEquals(prevLists, listCallCount.get())
             assertEquals(1, changesCallCount.get())
-            assertEquals("tok_2", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+            assertEquals("tok_2", prefs.getString(DriveCatalogSyncer.PREF_PAGE_TOKEN))
         }
 
     @Test
@@ -316,7 +316,7 @@ class DriveCatalogSyncTest {
             assertNull(store.getPostCache("pf_3"))
             assertNull(store.getRemoteMediaCache("mf_3"))
             assertEquals(2, res.media.size)
-            assertEquals("tok_11", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+            assertEquals("tok_11", prefs.getString(DriveCatalogSyncer.PREF_PAGE_TOKEN))
         }
 
     @Test
@@ -406,7 +406,7 @@ class DriveCatalogSyncTest {
             assertEquals(1, res.fetched)
             assertEquals(1, res.cached)
             assertEquals(2, res.posts.size)
-            assertEquals("tok_fresh", prefs.getString(DriveChangesReconciler.PREF_START_PAGE_TOKEN))
+            assertEquals("tok_fresh", prefs.getString(DriveCatalogSyncer.PREF_PAGE_TOKEN))
         }
 
     @Test

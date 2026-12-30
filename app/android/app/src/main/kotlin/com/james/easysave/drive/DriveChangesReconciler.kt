@@ -216,8 +216,9 @@ class DriveChangesReconciler(
          * 2 = build 110 (two-way baseline + `removed` handling).
          * 3 = build 111 (history_db-first matching + orphan reason split).
          * 4 = build 220 (restored files, missing backups of deleted posts).
+         * 5 = build 222 (changes that the restore page had read first).
          */
-        const val RECONCILE_EPOCH = 4L
+        const val RECONCILE_EPOCH = 5L
 
         private val DONE_STATES = setOf(DriveJobState.DONE, DriveJobState.SKIPPED)
 
@@ -309,6 +310,13 @@ class DriveChangesReconciler(
         if (!force && !upgradeBaseline && last > 0L && start - last < MIN_INTERVAL_MS) {
             return ReconcileResult(mode = "skipped", checked = 0, missing = 0, requeued = 0)
         }
+        // The marker is about to move on. A catalog of an older version, which had
+        // no marker of its own, still has to read what changed since this one.
+        if (!token.isNullOrBlank() && prefs.getString(DriveCatalogSyncer.PREF_PAGE_TOKEN) == null &&
+            prefs.getLong(DriveCatalogSyncer.PREF_CATALOG_CACHE_SEEDED, 0L) == 1L
+        ) {
+            prefs.putString(DriveCatalogSyncer.PREF_PAGE_TOKEN, token)
+        }
         val result = if (upgradeBaseline || token.isNullOrBlank()) {
             runBaseline(start)
         } else {
@@ -328,6 +336,8 @@ class DriveChangesReconciler(
 
     private suspend fun runBaseline(start: Long): ReconcileResult {
         DriveLog.event("[DRIVE] full_reconcile start")
+        // Before the listing: what changes meanwhile is then read by the next check.
+        val newToken = api.getStartPageToken(tokenProvider)
         val remote = api.listMediaFilesBaseline(tokenProvider)
         val media = remote.filter { it.kind == DriveUploadJob.KIND_MEDIA && !it.trashed }
         val remoteByKey = media.associateBy { it.assetId }
@@ -417,7 +427,6 @@ class DriveChangesReconciler(
         if (back.isNotEmpty()) scheduler.setDeletedMissing(back.map { it.assetId }, false)
         val hidden = leftOver.count { it.assetId !in hiddenBefore && jobStore.getJob(it.assetId)?.queueHidden == true }
 
-        val newToken = api.getStartPageToken(tokenProvider)
         if (!newToken.isNullOrBlank()) {
             prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }

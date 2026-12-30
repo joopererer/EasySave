@@ -191,8 +191,8 @@ class DriveChangesReconcilerTest {
     }
 
     private fun enqueueBaseline(filesJson: String, startToken: String = "tok_new") {
-        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[$filesJson]}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("""{"startPageToken":"$startToken"}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[$filesJson]}""").build())
     }
 
     @Test
@@ -338,8 +338,8 @@ class DriveChangesReconcilerTest {
         prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "stale")
         // changes.list returns 410 (invalid page token) -> re-baseline.
         server.enqueue(MockResponse.Builder().code(410).body("""{"error":{"code":410}}""").build())
-        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("""{"startPageToken":"tok_rebuilt"}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
 
         val res = reconciler().reconcile(force = false)
 
