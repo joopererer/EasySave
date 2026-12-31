@@ -416,15 +416,27 @@ void main() {
     expect(tester.widget<CoverImage>(strip).fit, BoxFit.cover);
     tester.widget<PageView>(find.byType(PageView)).controller!.jumpToPage(2);
     await tester.pump();
-    await pumpUntilUi(
-      tester,
-      timeout: longWait,
-      description: 'last HD ready',
-      frameDuration: const Duration(milliseconds: 16),
-      ready: () =>
-          paths.contains('/169_2.jpg') &&
-          find.byType(ViewerLoadingIndicator).evaluate().isEmpty,
-    );
+    // Storing an image takes dozens of file steps in sequence, and a round of
+    // pumpUntilUi advances about one of them. Advance several per frame here.
+    final waited = Stopwatch()..start();
+    for (
+      var round = 0;
+      !paths.contains('/169_2.jpg') ||
+          find.byType(ViewerLoadingIndicator).evaluate().isNotEmpty;
+      round++
+    ) {
+      if (waited.elapsed >= longWait) {
+        fail(
+          'timed out after ${longWait.inSeconds}s ($round rounds) '
+          'waiting for: last HD ready',
+        );
+      }
+      for (var step = 0; step < 20; step++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.idle();
+      }
+      await tester.pump(const Duration(milliseconds: 16));
+    }
     old.complete(http.Response('', 500));
     await pumpUntilUi(
       tester,
