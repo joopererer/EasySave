@@ -60,3 +60,32 @@
 - 镜像的 `abilist` 是 `x86_64,arm64-v8a`，可以运行 arm64 程序。
 - v1.19.1 正式包 SHA-256 `9287007517d5ccaac4c5eb3c883191dc845f3847a33d2325ec76d3a58af1c9bc`，与 GitHub Release 上的一致；证书 `08d7da28…3907`，versionCode 206。用 `adb install --abi arm64-v8a` 安装，`primaryCpuAbi=arm64-v8a`。
 - v1.19.1 能打开，首次显示用了约 16 秒，没有崩溃。停在相册权限弹窗，造数据由 James 操作。
+
+### v1.19.1 升级到 224（2027-01-01）
+
+James 在 v1.19.1 里造的数据：
+
+| 帖子 | 平台 | 标签 |
+| --- | --- | --- |
+| IG-1 | Instagram | `beauty`、`收藏` |
+| IG-2 | Instagram | `beauty`、`stocking` |
+| X-1 | X | `beauty`、`收藏` |
+| X-2 | X | 无 |
+
+改过的设置：自动检测剪贴板关，悬浮球开，大图预览常驻开，图片格式为原始格式。
+
+用 `adb install -r --abi arm64-v8a` 从 versionCode 206 覆盖安装到 224，没有清数据，没有手动打开 App：
+
+- versionName `1.20.0`，versionCode 224，`primaryCpuAbi=arm64-v8a`；设备上的安装包 SHA-256 与发布候选包一致。
+- 首次安装时间不变，相册权限保留，`Pictures/EasySave` 里升级前后都是 24 个文件。
+- 安装后日志里没有崩溃记录。
+
+James 在 App 内检查，**全部通过**：
+
+- 4 个帖子都在。
+- 标签和收藏正确：原来的“收藏”标签合并为内置的 ⭐ 收藏，没有重复。
+- 标签视图里各标签的帖子数量正确。
+- 四项设置保持不变。
+- 升级后下载新帖子正常。
+
+备份记录和旧备份核对需要登录 Google 账号，James 的结果里没有提到，这次不算测过。模拟器保留到发布后再删除。
