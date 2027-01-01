@@ -131,9 +131,9 @@
 
 ## 一、版本号
 
-- [ ] versionName `1.20.0`，versionCode **224**。223 留给测试包；路线图要求不小于 218。
-- [ ] `app/pubspec.yaml` 现在是 `1.20.0+217`，改为 `1.20.0+224`。`app_version.dart` 已是 `1.20.0`。
-- [ ] 确认安装包内置的 parser 仍是 1.4.19（v1.20 没有改过 parser）。
+- [x] versionName `1.20.0`，versionCode **224**。223 留给测试包；路线图要求不小于 218。
+- [x] `app/pubspec.yaml` 从 `1.20.0+217` 改为 `1.20.0+224`。`app_version.dart` 已是 `1.20.0`。
+- [x] 确认安装包内置的 parser 仍是 1.4.19（v1.20 没有改过 parser）。
 - [ ] 更新路线图的“当前版本”、`CHANGELOG.md` 和 `docs/releases/v1.20.0.md`。
 
 ## 二、真机回归
@@ -180,14 +180,14 @@
 
 ## 三、门禁和签名
 
-- [ ] 发布提交上跑两轮串行门禁，全部通过，耗时写入记录。
-- [ ] 用 `flutter build apk --release` 构建正式签名包，参数为 `--build-name=1.20.0 --build-number=224`，之后执行 `gradlew --stop`。
-- [ ] 核对 versionName、versionCode、包名；证书是 EasySave 正式证书（`08d7da28…3907`），不是 debug 证书。
-- [ ] 记录 SHA-256；`mapping.txt` 存到 `release-mappings/v1.20.0/`。
+- [x] 两轮串行门禁全部通过，耗时写入 [224 验证记录](build224-evidence.md)。门禁和安装包对应 `f356fd9`，之后只改文档。
+- [x] 用 `flutter build apk --release` 构建正式签名包，参数为 `--build-name=1.20.0 --build-number=224`，之后执行 `gradlew --stop`。
+- [x] 核对 versionName、versionCode、包名；证书是 EasySave 正式证书（`08d7da28…3907`），不是 debug 证书。
+- [x] 记录 SHA-256；`mapping.txt` 存到 `release-mappings/v1.20.0/`。
 - [ ] 真机回归用的就是这个准备发布的包，不再重新构建。
-- [ ] 构建前磁盘剩余不低于 5 GB。
-- [ ] 模拟器：`D:\Android\Sdk` 里已有 Android Emulator 和 Android 15 镜像（x86_64，含 Google Play），不用下载，但还没有创建虚拟设备。虚拟设备用 `ANDROID_AVD_HOME` 放到 `D:\Android\avd`，不放 C 盘（James 12-31 决定）；预计占 3 到 5 GB，创建前先告诉 James 占用并确认 D 盘空间。
-- [ ] 模拟器是 x86_64，平时的签名包只含 arm64。测试前先确认能否直接安装；不能的话，用同一提交和同一证书另外构建 x86_64 包，不用于发布。v1.19.1 同样处理。
+- [x] 构建前磁盘剩余不低于 5 GB。
+- [x] 模拟器：虚拟设备已建在 `D:\Android\avd`，使用已有的 Android 15 镜像，能运行 arm64 程序，v1.19.1 可以打开。见 [224 验证记录](build224-evidence.md)。
+- [ ] 安装包的架构：以往正式包含 arm64、armv7、x86_64，现在的 224 只含 arm64，发布前要解决。之前写的“平时的签名包只含 arm64，v1.19.1 同样处理”只适用于测试包，不适用于正式包。
 
 ## 四、发布（每步需 James 同意）
 
