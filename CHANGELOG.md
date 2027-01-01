@@ -5,6 +5,44 @@ This file documents notable user-facing changes following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [1.20.0] - 2027-01-01
+
+### 新增 / Added
+
+- 收藏：在看图页或帖子卡片上点星标。自动释放提醒不会包含已收藏的帖子。
+  Favourites: tap the star in the viewer or on a post card. Free-up reminders leave out favourite posts.
+- 「已保存」新增标签视图，每个标签显示封面。
+  Saved has a new tag view that shows covers for each tag.
+- 可以用原帖链接或帖子 ID 搜索保存过的帖子，也能找到已删除的记录。
+  Search saved posts by their original link or post ID, including deleted records.
+- 悬浮球和分享入口的「选择下载」可以选用全部标签。长按悬浮球菜单的「全部下载」，可以先选标签再下载。
+  The selection panel of the floating bubble and the share entry offers every tag. Long-press "Download all" in the bubble menu to choose tags first.
+- 「我的」页重新分组，并支持搜索设置项。
+  The settings page is regrouped and can be searched.
+
+### 改进与修复 / Changed and Fixed
+
+- 更新后会在后台核对以前的备份，核对完成前这些文件暂时不能释放。核对后，内容一致的可以照常释放；不一致的会标记原因，本地和云端的文件都保留。
+  Earlier backups are checked in the background after the update, and these files cannot be released until then. Matching files can be released as usual; files that differ are marked with the reason, and both copies are kept.
+- 如果相册的「优化存储空间」之类的功能把文件换成了压缩版，这些文件会标为「与云端不一致」，不会被释放，云端的原文件保留。
+  If a gallery feature such as "Optimize storage" replaced files with compressed versions, they are marked as different from the cloud and are not released. The originals in the cloud are kept.
+- 删除帖子和云端备份后又重新保存时，会重新备份，不会因为之前的删除任务而丢失云端文件。
+  Posts saved again after they and their cloud backup were deleted are backed up again, and the earlier deletion no longer removes the new cloud files.
+- 文件从 Google Drive 回收站恢复后，「云端缺失」会变回「已备份」。
+  Files restored from the Google Drive trash change from missing back to backed up.
+- 「重试全部失败」只重试真正失败的文件。帖子信息没有变化时不再重复上传。
+  "Retry all failed" retries only uploads that really failed. Post information is no longer uploaded again when it has not changed.
+- 上传和下载队列统一了界面，显示帖子标题，点击可跳转到帖子。
+  The upload and download queues share one design, show post titles and open the post when tapped.
+- 内容较多时，「已保存」页滚动更流畅，快速滚动条的误触更少。
+  Saved scrolls more smoothly with large libraries, and the fast scrollbar is harder to touch by accident.
+- 给旧文件补写来源信息时，每批最多 100 个文件一起授权。
+  Adding source information to older files asks for permission once for up to 100 files.
+- 断网时会提示「网络不可用」并可重试，不再误提示登录。
+  Without a connection, EasySave says so and offers a retry instead of asking you to sign in.
+- 修复勾选「显示已删除」后误报「新内容」，以及列表布局进出多选时跳动的问题。
+  Fixed a false "new content" notice after showing deleted posts, and the list layout jumping when entering or leaving multi-select.
+
 ## [1.19.1] - 2026-12-25
 
 ### 修复 / Fixed
