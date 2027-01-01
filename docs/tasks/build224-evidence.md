@@ -26,20 +26,33 @@
 
 两轮 `delete_database_timeouts=0`。
 
-## 签名包
+## 签名包（发布候选）
 
-- `EasySave-1.20.0+224.apk`，包名 `com.joopererer.easysave`，versionName `1.20.0`，versionCode 224，32967103 字节，构建 460 秒，之后已执行 `gradlew --stop`。
-- 证书与以往一致（`08d7da28…3907`），SHA-256 `ad807c2c371227a90b0ad3ceeb252f107ce2e5bca432a9d6f347df7f451ceb4e`。
+2027-01-01 用同一份代码（`f356fd9`，之后只改文档）重新构建，含三种架构。James 同意不重跑门禁。
+
+- `EasySave-1.20.0+224.apk`，包名 `com.joopererer.easysave`，versionName `1.20.0`，versionCode 224，79661785 字节，构建 325 秒，之后已执行 `gradlew --stop`。
+- 证书与以往一致（`08d7da28…3907`），SHA-256 `0d0d2a5357ada43dce41c9566fe88568f9f6a302f683ee4def331406b9e99aca`。
+- 三种架构都有 App 主体，大小（字节）与 v1.19.1 相近：
+
+| 文件 | v1.19.1 | 224 |
+| --- | --- | --- |
+| arm64 `libapp.so` | 11797424 | 12059568 |
+| arm64 `libflutter.so` | 11317712 | 11317712 |
+| armv7 `libapp.so` | 12976732 | 13288028 |
+| armv7 `libflutter.so` | 8276324 | 8276324 |
+| x86_64 `libapp.so` | 12256176 | 12518320 |
+| x86_64 `libflutter.so` | 12564816 | 12564816 |
+
 - 内置的 `parser.js` 和 `builtin-manifest.json` 与 v1.19.1 标签里的完全相同（parser 1.4.19）。
-- mapping 保存在 `release-mappings/v1.20.0/`（不入库）。
-- 2027-01-01 17:53 从 223 覆盖安装到 James 的手机（`adb install -r`），数据保留，未启动 App。等待真机复测。
+- mapping 已替换到 `release-mappings/v1.20.0/`（不入库），内容与旧包的相同。
+- 2027-01-01 18:15 覆盖安装到 James 的手机，数据保留。手机上的安装包 SHA-256 与上面一致。之后的真机回归和升级测试都用这个包。
 
-## 架构与以往正式包不同（待 James 决定）
+### 作废的旧包
 
-224 的构建参数沿用测试包的 `--target-platform android-arm64`，只含 arm64 的 App 主体。核对后发现 v1.18.0、v1.19.0、v1.19.1 的正式包都含三种架构（arm64、armv7、x86_64），v1.19.1 为 78792861 字节。
+第一次构建的 224 沿用了测试包的参数 `--target-platform android-arm64`，只含 arm64 的 App 主体，32967103 字节，SHA-256 `ad807c2c371227a90b0ad3ceeb252f107ce2e5bca432a9d6f347df7f451ceb4e`。**已作废，不得发布。**
 
-- 224 里仍有几个插件的 armv7 和 x86_64 库，所以这些设备能装上，但缺少 `libflutter.so` 和 `libapp.so`，预计打不开。
-- 因此这个 224 不能直接作为 v1.20.0 发布。发布包要去掉 `--target-platform` 重新构建。
+- 原因：v1.18.0、v1.19.0、v1.19.1 的正式包都含三种架构。旧包里有几个插件的 armv7 和 x86_64 库，所以这些设备能装上，但缺少 `libflutter.so` 和 `libapp.so`，预计打不开。
+- 它在 17:53 装到过手机，18:15 被新包替换。两个包的 arm64 `libapp.so` 和 `classes.dex` 逐字节相同，所以这段时间在手机上看到的行为同样有效。
 
 ## 升级测试模拟器
 
