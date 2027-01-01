@@ -193,11 +193,13 @@
 
 ## 四、发布（每步需 James 同意）
 
-- [ ] 合并 `feature/v1.20` 到 `master`，推送。
-- [ ] 标签 `v1.20.0`，说明为 `EasySave v1.20.0 (versionCode 224)`。
-- [ ] 创建 GitHub Release，上传签名包，附发布说明，标为 Latest。
-- [ ] 下载一次发布的安装包，核对 SHA-256。
-- [ ] 路线图标为已发布，下一个 versionCode 改为不小于 225。
+- [x] 合并 `feature/v1.20` 到 `master`，推送。
+- [x] 标签 `v1.20.0`，说明为 `EasySave v1.20.0 (versionCode 224)`。
+- [x] 创建 GitHub Release，上传签名包，附发布说明，标为 Latest。
+- [x] 下载一次发布的安装包，核对 SHA-256。
+- [x] 路线图标为已发布，下一个 versionCode 改为不小于 225。
+
+2027-01-01 完成：合并提交 `3c8379a`，[Release v1.20.0](https://github.com/joopererer/EasySave/releases/tag/v1.20.0)，下载的安装包 SHA-256 与本地一致。
 
 **出问题时**：Android 不能直接降级安装，数据库也已升级。处理方式是撤下 Release，再发 v1.20.1。
 
