@@ -46,10 +46,9 @@ internal object NativeLog {
                 val writer = NativeLogFileWriter(File(context.filesDir, fileName))
                 when (call.method) {
                     "append" -> writer.append(call.arguments as String)
-                    "clear" -> {
-                        writer.clear()
-                        NativeLogFileWriter(File(context.filesDir, eventsName)).clear()
-                    }
+                    // The key events stay: they are few, limited in size, and
+                    // cannot be written again.
+                    "clear" -> writer.clear()
                     "export" -> {
                         val target = context.getExternalFilesDir(null)?.let { File(it, fileName) }
                         result.success(

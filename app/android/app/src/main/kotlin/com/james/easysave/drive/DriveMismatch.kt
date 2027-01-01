@@ -29,9 +29,23 @@ internal data class DriveMismatch(
 }
 
 /**
+ * The order of the lines: one for each reason, the rarest reason first, so that
+ * a common reason cannot hide the others. New files fill what is left first.
+ */
+private fun mismatchOrder(
+    seen: List<Pair<DriveMismatch, Pair<Long, Boolean>>>,
+): List<Pair<DriveMismatch, Pair<Long, Boolean>>> {
+    val newFirst = seen.sortedByDescending { (_, first) -> first.second }
+    val onePerReason = newFirst.groupBy { (file, _) -> file.reason }.entries
+        .sortedWith(compareBy({ it.value.size }, { it.key }))
+        .map { it.value.first() }
+    return (onePerReason + newFirst).distinctBy { (file, _) -> file.assetId }
+}
+
+/**
  * One line for each file, at most [limit], so a file can be followed through the
- * log by the same short hash as in its `[DRIVE] job` lines. New ones come first
- * and are key events as well.
+ * log by the same short hash as in its `[DRIVE] job` lines. New ones are key
+ * events as well.
  */
 internal fun recordMismatches(
     store: DriveUploadStore,
@@ -42,8 +56,7 @@ internal fun recordMismatches(
 ) {
     clearedGroups.forEach(store::forgetMismatches)
     val day = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-    val seen = files.map { it to store.mismatchSeen(it.assetId, it.driveFileId, now) }
-        .sortedByDescending { (_, first) -> first.second }
+    val seen = mismatchOrder(files.map { it to store.mismatchSeen(it.assetId, it.driveFileId, now) })
     for ((file, first) in seen.take(limit)) {
         val line = "[FREE] blocked_file asset=${DriveLog.shortHash(file.assetId)} " +
             "post=${DriveLog.shortHash(file.postKey)} type=${file.type} reason=${file.reason} " +

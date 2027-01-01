@@ -903,7 +903,9 @@ class _MinePageState extends State<MinePage> with WidgetsBindingObserver {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('清空日志'),
-        content: const Text('确定清空运行日志？此操作不会退出账号或删除下载记录。'),
+        content: const Text(
+          '确定清空运行日志？关键事件会保留，用于排查问题。此操作不会退出账号或删除下载记录。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),

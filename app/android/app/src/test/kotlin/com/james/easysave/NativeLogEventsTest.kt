@@ -79,7 +79,7 @@ class NativeLogEventsTest {
                 ) = setMessageHandler(channel, handler)
             },
         )
-        call("clear")
+        clearAll()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest) = MockResponse(
                 body = if (request.url.encodedPath.endsWith("/startPageToken")) {
@@ -98,7 +98,13 @@ class NativeLogEventsTest {
         runBlocking { scope.coroutineContext[Job]!!.cancelAndJoin() }
         store.close()
         server.close()
+        clearAll()
+    }
+
+    /** Clearing the log keeps the key events, so they are deleted here. */
+    private fun clearAll() {
         call("clear")
+        events.delete()
     }
 
     /** What the app gets from the channel that the settings page uses. */
@@ -185,17 +191,35 @@ class NativeLogEventsTest {
     }
 
     @Test
-    fun `the export leaves out what does not exist, and clearing removes everything`() {
+    fun `the export leaves out what does not exist, and clearing keeps only the key events`() {
         DriveLog.d("[DRIVE] ordinary")
         NativeLog.flush()
         assertEquals("===== current log =====", File(call("export") as String).readLines().first())
         DriveLog.event("[DRIVE] sample count=2")
         NativeLog.flush()
         previous.writeText("old\n")
-        assertTrue(events.exists())
+        val kept = events.readText()
+        assertTrue(kept, kept.trimEnd().endsWith("[DRIVE] sample count=2"))
         call("clear")
-        assertFalse(events.exists() || previous.exists() || log.exists())
+        assertFalse(previous.exists() || log.exists())
+        assertEquals(kept, events.readText())
+        assertEquals(listOf("===== key events =====") + kept.lines().dropLast(1), File(call("export") as String).readLines())
+        events.delete()
         assertNull(call("export"))
+    }
+
+    @Test
+    fun `events after clearing follow the earlier ones within the limit`() {
+        DriveLog.event("[DRIVE] sample count=1")
+        NativeLog.flush()
+        call("clear")
+        DriveLog.event("[DRIVE] sample count=2")
+        assertEquals(listOf("sample count=1", "sample count=2"), messages())
+        events.writeText("${"x".repeat(99)}\n".repeat(64 * 1024 / 100))
+        call("clear")
+        for (i in 3..5) DriveLog.event("[DRIVE] sample count=$i")
+        assertEquals((3..5).map { "sample count=$it" }, messages().takeLast(3))
+        assertTrue("${events.length()}", events.length() in 20L * 1024..64L * 1024)
     }
 
     @Test
