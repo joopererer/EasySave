@@ -183,6 +183,16 @@ internal class DriveRestoreQueue(
                 }
             }
         }
+        // Written into files that were backed up without it, as for downloads.
+        val addSource = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            .getBoolean("flutter.saveProvenanceInImages", true)
+        val provenance = requests.mapNotNull { row ->
+            if (!addSource) return@mapNotNull null
+            val map = (row["provenance"] as? Map<*, *>)?.entries
+                ?.mapNotNull { (key, value) -> (key as? String)?.let { it to value } }?.toMap() ?: return@mapNotNull null
+            val item = (row["itemIndex"] as? Number)?.toInt() ?: return@mapNotNull null
+            DriveApiClient.buildMediaAssetId("${row["platform"]}", "${row["postId"]}", item, "${row["role"]}") to map
+        }.toMap()
         if (auth.thumbnailAccountKey() != account || auth.needsReauth()) throw Rejected("needs_auth")
         if (planned.isEmpty()) return emptyList()
         requireSpace(planned.values.map { it.second.size }, availableSpace())
@@ -204,6 +214,7 @@ internal class DriveRestoreQueue(
                     mime = job.mime,
                     driveRestore = source.toJson(),
                     localSourcePath = localSourcePath,
+                    provenance = provenance[source.assetId],
                 ),
             )
         }

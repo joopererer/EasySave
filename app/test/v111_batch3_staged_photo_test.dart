@@ -21,6 +21,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _postUrl = 'https://www.xiaohongshu.com/explore/2118566677374022101';
 
 AssetEntity _asset(String id, {int width = 1080, int height = 1440}) =>
@@ -218,8 +220,12 @@ void main() {
         ),
       ),
     );
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 60)),
+    await pumpUntilUi(
+      tester,
+      description: 'the thumbnail is asked for',
+      ready: () => find.byType(StagedPhoto).evaluate().isNotEmpty &&
+          askedSizes.contains(LocalThumbnailTiers.medium),
+      frameDuration: const Duration(milliseconds: 20),
     );
     await tester.pumpAndSettle();
 
@@ -273,8 +279,12 @@ void main() {
         ),
       ),
     );
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 80)),
+    await pumpUntilUi(
+      tester,
+      description: 'the retry hint is shown',
+      ready: () => find.text('加载失败，点击重试').evaluate().isNotEmpty ||
+          find.text('该资源地址不在允许范围内').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
     );
     await tester.pumpAndSettle();
 

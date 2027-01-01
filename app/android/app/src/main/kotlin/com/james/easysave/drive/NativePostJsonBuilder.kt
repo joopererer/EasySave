@@ -26,6 +26,9 @@ class NativePostJsonBuilder(
     companion object {
         const val SCHEMA = 2
 
+        /** Present when the file on the phone got source information after its backup. */
+        const val CONTENT_LINK = "contentLink"
+
         fun postKey(platform: String, postId: String) = "$platform:$postId"
 
         fun postAssetId(platform: String, postId: String) = "post:${postKey(platform, postId)}"
@@ -109,6 +112,13 @@ class NativePostJsonBuilder(
             file.put("mime", job.mimeType)
             file.put("size", job.expectedSize)
             job.md5?.takeIf { it.isNotBlank() }?.let { file.put("md5", it) }
+            jobStore.contentLink(job.assetId)?.takeIf { it.originalMd5.equals(job.md5, ignoreCase = true) }?.let {
+                file.put(
+                    CONTENT_LINK,
+                    JSONObject().put("originalMd5", it.originalMd5).put("originalSize", it.originalSize)
+                        .put("writtenMd5", it.writtenMd5).put("writtenSize", it.writtenSize),
+                )
+            }
             // build 111 fix 4: the local record was deleted but the Drive copy
             // kept — the JSON must still list the file (every Drive file is
             // findable here) and flag it so a future restore is the user's call.

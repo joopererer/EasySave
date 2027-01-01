@@ -19,6 +19,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _frame = ValueKey('v117_screenshot_frame');
 
 HistoryRecord _post(String id, String title, String caption, int files) =>
@@ -199,17 +201,37 @@ void main() {
 
   testWidgets('captures real search cards and grouped media', (tester) async {
     await start(tester, const HistoryPage());
+    await pumpUntilUi(
+      tester,
+      description: 'all posts are read',
+      ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting == 4,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await tester.tap(find.byTooltip('搜索'));
     await _settle(tester);
     final input = find.byType(TextField);
     await tester.enterText(input, '咖啡');
     FocusManager.instance.primaryFocus?.unfocus();
+    await pumpUntilUi(
+      tester,
+      description: 'two posts match',
+      ready: () => find.byType(ListPostRow).evaluate().length == 2,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.byType(ListPostRow), findsNWidgets(2));
     await _capture(tester, 'search_results.png', output);
 
     await tester.enterText(input, '袜子');
     FocusManager.instance.primaryFocus?.unfocus();
+    await pumpUntilUi(
+      tester,
+      description: 'one post matches',
+      ready: () => find.byType(ListPostRow).evaluate().length == 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.byType(ListPostRow), findsOneWidget);
     expect(find.text('袜子'), findsWidgets);
@@ -219,6 +241,12 @@ void main() {
     FocusManager.instance.primaryFocus?.unfocus();
     await _settle(tester);
     await tester.tap(find.byKey(const ValueKey('view_switcher_all')));
+    await pumpUntilUi(
+      tester,
+      description: 'the matching media are shown',
+      ready: () => find.byType(AllMediaCard).evaluate().length == 4,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.byType(AllMediaCard), findsNWidgets(4));
     expect(
@@ -248,6 +276,12 @@ void main() {
       ),
     );
     await tester.tap(find.text('打开标签面板'));
+    await pumpUntilUi(
+      tester,
+      description: 'the tag sheet has read the tags',
+      ready: () => find.text('1/3').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     for (final tag in catalog.tags) {
       expect(find.byKey(ValueKey('tag_batch_${tag.id}')), findsOneWidget);
@@ -296,6 +330,12 @@ void main() {
       ),
     );
     await tester.tap(find.text('打开标签管理'));
+    await pumpUntilUi(
+      tester,
+      description: 'the tags are listed',
+      ready: () => find.text('重命名').evaluate().length == 3,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.text('重命名'), findsNWidgets(3));
     await _capture(tester, 'tag_management_page.png', output);

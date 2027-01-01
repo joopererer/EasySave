@@ -14,6 +14,7 @@ String freeSpaceSkipReasonLabel(String reason, {bool requeued = false}) {
     FreeSpaceSkipReason.cloudTrashed => '云端备份已移入回收站，已保留本机文件$suffix',
     FreeSpaceSkipReason.cloudNotFound => '暂时无法找到云端备份，已保留本机文件$suffix',
     FreeSpaceSkipReason.notBackedUp => '尚未备份到 Google Drive',
+    FreeSpaceSkipReason.pendingCheck => '正在与云端文件核对，完成后可释放',
     FreeSpaceSkipReason.sizeMismatch ||
     FreeSpaceSkipReason.md5Mismatch =>
       '本机文件与云端备份不一致，已保留本机文件',
@@ -43,6 +44,7 @@ Iterable<String> _summaryLines(FreeSpaceSummary summary) sync* {
     FreeSpaceSkipReason.md5Mismatch: '本地与云端不一致',
     FreeSpaceSkipReason.userCancelled: '已取消或未执行',
     FreeSpaceSkipReason.transferInProgress: '正在上传或下载',
+    FreeSpaceSkipReason.pendingCheck: '正在与云端核对',
     FreeSpaceSkipReason.cloudError: '无法确认云端状态',
     FreeSpaceSkipReason.md5Unavailable: '无法校验文件完整性',
     FreeSpaceSkipReason.thumbFailed: '无法生成预览图',
@@ -112,6 +114,7 @@ Future<bool> showFreeSpaceConfirmDialog(
   required int fileCount,
   required int estimatedBytes,
   String? partialNotice,
+  int favoriteFiles = 0,
 }) async {
   final mb = formatFreeSpaceMb(estimatedBytes);
   final leadText = (partialNotice != null && partialNotice.isNotEmpty)
@@ -126,6 +129,14 @@ Future<bool> showFreeSpaceConfirmDialog(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(leadText),
+          if (favoriteFiles > 0) ...[
+            const SizedBox(height: 8),
+            Text(
+              '其中 $favoriteFiles 个文件属于已收藏的帖子',
+              key: const Key('free_space_favorite_notice'),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
           if (partialNotice != null && partialNotice.isNotEmpty) ...[
             const SizedBox(height: 8),
             const Text('Google Drive 中的备份会保留；'),
@@ -171,6 +182,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
   required int fileCount,
   required int estimatedBytes,
   String? partialNotice,
+  int favoriteFiles = 0,
   Set<int>? onlyItemIndices,
   Map<int, Set<int>>? onlyItemIndicesByRecordId,
   FreeSpaceRunner? runner,
@@ -183,6 +195,7 @@ Future<FreeSpaceResult?> runFreeSpaceUiFlow(
     fileCount: fileCount,
     estimatedBytes: estimatedBytes,
     partialNotice: partialNotice,
+    favoriteFiles: favoriteFiles,
   );
   if (!confirmed || !context.mounted) return null;
 

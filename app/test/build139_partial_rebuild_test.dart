@@ -22,6 +22,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _mediaChannel = MethodChannel('easysave/media');
 const _driveChannel = MethodChannel('easysave/drive');
 const _driveEventChannel = MethodChannel('easysave/drive/events');
@@ -158,6 +160,12 @@ Future<void> _setUpPage(WidgetTester tester) async {
   addTearDown(tester.view.reset);
 
   await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+  await pumpUntilUi(
+    tester,
+    description: 'both saved posts are shown',
+    ready: () => find.byType(WaterfallPostCard).evaluate().length == 2,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await _settle(tester);
   expect(find.byType(WaterfallPostCard), findsNWidgets(2));
 }
@@ -177,6 +185,12 @@ void main() {
     final batchB = _activeBatch(1, 0.55);
     manager.setBatchForTesting(batchA);
     manager.setBatchForTesting(batchB);
+    await pumpUntilUi(
+      tester,
+      description: 'both cards show their download',
+      ready: () => find.byType(DownloadingOverlay).evaluate().length == 2,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
     expect(find.byType(DownloadingOverlay), findsNWidgets(2));
 
@@ -184,6 +198,14 @@ void main() {
     // One download moves; the other stands still.
     batchA.jobs.first.progress = 0.7;
     manager.setBatchForTesting(batchA);
+    await pumpUntilUi(
+      tester,
+      description: 'the moved download reaches its card',
+      ready: () => tester
+        .widgetList<DownloadingOverlay>(find.byType(DownloadingOverlay))
+        .any((o) => (o.progress - 0.7).abs() < 0.001),
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
 
     expect(timings.gridsForTesting, 0,
@@ -205,12 +227,24 @@ void main() {
     final manager = DownloadManager.instance;
     manager.setBatchForTesting(_activeBatch(0, 0.42));
     manager.setBatchForTesting(_activeBatch(1, 0.55));
+    await pumpUntilUi(
+      tester,
+      description: 'both cards show their download',
+      ready: () => find.byType(DownloadingOverlay).evaluate().length == 2,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
 
     final timings = FrameTimingLog.instance..setCountingForTesting(true);
     // The poll re-reads the same downloads: fresh objects, identical state.
     manager.setBatchForTesting(_activeBatch(0, 0.42));
     manager.setBatchForTesting(_activeBatch(1, 0.55));
+    await pumpUntilUi(
+      tester,
+      description: 'the page has read the downloads again',
+      ready: () => timings.countForTesting('batch_calls') > 0,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
 
     expect(timings.gridsForTesting, 0);
@@ -229,6 +263,12 @@ void main() {
       await db.upsert(_post(0, title: 'Post Title 0 updated'),
           restoreDeleted: true, userSave: true, source: 'test');
     });
+    await pumpUntilUi(
+      tester,
+      description: 'the new title is shown',
+      ready: () => find.text('Post Title 0 updated').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await _settle(tester);
 
     expect(timings.gridsForTesting, 0,

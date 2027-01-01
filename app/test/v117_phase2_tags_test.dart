@@ -7,14 +7,18 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/selection_bar_style.dart';
 import 'package:easysave/theme/app_theme.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
+import 'package:easysave/widgets/history_cards.dart';
 import 'package:easysave/widgets/history_selection_bars.dart';
 import 'package:easysave/widgets/history_search_widgets.dart';
 import 'package:easysave/widgets/tag_batch_sheet.dart';
+import 'package:easysave/widgets/tag_capsule.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/pump_until_ui.dart';
 
 HistoryRecord _post(String id, {int files = 0}) => HistoryRecord(
   platform: 'xhs',
@@ -80,6 +84,12 @@ Future<void> _openSheet(WidgetTester tester, List<HistoryRecord> posts) async {
     ),
   );
   await tester.tap(find.text('打开标签面板'));
+  await pumpUntilUi(
+    tester,
+    description: 'the tag sheet has read the tags',
+    ready: () => find.byType(TagCapsule).evaluate().isNotEmpty,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await _settle(tester);
 }
 
@@ -201,12 +211,37 @@ void main() {
         saved = (await db.getByPostId('A'))!;
       });
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the post is shown',
+        ready: () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       await tester.tap(find.byKey(const ValueKey('view_switcher_all')));
+      await pumpUntilUi(
+        tester,
+        description: 'the media are shown',
+        ready: () =>
+            find.byKey(ValueKey('all-${saved.id}-1')).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       await tester.longPress(find.byKey(ValueKey('all-${saved.id}-1')));
+      await pumpUntilUi(
+        tester,
+        description: 'one file is selected',
+        ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       await tester.tap(find.byKey(ValueKey('all-${saved.id}-2')));
+      await pumpUntilUi(
+        tester,
+        description: 'two files are selected',
+        ready: () => find.text('已选 2 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(find.byType(HistorySelectionBar), findsOneWidget);
       expect(find.text('已选 2 项'), findsOneWidget);
@@ -233,9 +268,21 @@ void main() {
       );
       expect(find.byTooltip('标签（1 个帖子）'), findsOneWidget);
       await tester.tap(label);
+      await pumpUntilUi(
+        tester,
+        description: 'the tag sheet is open',
+        ready: () => find.text('给 1 个帖子打标签').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(find.text('给 1 个帖子打标签'), findsOneWidget);
       await tester.tap(find.text('取消'));
+      await pumpUntilUi(
+        tester,
+        description: 'the tag sheet is closed',
+        ready: () => find.text('给 1 个帖子打标签').evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
     },
   );
@@ -286,6 +333,12 @@ void main() {
       await tester.pump();
       expect(find.widgetWithText(FilledButton, '新建'), findsOneWidget);
       await tester.tap(find.text('取消'));
+      await pumpUntilUi(
+        tester,
+        description: 'the tag sheet is closed',
+        ready: () => find.text('给 2 个帖子打标签').evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final cancelled = await tester.runAsync(db.readTagCatalog);
       expect(
@@ -299,6 +352,12 @@ void main() {
       );
 
       await tester.tap(find.text('打开标签面板'));
+      await pumpUntilUi(
+        tester,
+        description: 'the tag sheet has read the tags',
+        ready: () => _tag(mixed).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       await tester.tap(_tag(mixed));
       await tester.tap(_tag(full));
@@ -306,6 +365,12 @@ void main() {
       await tester.enterText(input, 'New Tag');
       await tester.pump();
       await tester.tap(find.widgetWithText(FilledButton, '新建'));
+      await pumpUntilUi(
+        tester,
+        description: 'the result is announced',
+        ready: () => find.text('已更新 2 个帖子的标签').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(find.text('已更新 2 个帖子的标签'), findsOneWidget);
       final saved = (await tester.runAsync(db.readTagCatalog))!;
@@ -387,6 +452,12 @@ void main() {
         ),
       );
       await tester.tap(find.byKey(const ValueKey('gallery_edit_tags')));
+      await pumpUntilUi(
+        tester,
+        description: 'the tag sheet has read the tags',
+        ready: () => _tag(tag).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(find.text('给 1 个帖子打标签'), findsOneWidget);
       expect(_state(tester, tag), 'Local，都没有');
@@ -394,6 +465,12 @@ void main() {
       await tester.pump();
       expect(_state(tester, tag), 'Local，全部有');
       await tester.tap(find.text('完成'));
+      await pumpUntilUi(
+        tester,
+        description: 'the tag sheet is saved and closed',
+        ready: () => find.text('给 1 个帖子打标签').evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final catalog = (await tester.runAsync(db.readTagCatalog))!;
       expect(catalog.byPost[post.postKey]!.single.id, tag.id);
@@ -422,6 +499,12 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(home: TagManagementPage(database: db)),
       );
+      await pumpUntilUi(
+        tester,
+        description: 'the tag counts are shown',
+        ready: () => find.text('1 个帖子').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final sourceTile = find.byKey(ValueKey('managed_tag_${source.id}'));
       expect(
@@ -443,6 +526,21 @@ void main() {
 
       await edit('TRAVEL');
       await tester.tap(find.text('保存'));
+      await pumpUntilUi(
+        tester,
+        description: 'the renaming ends and the tag shows its new name',
+        // The input shows the new name before it is saved.
+        ready: () =>
+            find
+                .byKey(const ValueKey('rename_history_tag_input'))
+                .evaluate()
+                .isEmpty &&
+            find
+                .descendant(of: sourceTile, matching: find.text('TRAVEL'))
+                .evaluate()
+                .isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(
         find.descendant(of: sourceTile, matching: find.text('TRAVEL')),
@@ -451,6 +549,12 @@ void main() {
       await edit('ＦＯＯＤ');
       expect(find.text('「Food」已存在，保存后两个标签会合并（共 1 个帖子）'), findsOneWidget);
       await tester.tap(find.text('合并'));
+      await pumpUntilUi(
+        tester,
+        description: 'the merged tag is gone',
+        ready: () => sourceTile.evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final merged = (await tester.runAsync(db.readTagCatalog))!;
       expect(merged.tags.single.id, target.id);
@@ -459,6 +563,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('删除标签'), findsOneWidget);
       await tester.tap(find.text('删除').last);
+      await pumpUntilUi(
+        tester,
+        description: 'the deleted tag is gone',
+        ready: () =>
+            find.byKey(ValueKey('managed_tag_${target.id}')).evaluate().isEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final deleted = (await tester.runAsync(db.readTagCatalog))!;
       expect(deleted.tags, isEmpty);
@@ -485,8 +596,21 @@ void main() {
         await db.delete((await db.getByPostId('B'))!.id!);
       });
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the post is shown',
+        ready: () => find.byType(WaterfallPostCard).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       await tester.tap(find.byTooltip('搜索'));
+      await pumpUntilUi(
+        tester,
+        description: 'the tag counts are shown',
+        ready: () =>
+            find.byKey(ValueKey('history_search_tag_${travel.id}')).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final travelCapsule = find.byKey(
         ValueKey('history_search_tag_${travel.id}'),
@@ -505,6 +629,12 @@ void main() {
         lessThan(tester.getCenter(foodCapsule).dx),
       );
       await tester.tap(travelCapsule);
+      await pumpUntilUi(
+        tester,
+        description: 'the card shows its tag',
+        ready: () => find.byType(HistorySearchTags).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       final chip = find.descendant(
         of: find.byType(HistorySearchTags),
@@ -516,6 +646,12 @@ void main() {
         AppTokens.tagLightPurple.$1,
       );
       await tester.tap(find.byKey(const ValueKey('history_manage_tags')));
+      await pumpUntilUi(
+        tester,
+        description: 'tag management is open',
+        ready: () => find.byType(TagManagementPage).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await _settle(tester);
       expect(find.byType(TagManagementPage), findsOneWidget);
     },
@@ -593,6 +729,13 @@ void main() {
       for (final theme in [buildLightTheme(), buildDarkTheme()]) {
         await tester.pumpWidget(
           MaterialApp(theme: theme, home: const HistoryPage()),
+        );
+        await pumpUntilUi(
+          tester,
+          description: 'the queue buttons are shown',
+          ready: () =>
+              find.byKey(const Key('download_queue_button')).evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
         );
         await _settle(tester);
         final dark = theme.brightness == Brightness.dark;

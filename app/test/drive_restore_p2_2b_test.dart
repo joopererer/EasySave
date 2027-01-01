@@ -104,10 +104,12 @@ void main() {
       ));
     });
     await tester.pumpWidget(MaterialApp(home: PreviewPage(post: post, preferMissing: true)));
-    for (var attempt = 0; attempt < 30 && find.text('已保存').evaluate().isEmpty; attempt++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
-      await tester.pump(const Duration(milliseconds: 25));
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'the preview marks the local file',
+      ready: () => find.text('已保存').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 25),
+    );
     expect(find.text('已保存'), findsOneWidget);
     expect(find.text('保存到相册（1）'), findsOneWidget);
     await tester.tap(find.text('全选'));
@@ -755,7 +757,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: Scaffold(body: HistoryPage())),
     );
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
+    await waitForHistoryCatalogTransactions(tester);
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
@@ -769,11 +771,12 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
     }
     await tester.tap(find.byKey(const ValueKey('toggle_show_deleted')));
-    for (var i = 0; i < 12; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      await tester.pump(const Duration(milliseconds: 50));
-      if (find.text('Hidden Post').evaluate().isNotEmpty) break;
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'the deleted post is shown',
+      ready: () => find.text('Hidden Post').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 50),
+    );
 
     expect(find.text('Hidden Post'), findsOneWidget);
     await tester.tap(find.text('Hidden Post'));
@@ -798,11 +801,12 @@ void main() {
     await tester.ensureVisible(unhideBtn);
     await tester.pump();
     await tester.tap(unhideBtn);
-    for (var i = 0; i < 12; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      await tester.pump(const Duration(milliseconds: 50));
-      if (restoreRequests.isNotEmpty) break;
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'the restore is queued',
+      ready: () => restoreRequests.isNotEmpty,
+      frameDuration: const Duration(milliseconds: 50),
+    );
 
     final row = await tester.runAsync(() => db!.getByPostId('p_hidden', platform: 'xhs'));
     expect(row!.isDeleted, isTrue);
@@ -812,11 +816,13 @@ void main() {
 
     // Simulate a post already unhidden by build134.
     await tester.runAsync(() => db!.unhideRestoredRecord(row.id!, isLocalPresent: (_) => false));
-    for (var i = 0; i < 12; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      await tester.pump(const Duration(milliseconds: 50));
-      if (find.byKey(const Key('unhide_post_p_hidden')).evaluate().isEmpty) break;
-    }
+    await pumpUntilUi(
+      tester,
+      description: 'the restore button is gone',
+      ready: () =>
+          find.byKey(const Key('unhide_post_p_hidden')).evaluate().isEmpty,
+      frameDuration: const Duration(milliseconds: 50),
+    );
     await tester.ensureVisible(find.text('Hidden Post'));
     await tester.pump();
     await tester.tap(find.text('Hidden Post'));

@@ -15,6 +15,7 @@ import '../services/history_db.dart';
 import '../services/settings.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cloud_photo_backup_icon.dart';
+import '../widgets/legacy_check_tile.dart';
 import '../services/auto_free_scheduler.dart';
 import 'auto_free_settings_page.dart';
 import 'cloud_restore_page.dart';
@@ -736,11 +737,14 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
         title: const Text('云备份与释放'),
         actions: [
           if (widget.gateway is DefaultCloudBackupGateway)
-            IconButton(
-              key: const Key('cloud_reconcile_now_button'),
-              tooltip: '立即检查云端',
-              icon: const Icon(Icons.sync),
-              onPressed: () => _reconcileDrive(force: true),
+            Tooltip(
+              message: '立即检查云端',
+              child: TextButton.icon(
+                key: const Key('cloud_reconcile_now_button'),
+                icon: const Icon(Icons.sync),
+                label: const Text('立即检查'),
+                onPressed: () => _reconcileDrive(force: true),
+              ),
             ),
         ],
       ),
@@ -933,6 +937,8 @@ class _CloudBackupPageState extends State<CloudBackupPage> {
                     style: TextStyle(color: cs.error, fontSize: 13),
                   ),
                 ],
+                if (widget.gateway is DefaultCloudBackupGateway)
+                  const LegacyCheckTile(),
                 const SizedBox(height: 16),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),

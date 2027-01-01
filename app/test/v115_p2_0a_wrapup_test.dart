@@ -21,6 +21,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _FailingImageProvider extends ImageProvider<_FailingImageProvider> {
   const _FailingImageProvider(this.id);
   final String id;
@@ -287,8 +289,12 @@ void main() {
           ),
         ),
       );
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      await pumpUntilUi(
+        tester,
+        description: 'the native frame replaces the failed decode',
+        ready: () =>
+            extractCalls == 1 && find.byType(Image).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
       );
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -354,6 +360,12 @@ void main() {
           theme: buildLightTheme(),
           home: const Scaffold(body: ParsePage()),
         ),
+      );
+      await pumpUntilUi(
+        tester,
+        description: 'the video post is shown',
+        ready: () => find.text('Video Post').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
       );
       for (var i = 0; i < 6; i++) {
         await tester.runAsync(
@@ -494,6 +506,16 @@ void main() {
       });
 
       await tester.pumpWidget(const MaterialApp(home: MainShell()));
+      await pumpUntilUi(
+        tester,
+        // The saved page is built behind the parse page.
+        description: 'the shell has read the saved post',
+        ready: () => find
+            .text('Saved Title', skipOffstage: false)
+            .evaluate()
+            .isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 6; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 25)),
@@ -504,6 +526,12 @@ void main() {
       expect(find.text('历史'), findsNothing);
 
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the saved page shows its post',
+        ready: () => find.text('Saved Title').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 6; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 25)),

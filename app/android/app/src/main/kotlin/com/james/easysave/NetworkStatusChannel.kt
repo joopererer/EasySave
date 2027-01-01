@@ -43,7 +43,11 @@ internal object NetworkStatusChannel {
             when (call.method) {
                 "isOnline" -> result.success(isOnline(cm))
                 "networkType" -> result.success(getNetworkType(cm))
-                "active" -> result.success(mapOf("online" to isOnline(cm), "metered" to meteredId(cm)))
+                "active" -> result.success(mapOf(
+                    "online" to isOnline(cm),
+                    "connected" to isConnected(cm),
+                    "metered" to meteredId(cm),
+                ))
                 else -> result.notImplemented()
             }
         }
@@ -161,6 +165,20 @@ internal object NetworkStatusChannel {
             }
         } catch (_: Exception) {
             "none"
+        }
+    }
+
+    /**
+     * Whether there is a network to try at all. Unlike [isOnline] it accepts a
+     * network the system has not validated, which may still reach a site.
+     */
+    private fun isConnected(cm: ConnectivityManager?): Boolean {
+        if (cm == null) return true
+        return try {
+            val caps = cm.activeNetwork?.let(cm::getNetworkCapabilities)
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        } catch (_: Exception) {
+            true
         }
     }
 

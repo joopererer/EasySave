@@ -21,6 +21,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _account = 'account-a';
 const _day = Duration.millisecondsPerDay;
 
@@ -480,8 +482,13 @@ void main() {
             ),
           ),
         );
-        await Future<void>.delayed(const Duration(milliseconds: 500));
       });
+      await pumpUntilUi(
+        tester,
+        description: 'the page shows the results of the run',
+        ready: () => find.textContaining('释放成功 3 个文件').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await tester.pump();
       expect(find.textContaining('释放成功 3 个文件'), findsOneWidget);
       expect(find.textContaining('保存满 90 天，且云端备份满 7 天'), findsOneWidget);

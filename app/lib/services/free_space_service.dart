@@ -114,6 +114,7 @@ class FreeSpaceSkipReason {
   static const stillPresent = 'still_present';
   static const userCancelled = 'user_cancelled';
   static const backupChanged = 'backup_changed';
+  static const pendingCheck = 'pending_check';
 }
 
 enum FreeSpacePhase {
@@ -508,6 +509,8 @@ class FreeSpaceService {
           id.isEmpty || !ids.add(id) ||
           (job.fileName.trim().isEmpty && (file?.filename.trim().isEmpty ?? true))) {
         issues[asset] = FreeSpaceSkipReason.notBackedUp;
+      } else if (job.needsCheck) {
+        issues[asset] = FreeSpaceSkipReason.pendingCheck;
       } else if (kind == RestoreKind.live &&
           job.expectedSize <= 0 && (file?.size ?? 0) <= 0) {
         issues[asset] = FreeSpaceSkipReason.livePairIncomplete;
@@ -1282,7 +1285,19 @@ class FreeSpaceService {
       }
       final localSize = md5Res.size ?? c.file.size ?? 0;
       c.resolvedBytes = localSize > 0 ? localSize : (meta.size ?? 0);
-      if (meta.size != null && localSize > 0 && meta.size != localSize) {
+      // The backup was made before the app added source information.
+      final same =
+          meta.size != null &&
+          localSize > meta.size! &&
+          await DriveUploadService.sameAsBackup(
+            c.file.mediaId!,
+            md5: cloudMd5,
+            size: meta.size,
+          );
+      if (!same &&
+          meta.size != null &&
+          localSize > 0 &&
+          meta.size != localSize) {
         failedCandidates[c] = autoRun == null
             ? FreeSpaceSkipReason.sizeMismatch
             : localSize < meta.size!
@@ -1290,7 +1305,7 @@ class FreeSpaceService {
             : 'local_larger';
         continue;
       }
-      if (md5Res.md5!.trim().toLowerCase() != cloudMd5) {
+      if (!same && md5Res.md5!.trim().toLowerCase() != cloudMd5) {
         failedCandidates[c] = autoRun == null
             ? FreeSpaceSkipReason.md5Mismatch
             : 'local_md5';
@@ -1306,7 +1321,7 @@ class FreeSpaceService {
           failedCandidates[c] = FreeSpaceSkipReason.backupChanged;
           continue;
         }
-        if (expected.size != localSize) {
+        if (expected.size != (same ? meta.size : localSize)) {
           failedCandidates[c] = 'record_size';
           continue;
         }

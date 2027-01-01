@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 
 import '../core/dev_log.dart';
 import 'drive_backup_state.dart';
+import 'history_backfill_service.dart';
 import 'history_db.dart';
 
 typedef RestoreRow = (HistoryRecord, HistoryFile);
@@ -39,6 +40,8 @@ Future<List<String>?> enqueueRestoreGroups(
           'filename': member.filename,
           'savedAt': member.savedAt,
           'mime': member.mimeType ?? DriveBackupCoordinator.mimeTypeForFile(member),
+          // For a copy that was backed up without source information.
+          'provenance': ?provenanceForHistoryFile(record, member, null)?.toJson(),
         },
     ];
   }

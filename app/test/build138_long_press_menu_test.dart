@@ -22,6 +22,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _mediaChannel = MethodChannel('easysave/media');
 const _driveChannel = MethodChannel('easysave/drive');
 const _driveEventChannel = MethodChannel('easysave/drive/events');
@@ -172,9 +174,21 @@ void main() {
     });
 
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the lost post is shown',
+      ready: () => find.text('丢失的帖子').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 12);
 
     await tester.longPress(find.text('丢失的帖子'));
+    await pumpUntilUi(
+      tester,
+      description: 'the post is selected',
+      ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 6);
 
     expect(find.byType(HistorySelectionBar), findsOneWidget);
@@ -215,9 +229,21 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'the downloading post is shown',
+      ready: () => find.text('下载中的帖子').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 12);
 
     await tester.longPress(find.text('下载中的帖子'));
+    await pumpUntilUi(
+      tester,
+      description: 'the post is selected',
+      ready: () => find.text('已选 1 项').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, steps: 6);
 
     expect(find.byType(HistorySelectionBar), findsOneWidget);

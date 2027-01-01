@@ -22,6 +22,8 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/settings.dart';
 import 'package:easysave/services/transfer_client.dart';
 
+import 'support/pump_until_ui.dart';
+
 HistoryRecord _makeRecord({String postId = 'p1'}) {
   return HistoryRecord(
     id: 1,
@@ -271,7 +273,11 @@ void main() {
         reason: 'the lost transition must never be silent',
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await waitFor(
+        () => coord.eventBridgeAlive &&
+            coord.statusForRecord(rec) == DriveBackupState.done,
+        description: 'the snapshot arrives after the new subscription',
+      );
 
       expect(coord.eventBridgeAlive, isTrue);
       expect(
@@ -534,7 +540,10 @@ void main() {
         reason: 'the lost transition must never be silent',
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 800));
+      await waitFor(
+        () => dm.transferEventsAlive && jobA.mediaId == 'media-backfill',
+        description: 'the job is filled in from the snapshot',
+      );
 
       expect(dm.transferEventsAlive, isTrue);
       expect(

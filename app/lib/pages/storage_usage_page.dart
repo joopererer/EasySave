@@ -41,6 +41,10 @@ const _categories = {
   'unknown': ('未归类', '尚未识别用途，不建议清理。'),
 };
 
+/// The titles on the page, for the settings search.
+Iterable<String> get storageCategoryTitles =>
+    _categories.values.map((category) => category.$1);
+
 /// Matches `StorageUsage.CLEARABLE`. The value is what clearing means.
 const _clearable = {
   'preview': '历史和选图列表的小图会重新加载，网络预览会消耗少量流量。',

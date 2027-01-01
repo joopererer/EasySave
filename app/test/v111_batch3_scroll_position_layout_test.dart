@@ -4,9 +4,11 @@
 @Timeout(Duration(seconds: 90))
 library;
 
+import 'package:easysave/widgets/history_cards.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/pump_until_ui.dart';
 import 'support/scroll_position_support.dart';
 
 void main() {
@@ -26,6 +28,12 @@ void main() {
       expect(before.$1, greaterThanOrEqualTo(0));
 
       await tester.tap(find.byTooltip('切换列表'));
+      await pumpUntilUi(
+        tester,
+        description: 'the list layout is shown',
+        ready: () => find.byTooltip('切换瀑布流').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, frames: 12);
       await tester.pumpAndSettle();
 
@@ -50,11 +58,24 @@ void main() {
       await settle(tester);
 
       await tester.tap(find.byKey(const ValueKey('view_switcher_creators')));
+      await pumpUntilUi(
+        tester,
+        description: 'the creators are shown',
+        ready: () => find.byType(CreatorCard).evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       // Switch back and look at the very next frame: the restore must not have
       // been clamped away by a list that had not been laid out yet.
       await tester.tap(find.byKey(const ValueKey('view_switcher_posts')));
       await tester.pump();
+      await pumpUntilUi(
+        tester,
+        description: 'the posts are shown again',
+        ready: () => page.scrollKeyForTesting.view == 'posts' &&
+          page.scrollOffsetForTesting == 300,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
 
       expect(page.scrollOffsetForTesting, 300);

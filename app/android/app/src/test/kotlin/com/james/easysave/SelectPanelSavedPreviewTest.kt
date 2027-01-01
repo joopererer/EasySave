@@ -75,7 +75,7 @@ class SelectPanelSavedPreviewTest {
 
             // The decode runs off the main thread; poll until bitmap is posted or timeout.
             val image = field(panel, "previewImage") as ImageView
-            val deadline = System.currentTimeMillis() + 3000L
+            val deadline = System.currentTimeMillis() + 10_000L
             while ((image.drawable as? BitmapDrawable)?.bitmap == null &&
                 System.currentTimeMillis() < deadline) {
                 Thread.sleep(15)

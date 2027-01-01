@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final png = base64Decode(
@@ -19,6 +21,7 @@ void main() {
   final visible = <String, int>{};
   final files = <String, String>{};
   var promoted = false;
+  var heldBack = 0;
   final policy = MediaRequestPolicy(SiteRegistry.current.byId('instagram')!);
   final resource = policy
       .resourcesFor(
@@ -32,6 +35,7 @@ void main() {
     visible.clear();
     files.clear();
     promoted = false;
+    heldBack = 0;
     await Directory('build/build23-prefetch-priority').create(recursive: true);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
@@ -56,7 +60,9 @@ void main() {
               }
               return null;
             case 'thumbnailPrefetchIdle':
-              return visible.isEmpty || visible.containsKey(key);
+              final idle = visible.isEmpty || visible.containsKey(key);
+              if (!idle) heldBack++;
+              return idle;
             case 'thumbnailVisible':
               if (visible.containsKey(key)) promoted = true;
               return visible.containsKey(key);
@@ -119,7 +125,10 @@ void main() {
         ],
       );
       final prefetching = overlay.prefetch(post);
-      await Future<void>.delayed(const Duration(milliseconds: 75));
+      await waitFor(
+        () => heldBack > 0,
+        description: 'the prefetch is told to wait',
+      );
       expect(requests, 1);
       foreground.complete(http.Response.bytes(png, 200));
       await viewing;
@@ -163,7 +172,10 @@ void main() {
         identity: 'instagram:promoted:0:thumb',
         prefetch: true,
       );
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await waitFor(
+        () => heldBack > 0,
+        description: 'the prefetch is told to wait',
+      );
       expect(requests, 1);
       final visibleSubscriber = overlay.load(
         policy,

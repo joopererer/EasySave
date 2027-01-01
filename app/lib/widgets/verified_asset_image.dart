@@ -8,6 +8,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/dev_log.dart';
+import '../services/frame_timing_log.dart';
 import '../services/local_thumbnail_queue.dart';
 import '../services/local_thumbnail_tiers.dart';
 import '../services/thumbnail_diagnostics.dart';
@@ -542,6 +543,20 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     _imageStream = null;
   }
 
+  /// Measurement only: whether the thumbnail came from memory, and whether it
+  /// was decoded larger than the box it fills.
+  void _noteDecoded(ImageInfo info, bool fromMemory) {
+    final perf = FrameTimingLog.instance;
+    perf.count(fromMemory ? 'thumb_memory' : 'thumb_loaded');
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
+    final dpr = View.of(context).devicePixelRatio;
+    final shown = box.size.width * box.size.height * dpr * dpr;
+    if (shown > 0 && info.image.width * info.image.height > shown * 1.5) {
+      perf.count('thumb_oversized');
+    }
+  }
+
   void _handleImageFrame(ImageInfo info, bool synchronousCall) {
     _thumbJob?.complete();
     _thumbJob = null;
@@ -602,6 +617,7 @@ class _VerifiedAssetImageState extends State<VerifiedAssetImage>
     }
     final needPaint = _imageInfo == null;
     _imageInfo = info;
+    if (needPaint) _noteDecoded(info, synchronousCall);
     if (!_frameSeen) {
       _frameSeen = true;
       _watchdog?.cancel();

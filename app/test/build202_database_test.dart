@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common/src/factory.dart' show SqfliteDatabaseFactory;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   // Two factories in one isolate are like two engines in one process: each has
   // its own sqflite, and the native connection is common to both.
@@ -111,8 +113,14 @@ void main() {
         HistoryDb.openLimit = const Duration(milliseconds: 500);
         await expectLater(HistoryDb.instance(dbPath: path), throwsA(anything));
         // The caller hears of it first; the last statement ends after that.
-        for (var i = 0; i < 40 && spy.connections.single.isOpen; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 25));
+        if (own) {
+          await waitFor(
+            () => !spy.connections.single.isOpen,
+            description: 'the own connection is closed',
+          );
+        } else {
+          // Nothing reports that a connection was left alone.
+          await Future<void>.delayed(const Duration(seconds: 1));
         }
         expect(spy.connections.single.isOpen, !own);
         await writer.execute('ROLLBACK');
@@ -145,7 +153,15 @@ void main() {
       );
       expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
       gate.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (own) {
+        await waitFor(
+          () => !spy.connections.single.isOpen,
+          description: 'the late connection is closed',
+        );
+      } else {
+        // Nothing reports that a connection was left alone.
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
       expect(spy.connections.single.isOpen, !own);
 
       databaseFactory = _Factory(app);

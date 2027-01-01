@@ -556,6 +556,7 @@ class HttpWorkerTest {
         }
 
         // 异步等待并取消
+        // Not a wait for a result: a longer one would let the download finish.
         delay(10)
         cJob.cancel()
         cJob.join()

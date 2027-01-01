@@ -11,6 +11,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import 'support/pump_until_ui.dart';
+
 /// Counts decodes per asset and size; [gate] holds a decode open.
 class _CountingProvider extends ImageProvider<_CountingProvider> {
   _CountingProvider(this.id, this.original, this.loads, [this.gate]);
@@ -91,17 +93,23 @@ void main() {
       home: VerifiedAssetImage(_asset('a'), fallback: const Text('fallback'),
           isOriginal: true, fit: BoxFit.contain),
     ));
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-    await tester.pump();
+    await pumpUntilUi(
+      tester,
+      description: 'the original is asked for',
+      ready: () => loads['a:original'] == 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(loads['a:thumb'], isNull, reason: 'no enlarged thumbnail placeholder');
     expect(loads['a:original'], 1);
 
-    await tester.runAsync(() async {
-      gate.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    });
-    await tester.pump();
+    await tester.runAsync(() async => gate.complete());
+    await pumpUntilUi(
+      tester,
+      description: 'the original is painted',
+      ready: () => tester.widgetList<RawImage>(find.byType(RawImage)).any((i) => i.image != null),
+      frameDuration: const Duration(milliseconds: 20),
+    );
     final raw = tester.widget<RawImage>(find.byType(RawImage));
     expect(raw.image, isNotNull);
     expect(find.byType(CircularProgressIndicator), findsNothing);
@@ -133,6 +141,12 @@ void main() {
       }
     }
 
+    await pumpUntilUi(
+      tester,
+      description: 'the first two pages are decoded',
+      ready: () => loads['p1:original'] == 1 && loads['p2:original'] == 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle();
     expect(loads['p1:original'], 1);
     expect(loads['p2:original'], 1, reason: 'the next page is decoded ahead');
@@ -142,6 +156,12 @@ void main() {
       await tester.drag(find.byType(PageView), const Offset(-900, 0));
       await settle();
     }
+    await pumpUntilUi(
+      tester,
+      description: 'the third page is decoded',
+      ready: () => loads['p3:original'] != null,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     expect(loads['p3:original'], 1);
     for (var page = 0; page < 2; page++) {
       await tester.drag(find.byType(PageView), const Offset(900, 0));

@@ -25,7 +25,10 @@ class HistoryFastScrollbar extends StatefulWidget {
 class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
   static const _gestureChannel = MethodChannel('easysave/gesture_exclusion');
   static const double _hitWidth = 48.0;
-  static const double _hitVerticalPadding = 40.0;
+
+  /// How far the touch area reaches above and below the thumb. The track is
+  /// inset by the same amount, so it never leaves the list area.
+  static const double _hitVerticalPadding = 8.0;
   static const double _thumbHeightExpanded = 48.0;
   static const double _thumbHeightCollapsed = 44.0;
 
@@ -79,6 +82,26 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
     });
   }
 
+  /// A finger on the right edge brings the thumb back. This only looks at the
+  /// touch: the card or the list underneath still gets it.
+  void _onPointerDown(PointerDownEvent event) {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null ||
+        !box.hasSize ||
+        event.localPosition.dx < box.size.width - _hitWidth ||
+        widget.controller.positions.length != 1) {
+      return;
+    }
+    final position = widget.controller.position;
+    if (!position.hasContentDimensions) return;
+    final span = position.maxScrollExtent - position.minScrollExtent;
+    _hasSpan = span > 0;
+    if (!_hasSpan) return;
+    _position.value = ((position.pixels - position.minScrollExtent) / span)
+        .clamp(0.0, 1.0);
+    _show();
+  }
+
   void _show() {
     _hideTimer?.cancel();
     _visible.value = true;
@@ -117,10 +140,17 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
     return box.globalToLocal(globalPosition).dy;
   }
 
+  /// How far the thumb travels, with room for its touch area at both ends.
+  static double _extentFor(double trackHeight, double thumbHeight) =>
+      (trackHeight - thumbHeight - _hitVerticalPadding * 2).clamp(
+        0.0,
+        double.infinity,
+      );
+
   void _seekToThumbTop(double thumbTop, double extent) {
     if (!widget.controller.hasClients || extent <= 0) return;
     final position = widget.controller.position;
-    final clampedTop = thumbTop.clamp(0.0, extent);
+    final clampedTop = (thumbTop - _hitVerticalPadding).clamp(0.0, extent);
     final fraction = (clampedTop / extent).clamp(0.0, 1.0);
     _position.value = fraction;
     position.jumpTo(
@@ -176,7 +206,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          widget.child,
+          Listener(onPointerDown: _onPointerDown, child: widget.child),
           Positioned.fill(
             top: 8,
             bottom: 8,
@@ -198,25 +228,18 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                         final thumbH = expanded
                             ? _thumbHeightExpanded
                             : _thumbHeightCollapsed;
-                        final extent = (constraints.maxHeight - thumbH).clamp(
-                          0.0,
-                          double.infinity,
+                        final extent = _extentFor(
+                          constraints.maxHeight,
+                          thumbH,
                         );
                         final canDrag = extent > 0 &&
                             (_hasSpan ||
                                 (widget.controller.positions.length == 1 &&
                                     widget.controller.position.maxScrollExtent >
                                         widget.controller.position.minScrollExtent));
-                        final thumbTop = _position.value * extent;
-                        final hitTop = (thumbTop - _hitVerticalPadding).clamp(
-                          0.0,
-                          (constraints.maxHeight - (thumbH + _hitVerticalPadding * 2))
-                              .clamp(0.0, double.infinity),
-                        );
-                        final hitHeight = (thumbH + _hitVerticalPadding * 2).clamp(
-                          0.0,
-                          constraints.maxHeight,
-                        );
+                        final hitTop = _position.value * extent;
+                        final thumbTop = hitTop + _hitVerticalPadding;
+                        final hitHeight = thumbH + _hitVerticalPadding * 2;
                         _updateGestureExclusion(
                           hitTop: hitTop,
                           hitHeight: hitHeight,
@@ -276,7 +299,11 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                               right: 0,
                               width: _hitWidth,
                               height: hitHeight,
-                              child: GestureDetector(
+                              child: IgnorePointer(
+                                // A thumb that is fading out or gone must not
+                                // swallow a tap on what is under it.
+                                ignoring: !expanded,
+                                child: GestureDetector(
                                 key: kHitTargetKey,
                                 behavior: HitTestBehavior.opaque,
                                 onVerticalDragStart: (details) {
@@ -288,11 +315,13 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                                     details.globalPosition,
                                   );
                                   if (trackY != null) {
-                                    final dragExtent = (constraints.maxHeight -
-                                            _thumbHeightExpanded)
-                                        .clamp(0.0, double.infinity);
+                                    final dragExtent = _extentFor(
+                                      constraints.maxHeight,
+                                      _thumbHeightExpanded,
+                                    );
                                     final currentThumbTop =
-                                        _position.value * dragExtent;
+                                        _position.value * dragExtent +
+                                        _hitVerticalPadding;
                                     _dragGrabOffset =
                                         (trackY - currentThumbTop).clamp(
                                       0.0,
@@ -309,9 +338,10 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                                     details.globalPosition,
                                   );
                                   if (trackY == null) return;
-                                  final dragExtent = (constraints.maxHeight -
-                                          _thumbHeightExpanded)
-                                      .clamp(0.0, double.infinity);
+                                  final dragExtent = _extentFor(
+                                    constraints.maxHeight,
+                                    _thumbHeightExpanded,
+                                  );
                                   _seekToThumbTop(
                                     trackY - _dragGrabOffset,
                                     dragExtent,
@@ -319,6 +349,7 @@ class _HistoryFastScrollbarState extends State<HistoryFastScrollbar> {
                                 },
                                 onVerticalDragEnd: (_) => _endDrag(),
                                 onVerticalDragCancel: _endDrag,
+                              ),
                               ),
                             ),
                             if (_month.value case final month?)

@@ -54,7 +54,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.byTooltip('暂停下载'), isImage ? findsOneWidget : findsNothing);
-      expect(find.byTooltip(isImage ? '删除任务' : '取消'), findsOneWidget);
+      expect(find.byTooltip('取消'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       manager.clearBatchesForTesting();
     });

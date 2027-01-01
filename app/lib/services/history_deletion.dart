@@ -33,32 +33,54 @@ Future<void> deleteHistoryRecords(
   Duration maintenanceTimeout = const Duration(seconds: 2),
   bool preserveFilesAsDeleted = false,
 }) async {
-  for (final record in records) {
-    if (record.id == null) continue;
-    final manager = DownloadManager.instance;
-    manager.markPostDeletion(record.platform, record.postId);
-    // Send cancellation before deleting, without waiting for another engine.
-    // The DB transaction's barrier protects against every late callback.
-    final cancellation = historyBackground(
-      'delete-cancel',
-      () => cancelDownloads != null
-          ? cancelDownloads(record)
-          : manager.cancelPostDownloads(record.platform, record.postId),
-      timeout: maintenanceTimeout,
-    );
-    await historyStep(
-      'delete-db',
-      () => db.delete(
-        record.id!,
-        preserveFilesAsDeleted: preserveFilesAsDeleted,
-      ),
-      timeout: const Duration(seconds: 8),
-    );
-    historyBackground('delete-queue', () async {
-      await cancellation;
-      await (clearQueue != null
-          ? clearQueue(record)
-          : manager.clearTerminalBatchesForPost(record.postId));
-    }, timeout: maintenanceTimeout + maintenanceTimeout);
+  final targets = records.toList();
+  final single = targets.length == 1;
+  var deleted = 0;
+  try {
+    for (final record in targets) {
+      if (record.id == null) continue;
+      final manager = DownloadManager.instance;
+      manager.markPostDeletion(record.platform, record.postId);
+      // Send cancellation before deleting, without waiting for another engine.
+      // The DB transaction's barrier protects against every late callback.
+      final cancellation = historyBackground(
+        'delete-cancel',
+        () => cancelDownloads != null
+            ? cancelDownloads(record)
+            : manager.cancelPostDownloads(record.platform, record.postId),
+        timeout: maintenanceTimeout,
+      );
+      var late = false;
+      try {
+        await historyStep(
+          'delete-db',
+          () => db
+              .delete(
+                record.id!,
+                preserveFilesAsDeleted: preserveFilesAsDeleted,
+                notify: single,
+              )
+              .then((_) {
+                // Past its time limit the delete can still commit.
+                if (late && !single) db.notifyChanged('delete late');
+              }),
+          timeout: const Duration(seconds: 8),
+        );
+      } catch (_) {
+        late = true;
+        rethrow;
+      }
+      deleted++;
+      historyBackground('delete-queue', () async {
+        await cancellation;
+        await (clearQueue != null
+            ? clearQueue(record)
+            : manager.clearTerminalBatchesForPost(record.postId));
+      }, timeout: maintenanceTimeout + maintenanceTimeout);
+    }
+  } finally {
+    // Every listener reads the history again, so several deletes are reported
+    // once, after the last one, also when a later one failed.
+    if (!single && deleted > 0) db.notifyChanged('delete count=$deleted');
   }
 }

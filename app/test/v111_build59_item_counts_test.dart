@@ -31,6 +31,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 /// Live photo items of the 8-item post: the still and the clip of each are two
 /// files but one item.
 const Set<int> _liveItems = {2, 4, 6};
@@ -279,6 +281,12 @@ void main() {
         await db.upsert(_livePost(createdAt: DateTime.now()));
       });
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the statistics are shown',
+        ready: () => find.text('1 个帖子 · 8 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       return tester.state<HistoryPageState>(find.byType(HistoryPage));
     }
@@ -298,6 +306,12 @@ void main() {
       await tester.tap(
         find.byIcon(Icons.view_list),
       );
+      await pumpUntilUi(
+        tester,
+        description: 'the list row counts items',
+        ready: () => find.textContaining('8 项 · ').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(find.textContaining('8 项 · '), findsOneWidget);
       expect(find.textContaining('个文件'), findsNothing);
@@ -307,6 +321,12 @@ void main() {
     testWidgets('the 创作者 card reads 帖 and 项', (tester) async {
       await pumpPage(tester);
       await tester.tap(find.byKey(const ValueKey('view_switcher_creators')));
+      await pumpUntilUi(
+        tester,
+        description: 'the creator is shown',
+        ready: () => find.text('1 帖 · 8 项').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester);
       expect(find.text('1 帖 · 8 项'), findsOneWidget);
       await flushBackgroundTimers(tester);

@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _PreviewPushCounter extends NavigatorObserver {
   int previews = 0;
   @override
@@ -100,6 +102,9 @@ void main() {
   });
 
   testWidgets('five rapid parse taps claim one operation and push exactly one preview', (tester) async {
+    // The preview must not open before the last tap: from then on it covers the
+    // button and the other taps miss.
+    holdCacheProbe = true;
     final observer = await showEntry(tester);
     try {
       for (var i = 0; i < 5; i++) {
@@ -108,8 +113,14 @@ void main() {
       await tester.pump();
       expect(history.isCompleted, isFalse);
       history.complete(ready);
+      cacheProbe.complete();
       // FFI replies arrive on a real isolate, outside WidgetTester's fake
       // clock. Drain each SQL round trip without a wall-clock latency bound.
+      await pumpUntilUi(
+        tester,
+        description: 'the preview is pushed',
+        ready: () => observer.previews > 0,
+      );
       for (var i = 0; i < 10; i++) {
         await tester.pump();
         await tester.runAsync(() async {
@@ -138,6 +149,10 @@ void main() {
       expect(lookups, 1);
       expect(observer.previews, 1);
       expect(find.byType(PreviewPage), findsOneWidget);
+      // Let the reads that waited for the history finish. Left on the stopped
+      // test clock, they keep the database from closing.
+      history.complete(ready);
+      await waitForHistoryCatalogTransactions(tester);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 300));

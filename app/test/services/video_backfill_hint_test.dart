@@ -88,7 +88,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('为已保存的视频补写来源信息'), findsOneWidget);
+      expect(find.text('为已保存的图片和视频补写来源信息'), findsOneWidget);
       expect(find.text('不再提示'), findsOneWidget);
       expect(find.text('去补写'), findsOneWidget);
 
@@ -136,7 +136,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('为已保存的视频补写来源信息'), findsNothing);
+      expect(find.text('为已保存的图片和视频补写来源信息'), findsNothing);
     });
 
     testWidgets('does not show banner when all videos have assetId', (tester) async {
@@ -174,7 +174,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('为已保存的视频补写来源信息'), findsNothing);
+      expect(find.text('为已保存的图片和视频补写来源信息'), findsNothing);
     });
 
     testWidgets('does not show banner when only images exist', (tester) async {
@@ -212,7 +212,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('为已保存的视频补写来源信息'), findsNothing);
+      expect(find.text('为已保存的图片和视频补写来源信息'), findsNothing);
     });
 
     testWidgets('shows banner when video has empty string assetId', (tester) async {
@@ -250,7 +250,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('为已保存的视频补写来源信息'), findsOneWidget);
+      expect(find.text('为已保存的图片和视频补写来源信息'), findsOneWidget);
     });
   });
 }

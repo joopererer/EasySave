@@ -16,6 +16,9 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/delete_when_released.dart';
+import 'support/pump_until_ui.dart';
+
 const _postId = '2118566677374022101';
 const _gb = 1024 * 1024 * 1024;
 
@@ -76,8 +79,7 @@ void main() {
     PathProviderPlatform.instance = _FakePaths(support.path);
   });
   tearDownAll(() async {
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    if (await support.exists()) await support.delete(recursive: true);
+    await deleteWhenReleased(support);
   });
 
   setUp(() async {
@@ -221,7 +223,9 @@ void main() {
     final file = await tempDownload(batch, 2048);
     manager.gallerySaveForTesting = (_, _) async =>
         (mediaId: '7001', title: 'x_${_postId}_1.mp4', relativePath: 'Movies/EasySave/');
-    manager.historyRetryDelay = const Duration(milliseconds: 50);
+    // The next round is started by hand below: a short delay could start it
+    // before the retries of the first round are counted.
+    manager.historyRetryDelay = const Duration(minutes: 10);
     var diskFull = true;
     manager.historyWriterForTesting = (db, batch, recovered) async {
       if (diskFull) {
@@ -238,10 +242,11 @@ void main() {
     expect(logs.any((l) => l.contains('event=write_failed') && l.contains(storageFullCode)), isTrue);
 
     diskFull = false;
-    final retryDeadline = DateTime.now().add(const Duration(seconds: 3));
-    while (!batch.historyWritten && DateTime.now().isBefore(retryDeadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await manager.afterTerminalForTesting(batch, recovered: false);
+    await waitFor(
+      () => batch.historyWritten,
+      description: 'the history is written after the retry',
+    );
     final record = await db.getByPostId(_postId, platform: 'x');
     expect(record!.savedFiles.single.mediaId, '7001');
     expect(batch.historyWritten, isTrue);

@@ -40,6 +40,7 @@ final class _SuiteTemp extends IOOverrides {
 }
 
 const _deleteLimit = Duration(seconds: 8);
+const _closeLimit = Duration(seconds: 8);
 
 /// An open that never finished holds sqflite's lock, and a delete then waits
 /// forever. Go on, but say so: tools/gate.ps1 counts these warnings.
@@ -66,13 +67,24 @@ Future<void> testExecutable(FutureOr<void> Function() testMain) async {
   await databaseFactoryFfi.setDatabasesPath(dir.absolute.path);
   final temp = _SuiteTemp(Directory.systemTemp);
   IOOverrides.global = temp;
+  // Many tests start closing the history database and do not wait for it. The
+  // next test could then be given one that is still closing. Declared first, so
+  // it runs after the test's own cleanup. It closes nothing itself: some files
+  // share one database between their tests.
+  tearDown(() async {
+    await HistoryDb.closingForTesting?.timeout(
+      _closeLimit,
+      onTimeout: () =>
+          stderr.writeln('[TEST_CLEANUP] type=sqlite_test_end count=1'),
+    );
+  });
   await testMain();
   tearDownAll(() async {
     // A worker can finish while an in-memory operation is still parked on
     // a widget's stopped clock. Keep reset awaiting close, but bound the
     // suite's final wait so that worker shutdown can release native handles.
     await HistoryDb.resetInstanceForTesting().timeout(
-      const Duration(seconds: 8),
+      _closeLimit,
       onTimeout: () => stderr.writeln('[TEST_CLEANUP] type=sqlite count=1'),
     );
     IOOverrides.global = null;

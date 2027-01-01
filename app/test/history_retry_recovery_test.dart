@@ -90,6 +90,12 @@ void main() {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(photos, (_) async => 0);
     try {
       await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+      await pumpUntilUi(
+        tester,
+        description: 'the saved post is shown',
+        ready: () => find.text('Saved after retry').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 10; i++) {
         await tester.pump();
         await tester.runAsync(() async {
@@ -110,6 +116,14 @@ void main() {
       // content without leaving the failed native read attached to the page.
       HistoryDb.setInstanceForTesting(ready);
       final retry = tester.state<HistoryPageState>(find.byType(HistoryPage)).reload();
+      var reloaded = false;
+      unawaited(retry.whenComplete(() => reloaded = true));
+      await pumpUntilUi(
+        tester,
+        description: 'the reload finishes',
+        ready: () => reloaded,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       for (var i = 0; i < 10; i++) {
         await tester.pump();
         await tester.runAsync(() async {

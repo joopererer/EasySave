@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/foreground_checks.dart';
 import '../services/auto_free_scheduler.dart';
 import '../services/backup/backup_folder_guard.dart';
 import '../services/backup/backup_model.dart';
@@ -15,6 +16,8 @@ import '../services/drive_backup_state.dart';
 import '../services/drive_upload_service.dart';
 import '../services/history_rebuild_service.dart';
 import '../services/host_bridge.dart';
+import '../services/post_jump.dart';
+import '../services/queue_log.dart';
 import '../services/selection_bar_style.dart';
 import '../services/settings.dart';
 import '../services/update_service.dart';
@@ -56,6 +59,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     HostBridge.parseError.addListener(_consumeHostError);
     HostBridge.openRequest.addListener(_consumeHostOpen);
     HostBridge.openRoute.addListener(_consumeHostRoute);
+    PostJump.request.addListener(_consumePostJump);
+    PostJump.redownload.addListener(_consumePostRedownload);
     DownloadManager.instance.onBatchSuccess.addListener(_checkBackupFolderHint);
     // A cold-start error may already be present before the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -72,9 +77,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ForegroundChecks.drop(this);
     HostBridge.parseError.removeListener(_consumeHostError);
     HostBridge.openRequest.removeListener(_consumeHostOpen);
     HostBridge.openRoute.removeListener(_consumeHostRoute);
+    PostJump.request.removeListener(_consumePostJump);
+    PostJump.redownload.removeListener(_consumePostRedownload);
     DownloadManager.instance.onBatchSuccess.removeListener(_checkBackupFolderHint);
     super.dispose();
   }
@@ -145,6 +153,43 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     parsePage.showExternalUrl(url);
   }
 
+  /// Goes back to the saved page and shows the post a queue asked for.
+  void _consumePostJump() {
+    final post = PostJump.request.value;
+    if (post == null || !mounted) return;
+    PostJump.request.value = null;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    _select(1);
+    unawaited(_showQueuePost(post.platform, post.postId, PostJump.from));
+  }
+
+  void _consumePostRedownload() {
+    final link = PostJump.redownload.value;
+    if (link == null || !mounted) return;
+    PostJump.redownload.value = null;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    _redownloadPost(link);
+  }
+
+  void _redownloadPost(String link) {
+    _select(0);
+    unawaited(_parseKey.currentState?.redownloadHistoryPost(link));
+  }
+
+  Future<void> _showQueuePost(
+    String platform,
+    String postId,
+    QueueLog queue,
+  ) async {
+    var result = 'failed';
+    try {
+      result = await _historyKey.currentState?.showPost(platform, postId) ??
+          result;
+    } finally {
+      queue.write('jump', result);
+    }
+  }
+
   void _consumeHostRoute() {
     final route = HostBridge.openRoute.value;
     if (route == null || route.isEmpty || !mounted) return;
@@ -184,26 +229,30 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Pick up downloads that completed while the app was suspended.
     if (state == AppLifecycleState.resumed) {
-      // build 113: event bridges can die (onError/onDone) while the app is
-      // backgrounded. Rebuild them if needed and pull a snapshot so any
-      // state missed while the bridge was down is backfilled. Both calls
-      // early-return when the subscription is still alive.
-      unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
-      DownloadManager.instance.ensureTransferEventsSubscribed();
-      unawaited(
-        DownloadManager.instance.reconcile().then(
-          (_) => DownloadManager.instance.adoptFinishedTransfers(),
-        ),
-      );
-      // Check Drive changes when the app returns to the foreground.
-      unawaited(_reconcileDriveOnResume());
-      // Also re-check the parser channel: updates are only fetched in the
-      // foreground, and "returned to the app" is the moment a new release can
-      // be picked up without waiting for the next cold start. The check itself
-      // keeps a minimum interval.
-      unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
-      unawaited(AutoFreeScheduler.sync(refresh: true));
+      ForegroundChecks.run(this, _checkOnReturn);
     }
+  }
+
+  void _checkOnReturn() {
+    // build 113: event bridges can die (onError/onDone) while the app is
+    // backgrounded. Rebuild them if needed and pull a snapshot so any
+    // state missed while the bridge was down is backfilled. Both calls
+    // early-return when the subscription is still alive.
+    unawaited(DriveBackupCoordinator.instance.ensureEventBridge());
+    DownloadManager.instance.ensureTransferEventsSubscribed();
+    unawaited(
+      DownloadManager.instance.reconcile().then(
+        (_) => DownloadManager.instance.adoptFinishedTransfers(),
+      ),
+    );
+    // Check Drive changes when the app returns to the foreground.
+    unawaited(_reconcileDriveOnResume());
+    // Also re-check the parser channel: updates are only fetched in the
+    // foreground, and "returned to the app" is the moment a new release can
+    // be picked up without waiting for the next cold start. The check itself
+    // keeps a minimum interval.
+    unawaited(ParserManager.instance.checkForUpdates(trigger: 'resume'));
+    unawaited(AutoFreeScheduler.sync(refresh: true));
   }
 
   Future<void> _reconcileDriveOnResume() async {
@@ -255,10 +304,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                   navigationBottomInset: MediaQuery.paddingOf(context).bottom,
                   navigationBarHeight: _navigationHeight,
                   onGoParse: () => _select(0),
-                  onRedownloadPost: (link) {
-                    _select(0);
-                    unawaited(_parseKey.currentState?.redownloadHistoryPost(link));
-                  },
+                  onRedownloadPost: _redownloadPost,
                   onSelectionModeChanged: (active) {
                     if (mounted) setState(() => _historySelectionMode = active);
                   },

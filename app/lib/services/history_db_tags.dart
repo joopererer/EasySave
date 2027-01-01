@@ -3,6 +3,17 @@ part of 'history_db.dart';
 const _historyPostKeySql = "(LOWER(TRIM(platform)) || ':' || post_id)";
 const historyTagLimit = 20;
 
+/// The built-in tag of favourites (v1.20 build 214). It is an ordinary row, so
+/// sync, search and restore treat it like any other tag, but it cannot be
+/// renamed, merged or deleted. An existing tag of this name is used as it is.
+const historyFavoriteTag = '收藏';
+
+/// Favourites first, the rest in the given order.
+List<HistoryTag> _favoriteFirst(List<HistoryTag> tags) => [
+  ...tags.where((tag) => tag.isFavorite),
+  ...tags.where((tag) => !tag.isFavorite),
+];
+
 Future<void> _createHistoryTagTables(DatabaseExecutor db) async {
   await db.execute(
     'CREATE TABLE tags('
@@ -24,6 +35,49 @@ Future<void> _deleteOrphanPostTags(DatabaseExecutor db) => db.execute(
   'DELETE FROM post_tags WHERE tag_id NOT IN (SELECT id FROM tags) '
   'OR post_key NOT IN (SELECT $_historyPostKeySql FROM history_records)',
 );
+
+/// Gives tags without a time of use the latest time one of their posts was
+/// saved. Restored tags come without one. Tags of no post stay without.
+Future<void> _fillTagUseTimes(DatabaseExecutor db) async {
+  final rows = await db.rawQuery(
+    'SELECT tags.id AS tag_id, history_records.created_at AS created_at, '
+    'history_records.files_json AS files_json FROM tags '
+    'JOIN post_tags ON post_tags.tag_id = tags.id '
+    'JOIN history_records ON $_historyPostKeySql = post_tags.post_key '
+    'WHERE COALESCE(tags.last_used_at, 0) <= 0',
+  );
+  final latest = <int, int>{};
+  for (final row in rows) {
+    final id = row['tag_id'] as int;
+    final time = max(
+      (row['created_at'] as num).toInt(),
+      _latestFileSave(row['files_json'] as String?),
+    );
+    if (time > (latest[id] ?? 0)) latest[id] = time;
+  }
+  for (final entry in latest.entries) {
+    await db.rawUpdate(
+      'UPDATE tags SET last_used_at = ? '
+      'WHERE id = ? AND COALESCE(last_used_at, 0) <= 0',
+      [entry.value, entry.key],
+    );
+  }
+}
+
+int _latestFileSave(String? filesJson) {
+  if (filesJson == null) return 0;
+  try {
+    var latest = 0;
+    for (final file in jsonDecode(filesJson) as List) {
+      final time = (file as Map)['saved_at'];
+      if (time is num && time > latest) latest = time.toInt();
+    }
+    return latest;
+  } catch (_) {
+    // The time of the post itself is still known.
+    return 0;
+  }
+}
 
 Future<int> _hardDeleteHistoryPost(Transaction txn, int id) async {
   final rows = await txn.rawQuery(
@@ -105,6 +159,8 @@ class HistoryTag {
   final String normalizedName;
   final int? lastUsedAt;
 
+  bool get isFavorite => normalizedName == historyFavoriteTag;
+
   static HistoryTag _fromRow(Map<String, Object?> row) => HistoryTag(
     id: row['id'] as int,
     name: row['name'] as String,
@@ -125,6 +181,30 @@ class HistoryTagCatalog {
   final Map<String, List<HistoryTag>> byPost;
   final Map<int, int> activeCounts;
   final Set<String> activePostKeys;
+
+  bool isFavorite(String postKey) =>
+      byPost[postKey]?.any((tag) => tag.isFavorite) ?? false;
+
+  /// The tags a card names or counts; favourites have the star instead.
+  List<HistoryTag> shownTags(String postKey) => [
+    for (final tag in byPost[postKey] ?? const <HistoryTag>[])
+      if (!tag.isFavorite) tag,
+  ];
+
+  bool sameLinksAs(HistoryTagCatalog other) =>
+      tags.length == other.tags.length &&
+      byPost.length == other.byPost.length &&
+      tags.indexed.every(
+        (e) =>
+            e.$2.id == other.tags[e.$1].id && e.$2.name == other.tags[e.$1].name,
+      ) &&
+      mapEquals(activeCounts, other.activeCounts) &&
+      byPost.entries.every(
+        (e) => listEquals(
+          [for (final tag in e.value) tag.id],
+          [for (final tag in other.byPost[e.key] ?? const <HistoryTag>[]) tag.id],
+        ),
+      );
 }
 
 /// Positive IDs reference existing tags. Negative entries reference draft
@@ -193,18 +273,18 @@ void logDownloadTags(
 }
 
 extension HistoryDbTags on HistoryDb {
+  /// Every tag, the last used first. Tags without a time of use follow, by the
+  /// number of their posts.
   Future<HistoryTagCatalog> downloadTagCatalog(
-    String key, {
-    bool recentOnly = false,
-  }) async => _db.transaction((txn) async {
-    final tags = (await txn.query(
-      'tags',
-      where: recentOnly
-          ? 'last_used_at IS NOT NULL AND last_used_at > 0'
-          : null,
-      orderBy: 'last_used_at DESC, id DESC',
-      limit: recentOnly ? 8 : null,
+    String key,
+  ) async => _db.transaction((txn) async {
+    final rows = (await txn.rawQuery(
+      'SELECT tags.* FROM tags LEFT JOIN '
+      '(SELECT tag_id, COUNT(*) AS posts FROM post_tags GROUP BY tag_id) used '
+      'ON used.tag_id = tags.id ORDER BY COALESCE(tags.last_used_at, 0) DESC, '
+      'COALESCE(used.posts, 0) DESC, tags.id DESC',
     )).map(HistoryTag._fromRow).toList();
+    final tags = _favoriteFirst(rows);
     final ids = (await txn.query(
       'post_tags',
       columns: ['tag_id'],
@@ -353,12 +433,67 @@ extension HistoryDbTags on HistoryDb {
       return count != 0 ? count : a.normalizedName.compareTo(b.normalizedName);
     });
     return HistoryTagCatalog(
-      tags: tags,
+      tags: _favoriteFirst(tags),
       byPost: byPost,
       activeCounts: counts,
       activePostKeys: active,
     );
   });
+
+  /// The posts marked as favourites, deleted ones included.
+  Future<Set<String>> favoritePostKeys() async => {
+    for (final row in await _db.rawQuery(
+      'SELECT post_tags.post_key AS post_key FROM post_tags '
+      'JOIN tags ON tags.id = post_tags.tag_id WHERE tags.normalized_name = ?',
+      [historyFavoriteTag],
+    ))
+      row['post_key'] as String,
+  };
+
+  /// Marks or unmarks [postKeys] and returns the posts that changed, so the
+  /// change can be undone exactly. Posts that already carry
+  /// [historyTagLimit] tags are left out and returned as `full`.
+  Future<({Set<String> changed, Set<String> full})> setHistoryFavorite(
+    Set<String> postKeys, {
+    required bool favorite,
+  }) async {
+    final marked = await favoritePostKeys();
+    var changed = {
+      for (final key in postKeys)
+        if (marked.contains(key) != favorite) key,
+    };
+    var full = <String>{};
+    if (changed.isEmpty) return (changed: changed, full: full);
+    if (!favorite) {
+      final rows = await _db.query(
+        'tags',
+        columns: ['id'],
+        where: 'normalized_name = ?',
+        whereArgs: [historyFavoriteTag],
+      );
+      await applyHistoryTagEdits(
+        changed,
+        addIds: const {},
+        removeIds: {for (final row in rows) row['id'] as int},
+        newNames: const [],
+      );
+      return (changed: changed, full: full);
+    }
+    Future<void> add() => applyHistoryTagEdits(
+      changed,
+      addIds: const {},
+      removeIds: const {},
+      newNames: const [historyFavoriteTag],
+    );
+    try {
+      await add();
+    } on HistoryTagLimitException catch (error) {
+      full = error.postKeys;
+      changed = changed.difference(full);
+      await add();
+    }
+    return (changed: changed, full: full);
+  }
 
   Future<HistoryTag> createHistoryTag(String input) async {
     final name = normalizeHistoryTagName(input);
@@ -481,6 +616,10 @@ extension HistoryDbTags on HistoryDb {
       final source = await txn.query('tags', where: 'id = ?', whereArgs: [id]);
       if (source.isEmpty) throw ArgumentError.value(id, 'id', 'Unknown tag');
       if (source.single['name'] == name) return false;
+      if (source.single['normalized_name'] == historyFavoriteTag ||
+          key == historyFavoriteTag) {
+        throw ArgumentError.value(input, 'name', 'The favourite tag is fixed');
+      }
       final matches = await txn.query(
         'tags',
         where: 'normalized_name = ? AND id != ?',
@@ -530,6 +669,13 @@ extension HistoryDbTags on HistoryDb {
     final now = DateTime.now().millisecondsSinceEpoch;
     final affected = <String>{};
     final removed = await _writeTransaction((txn) async {
+      if ((await txn.query(
+        'tags',
+        where: 'id = ? AND normalized_name = ?',
+        whereArgs: [id, historyFavoriteTag],
+      )).isNotEmpty) {
+        throw ArgumentError.value(id, 'id', 'The favourite tag is fixed');
+      }
       final posts = await _tagPostKeys(txn, id);
       affected.addAll(posts);
       final deleted = await _deleteTagRows(txn, id);
@@ -714,5 +860,6 @@ Future<Set<String>> _restoreTags(
       changed.add(post);
     }
   }
+  await _fillTagUseTimes(txn);
   return changed;
 }

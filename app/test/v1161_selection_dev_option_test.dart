@@ -24,6 +24,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _QueueEntryGateway implements CloudBackupGateway {
   @override
   Future<AppSettings> loadSettings() async => AppSettings();
@@ -206,6 +208,9 @@ void main() {
         );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 200));
+        // The page counts the tags. Left on the stopped test clock, that open
+        // outlives the test and fails it once the test takes ten seconds.
+        await waitForHistoryCatalogTransactions(tester);
 
         // Scroll until the developer option tile is visible (avoid pumpAndSettle
         // because DriveBackupBadge uploading/restoring previews spin continuously).
@@ -399,6 +404,12 @@ void main() {
             );
           }
         }
+        await pumpUntilUi(
+          tester,
+          description: 'the saved posts are shown',
+          ready: () => find.text('多选方案测试帖').evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         for (var i = 0; i < 12; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 25)),

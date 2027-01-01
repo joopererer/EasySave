@@ -16,6 +16,8 @@ import 'package:easysave/services/host_bridge.dart';
 import 'package:easysave/services/settings.dart';
 import 'package:easysave/services/transfer_client.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _FakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
@@ -739,7 +741,10 @@ void main() {
         batch,
         fromTransferPipeline: true,
       );
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await waitFor(
+        () => HostBridge.historyRevision.value > revBefore,
+        description: 'the page is told to refresh',
+      );
 
       expect(HostBridge.historyRevision.value, greaterThan(revBefore));
     });

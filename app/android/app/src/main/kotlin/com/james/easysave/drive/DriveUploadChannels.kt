@@ -144,6 +144,8 @@ object DriveUploadChannels {
             val auth = DriveAuthManager.getInstance(appContext)
             auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
         }
+        val hidden = setDeletedMissing(store, sched, posts, emptyList(), deleted = true)
+        if (hidden > 0) DriveLog.missingHidden(hidden)
 
         var marked = 0
         var enqueued = 0
@@ -174,6 +176,26 @@ object DriveUploadChannels {
         return marked to enqueued
     }
 
+    /** Hides the missing backups of [posts] and [assetIds] from the queue, or shows them again. */
+    private fun setDeletedMissing(
+        store: DriveUploadStore,
+        sched: DriveUploadScheduler?,
+        posts: List<Pair<String, String>>,
+        assetIds: Collection<String>,
+        deleted: Boolean,
+    ): Int {
+        val keys = posts.mapTo(HashSet()) { (platform, postId) -> NativePostJsonBuilder.postKey(platform, postId) }
+        val targets = (sched?.jobs?.values?.toList() ?: store.getAllJobs()).filter {
+            it.state == DriveJobState.CLOUD_MISSING &&
+                (it.assetId in assetIds ||
+                    // An undo brings the post back, not a file that was deleted on its own.
+                    NativePostJsonBuilder.postKey(it.platform, it.postId) in keys && (deleted || it.localDeletedAt == null))
+        }
+        if (targets.isEmpty()) return 0
+        if (sched != null) return sched.setDeletedMissing(targets.map { it.assetId }, deleted)
+        return targets.mapNotNull { it.withDeletedMissing(deleted) }.onEach(store::upsertJob).size
+    }
+
     /**
      * v1.15 P2-0a: clears `localDeleted` markers on whole posts (e.g. SnackBar undo)
      * and queues `content_changed` post JSON rewrites for any affected posts.
@@ -196,6 +218,7 @@ object DriveUploadChannels {
         } else {
             schedulerOverride
         }
+        setDeletedMissing(store, sched, posts, assetIds, deleted = false)
         val clearedPosts = LinkedHashMap<String, Pair<String, String>>()
         for ((rawPlatform, rawPostId) in posts) {
             val platform = rawPlatform.trim().lowercase()
@@ -290,8 +313,25 @@ object DriveUploadChannels {
         DriveUploadStore(context).use { store ->
             val binding = DriveRestoreLedger(store).recordRestored(source, file) ?: return false
             sharedScheduler?.onRestoreBindingChanged(binding)
+            // The post data on Drive also lists what the phone has now.
+            if (store.contentLink(binding.assetId)?.originalMd5.equals(binding.md5, ignoreCase = true) &&
+                getOrCreateScheduler(context).enqueuePostJson(binding.platform, binding.postId, "content_link")
+            ) {
+                TransferService.startService(context.applicationContext)
+            }
             return true
         }
+    }
+
+    fun recordSourceAdded(context: Context, link: ContentLink) {
+        try {
+            DriveUploadStore(context).use { it.putContentLink(link) }
+        } catch (e: android.database.SQLException) {
+            // The file is still recognised by leaving the information out.
+            DriveLog.w("[DRIVE] content_link state=failed type=${e.javaClass.simpleName}")
+            return
+        }
+        DriveLog.d("[DRIVE] content_link asset=${DriveLog.shortHash(link.assetId)} source=restore")
     }
 
     internal fun recordRestoreMissing(context: Context, source: com.james.easysave.transfer.DriveRestoreSource) {
@@ -327,10 +367,10 @@ object DriveUploadChannels {
             return
         }
         val auth = DriveAuthManager.getInstance(appContext)
-        if (!auth.isSignedIn() || !auth.hasDriveScopeCached() || auth.needsReauth()) {
+        val connected = auth.isSignedIn() && auth.hasDriveScopeCached() && !auth.needsReauth()
+        if (!connected) {
             DriveLog.autoEnqueue(jobIds.first(), "native", 0, "not_connected")
             DriveLog.autoEnqueueDetail(jobIds.first(), jobIds.size, 0, 0, "not_connected")
-            return
         }
 
         val transfersDir = java.io.File(appContext.filesDir, "transfers")
@@ -338,6 +378,8 @@ object DriveUploadChannels {
         val ackById = ackFiles.associateBy { it.jobId }
         val driveJobs = mutableListOf<DriveUploadJob>()
         val postIds = mutableSetOf<String>()
+        val postKeys = mutableSetOf<Pair<String, String>>()
+        val saved = mutableListOf<DriveUploadJob>()
         var withMediaId = 0
         var withPlatform = 0
         var alreadyDoneCount = 0
@@ -360,6 +402,7 @@ object DriveUploadChannels {
                     schedulerOverride?.jobs?.set(candidate.assetId, refreshed)
                 }
                 DriveLog.d("[DRIVE] auto_enqueue_skip_done asset=${DriveLog.shortHash(candidate.assetId)}")
+                saved.add(candidate)
                 return
             }
             driveJobs.add(candidate)
@@ -409,6 +452,7 @@ object DriveUploadChannels {
             }
             withPlatform++
             postIds.add(postId)
+            postKeys.add(platform to postId)
             val role = ack?.role?.takeIf { it.isNotBlank() }
                 ?: if (!tJob?.pairId.isNullOrBlank() && (metaMime?.startsWith("video/") == true || tJob?.category == com.james.easysave.transfer.JobCategory.LARGE_FILE)) "live_video" else "main"
             val mimeType = metaMime
@@ -464,6 +508,16 @@ object DriveUploadChannels {
                 }
             }
         }
+
+        // The record alone does not prove a backup once the post had a delete
+        // task. Only the scheduler sees those: it asks Drive, or waits until it can.
+        val checker = schedulerOverride
+            ?: if (enqueueFn == null && autoEnqueueHooksForTesting == null) getOrCreateScheduler(appContext) else null
+        if (checker != null) {
+            for ((platform, postId) in postKeys) checker.cancelDeletes(platform, postId)
+            if (saved.isNotEmpty()) checker.enqueue(saved, known = true)
+        }
+        if (!connected) return
 
         val postLabel = postIds.firstOrNull() ?: jobIds.first()
         val ackCount = jobIds.count { ackById[it] != null }
@@ -559,11 +613,25 @@ object DriveUploadChannels {
                     }
                 }).run()
                 if (changed) broadcastSnapshotChanged()
+                DriveLegacyCheck(
+                    store, scheduler, { resolveSource(context, it) }, { legacyPause(context, scheduler) },
+                    onSettled = ::broadcastSnapshotChanged,
+                ).run()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
                 DriveLog.w("[DRIVE] adoption_check failed type=${e.javaClass.simpleName}")
             }
+        }
+    }
+
+    /** Why the comparison of old backups has to wait, or null. */
+    private fun legacyPause(context: Context, scheduler: DriveUploadScheduler): String? {
+        val power = com.james.easysave.AutoFree.conditions(context, "check")
+        return when {
+            scheduler.isBusy() || TransferService.isDownloading() -> "transfer"
+            power["batteryLow"] == true && power["charging"] != true -> "battery"
+            else -> null
         }
     }
 
@@ -927,7 +995,7 @@ object DriveUploadChannels {
                     } catch (_: Exception) {
                         null
                     }
-                    val list = jobs?.map { jobToMap(it) }
+                    val list = jobs?.map { jobToMap(it, appContext) }
                     mainHandler.post {
                         if (list == null) result.error("snapshot_failed", null, null)
                         else result.success(list)
@@ -1011,6 +1079,76 @@ object DriveUploadChannels {
                     mainHandler.post {
                         result.success(frame?.let { mapOf("width" to it.first, "height" to it.second) })
                     }
+                }
+            }
+            "legacyCheckStatus" -> {
+                val appContext = context.applicationContext
+                scope.launch(Dispatchers.IO) {
+                    val status = DriveLegacyCheck.status ?: try {
+                        DriveLegacyCheck.waiting(
+                            DriveUploadStore(appContext).use { it.getAllJobs() },
+                        ) { MediaStoreBridge.resolvePresentMedia(appContext, it) != null }.size to "idle"
+                    } catch (_: android.database.SQLException) {
+                        0 to "idle"
+                    }
+                    mainHandler.post { result.success(mapOf("left" to status.first, "state" to status.second)) }
+                }
+            }
+            "recordMismatches" -> {
+                val files = call.argument<List<*>>("files").orEmpty().mapNotNull { DriveMismatch.of(it) }
+                val cleared = call.argument<List<*>>("cleared").orEmpty().mapNotNull { it as? String }
+                val appContext = context.applicationContext
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        DriveUploadStore(appContext).use { recordMismatches(it, files, cleared) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        DriveLog.w("[FREE] blocked_file state=failed type=${e.javaClass.simpleName}")
+                    }
+                    mainHandler.post { result.success(null) }
+                }
+            }
+            // Source information was written into a file on the phone.
+            "recordContentLink" -> {
+                val appContext = context.applicationContext
+                val link = ContentLink(
+                    call.argument<String>("assetId").orEmpty(),
+                    call.argument<String>("originalMd5").orEmpty(),
+                    call.argument<Number>("originalSize")?.toLong() ?: 0L,
+                    call.argument<String>("writtenMd5").orEmpty(),
+                    call.argument<Number>("writtenSize")?.toLong() ?: 0L,
+                )
+                scope.launch(Dispatchers.IO) {
+                    // Whether Drive has the original, so that its post data must name both.
+                    val backedUp = try {
+                        DriveUploadStore(appContext).use {
+                            it.putContentLink(link) &&
+                                it.contentLink(link.assetId)?.originalMd5.equals(it.getJob(link.assetId)?.md5, ignoreCase = true)
+                        }
+                    } catch (_: android.database.SQLException) {
+                        false
+                    }
+                    DriveLog.d("[DRIVE] content_link asset=${DriveLog.shortHash(link.assetId)} source=backfill backed_up=$backedUp")
+                    mainHandler.post { result.success(backedUp) }
+                }
+            }
+            // A file that differs from its backup: only by the information of this app?
+            "sameAsBackup" -> {
+                val appContext = context.applicationContext
+                val mediaId = call.argument<String>("mediaId")?.trim().orEmpty()
+                val md5 = call.argument<String>("md5")
+                val size = call.argument<Number>("size")?.toLong() ?: 0L
+                scope.launch(Dispatchers.IO) {
+                    val same = try {
+                        resolveSource(appContext, mediaId)?.let { local ->
+                            DriveUploadStore(appContext).use { sameAsBackup(local.source, local.size, md5, size, it) }
+                        } ?: false
+                    } catch (_: Exception) {
+                        false
+                    }
+                    DriveLog.d("[DRIVE] same_as_backup media=${DriveLog.shortHash(mediaId)} same=$same")
+                    mainHandler.post { result.success(same) }
                 }
             }
             "computeMediaMd5" -> {
@@ -1436,6 +1574,12 @@ object DriveUploadChannels {
                     }
                 }
             }
+            "cancelPendingDeletes" -> {
+                val platform = call.argument<String>("platform").orEmpty()
+                val postId = call.argument<String>("postId").orEmpty()
+                if (platform.isNotBlank() && postId.isNotBlank()) scheduler.cancelDeletes(platform, postId)
+                result.success(null)
+            }
             "markLocalDeleted" -> {
                 // build 111 fix 4: "keep the Drive copy" branch of single-item
                 // delete. DB-only marker (no Drive call, no JSON rebuild here —
@@ -1455,6 +1599,8 @@ object DriveUploadChannels {
                             scheduler.jobs[assetId] = cur.copy(localDeletedAt = now)
                         }
                     }
+                    val hidden = scheduler.setDeletedMissing(assetIds, true)
+                    if (hidden > 0) DriveLog.missingHidden(hidden)
                     mainHandler.post {
                         result.success(mapOf("marked" to marked))
                     }
@@ -1671,13 +1817,15 @@ object DriveUploadChannels {
                 }
             }
             "snapshot" -> {
-                val list = scheduler.snapshot().map { jobToMap(it) }
-                result.success(list)
+                scope.launch(Dispatchers.IO) {
+                    val list = scheduler.snapshot().map { jobToMap(it, context) }
+                    mainHandler.post { result.success(list) }
+                }
             }
             "getQueueStatus" -> {
                 scope.launch(Dispatchers.IO) {
                     try {
-                        val list = scheduler.snapshot().map { jobToMap(it) }
+                        val list = scheduler.snapshot().map { jobToMap(it, context) }
                         val remoteMedia = DriveUploadStore(context.applicationContext).use { store ->
                             store.getAllRemoteMediaCaches()
                                 .filter { it.assetId.isNotBlank() }
@@ -1865,7 +2013,13 @@ object DriveUploadChannels {
         }
     }
 
-    private fun jobToMap(job: DriveUploadJob): Map<String, Any?> = mapOf(
+    /** Off the main thread: a missing backup in the queue is looked up in the album. */
+    private fun jobToMap(job: DriveUploadJob, context: Context): Map<String, Any?> = mapOf(
+        "localMissing" to (
+            job.state == DriveJobState.CLOUD_MISSING && !job.queueHidden &&
+                job.kind == DriveUploadJob.KIND_MEDIA &&
+                MediaStoreBridge.resolvePresentMedia(context, job.mediaId) == null
+            ),
         "assetId" to job.assetId,
         "mediaId" to job.mediaId,
         "platform" to job.platform,
@@ -1891,6 +2045,7 @@ object DriveUploadChannels {
         "queueHidden" to job.queueHidden,
         "kind" to job.kind,
         "md5" to job.md5,
+        "needsCheck" to job.needsCheck,
     )
 
     private fun broadcastCatalogProgress(stage: String, completed: Int, total: Int) {

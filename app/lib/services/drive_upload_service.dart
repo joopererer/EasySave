@@ -29,8 +29,15 @@ enum DriveBackupState {
   /// compared with it: neither backed up nor releasable.
   unchecked;
 
+  /// `confirm_copy…`: the post was saved again after a delete task, and Drive
+  /// has not said yet whether the copy is still there.
   static DriveBackupState fromJob(String? state, String? reason) =>
-      state == 'skipped' && reason == 'pending_check' ? unchecked : fromValue(state);
+      state == 'skipped' &&
+          (reason == 'pending_check' ||
+              reason == 'confirm_copy' ||
+              reason == 'confirm_copy_check')
+      ? unchecked
+      : fromValue(state);
 
   static DriveBackupState fromValue(String? v) {
     switch (v) {
@@ -159,6 +166,8 @@ class DriveUploadJobStatus {
     this.queueHidden = false,
     this.kind = 'media',
     this.md5,
+    this.localMissing = false,
+    this.needsCheck = false,
     this.updatedAt = 0,
     this.addedAt = 0,
     this.completedAt,
@@ -207,6 +216,13 @@ class DriveUploadJobStatus {
   /// Drive-reported MD5 of the uploaded bytes (null for the post JSON task).
   final String? md5;
 
+  /// Asked for a missing backup in the queue only: the album has no file either.
+  final bool localMissing;
+
+  /// An old backup record without proof of its upload. It keeps showing as
+  /// backed up, but its file may not be released before it was compared.
+  final bool needsCheck;
+
   bool get isPostJson => kind == 'post';
 
   /// Drive has this file with other content, so it was not uploaded.
@@ -243,6 +259,8 @@ class DriveUploadJobStatus {
       queueHidden: map['queueHidden'] as bool? ?? false,
       kind: map['kind'] as String? ?? 'media',
       md5: map['md5'] as String?,
+      localMissing: map['localMissing'] as bool? ?? false,
+      needsCheck: map['needsCheck'] as bool? ?? false,
     );
   }
 
@@ -279,6 +297,8 @@ class DriveUploadJobStatus {
       queueHidden: queueHidden,
       kind: kind,
       md5: md5,
+      localMissing: localMissing,
+      needsCheck: needsCheck,
     );
   }
 }
@@ -489,6 +509,21 @@ class DriveUploadService {
     return Map<String, dynamic>.from(res ?? const <String, dynamic>{});
   }
 
+  /// Drops the Drive deletes of a post that have not run yet, because the post
+  /// is being saved again. Best effort: the native queue checks once more before
+  /// it uploads.
+  static Future<void> cancelPendingDeletes(
+    String platform,
+    String postId,
+  ) async {
+    try {
+      await _channel.invokeMethod<void>('cancelPendingDeletes', {
+        'platform': platform,
+        'postId': postId,
+      });
+    } catch (_) {}
+  }
+
   /// build 111 fix 4: single-item delete where the user kept the Drive copy.
   /// Marks the job rows (no Drive call, no deletion); the rebuilt post JSON
   /// then lists those files with `localDeleted: true` so a future restore is
@@ -553,6 +588,38 @@ class DriveUploadService {
         .whereType<Map<Object?, Object?>>()
         .map(DriveUploadJobStatus.fromMap)
         .toList();
+  }
+
+  /// How many old backups on this phone still have to be compared, and whether
+  /// that is `running`, or waiting for the `battery` or a `transfer`.
+  static Future<({int left, String state})> legacyCheckStatus() async {
+    try {
+      final res = await _channel.invokeMapMethod<Object?, Object?>(
+        'legacyCheckStatus',
+      );
+      return (
+        left: (res?['left'] as num?)?.toInt() ?? 0,
+        state: res?['state'] as String? ?? 'idle',
+      );
+    } catch (_) {
+      return (left: 0, state: 'idle');
+    }
+  }
+
+  /// Writes the files that differ from their backup to the log and remembers
+  /// since when. [clearedGroups] (`platform:post#item`) agree again. Only for
+  /// the log: a failure never affects the check.
+  static Future<void> recordMismatches(
+    List<Map<String, String>> files,
+    Set<String> clearedGroups,
+  ) async {
+    if (files.isEmpty && clearedGroups.isEmpty) return;
+    try {
+      await _channel.invokeMethod<void>('recordMismatches', {
+        'files': files,
+        'cleared': clearedGroups.toList(),
+      });
+    } catch (_) {}
   }
 
   /// P1-4 reconciliation (Drive Changes API). Pass [force] for the manual
@@ -831,6 +898,56 @@ class DriveUploadService {
     }
     return MediaMd5Result.fromMap(raw);
   }
+
+  @visibleForTesting
+  static Future<bool> Function(String mediaId, String md5, int size)?
+  sameAsBackupOverride;
+
+  /// Whether a file that differs from its backup ([md5], [size]) is the same
+  /// content plus the source information this app wrote into it. False when in
+  /// doubt.
+  static Future<bool> sameAsBackup(
+    String mediaId, {
+    required String? md5,
+    required int? size,
+  }) async {
+    if (mediaId.isEmpty || md5 == null || md5.isEmpty) return false;
+    if (size == null || size <= 0) return false;
+    final override = sameAsBackupOverride;
+    if (override != null) return override(mediaId, md5, size);
+    try {
+      return await _channel.invokeMethod<bool>('sameAsBackup', {
+            'mediaId': mediaId,
+            'md5': md5,
+            'size': size,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Remembers that source information was written into the file of [assetId].
+  /// True when Drive has the original.
+  static Future<bool> recordContentLink({
+    required String assetId,
+    required ({String md5, int size}) original,
+    required ({String md5, int size}) written,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('recordContentLink', {
+        'assetId': assetId,
+        'originalMd5': original.md5,
+        'originalSize': original.size,
+        'writtenMd5': written.md5,
+            'writtenSize': written.size,
+          }) ??
+          false;
+    } catch (_) {
+      // The file is still recognised by leaving the information out.
+      return false;
+    }
+  }
 }
 
 /// A local file that differs from the one on Drive is not uploaded. In words,
@@ -839,6 +956,7 @@ String? driveDiffersText(String? reason) => switch (reason) {
   'local_smaller' => '与云端不一致：本地文件较小，云端原文件已保留',
   'local_larger' => '与云端不一致：本地文件较大，云端原文件已保留',
   'local_md5' => '与云端不一致：大小相同但内容不同，云端原文件已保留',
+  'unverified' => '与云端不一致：没有校验信息，无法确认内容，云端原文件已保留',
   _ => null,
 };
 

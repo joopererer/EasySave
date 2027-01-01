@@ -32,7 +32,14 @@ class RestoreCloudPostFile {
     this.height,
     this.duration,
     this.thumbnailUrl,
+    this.writtenMd5,
+    this.writtenSize,
   });
+
+  /// The file on the phone after it got source information, if Drive kept the
+  /// version before that.
+  final String? writtenMd5;
+  final int? writtenSize;
 
   final int itemIndex;
   final String role;
@@ -51,7 +58,10 @@ class RestoreCloudPostFile {
   bool get isImage => role != 'live_video' && !mime.startsWith('video/');
 
   factory RestoreCloudPostFile.fromMap(Map<String, dynamic> map) {
+    final link = map['contentLink'];
     return RestoreCloudPostFile(
+      writtenMd5: link is Map ? link['writtenMd5'] as String? : null,
+      writtenSize: link is Map ? (link['writtenSize'] as num?)?.toInt() : null,
       itemIndex: (map['itemIndex'] as num?)?.toInt() ?? 1,
       role: (map['role'] as String?)?.trim().isNotEmpty == true
           ? (map['role'] as String).trim()
@@ -321,6 +331,8 @@ class DriveRestoreCatalogService {
     Set<String> sidecarNamesLower = const {},
     Future<XmpProvenance?> Function(DryRunGalleryAsset asset)? readProvenance,
     Future<String?> Function(DryRunGalleryAsset asset)? readMd5,
+    Future<bool> Function(DryRunGalleryAsset asset, String? md5, int size)?
+    sameAsBackup,
   }) async {
     // 1. Index real records by normalized postKey.
     final realByKey = <String, HistoryRecord>{};
@@ -426,6 +438,12 @@ class DriveRestoreCatalogService {
           if (seenIds.add(ga.id)) candidates.add(ga);
         }
       }
+      final writtenSize = pf.writtenSize ?? 0;
+      if (writtenSize > 0) {
+        for (final ga in galleryBySize[writtenSize] ?? const []) {
+          if (seenIds.add(ga.id)) candidates.add(ga);
+        }
+      }
       final titleLower = pf.fileName.toLowerCase();
       if (titleLower.isNotEmpty) {
         for (final ga in galleryByTitleLower[titleLower] ?? const []) {
@@ -442,7 +460,11 @@ class DriveRestoreCatalogService {
           if (provPlatform == cp.platform &&
               prov.sourceId == cp.postId &&
               prov.itemIndex == pf.itemIndex &&
-              (expectedSize <= 0 || ga.size == expectedSize)) {
+              (expectedSize <= 0 ||
+                  ga.size == expectedSize ||
+                  ga.size > expectedSize &&
+                      await (sameAsBackup?.call(ga, expectedMd5, expectedSize) ??
+                          Future.value(false)))) {
             return ga;
           }
         }
@@ -454,6 +476,10 @@ class DriveRestoreCatalogService {
           if (!roleMatchesAsset(pf.role, ga, pf.mime)) continue;
           final computed = await getMd5(ga);
           if (md5Matches(computed, expectedMd5)) return ga;
+        }
+        for (final ga in galleryBySize[writtenSize] ?? const []) {
+          if (!roleMatchesAsset(pf.role, ga, pf.mime)) continue;
+          if (md5Matches(await getMd5(ga), pf.writtenMd5)) return ga;
         }
       }
 
@@ -1027,6 +1053,8 @@ class DriveRestoreCatalogService {
           DriveRestoreDryRunService.readProvenanceReadOnly,
       readMd5: md5ReaderForTesting ??
           DriveRestoreDryRunService.readMd5ReadOnly,
+      sameAsBackup: (asset, md5, size) =>
+          DriveUploadService.sameAsBackup(asset.id, md5: md5, size: size),
     );
 
     final List<HistoryRecord> persistedShadow;
@@ -1135,6 +1163,8 @@ class DriveRestoreCatalogService {
           DriveRestoreDryRunService.readProvenanceReadOnly,
       readMd5: md5ReaderForTesting ??
           DriveRestoreDryRunService.readMd5ReadOnly,
+      sameAsBackup: (asset, md5, size) =>
+          DriveUploadService.sameAsBackup(asset.id, md5: md5, size: size),
     );
 
     onProgress?.call(const CatalogSyncProgress(stage: 'building_summary'));

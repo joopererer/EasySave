@@ -12,6 +12,7 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../core/models.dart';
 import '../pages/download_queue_page.dart';
+import '../models/history_selection_model.dart';
 import '../services/auth.dart' show platformLabel;
 import '../services/download_status_display.dart';
 import '../services/drive_backup_state.dart';
@@ -20,6 +21,7 @@ import '../services/gallery_locator_service.dart';
 import '../services/history_db.dart';
 import '../services/history_search.dart';
 import '../services/site_registry.dart';
+import 'favorite_star.dart';
 import 'history_search_widgets.dart';
 import '../services/frame_timing_log.dart';
 import '../services/live_pairs.dart';
@@ -171,6 +173,25 @@ bool sameCardHeights(HistoryRecord a, HistoryRecord b) {
             aspectRatioFor(allMediaItemFor(a, index)) ==
             aspectRatioFor(allMediaItemFor(b, index)),
       );
+}
+
+/// [read] with the object from [shown] in place of every record whose content
+/// did not change. What was worked out from a record (its parsed items, its
+/// entries) is kept per object, so an unchanged post costs nothing again.
+List<HistoryRecord> keepUnchangedRecords(
+  List<HistoryRecord> shown,
+  List<HistoryRecord> read,
+) {
+  if (shown.isEmpty) return read;
+  final byKey = {for (final r in shown) (r.platform, r.postId): r};
+  return [
+    for (final record in read)
+      if (byKey[(record.platform, record.postId)] case final old?
+          when old.sameContent(record))
+        old
+      else
+        record,
+  ];
 }
 
 /// The media item an [AllMediaCard] shows for [itemIndex].
@@ -1112,11 +1133,38 @@ class HistThumbRef {
 
 /// Post card for the 帖子 waterfall: cover keeps its original ratio, with a
 /// soft stacked shadow, multi-count / type badges and a bottom gradient label.
+/// Says that part of a post is only in the cloud or deleted.
+class PartialFilesBadge extends StatelessWidget {
+  const PartialFilesBadge({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+    decoration: BoxDecoration(
+      color: Colors.black.withValues(alpha: 0.65),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: Text(
+      text,
+      style: const TextStyle(
+        color: Colors.white70,
+        fontSize: 10,
+        fontWeight: FontWeight.w500,
+      ),
+    ),
+  );
+}
+
 class WaterfallPostCard extends StatelessWidget {
   const WaterfallPostCard({
     super.key,
     required this.record,
     this.tagCount = 0,
+    this.favorite = false,
+    this.partialBadges = const [],
+    this.onToggleFavorite,
     required this.onTap,
     this.selectionMode = false,
     this.selected = false,
@@ -1144,6 +1192,13 @@ class WaterfallPostCard extends StatelessWidget {
 
   final HistoryRecord record;
   final int tagCount;
+  final bool favorite;
+
+  /// Shown above the title, never over it.
+  final List<Widget> partialBadges;
+
+  /// Null when this card offers no star.
+  final VoidCallback? onToggleFavorite;
   final VoidCallback onTap;
   final bool selectionMode;
   final bool selected;
@@ -1184,12 +1239,16 @@ class WaterfallPostCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
+    final probe = FrameTimingLog.instance.probe.value;
     final cover = coverItemFor(record);
     final itemCount = savedMediaEntryCount(
       showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles,
     );
     final title = (record.title?.isNotEmpty == true) ? record.title! : '无标题';
     final radius = BorderRadius.circular(20);
+    final toggleFavorite = selectionMode || downloadProgress != null
+        ? null
+        : onToggleFavorite;
 
     return GestureDetector(
       onTap: selectionMode ? onToggleSelect : onTap,
@@ -1205,7 +1264,7 @@ class WaterfallPostCard extends StatelessWidget {
                 color: Theme.of(context).cardColor,
                 borderRadius: radius,
                 boxShadow: [
-                  BoxShadow(
+                  if (probe.shadow) BoxShadow(
                     color: Colors.black.withValues(alpha: 0.14),
                     blurRadius: 10,
                     offset: const Offset(2, 5),
@@ -1218,12 +1277,13 @@ class WaterfallPostCard extends StatelessWidget {
             padding: const EdgeInsets.only(right: 5, bottom: 5),
             child: ClipRRect(
               borderRadius: radius,
+              clipBehavior: probe.clip ? Clip.antiAlias : Clip.none,
               child: AspectRatio(
                 aspectRatio: aspectRatioFor(cover),
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    HistoryThumb(
+                    if (probe.image) HistoryThumb(
                       record: record,
                       fit: BoxFit.cover,
                       showDeleted: showDeleted,
@@ -1240,19 +1300,23 @@ class WaterfallPostCard extends StatelessWidget {
                           10,
                           tagCount > 0 ? 22 : 10,
                         ),
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [Colors.transparent, Colors.black87],
-                          ),
-                        ),
+                        decoration: probe.gradient
+                            ? const BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [Colors.transparent, Colors.black87],
+                                ),
+                              )
+                            : const BoxDecoration(color: Colors.black54),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Wrap(
                               crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: partialBadges.isEmpty ? 0 : 4,
+                              runSpacing: partialBadges.isEmpty ? 0 : 4,
                               children: [
                                 PlatformTag(
                                   platform: record.platform,
@@ -1263,17 +1327,32 @@ class WaterfallPostCard extends StatelessWidget {
                                   source: record.aiLabelSource,
                                   onMedia: true,
                                 ),
+                                ...partialBadges,
                               ],
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                            Padding(
+                              // The title never runs under the star.
+                              padding: EdgeInsets.only(
+                                right: toggleFavorite != null
+                                    ? FavoriteStarButton.extent - 10
+                                    : 0,
+                              ),
+                              child: Text(
+                                title,
+                                // A wide cover makes a low card, without room
+                                // for the badges and two lines.
+                                maxLines:
+                                    partialBadges.isNotEmpty &&
+                                        aspectRatioFor(cover) > 1
+                                    ? 1
+                                    : 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ],
@@ -1293,6 +1372,17 @@ class WaterfallPostCard extends StatelessWidget {
                         left: 4,
                         bottom: downloadProgress == null ? 4 : 48,
                         child: _PostTagCount(tagCount),
+                      ),
+                    if (toggleFavorite != null)
+                      Positioned(
+                        right: 0,
+                        bottom: 0,
+                        child: FavoriteStarButton(
+                          key: ValueKey('favorite_${record.id}'),
+                          favorite: favorite,
+                          onMedia: true,
+                          onToggle: toggleFavorite,
+                        ),
                       ),
                     if (downloadProgress != null)
                       Positioned(
@@ -1428,6 +1518,8 @@ class ListPostRow extends StatelessWidget {
     super.key,
     required this.record,
     this.tagCount = 0,
+    this.favorite = false,
+    this.onToggleFavorite,
     this.searchMatches,
     this.searchTags = const [],
     required this.onTap,
@@ -1454,10 +1546,15 @@ class ListPostRow extends StatelessWidget {
     this.driveBackupState,
     this.driveBackupProgress,
     this.showDeleted = false,
+    this.cornerBadge = false,
   });
 
   final HistoryRecord record;
   final int tagCount;
+  final bool favorite;
+
+  /// Null when this card offers no star.
+  final VoidCallback? onToggleFavorite;
   final List<HistoryFieldMatch>? searchMatches;
   final List<HistoryTag> searchTags;
   final VoidCallback onTap;
@@ -1489,6 +1586,13 @@ class ListPostRow extends StatelessWidget {
   final double? driveBackupProgress;
   final bool showDeleted;
 
+  /// A badge covers the bottom right corner; the actions stay above it.
+  final bool cornerBadge;
+
+  static const _buttonExtent = 40.0;
+  static const _actionsWidth = 2 * _buttonExtent;
+  static const _checkboxExtent = 36.0;
+
   @override
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
@@ -1505,6 +1609,11 @@ class ListPostRow extends StatelessWidget {
     final radius = BorderRadius.circular(searching ? 14 : AppTokens.cardRadius);
     final thumbRadius = BorderRadius.circular(searching ? 10 : 16);
     final thumbSize = searching ? 64.0 : 76.0;
+    final showStar = onToggleFavorite != null && downloadProgress == null;
+    final actionsHeight =
+        _buttonExtent +
+        (showStar ? FavoriteStarButton.extent : 0) +
+        (showStar && cornerBadge ? 14 : 0);
 
     return Card(
       margin: EdgeInsets.zero,
@@ -1522,7 +1631,7 @@ class ListPostRow extends StatelessWidget {
             children: [
               if (selectionMode) ...[
                 _RowCheckbox(selected: selected),
-                const SizedBox(width: 12),
+                const SizedBox(width: _checkboxExtent - _RowCheckbox.size),
               ],
               ClipRRect(
                 borderRadius: thumbRadius,
@@ -1668,31 +1777,58 @@ class ListPostRow extends StatelessWidget {
                         ],
                       ),
               ),
+              // Selecting must not move the list: the space of the actions stays,
+              // less the width the checkbox took, so the title wraps the same
+              // and the row keeps its height.
+              if (selectionMode && !searching)
+                SizedBox(
+                  width: 4 + _actionsWidth - _checkboxExtent,
+                  height: actionsHeight,
+                ),
               if (!selectionMode && !searching) ...[
                 const SizedBox(width: 4),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 18,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 32,
-                    height: 32,
+                SizedBox(
+                  width: _actionsWidth,
+                  height: actionsHeight,
+                  child: Column(
+                    children: [
+                      if (showStar)
+                        FavoriteStarButton(
+                          key: ValueKey('favorite_${record.id}'),
+                          favorite: favorite,
+                          onToggle: onToggleFavorite!,
+                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 18,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 32,
+                            ),
+                            padding: EdgeInsets.zero,
+                            icon: const Icon(Icons.refresh),
+                            tooltip: '重新解析',
+                            onPressed: onReparse,
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 18,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 32,
+                            ),
+                            padding: EdgeInsets.zero,
+                            icon: const Icon(Icons.open_in_new),
+                            tooltip: '打开原帖',
+                            onPressed: onOpenOriginal,
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.refresh),
-                  tooltip: '重新解析',
-                  onPressed: onReparse,
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 18,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 32,
-                    height: 32,
-                  ),
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.open_in_new),
-                  tooltip: '打开原帖',
-                  onPressed: onOpenOriginal,
                 ),
               ],
             ],
@@ -1804,11 +1940,13 @@ class _RowCheckbox extends StatelessWidget {
   const _RowCheckbox({required this.selected});
   final bool selected;
 
+  static const size = 24.0;
+
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 24,
-      height: 24,
+      width: size,
+      height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         color: selected ? AppTokens.primary : Colors.transparent,
@@ -1835,6 +1973,7 @@ class AllMediaCard extends StatelessWidget {
     this.searchLayout = false,
     this.filenameMatch = false,
     this.selected = false,
+    this.favorite = false,
     this.onLongPress,
     this.onToggleSelect,
     this.isDeleted = false,
@@ -1853,11 +1992,15 @@ class AllMediaCard extends StatelessWidget {
   final VoidCallback? onToggleSelect;
   final bool isDeleted;
   final bool canRecover;
+
+  /// Shown only; the star of a single picture cannot be tapped.
+  final bool favorite;
   final VoidCallback? onRecover;
 
   @override
   Widget build(BuildContext context) {
     FrameTimingLog.instance.cardBuilt();
+    final probe = FrameTimingLog.instance.probe.value;
     final item = allMediaItemFor(record, itemIndex);
     final radius = BorderRadius.circular(searchLayout ? 8 : 16);
     final filename = record.files
@@ -1872,12 +2015,13 @@ class AllMediaCard extends StatelessWidget {
       onLongPress: onLongPress,
       child: ClipRRect(
         borderRadius: radius,
+        clipBehavior: probe.clip ? Clip.antiAlias : Clip.none,
         child: AspectRatio(
           aspectRatio: searchLayout ? 1 : aspectRatioFor(item),
           child: Stack(
             fit: StackFit.expand,
             children: [
-              Opacity(
+              if (probe.image) Opacity(
                 opacity: isDeleted ? 0.55 : 1.0,
                 child: HistoryThumb(
                   record: record,
@@ -1936,6 +2080,21 @@ class AllMediaCard extends StatelessWidget {
                     },
                   ),
                 ),
+              if (favorite && !(isDeleted && onRecover != null))
+                Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: IgnorePointer(
+                    child: Semantics(
+                      label: '已收藏',
+                      child: const FavoriteStar(
+                        favorite: true,
+                        size: 18,
+                        onMedia: true,
+                      ),
+                    ),
+                  ),
+                ),
               if (badge != null)
                 Positioned(
                   top: 6,
@@ -1986,7 +2145,7 @@ class AllMediaCard extends StatelessWidget {
                   record.aiLabel == null)
                 Positioned(
                   left: 4,
-                  right: 4,
+                  right: favorite ? 26 : 4,
                   bottom: 4,
                   child: Align(
                     alignment: Alignment.centerLeft,
@@ -2065,53 +2224,7 @@ class CreatorCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(20),
-            child: AspectRatio(
-              aspectRatio: 1,
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.isNotEmpty ? thumbs[0] : null,
-                          ),
-                        ),
-                        const SizedBox(width: 1),
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.length > 1 ? thumbs[1] : null,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 1),
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.length > 2 ? thumbs[2] : null,
-                          ),
-                        ),
-                        const SizedBox(width: 1),
-                        Expanded(
-                          child: _CreatorCell(
-                            ref: thumbs.length > 3 ? thumbs[3] : null,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          _CoverGrid(thumbs),
           const SizedBox(height: 8),
           Text(
             authorName.isEmpty ? '未知作者' : authorName,
@@ -2145,9 +2258,153 @@ class CreatorCard extends StatelessWidget {
   }
 }
 
+/// The rounded 2x2 covers of a creator or a tag.
+class _CoverGrid extends StatelessWidget {
+  const _CoverGrid(this.thumbs, {this.showDeleted = false});
+
+  final List<HistThumbRef> thumbs;
+  final bool showDeleted;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: AspectRatio(
+          aspectRatio: 1,
+          child: Column(
+            children: [
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.isNotEmpty ? thumbs[0] : null,
+                      ),
+                    ),
+                    const SizedBox(width: 1),
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.length > 1 ? thumbs[1] : null,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 1),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.length > 2 ? thumbs[2] : null,
+                      ),
+                    ),
+                    const SizedBox(width: 1),
+                    Expanded(
+                      child: _CreatorCell(
+                        showDeleted: showDeleted,
+                        ref: thumbs.length > 3 ? thumbs[3] : null,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+}
+
+/// Tag card for the 标签 view: covers of the newest posts, name and count.
+class TagCard extends StatelessWidget {
+  const TagCard({
+    super.key,
+    required this.name,
+    required this.postCount,
+    required this.thumbs,
+    required this.onTap,
+    this.onLongPress,
+    this.favorite = false,
+    this.untagged = false,
+    this.showDeleted = false,
+  });
+
+  final String name;
+  final int postCount;
+
+  /// One picture per post.
+  final List<HistThumbRef> thumbs;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final bool favorite;
+  final bool untagged;
+  final bool showDeleted;
+
+  @override
+  Widget build(BuildContext context) {
+    FrameTimingLog.instance.cardBuilt();
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _CoverGrid(thumbs, showDeleted: showDeleted),
+          const SizedBox(height: 8),
+          Row(
+            spacing: 4,
+            children: [
+              if (favorite)
+                const FavoriteStar(favorite: true, size: 16)
+              else
+                Icon(
+                  untagged ? Icons.label_off_outlined : Icons.label_outline,
+                  size: 16,
+                  color: untagged
+                      ? AppTokens.textSecondary
+                      : AppTokens.selectionActionColor(
+                          context,
+                          HistorySelectionActionKind.tag,
+                        ),
+                ),
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '$postCount 个帖子',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTokens.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CreatorCell extends StatelessWidget {
-  const _CreatorCell({required this.ref});
+  const _CreatorCell({required this.ref, this.showDeleted = false});
   final HistThumbRef? ref;
+  final bool showDeleted;
 
   @override
   Widget build(BuildContext context) {
@@ -2160,6 +2417,7 @@ class _CreatorCell extends StatelessWidget {
       itemIndex: r.itemIndex,
       fit: BoxFit.cover,
       brokenIconSize: 16,
+      showDeleted: showDeleted,
       // A cell of the 2×2 grid: the small tier, shared with the thumbnail
       // strip and the parse page (v1.11 batch 3).
       thumbnailSize: LocalThumbnailTiers.small,

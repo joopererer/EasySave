@@ -88,7 +88,8 @@ class DriveHistoryCatalog(
 
     /**
      * Returns true when the post is soft-deleted in `history_records` OR the
-     * specific `(itemIndex, role)` row is marked `status = "deleted"`.
+     * specific `(itemIndex, role)` row is marked `status = "deleted"`. A post
+     * without any record counts as deleted when it was removed for good.
      */
     fun isLocallyDeleted(
         platform: String,
@@ -107,7 +108,11 @@ class DriveHistoryCatalog(
             } catch (_: Throwable) {
                 emptyList()
             }
-            if (records.isEmpty()) return false
+            if (records.isEmpty()) return try {
+                source.isRemoved(platform, postId.trim())
+            } catch (_: Throwable) {
+                false
+            }
             val normPlatform = platform.trim().lowercase()
             val chosen = records.filter {
                 it.platform.trim().lowercase() == normPlatform
@@ -151,6 +156,9 @@ interface HistoryCatalogSource : AutoCloseable {
     fun readTags(key: String): PostTags? = error("Tag catalog unavailable")
     fun versions(): Map<String, Long> = error("Tag catalog unavailable")
 
+    /** Whether the record of this post was removed for good. Saving it again takes that back. */
+    fun isRemoved(platform: String, postId: String): Boolean = false
+
     /** Every non-deleted record stored for [postId] (any platform). */
     fun recordsFor(postId: String): List<HistoryCatalogRecord>
 
@@ -192,6 +200,15 @@ class SqliteHistoryCatalogSource(
         checkNotNull(db).rawQuery("SELECT $tagKey,max(coalesce(tags_updated_at,0)) FROM history_records GROUP BY $tagKey", null).use { rows ->
             while (rows.moveToNext()) put(rows.getString(0), rows.getLong(1))
         }
+    }
+
+    override fun isRemoved(platform: String, postId: String): Boolean {
+        val database = db ?: return false
+        return database.rawQuery(
+            "SELECT 1 FROM removed_posts WHERE lower(trim(platform)) = lower(trim(?)) " +
+                "AND lower(post_id) = lower(?) LIMIT 1",
+            arrayOf(platform, postId),
+        ).use { it.moveToFirst() }
     }
 
     override fun recordsFor(postId: String): List<HistoryCatalogRecord> {

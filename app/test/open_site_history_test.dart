@@ -9,6 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() {
@@ -72,9 +74,12 @@ void main() {
     expect(find.text('曾用站点名'), findsOneWidget);
     expect(find.byIcon(Icons.public), findsOneWidget);
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
-    await tester.runAsync(() async {
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-    });
+    await pumpUntilUi(
+      tester,
+      description: 'the post of the unknown site is shown',
+      ready: () => find.text('title-$siteId').evaluate().isNotEmpty,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await tester.pumpAndSettle();
     expect(find.text('title-$siteId'), findsOneWidget);
     expect(find.text('title-xhs'), findsOneWidget);

@@ -135,18 +135,25 @@ class PanelSelectionBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final actions = grid ? model.allActions : model.enabledActions;
     if (actions.isEmpty) return const SizedBox.shrink();
+    final columns = actions.length > 8 ? 5 : 4;
 
     return _BarSurface(
       child: grid
           ? Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                // Always two rows: a ninth action makes them wider, so the
+                // panel keeps its height.
                 for (var row = 0; row < 2; row++)
                   _SlotRow(
                     height: 64,
                     children: [
-                      for (final action in actions.skip(row * 4).take(4))
-                        _ActionIcon(action, model, onAction, fullLabel: true),
+                      for (var slot = 0; slot < columns; slot++)
+                        if (actions.elementAtOrNull(row * columns + slot)
+                            case final action?)
+                          _ActionIcon(action, model, onAction, fullLabel: true)
+                        else
+                          const SizedBox.shrink(),
                     ],
                   ),
               ],
@@ -270,6 +277,7 @@ class _ActionIcon extends StatelessWidget {
     final usesNeutralLabel =
         action.enabled &&
         (action.kind == HistorySelectionActionKind.delete ||
+            action.kind == HistorySelectionActionKind.favorite ||
             (!dark &&
                 action.kind == HistorySelectionActionKind.recoverDeleted));
     final labelColor = usesNeutralLabel

@@ -111,12 +111,34 @@ data class DriveUploadJob(
     val uploadSuccessFileId: String? = null,
     val uploadSuccessMd5: String? = null,
     val uploadSuccessSize: Long? = null,
+    /**
+     * An old record without proof of its upload (build 223). It stays backed up,
+     * but the file on the phone may not be released before it was compared.
+     */
+    val needsCheck: Boolean = false,
 ) {
     /** The cloud has this asset with other content than the phone. */
     val differs: Boolean get() = state == DriveJobState.SKIPPED && reason in DIFFERS
 
+    /**
+     * Back on Drive, but nothing is left to compare it with. Like [differs] it is
+     * not backed up, and nothing may be uploaded for it on its own.
+     */
+    val unverified: Boolean get() = differs && reason == UNVERIFIED
+
+    /** The missing backup of a deleted file, out of the queue. */
+    val deletedMissing: Boolean
+        get() = state == DriveJobState.CLOUD_MISSING && queueHidden && reason == DELETED_MISSING
+
     /** The record came back from Drive; the file on the phone is still to be compared with it. */
-    val unchecked: Boolean get() = state == DriveJobState.SKIPPED && reason == PENDING_CHECK
+    val unchecked: Boolean get() = state == DriveJobState.SKIPPED && (reason == PENDING_CHECK || awaitsCopy)
+
+    /**
+     * The post was saved again after a delete task, and Drive has not said yet
+     * whether [driveFileId] is still there. Stored, so a restart keeps it.
+     */
+    val awaitsCopy: Boolean
+        get() = state == DriveJobState.SKIPPED && (reason == CONFIRM_COPY || reason == CONFIRM_COPY_CHECK)
 
     /** A Drive file of this asset is known, whether or not its content is the local one. */
     val inCloud: Boolean get() = !driveFileId.isNullOrBlank() && (state == DriveJobState.DONE || differs || unchecked)
@@ -126,8 +148,15 @@ data class DriveUploadJob(
         const val LOCAL_SMALLER = "local_smaller"
         const val LOCAL_LARGER = "local_larger"
         const val LOCAL_MD5 = "local_md5"
+        const val UNVERIFIED = "unverified"
         const val PENDING_CHECK = "pending_check"
-        val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5)
+        /** A finished record waits for Drive; the second one was still [PENDING_CHECK] before. */
+        const val CONFIRM_COPY = "confirm_copy"
+        const val CONFIRM_COPY_CHECK = "confirm_copy_check"
+        val DIFFERS = setOf(LOCAL_SMALLER, LOCAL_LARGER, LOCAL_MD5, UNVERIFIED)
+
+        /** A missing backup of a deleted file. Hidden from the queue, shown again after an undo. */
+        const val DELETED_MISSING = "local_deleted_cloud_missing"
 
         const val KIND_MEDIA = "media"
         const val KIND_POST = "post"
@@ -271,6 +300,11 @@ interface DriveJobStore {
 
     /// v1.15 P2-0a: clears file-level local_deleted_at on re-download/undo.
     fun clearLocalDeleted(assetIds: Collection<String>): Int = 0
+
+    fun contentLink(assetId: String): ContentLink? = null
+
+    /** MD5s of files of [writtenSize] bytes that are [originalMd5] plus source information. */
+    fun writtenVersions(originalMd5: String, writtenSize: Long): Set<String> = emptySet()
 }
 
 /**
@@ -288,7 +322,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
 
     companion object {
         const val DB_NAME = "drive_upload.db"
-        const val DB_VERSION = 11
+        const val DB_VERSION = 12
         const val TABLE_SESSIONS = "drive_upload_sessions"
         const val TABLE_FOLDERS = "drive_folders"
         const val TABLE_JOBS = "drive_upload_jobs"
@@ -305,6 +339,104 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             "CREATE TABLE IF NOT EXISTS local_md5(media_id TEXT PRIMARY KEY, " +
                 "size INTEGER NOT NULL, modified_at INTEGER NOT NULL, md5 TEXT NOT NULL)",
         )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS content_link(asset_id TEXT PRIMARY KEY, " +
+                "original_md5 TEXT NOT NULL, original_size INTEGER NOT NULL, " +
+                "written_md5 TEXT NOT NULL, written_size INTEGER NOT NULL)",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS mismatch_seen(asset_id TEXT PRIMARY KEY, " +
+                "drive_file_id TEXT NOT NULL, first_seen INTEGER NOT NULL)",
+        )
+    }
+
+    /**
+     * Since when [assetId] is known to differ from [driveFileId], and whether
+     * that is new. Another Drive file starts again.
+     */
+    fun mismatchSeen(assetId: String, driveFileId: String, now: Long): Pair<Long, Boolean> {
+        readableDatabase.query(
+            "mismatch_seen", arrayOf("first_seen"), "asset_id = ? AND drive_file_id = ?",
+            arrayOf(assetId, driveFileId), null, null, null,
+        ).use { if (it.moveToFirst()) return it.getLong(0) to false }
+        writableDatabase.insertWithOnConflict(
+            "mismatch_seen",
+            null,
+            ContentValues().apply {
+                put("asset_id", assetId)
+                put("drive_file_id", driveFileId)
+                put("first_seen", now)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        return now to true
+    }
+
+    /** The files of [group] (`platform:post#item`) agree with their backup again. */
+    fun forgetMismatches(group: String) {
+        writableDatabase.delete(
+            "mismatch_seen", "substr(asset_id, 1, ?) = ?",
+            arrayOf((group.length + 1).toString(), "$group:"),
+        )
+    }
+
+    override fun contentLink(assetId: String): ContentLink? = readableDatabase.query(
+        "content_link", null, "asset_id = ?", arrayOf(assetId), null, null, null,
+    ).use {
+        if (!it.moveToFirst()) return null
+        ContentLink(
+            assetId,
+            it.getString(it.getColumnIndexOrThrow("original_md5")),
+            it.getLong(it.getColumnIndexOrThrow("original_size")),
+            it.getString(it.getColumnIndexOrThrow("written_md5")),
+            it.getLong(it.getColumnIndexOrThrow("written_size")),
+        )
+    }
+
+    override fun writtenVersions(originalMd5: String, writtenSize: Long): Set<String> = readableDatabase.query(
+        "content_link", arrayOf("written_md5"), "original_md5 = ? AND written_size = ?",
+        arrayOf(originalMd5, writtenSize.toString()), null, null, null,
+    ).use { buildSet { while (it.moveToNext()) add(it.getString(0)) } }
+
+    /** [replace] false keeps what this phone recorded itself. */
+    fun putContentLink(link: ContentLink, replace: Boolean = true): Boolean {
+        val lower = link.copy(originalMd5 = link.originalMd5.lowercase(), writtenMd5 = link.writtenMd5.lowercase())
+        if (!lower.valid) return false
+        // Written to a second time: the backup is still the first version.
+        val first = contentLink(lower.assetId)?.takeIf { replace && it.writtenMd5 == lower.originalMd5 }
+        return writableDatabase.insertWithOnConflict(
+            "content_link",
+            null,
+            ContentValues().apply {
+                put("asset_id", lower.assetId)
+                put("original_md5", first?.originalMd5 ?: lower.originalMd5)
+                put("original_size", first?.originalSize ?: lower.originalSize)
+                put("written_md5", lower.writtenMd5)
+                put("written_size", lower.writtenSize)
+            },
+            if (replace) SQLiteDatabase.CONFLICT_REPLACE else SQLiteDatabase.CONFLICT_IGNORE,
+        ) >= 0
+    }
+
+    /** Links of files listed in a post JSON from Drive. */
+    private fun readContentLinks(json: String) {
+        if (!json.contains("\"${NativePostJsonBuilder.CONTENT_LINK}\"")) return
+        val files = try {
+            org.json.JSONObject(json).optJSONArray("files")
+        } catch (_: org.json.JSONException) {
+            null
+        } ?: return
+        for (i in 0 until files.length()) {
+            val file = files.optJSONObject(i) ?: continue
+            val link = file.optJSONObject(NativePostJsonBuilder.CONTENT_LINK) ?: continue
+            putContentLink(
+                ContentLink(
+                    file.optString("assetId"), link.optString("originalMd5"), link.optLong("originalSize"),
+                    link.optString("writtenMd5"), link.optLong("writtenSize"),
+                ),
+                replace = false,
+            )
+        }
     }
 
     /** The MD5 read earlier, if the file still has that size and date. */
@@ -463,7 +595,8 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
                 upload_success_account TEXT,
                 upload_success_file_id TEXT,
                 upload_success_md5 TEXT,
-                upload_success_size INTEGER
+                upload_success_size INTEGER,
+                needs_check INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -526,6 +659,32 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             createJobsTable(db)
             addUploadSuccessColumns(db)
         }
+        if (oldVersion < 12) markLegacyBackups(db)
+    }
+
+    /**
+     * Backups without a receipt that fits the Drive file: uploads before v1.19,
+     * and records that came back from Drive. Part of the upgrade, so no reader
+     * ever sees one of them as releasable. A missing one counts too: it may come
+     * back with the MD5 of the Drive file instead of the local one.
+     */
+    private fun markLegacyBackups(db: SQLiteDatabase) {
+        if ("needs_check" !in tableColumns(db, TABLE_JOBS)) {
+            db.execSQL("ALTER TABLE $TABLE_JOBS ADD COLUMN needs_check INTEGER NOT NULL DEFAULT 0")
+        }
+        db.execSQL(
+            """
+            UPDATE $TABLE_JOBS SET needs_check = 1
+            WHERE kind = 'media'
+              AND (state IN ('done', 'cloud_missing')
+                   OR state = 'skipped' AND reason = '${DriveUploadJob.CONFIRM_COPY}')
+              AND NOT COALESCE(
+                upload_success_at > 0
+                AND upload_success_file_id = drive_file_id
+                AND LOWER(upload_success_md5) = LOWER(md5)
+                AND upload_success_size IN (expected_size, uploaded_bytes), 0)
+            """.trimIndent(),
+        )
     }
 
     internal fun addUploadSuccessColumns(db: SQLiteDatabase) {
@@ -703,6 +862,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             put("upload_success_file_id", job.uploadSuccessFileId)
             put("upload_success_md5", job.uploadSuccessMd5)
             put("upload_success_size", job.uploadSuccessSize)
+            put("needs_check", if (job.needsCheck) 1 else 0)
         }
         writableDatabase.insertWithOnConflict(TABLE_JOBS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -870,6 +1030,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             "state = 'cancelled'",
             null,
         )
+        DriveLog.jobsRemoved(deletedCancelled, "cancelled")
         val cutoff = nowMs - maxAgeMs
         val cv = ContentValues().apply {
             put("queue_hidden", 1)
@@ -970,6 +1131,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             uploadSuccessSize = cursor.getColumnIndexOrThrow("upload_success_size").let { column ->
                 if (cursor.isNull(column)) null else cursor.getLong(column)
             },
+            needsCheck = cursor.getInt(cursor.getColumnIndexOrThrow("needs_check")) == 1,
             queueHidden = cursor.getInt(cursor.getColumnIndexOrThrow("queue_hidden")) == 1,
             kind = cursor.getString(cursor.getColumnIndexOrThrow("kind"))
                 ?: DriveUploadJob.KIND_MEDIA,
@@ -1040,6 +1202,7 @@ class DriveUploadStore(context: Context, dbName: String = DB_NAME) :
             cv,
             SQLiteDatabase.CONFLICT_REPLACE,
         )
+        readContentLinks(entry.jsonContent)
     }
 
     override fun markPostCacheNeedsRefetch(

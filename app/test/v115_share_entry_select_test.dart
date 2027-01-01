@@ -118,15 +118,6 @@ List<Map<String, Object?>> _fakePanelItems(ParsedPost post) {
   ];
 }
 
-Future<void> settle([
-  Duration total = const Duration(milliseconds: 1400),
-]) async {
-  final until = DateTime.now().add(total);
-  while (DateTime.now().isBefore(until)) {
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-  }
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -170,7 +161,10 @@ void main() {
 
   test('share_choose cancel sends no batch and goes idle', () async {
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await waitFor(
+      () => host.called('ready'),
+      description: 'the engine is ready',
+    );
     // Fire submit without awaiting: the handler blocks on the select completer,
     // and selectResult can only arrive after this call returns.
     unawaited(host.submit(mode: 'select', source: 'share_choose'));
@@ -192,7 +186,10 @@ void main() {
 
   test('share_choose partial selection downloads only picked items', () async {
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await waitFor(
+      () => host.called('ready'),
+      description: 'the engine is ready',
+    );
     unawaited(host.submit(mode: 'select', source: 'share_choose'));
 
     await waitFor(() => host.called('showSelectPanel'),

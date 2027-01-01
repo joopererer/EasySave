@@ -131,22 +131,6 @@ DownloadBatch _queuedBatch(ParsedPost post, List<int> indices) => DownloadBatch(
   source: DownloadBatch.sourceBackground,
 );
 
-/// Dispatch the handler's own queue so its await points run.
-Future<void> _flush() async {
-  for (var i = 0; i < 6; i++) {
-    await Future<void>.delayed(Duration.zero);
-  }
-}
-
-/// Wait for real time to pass, flushing between the steps.
-Future<void> _wait(Duration total) async {
-  final until = DateTime.now().add(total);
-  while (DateTime.now().isBefore(until)) {
-    await _flush();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-  }
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -203,7 +187,10 @@ void main() {
     () async {
       useSlowStart();
       bg.backgroundEntry();
-      await _wait(const Duration(milliseconds: 50));
+      await waitFor(
+        () => host.calls.any((call) => call.method == 'ready'),
+        description: 'the engine is ready',
+      );
       await host.submit();
 
       // While the preflight still runs (well before 10 s, the build 56
@@ -289,7 +276,10 @@ void main() {
           throw StateError('enqueue exploded');
         };
     bg.backgroundEntry();
-    await _wait(const Duration(milliseconds: 50));
+    await waitFor(
+      () => host.calls.any((call) => call.method == 'ready'),
+      description: 'the engine is ready',
+    );
     await host.submit();
     await waitFor(
       () => host.logged('step=batch-start late failure') &&

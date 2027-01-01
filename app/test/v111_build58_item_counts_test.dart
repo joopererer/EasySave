@@ -174,20 +174,6 @@ class _Host {
   ];
 }
 
-Future<void> _flush() async {
-  for (var i = 0; i < 6; i++) {
-    await Future<void>.delayed(Duration.zero);
-  }
-}
-
-Future<void> _wait(Duration total) async {
-  final until = DateTime.now().add(total);
-  while (DateTime.now().isBefore(until)) {
-    await _flush();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-  }
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -377,7 +363,10 @@ void main() {
               return batch;
             };
         bg.backgroundEntry();
-        await _wait(const Duration(milliseconds: 50));
+        await waitFor(
+          () => host.calls.any((call) => call.method == 'ready'),
+          description: 'the engine is ready',
+        );
         await host.submit();
         await waitFor(
           () => host.logged('DOWNLOAD started 14 files items=11') &&
@@ -443,7 +432,10 @@ void main() {
               return batch;
             };
         bg.backgroundEntry();
-        await _wait(const Duration(milliseconds: 50));
+        await waitFor(
+          () => host.calls.any((call) => call.method == 'ready'),
+          description: 'the engine is ready',
+        );
         await host.submit();
         await waitFor(
           () => host.bubbles.isNotEmpty &&

@@ -390,6 +390,8 @@ void main() {
   testWidgets('rapid paging ignores late results and strip retains cover', (
     tester,
   ) async {
+    // Loading the image took more than 10 s in two gates on a busy machine.
+    const longWait = Duration(seconds: 30);
     final bytes = await png(tester);
     final old = Completer<http.Response>();
     final paths = <String>[];
@@ -403,6 +405,7 @@ void main() {
     await tester.pumpWidget(remote(3));
     await pumpUntilUi(
       tester,
+      timeout: longWait,
       description: 'outgoing HD in flight',
       ready: () => paths.contains('/169_0.jpg'),
     );
@@ -413,17 +416,31 @@ void main() {
     expect(tester.widget<CoverImage>(strip).fit, BoxFit.cover);
     tester.widget<PageView>(find.byType(PageView)).controller!.jumpToPage(2);
     await tester.pump();
-    await pumpUntilUi(
-      tester,
-      description: 'last HD ready',
-      frameDuration: const Duration(milliseconds: 16),
-      ready: () =>
-          paths.contains('/169_2.jpg') &&
-          find.byType(ViewerLoadingIndicator).evaluate().isEmpty,
-    );
+    // Storing an image takes dozens of file steps in sequence, and a round of
+    // pumpUntilUi advances about one of them. Advance several per frame here.
+    final waited = Stopwatch()..start();
+    for (
+      var round = 0;
+      !paths.contains('/169_2.jpg') ||
+          find.byType(ViewerLoadingIndicator).evaluate().isNotEmpty;
+      round++
+    ) {
+      if (waited.elapsed >= longWait) {
+        fail(
+          'timed out after ${longWait.inSeconds}s ($round rounds) '
+          'waiting for: last HD ready',
+        );
+      }
+      for (var step = 0; step < 20; step++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.idle();
+      }
+      await tester.pump(const Duration(milliseconds: 16));
+    }
     old.complete(http.Response('', 500));
     await pumpUntilUi(
       tester,
+      timeout: longWait,
       description: 'late result cancelled',
       ready: () => completed.any((r) => r.cancelled),
       frameDuration: const Duration(milliseconds: 16),

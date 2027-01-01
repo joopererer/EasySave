@@ -32,17 +32,23 @@ class DownloadConfirmation extends StatelessWidget {
     final existing = {
       for (final t in catalog.byPost[postKey] ?? <HistoryTag>[]) t.id,
     };
+    // Offered before any post has it: the name creates the tag.
+    final favorite =
+        catalog.tags.where((t) => t.isFavorite).firstOrNull?.id ??
+        historyFavoriteTag;
     final names = <Object, String>{
+      favorite: historyFavoriteTag,
       for (final t in catalog.tags) t.id: t.name,
       for (final name in choices.whereType<String>()) name: name,
     };
-    final recent = <Object>{
+    final used = <Object>{
       ...catalog.tags
-          .where((t) => (t.lastUsedAt ?? 0) > 0)
+          .where((t) => !t.isFavorite && (t.lastUsedAt ?? 0) > 0)
           .take(5)
           .map((t) => t.id),
       ...choices,
     };
+    final recent = <Object>{favorite, ...used};
     Widget chip(
       Object id,
       List<Object> selection,
@@ -54,6 +60,7 @@ class DownloadConfirmation extends StatelessWidget {
         checked: checked,
         child: TagCapsule(
           name: id is String ? id : names[id]!,
+          star: id == favorite,
           all: checked,
           count: checked ? 1 : 0,
           toggle: linked || saving
@@ -71,7 +78,8 @@ class DownloadConfirmation extends StatelessWidget {
       final draft = [...choices];
       final selected = {...existing, ...draft};
       final options = {
-        for (final id in _selectedFirst(names.keys, selected)) id: names[id]!,
+        for (final id in _selectedFirst(names.keys, selected, favorite))
+          id: names[id]!,
       };
       var input = '';
       final result = await showModalBottomSheet<List<Object>>(
@@ -212,7 +220,7 @@ class DownloadConfirmation extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  recent.isEmpty ? '标签' : '最近使用的标签',
+                  used.isEmpty ? '标签' : '最近使用的标签',
                   style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
@@ -228,7 +236,7 @@ class DownloadConfirmation extends StatelessWidget {
                   ),
                 ),
                 child: Text(
-                  names.isEmpty
+                  names.length == 1 && choices.isEmpty
                       ? '新建标签'
                       : choices.isEmpty
                       ? '全部标签'
@@ -237,11 +245,11 @@ class DownloadConfirmation extends StatelessWidget {
               ),
             ],
           ),
-          if (recent.isNotEmpty)
-            Padding(
+          Padding(
               padding: const EdgeInsets.only(bottom: 14),
               child: _RecentStrip(
                 key: ValueKey(postKey),
+                first: favorite,
                 ids: recent.where(names.containsKey).toList(),
                 selected: {...existing, ...choices},
                 chip: (id) => chip(id, choices, onChanged),
@@ -287,19 +295,26 @@ class DownloadTagNotice extends StatelessWidget {
   }
 }
 
-List<Object> _selectedFirst(Iterable<Object> ids, Set<Object> selected) => [
-  ...ids.where(selected.contains),
-  ...ids.where((id) => !selected.contains(id)),
+List<Object> _selectedFirst(
+  Iterable<Object> ids,
+  Set<Object> selected,
+  Object first,
+) => [
+  ...ids.where((id) => id == first),
+  ...ids.where((id) => id != first && selected.contains(id)),
+  ...ids.where((id) => id != first && !selected.contains(id)),
 ];
 
 class _RecentStrip extends StatefulWidget {
   const _RecentStrip({
     super.key,
     required this.ids,
+    required this.first,
     required this.selected,
     required this.chip,
   });
   final List<Object> ids;
+  final Object first;
   final Set<Object> selected;
   final Widget Function(Object) chip;
   @override
@@ -307,7 +322,11 @@ class _RecentStrip extends StatefulWidget {
 }
 
 class _RecentStripState extends State<_RecentStrip> {
-  late final order = _selectedFirst(widget.ids, widget.selected);
+  late final order = _selectedFirst(
+    widget.ids,
+    widget.selected,
+    widget.first,
+  );
   bool left = false, right = false;
   @override
   void didUpdateWidget(_RecentStrip oldWidget) {

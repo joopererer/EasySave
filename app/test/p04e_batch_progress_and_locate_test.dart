@@ -17,6 +17,8 @@ import 'package:easysave/services/history_db.dart';
 import 'package:easysave/services/transfer_client.dart';
 import 'package:easysave/widgets/gallery_browser.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _P04eFakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
@@ -265,7 +267,12 @@ void main() {
           fileSize: 4096000,
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await waitFor(
+        () async => (await testDb.recent(
+          limit: 10,
+        )).any((r) => r.files.any((f) => f.mediaId == mediaId)),
+        description: 'the event is recorded',
+      );
 
       await verifyImmediateLocate(postId, mediaId);
     });

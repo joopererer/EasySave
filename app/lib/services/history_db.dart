@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/dev_log.dart';
+import 'frame_timing_log.dart';
 import '../core/models.dart';
 import '../core/monotonic_clock.dart';
 import '../metadata/url_normalizer.dart' show sameCanonicalUrl;
@@ -155,6 +156,30 @@ class HistoryFile {
     if (mimeType != null) 'mime_type': mimeType,
     if (freedAt != null) 'freed_at': freedAt,
   };
+
+  /// Whether [other] holds the same values as this row. Every field of [toMap]
+  /// is compared, without building the map.
+  bool sameContent(HistoryFile other) =>
+      identical(this, other) ||
+      (filename == other.filename &&
+          savedAt == other.savedAt &&
+          mediaId == other.mediaId &&
+          status == other.status &&
+          itemIndex == other.itemIndex &&
+          isImage == other.isImage &&
+          assetId == other.assetId &&
+          relativePath == other.relativePath &&
+          itemCount == other.itemCount &&
+          capturedBy == other.capturedBy &&
+          size == other.size &&
+          notOriginal == other.notOriginal &&
+          pairId == other.pairId &&
+          undecodable == other.undecodable &&
+          md5 == other.md5 &&
+          rowVer == other.rowVer &&
+          driveFileId == other.driveFileId &&
+          mimeType == other.mimeType &&
+          freedAt == other.freedAt);
 
   factory HistoryFile.fromMap(Map<String, Object?> map) => HistoryFile(
     filename: map['filename'] as String? ?? '',
@@ -910,6 +935,38 @@ class HistoryRecord {
     'tags_updated_at': tagsUpdatedAt,
   };
 
+  /// Whether [other] holds the same values as this record. The saved page asks
+  /// this for every record of every read, so nothing is encoded here (v1.20
+  /// build 208: encoding the file lists held the UI thread for 58 ms on
+  /// average).
+  bool sameContent(HistoryRecord other) {
+    if (identical(this, other)) return true;
+    if (id != other.id ||
+        platform != other.platform ||
+        platformDisplayName != other.platformDisplayName ||
+        postId != other.postId ||
+        authorName != other.authorName ||
+        title != other.title ||
+        caption != other.caption ||
+        aiLabel != other.aiLabel ||
+        aiLabelSource != other.aiLabelSource ||
+        thumbnailUrl != other.thumbnailUrl ||
+        postUrl != other.postUrl ||
+        fileCount != other.fileCount ||
+        createdAt != other.createdAt ||
+        isDeleted != other.isDeleted ||
+        downloadError != other.downloadError ||
+        tagsUpdatedAt != other.tagsUpdatedAt ||
+        files.length != other.files.length ||
+        itemsJson != other.itemsJson) {
+      return false;
+    }
+    for (var i = 0; i < files.length; i++) {
+      if (!files[i].sameContent(other.files[i])) return false;
+    }
+    return true;
+  }
+
   static HistoryRecord fromMap(Map<String, Object?> map) {
     final postId = map['post_id'] as String;
     final authorName = map['author_name'] as String?;
@@ -999,6 +1056,13 @@ class HistoryDb {
     final record = _readyInstances[_defaultKey]?._knownRecords[_postKey(platform, postId)];
     return record == null || record.isDeleted ? null : record;
   }
+
+  /// The open history of the app, null before it is opened.
+  static HistoryDb? get ready => _readyInstances[_defaultKey];
+
+  /// The key [postsByIds] returns a post under.
+  static String queueKey(String platform, String postId) =>
+      _postKey(platform, postId);
 
   static List<HistoryFile> knownSavedFiles(String platform, String postId) {
     final record =
@@ -1123,6 +1187,7 @@ class HistoryDb {
   static int _refreshSeq = 0;
 
   static void logRefreshTrigger(String postId, String cause) {
+    FrameTimingLog.instance.count('trigger_$cause');
     DevLog.write(
       'HIST',
       'refresh_trigger post=${DevLog.shortHash(postId)} cause=$cause seq=${++_refreshSeq}',
@@ -1293,6 +1358,11 @@ class HistoryDb {
   }
 
   static Future<void>? _closingForTesting;
+
+  /// The close that [resetInstanceForTesting] has under way, if any. Unlike a
+  /// reset, reading it closes nothing.
+  @visibleForTesting
+  static Future<void>? get closingForTesting => _closingForTesting;
   static Future<HistoryDb>? _injectedOpening;
 
   /// Old tearDown callbacks don't all await reset. A subsequent open waits
@@ -1726,6 +1796,13 @@ class HistoryDb {
       isShadowInstance: dbPath != null && dbPath != _defaultKey,
     );
     if (dbPath == null) {
+      try {
+        // Tags restored before build 213 have no time of use.
+        await _fillTagUseTimes(db);
+      } catch (error) {
+        // It only affects their order; the next start tries again.
+        DevLog.write('HIST', 'tag_use_times failed type=${error.runtimeType}');
+      }
       unawaited(DriveUploadService.tagSyncStatus(reconcile: true));
       DevLog.write(
         'HIST',
@@ -2343,6 +2420,20 @@ class HistoryDb {
     });
   }
 
+  /// Notes the source information id now inside [file], and nothing else.
+  Future<void> setFileAssetId(int id, HistoryFile file, String assetId) =>
+      withPostLock(id, () async {
+        final rows = await _db.query('history_records', where: 'id = ?', whereArgs: [id]);
+        if (rows.isEmpty) return;
+        final files = HistoryRecord.fromMap(rows.single).files.toList();
+        final index = files.indexWhere(
+          (f) => f.itemIndex == file.itemIndex && f.isImage == file.isImage,
+        );
+        if (index < 0 || files[index].assetId == assetId) return;
+        files[index] = files[index].copyWith(assetId: assetId);
+        await updateFiles(id, files, source: 'backfill');
+      });
+
   /// A download, restore or intentional deletion may have raced the album probe.
   Future<void> markReleaseAbsent(HistoryRecord observed, HistoryFile file) async {
     final id = observed.id;
@@ -2780,12 +2871,93 @@ class HistoryDb {
     final uri = Uri.tryParse(link);
     final site = SiteRegistry.current.byId(post.platform);
     if (uri == null || site?.shortLink(uri) == null) return;
-    await _db.insert('resolved_post_links', {
-      'link_key': linkKey(link),
-      'platform': post.platform,
-      'post_id': post.id,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await rememberResolvedLink(link, post.platform, post.id);
   }
+
+  /// Keeps which post a short link leads to.
+  Future<void> rememberResolvedLink(
+    String link,
+    String platform,
+    String postId,
+  ) => _db.insert('resolved_post_links', {
+    'link_key': linkKey(link),
+    'platform': platform,
+    'post_id': postId,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// The post a short link leads to, whether it is saved or not.
+  Future<({String platform, String postId})?> resolvedPostOf(
+    String link,
+  ) async {
+    final rows = await _db.query(
+      'resolved_post_links',
+      where: 'link_key = ?',
+      whereArgs: [linkKey(link)],
+      limit: 1,
+    );
+    return rows.isEmpty
+        ? null
+        : (
+            platform: rows.single['platform'] as String,
+            postId: rows.single['post_id'] as String,
+          );
+  }
+
+  /// Saved posts with exactly this ID, deleted ones included. Only hex IDs
+  /// ignore case: Instagram has posts whose IDs differ in nothing else.
+  Future<List<HistoryRecord>> findPostsById(
+    String postId, {
+    String? platform,
+  }) async => [
+    for (final row in await _db.query(
+      'history_records',
+      where: _postIdWhere(postId),
+      whereArgs: [postId],
+      orderBy: 'created_at DESC, id DESC',
+    ))
+      if (platform == null ||
+          SiteRegistry.current.sameSite(row['platform'] as String, platform))
+        HistoryRecord.fromMap(row),
+  ];
+
+  /// Saved posts with these IDs, deleted ones included, by [queueKey].
+  Future<Map<String, HistoryRecord>> postsByIds(Iterable<String> postIds) async {
+    final ids = {for (final id in postIds) id.toLowerCase()}.toList();
+    final found = <String, HistoryRecord>{};
+    for (var start = 0; start < ids.length; start += 500) {
+      final part = ids.sublist(start, min(start + 500, ids.length));
+      final rows = await _db.query(
+        'history_records',
+        where: 'LOWER(post_id) IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      );
+      for (final row in rows) {
+        final record = HistoryRecord.fromMap(row);
+        found[_postKey(record.platform, record.postId)] = record;
+      }
+    }
+    return found;
+  }
+
+  /// Whether the record of this post was deleted for good.
+  Future<bool> isPostRemoved(String postId, {String? platform}) async {
+    final rows = await _db.query(
+      'removed_posts',
+      columns: ['platform'],
+      where: _postIdWhere(postId),
+      whereArgs: [postId],
+    );
+    return rows.any(
+      (row) =>
+          platform == null ||
+          SiteRegistry.current.sameSite(row['platform'] as String, platform),
+    );
+  }
+
+  static final _hexId = RegExp(r'^[0-9a-fA-F]{24}$');
+
+  static String _postIdWhere(String postId) =>
+      _hexId.hasMatch(postId) ? 'LOWER(post_id) = LOWER(?)' : 'post_id = ?';
 
   Future<HistoryRecord?> findRecordByLink(
     String link, {
@@ -2923,7 +3095,13 @@ class HistoryDb {
     return records;
   }
 
-  Future<void> delete(int id, {bool preserveFilesAsDeleted = false}) async {
+  /// With [notify] false the caller reports the change itself, once, after the
+  /// last of several deletes.
+  Future<void> delete(
+    int id, {
+    bool preserveFilesAsDeleted = false,
+    bool notify = true,
+  }) async {
     // Soft delete: mark as deleted instead of removing. The row count is logged
     // because a caller passing an id that does not exist silently changes
     // nothing — that used to look like "the list did not refresh".
@@ -2979,7 +3157,7 @@ class HistoryDb {
       'HIST', // i18n:ignore 日志
       'record deleted id=$id rows=$rows clearedFiles=$clearedFiles',
     );
-    notifyChanged('delete id=$id rows=$rows');
+    if (notify) notifyChanged('delete id=$id rows=$rows');
     _knownRecords.removeWhere((_, record) => record.id == id);
   }
 

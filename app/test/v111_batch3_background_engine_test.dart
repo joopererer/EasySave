@@ -76,6 +76,12 @@ class _Host {
         );
   }
 
+  /// The engine says so itself at the end of its start.
+  Future<void> ready([int engines = 1]) => waitFor(
+    () => methods.where((m) => m == 'ready').length >= engines,
+    description: 'engine $engines is ready',
+  );
+
   bool logged(String needle) => logs.any((line) => line.contains(needle));
 }
 
@@ -155,16 +161,6 @@ DownloadBatch _finishedBatch(ParsedPost post, List<int> indices) {
   );
 }
 
-/// Lets the handler run its steps, including the batch reporting delay.
-Future<void> settle([
-  Duration total = const Duration(milliseconds: 1400),
-]) async {
-  final until = DateTime.now().add(total);
-  while (DateTime.now().isBefore(until)) {
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-  }
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -207,7 +203,7 @@ void main() {
 
   test('the first engine parses, downloads and reports the batch', () async {
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await host.ready();
     await host.submit();
     await waitFor(() => host.logged('DOWNLOAD done: 1/1'), description: 'first engine finishes download');
 
@@ -225,7 +221,7 @@ void main() {
       'task', () async {
     // Engine #1 does a complete task, then goes idle and is destroyed.
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await host.ready();
     await host.submit();
     await waitFor(() => host.logged('DOWNLOAD done: 1/1'), description: 'engine #1 finishes download');
     expect(host.logged('DOWNLOAD done: 1/1'), isTrue);
@@ -238,7 +234,7 @@ void main() {
     SharedPreferencesStorePlatform.instance = _GoneStore();
     host.logs.clear();
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await host.ready(2);
     await host.submit();
     await waitFor(
       () => host.logged('step=settings FAILED') && host.logged('DOWNLOAD done: 1/1'),
@@ -275,7 +271,7 @@ void main() {
       SharedPreferencesStorePlatform.instance = _SilentStore();
 
       bg.backgroundEntry();
-      await settle(const Duration(milliseconds: 50));
+      await host.ready();
       await host.submit();
       await waitFor(() => host.logged('step=batch-start ok'), description: 'engine proceeds to batch start after settings timeout');
 
@@ -292,7 +288,7 @@ void main() {
     host.silent.addAll(<String>{'notify', 'tile', 'bubble', 'log'});
 
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await host.ready();
     await host.submit();
     await waitFor(() => host.logged('step=batch-start ok'), description: 'engine proceeds to batch start when channel silent');
 
@@ -302,7 +298,7 @@ void main() {
 
   test('an empty input still stops the engine', () async {
     bg.backgroundEntry();
-    await settle(const Duration(milliseconds: 50));
+    await host.ready();
     await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .handlePlatformMessage(
           _task.name,

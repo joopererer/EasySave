@@ -186,7 +186,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('下载中 · 0/4 项'), findsOneWidget);
-    await tester.tap(find.text('Four selected images'));
+    expect(find.text('Four selected images'), findsOneWidget);
+    await tester.tap(find.byTooltip('展开'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     for (var index = 1; index <= 8; index++) {
@@ -213,7 +214,7 @@ void main() {
       reason:
           'Failed terminal work must remain actionable, not look saved or disappear.',
     );
-    await tester.tap(find.text('Four selected images'));
+    await tester.tap(find.byTooltip('展开'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('重试失败项'), findsOneWidget);

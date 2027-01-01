@@ -15,6 +15,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/foreground_checks.dart';
 import '../core/dev_log.dart';
 import '../core/models.dart';
 import '../models/history_selection_model.dart';
@@ -28,14 +29,16 @@ import '../services/drive_prototype_service.dart';
 import '../services/drive_upload_service.dart';
 import '../services/free_space_service.dart';
 import '../services/gallery_locator_service.dart';
-import '../services/history_backfill_service.dart';
 import '../services/history_db.dart';
 import '../services/frame_timing_log.dart';
 import '../services/history_decode_check.dart';
 import '../services/history_deletion.dart';
+import '../services/bubble_service.dart';
 import '../services/history_io.dart';
 import '../services/history_search.dart';
+import '../services/history_post_lookup.dart';
 import '../services/history_scroll_memory.dart';
+import '../services/history_tag_groups.dart';
 import '../services/selection_bar_style.dart';
 import '../services/host_bridge.dart';
 import '../services/live_pairs.dart';
@@ -51,6 +54,7 @@ import '../services/local_thumbnail_queue.dart';
 import '../services/thumbnail_diagnostics.dart';
 import '../services/transfer_client.dart';
 import '../theme/app_theme.dart';
+import '../widgets/backfill_progress.dart';
 import '../widgets/balanced_masonry_view.dart';
 import '../widgets/delete_records_sheet.dart';
 import '../widgets/drive_backup_badge.dart';
@@ -61,8 +65,11 @@ import '../widgets/history_filter_bar.dart';
 import '../widgets/history_fast_scrollbar.dart';
 import '../widgets/history_browser_flow.dart';
 import '../widgets/history_cards.dart';
+import '../widgets/raster_scene.dart';
 import '../widgets/history_search_widgets.dart';
 import '../widgets/history_selection_bars.dart';
+import '../widgets/favorite_star.dart';
+import '../widgets/tag_actions.dart';
 import '../widgets/tag_batch_sheet.dart';
 import '../widgets/verified_asset_image.dart';
 import 'cloud_backup_page.dart';
@@ -564,6 +571,7 @@ class HistoryPage extends StatefulWidget {
     super.key,
     this.onGoParse,
     this.onRedownloadPost,
+    this.shortLinkResolver,
     this.onSelectionModeChanged,
     this.isActive = true,
     this.navigationBottomInset,
@@ -573,6 +581,10 @@ class HistoryPage extends StatefulWidget {
 
   final VoidCallback? onGoParse;
   final ValueChanged<String>? onRedownloadPost;
+
+  /// Opens a short link for the search. Null uses the real network; tests
+  /// inject.
+  final Future<String> Function(String link)? shortLinkResolver;
 
   /// Lets the shell hide navigation while the page supplies selection actions.
   final ValueChanged<bool>? onSelectionModeChanged;
@@ -614,9 +626,30 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   CreatorSort _creatorSort = CreatorSortState.defaults.mode;
   bool _creatorSortDescending = CreatorSortState.defaults.descending;
 
+  /// 标签 view ordering, in memory over [_tagGroups].
+  TagSort _tagSort = TagSortState.defaults.mode;
+  bool _tagSortDescending = TagSortState.defaults.descending;
+
+  /// The tag the posts are filtered by; [untaggedHistoryTagId] for posts
+  /// without one. The 标签 view itself is never filtered by a tag.
+  int? _tagId;
+
+  /// The cards of the 标签 view, and the posts their covers point into. Kept
+  /// while newer ones are computed.
+  ({List<HistoryRecord> records, List<TagGroup> groups})? _tagGroups;
+  List<HistoryRecord>? _tagGroupRecords;
+  HistoryTagCatalog? _tagGroupTags;
+  int _tagGroupRevision = 0;
+
+  /// Before the first read every post would look untagged.
+  bool _tagsRead = false;
+
   bool _searchOpen = false;
   String _query = '';
   final _searchController = TextEditingController();
+
+  /// Whether the search field takes the focus, and the keyboard, when it opens.
+  bool _focusSearch = true;
   Timer? _searchDebounce;
   int _searchRevision = 0;
   HistorySearchScope _searchScope = HistorySearchScope.all;
@@ -624,7 +657,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   HistoryTagCatalog _searchTags = const HistoryTagCatalog();
   bool _requestedInitialTags = false;
   int _tagReadRevision = 0;
-  String? _searchedPostKey;
+
+  /// What the search input names, when it may be a link or an ID.
+  HistoryPostLookup? _lookup;
   List<HistoryRecord>? _indexedRecords;
   HistoryTagCatalog? _indexedTags;
   HistorySearchIndex? _searchIndex;
@@ -632,6 +667,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String _platform = 'all';
   BackupStatusFilter _backupFilter = BackupStatusFilter.all;
   bool _showDeleted = false;
+  bool _onlyFavorites = false;
   String? _author;
 
   bool _selectionMode = false;
@@ -684,6 +720,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Post IDs for new items received while the user was away from the top (v1.12.1 Item D).
   final Set<String> _pendingNewPostIds = {};
 
+  /// Every post read so far, with the time it was saved. Only one that is not
+  /// here, or that was saved again since, is new content.
+  final Map<String, DateTime> _knownPosts = {};
+
+  /// Whether the records shown, and the latest ones read, include deleted
+  /// ones. When this changes, the read shows another list, not new content.
+  bool _shownWithDeleted = false;
+  bool _readWithDeleted = false;
+
   /// Post IDs currently receiving a 1.5s subtle visual highlight after returning to top (v1.12.1 Item D).
   Set<String> _highlightedPostIds = {};
   Timer? _highlightTimer;
@@ -699,11 +744,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     GalleryLocatorService.instance.addListener(_onLocatorChanged);
     HostBridge.historyRevision.addListener(_onHostHistoryChanged);
     DriveBackupCoordinator.instance.addListener(_onBackupStateChanged);
-    DownloadManager.instance.addListener(_refreshDownloads);
+    DownloadManager.instance.addListener(_downloadRefresh.request);
     unawaited(DriveBackupCoordinator.instance.ensureInitialized());
     // Connectivity only changes what the cards say while a batch waits.
     NetworkStatus.instance.addListener(_refreshDownloads);
     // Batches of the other engine only exist as snapshots, so poll them.
+    FrameTimingLog.instance
+      ..scene = _perfScene
+      ..slowScene = describeRasterScene
+      ..platformScene = BubbleService.rasterScene;
+    FrameTimingLog.instance.probe.addListener(_onProbeChanged);
     _downloadPoll = Timer.periodic(
       const Duration(seconds: 3),
       (_) => _refreshDownloads(),
@@ -711,6 +761,51 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _refreshDownloads();
     unawaited(_attachDbListener());
     _init();
+  }
+
+  void _onProbeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// The cards are drawn without an effect on purpose (developer option).
+  Widget _probeNotice() {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      key: const Key('raster_probe_notice'),
+      color: colors.tertiaryContainer,
+      child: SafeArea(
+        top: _searchOpen,
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '对照中：${FrameTimingLog.instance.probe.value.label}',
+                  style: TextStyle(color: colors.onTertiaryContainer),
+                ),
+              ),
+              TextButton(
+                onPressed: () =>
+                    FrameTimingLog.instance.probe.value = RasterProbe.normal,
+                child: const Text('恢复正常'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Context of a frame timing report: no post, author or file in it.
+  String _perfScene() {
+    final uploads = DriveBackupCoordinator.instance.queueSummaryNotifier.value;
+    return 'view=${_view.name} layout=${_layout.name} '
+        'active=${widget.isActive} select=$_selectionMode '
+        'scrolling=${LocalThumbnailQueue.instance.isScrollActive} '
+        'downloads=${_unfinishedCount.value} uploads=${uploads.activeCount} '
+        'records=${_records.length}';
   }
 
   HistoryDb? _listenedDb;
@@ -730,16 +825,38 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Gallery scans and file repairs update file-location metadata on existing
     // records; reloading the whole page per scanned post would storm the DB.
     if (reason.startsWith('gallery scan') || reason.startsWith('file repair')) {
+      FrameTimingLog.instance.count('notify_skipped');
       return;
     }
     if (!_searchOpen && (reason.endsWith(' tag') || reason.endsWith(' tags'))) {
       unawaited(_refreshSearchTags());
     }
-    unawaited(_reload());
+    // The delete of this page reads the history itself once it is done.
+    if (_deletingRecords) return;
+    _changeRefresh.request();
   }
+
+  bool _deletingRecords = false;
+
+  /// History changes that arrive close together (a download that writes several
+  /// posts, a backup that settles file by file) are read once.
+  late final RefreshCoalescer _changeRefresh = RefreshCoalescer(
+    () => unawaited(_reload()),
+    quiet: const Duration(milliseconds: 400),
+    maxWait: const Duration(seconds: 1),
+  );
+
+  /// A running download reports many times a second; the cards follow at most
+  /// about three times a second.
+  late final RefreshCoalescer _downloadRefresh = RefreshCoalescer(
+    () => unawaited(_refreshDownloads()),
+    quiet: const Duration(milliseconds: 300),
+    maxWait: const Duration(milliseconds: 300),
+  );
 
   Timer? _downloadPoll;
   bool _refreshingDownloads = false;
+  bool _refreshDownloadsAgain = false;
 
   /// postId -> unfinished batch, for the pause / cancel controls on a card.
   Map<String, DownloadBatch> _downloadBatches = const {};
@@ -834,12 +951,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshDownloads() async {
-    if (_refreshingDownloads || !mounted) return;
+    if (!mounted) return;
+    if (_refreshingDownloads) {
+      _refreshDownloadsAgain = true;
+      return;
+    }
     _refreshingDownloads = true;
+    _refreshDownloadsAgain = false;
+    _downloadRefresh.covered();
     try {
-      final all = await DownloadManager.instance.liveBatches().timeout(
-        const Duration(seconds: 2),
-      );
+      final all = await DownloadManager.instance
+          .liveBatches(reuseFinished: true)
+          .timeout(const Duration(seconds: 2));
       if (!mounted) return;
       final unfinished = [
         for (final b in all)
@@ -868,6 +991,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       // Progress display is best effort.
     } finally {
       _refreshingDownloads = false;
+      if (_refreshDownloadsAgain && mounted) _downloadRefresh.request();
     }
   }
 
@@ -886,20 +1010,30 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    FrameTimingLog.instance.probe.removeListener(_onProbeChanged);
+    if (FrameTimingLog.instance.scene == _perfScene) {
+      FrameTimingLog.instance
+        ..scene = null
+        ..slowScene = null
+        ..platformScene = null;
+    }
     SelectionBarStyleController.notifier.removeListener(_selectionStyleChanged);
     _highlightTimer?.cancel();
     _historyRefresh.dispose();
+    _changeRefresh.dispose();
+    _downloadRefresh.dispose();
     _modeSwitch?.dispose();
     for (final controller in _modeScroll.values) {
       controller.dispose();
     }
     WidgetsBinding.instance.removeObserver(this);
+    ForegroundChecks.drop(this);
     GalleryLocatorService.instance.removeListener(_onLocatorChanged);
     HostBridge.historyRevision.removeListener(_onHostHistoryChanged);
     DriveBackupCoordinator.instance.removeListener(_onBackupStateChanged);
     _listenedDb?.removeListener(_onDbChanged);
     _listenedDb = null;
-    DownloadManager.instance.removeListener(_refreshDownloads);
+    DownloadManager.instance.removeListener(_downloadRefresh.request);
     NetworkStatus.instance.removeListener(_refreshDownloads);
     _downloadPoll?.cancel();
     _structuralTimer?.cancel();
@@ -920,12 +1054,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   // the new records show up without a manual refresh.
   void _onHostHistoryChanged() {
     if (!mounted) return;
-    unawaited(_reload());
+    _changeRefresh.request();
   }
 
   void _onBackupStateChanged() {
     if (!mounted) return;
-    if (_showDeleted || _backupFilter != BackupStatusFilter.all) {
+    if (_showDeleted ||
+        _exactHits.isNotEmpty ||
+        _backupFilter != BackupStatusFilter.all) {
       setState(() {});
     }
   }
@@ -935,8 +1071,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       // Reload from the DB so records written by the background engine while
       // we were away (e.g. a share-to-background download) show up right away.
-      unawaited(_reload());
-      _checkPermissionAndRefresh();
+      ForegroundChecks.run(this, () {
+        unawaited(_reload());
+        _checkPermissionAndRefresh();
+      });
     }
   }
 
@@ -951,6 +1089,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _sort = settings.historySort;
       _creatorSort = settings.creatorSort;
       _creatorSortDescending = settings.creatorSortDescending;
+      _tagSort = settings.tagSort;
+      _tagSortDescending = settings.tagSortDescending;
     });
     await _initPermissionsAndLoad();
   }
@@ -963,6 +1103,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     settings.historySort = _sort;
     settings.creatorSort = _creatorSort;
     settings.creatorSortDescending = _creatorSortDescending;
+    settings.tagSort = _tagSort;
+    settings.tagSortDescending = _tagSortDescending;
     await settings.save();
   }
 
@@ -979,7 +1121,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   void _onLocatorChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    FrameTimingLog.instance.count('page_rebuild_locator');
+    setState(() {});
   }
 
   Future<void> _initPermissionsAndLoad() async {
@@ -1023,7 +1167,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   final _historyRefresh = HistoryRefreshController();
-  Future<void> _reload() => _historyRefresh.refresh(_reloadRecords, () async {
+  Future<void> _reload() {
+    _changeRefresh.covered();
+    return _historyRefresh.refresh(_reloadRecords, _reloadMedia);
+  }
+
+  /// The day the page was last built for; the date groups depend on it.
+  DateTime? _builtDay;
+
+  Future<void> _reloadMedia() async {
     final locator = GalleryLocatorService.instance;
     if (locator.hasAccess) {
       await LocalThumbnailQueue.instance.waitUntilIdleForHeavyOp();
@@ -1034,9 +1186,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       } finally {
         ThumbnailDiagnostics.instance.endHeavyOp();
       }
-      if (mounted) setState(() {});
+      // Media found by the lookup is reported by the locator, which rebuilds
+      // the page. Without any, only a new day changes what the page shows.
+      if (mounted && _builtDay != DateUtils.dateOnly(DateTime.now())) {
+        FrameTimingLog.instance.count('page_rebuild_media');
+        setState(() {});
+      }
     }
-  });
+  }
 
   Future<void> _reloadRecords() async {
     if (!mounted) return;
@@ -1050,31 +1207,43 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Only a read that started before a delete committed can still return the
     // deleted rows (v1.11 build 59).
     final readStartedAt = DateTime.now();
+    final withDeleted = _showDeleted;
     try {
       final records = await retryHistoryRead(
         () => HistoryDb.instance().then(
-          (db) => _showDeleted
+          (db) => withDeleted
               ? db.getAllIncludingDeletedReadOnly()
               : db.recent(limit: 10000),
         ),
         deadline: _historyRefresh.deadline,
       );
       if (!mounted) return;
-      if (_searchOpen) await _refreshSearchTags(rebuild: false);
+      if (_searchOpen) {
+        await _refreshSearchTags(rebuild: false);
+        await _refreshLookup();
+      }
       if (!mounted) return;
-      final newRecords = _showDeleted
+      final newRecords = withDeleted
           ? records
           : dropDeletedRecords(
               records,
               ids: _suppressedIds(readStartedAt),
               postKeys: _suppressedPostKeys(readStartedAt),
             );
-      _applyRecords(newRecords);
+      _readWithDeleted = withDeleted;
+      FrameTimingLog.instance.work(
+        'apply_records',
+        () => _applyRecords(newRecords),
+      );
       if (!_searchOpen && !_requestedInitialTags) {
         _requestedInitialTags = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && !_searchOpen) unawaited(_refreshSearchTags());
         });
+      } else if (!_searchOpen) {
+        // A download from the bubble or a restore writes tags without a tag
+        // change of its own.
+        unawaited(_refreshSearchTags(onlyIfChanged: true));
       }
       // Reads are serialised (one refresh at a time), so a delete older than
       // this read has served its purpose and can no longer be needed.
@@ -1097,9 +1266,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// Applies a read. A post added, removed, moved or shown at another height
   /// is structural and rebuilds the grid, at most once per [_structuralWindow]; a change to
   /// existing records only rebuilds the cards whose post changed.
-  void _applyRecords(List<HistoryRecord> newRecords) {
+  void _applyRecords(List<HistoryRecord> read) {
     if (!mounted) return;
     final old = _records;
+    final newRecords = keepUnchangedRecords(old, read);
     var structural = old.length != newRecords.length;
     if (!structural) {
       for (var i = 0; i < old.length; i++) {
@@ -1120,6 +1290,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // Same posts in the same order: swap the records without a grid rebuild
     // and notify only the cards whose content changed.
     _records = newRecords;
+    _noteKnownPosts(newRecords);
     if (_loading || _dbError != null || _searchOpen) {
       setState(() {
         _loading = false;
@@ -1128,6 +1299,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     _syncRecordStates(newRecords);
     _updateItemCount();
+  }
+
+  /// Takes [read] as the new baseline and returns the posts that are new
+  /// content. Deleted posts and posts that only came back into the list, by
+  /// 显示已删除 or by undoing a deletion, are not.
+  Set<String> _noteKnownPosts(List<HistoryRecord> read) {
+    final sameList = _shownWithDeleted == _readWithDeleted;
+    _shownWithDeleted = _readWithDeleted;
+    final added = <String>{};
+    for (final record in read) {
+      final known = _knownPosts[record.postId];
+      if (known != null && !record.createdAt.isAfter(known)) continue;
+      _knownPosts[record.postId] = record.createdAt;
+      if (sameList && !record.isDeleted) added.add(record.postId);
+    }
+    return added;
   }
 
   /// Keeps one notifier per post and moves only the changed ones, so a card
@@ -1145,19 +1332,20 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     for (final record in records) {
       final notifier = _recordStateOf(record);
       final current = notifier.value;
-      if (!identical(current, record) &&
-          !mapEquals(current.toMap(), record.toMap())) {
-        notifier.value = record;
-      }
+      if (!current.sameContent(record)) notifier.value = record;
     }
   }
 
   void _updateItemCount() {
     _itemCount.value = _filtered.fold<int>(
       0,
-      (sum, r) => sum + savedMediaEntryCount(r.catalogFiles),
+      (sum, r) =>
+          sum + (_entryCounts[r] ??= savedMediaEntryCount(r.catalogFiles)),
     );
   }
+
+  /// Entry count per record object; an unchanged record keeps its object.
+  static final Expando<int> _entryCounts = Expando();
 
   void _scheduleStructuralRecords(List<HistoryRecord> records) {
     _pendingStructuralRecords = records;
@@ -1180,11 +1368,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _pendingStructuralRecords = null;
     if (!mounted || newRecords == null) return;
     _lastStructuralFlush = DateTime.now();
-    final oldPostIds = _records.map((r) => r.postId).toSet();
-    final addedPostIds = newRecords
-        .map((r) => r.postId)
-        .toSet()
-        .difference(oldPostIds);
+    final addedPostIds = _noteKnownPosts(
+      newRecords,
+    ).difference({for (final r in _records) r.postId});
     final hadRecordsBefore = _records.isNotEmpty;
     final offset = _activeOffset;
     final isAwayFromTop = _isAwayFromTop(offset);
@@ -1201,6 +1387,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // edge is held where it is (v1.11 batch 3). A read that changes nothing
     // restores the same offset, so pull-to-refresh is unchanged.
     final anchor = _captureAnchor();
+    FrameTimingLog.instance.count('page_rebuild_records');
     setState(() {
       _markHiddenModesPending();
       _records = newRecords;
@@ -1297,19 +1484,47 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   List<HistoryRecord> get _filtered {
+    final exact = _exactHits;
+    if (_lookup?.replacesTextSearch ?? false) return exact;
+    final exactKeys = {for (final r in exact) r.postKey};
     final matches = _searchActive
         ? _searchResults.values.map((r) => r.record)
         : _records;
-    return matches.where((r) {
-      if (_platform != 'all' &&
-          !SiteRegistry.current.sameSite(r.platform, _platform)) {
-        return false;
-      }
-      if (!_matchesBackupFilter(r)) return false;
-      if (_author != null && (r.authorName ?? '') != _author) return false;
-      return true;
-    }).toList();
+    return exact.followedBy(
+      matches.where((r) {
+        if (exactKeys.contains(r.postKey)) return false;
+        if (_platform != 'all' &&
+            !SiteRegistry.current.sameSite(r.platform, _platform)) {
+          return false;
+        }
+        if (!_matchesBackupFilter(r)) return false;
+        if (_author != null && (r.authorName ?? '') != _author) return false;
+        if (_tagId case final id?
+            when !historyPostHasTag(_searchTags, r.postKey, id)) {
+          return false;
+        }
+        if (_onlyFavorites && !_searchTags.isFavorite(r.postKey)) return false;
+        return true;
+      }),
+    ).toList();
   }
+
+  /// The posts the searched link or ID names. No filter hides them, and
+  /// deleted ones are included: a saved post must not look unknown.
+  List<HistoryRecord> get _exactHits => [
+    for (final hit in _lookup?.records ?? const <HistoryRecord>[])
+      _loadedRecord(hit.postKey) ?? hit,
+  ];
+
+  HistoryRecord? _loadedRecord(String postKey) =>
+      _records.where((r) => r.postKey == postKey).firstOrNull;
+
+  bool _isExactHit(HistoryRecord record) =>
+      _lookup?.records.any((hit) => hit.postKey == record.postKey) ?? false;
+
+  /// Whether the deleted files of [record] are shown.
+  bool _showsDeletedOf(HistoryRecord record) =>
+      _showDeleted || _isExactHit(record);
 
   bool get _searchActive =>
       _query.trim().isNotEmpty || _selectedSearchTags.isNotEmpty;
@@ -1327,23 +1542,37 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         _query,
         scope: _searchScope,
         tagIds: _selectedSearchTags,
-        linkedPostKey: _searchedPostKey,
       ))
         result.record.postKey: result,
     };
   }
 
-  Future<void> _refreshSearchTags({bool rebuild = true}) async {
+  Future<void> _refreshSearchTags({
+    bool rebuild = true,
+    bool onlyIfChanged = false,
+  }) async {
     final revision = ++_tagReadRevision;
     try {
       final tags = await (await HistoryDb.instance()).readTagCatalog();
       if (!mounted || revision != _tagReadRevision) return;
-      if (_searchTags.tags.isEmpty && tags.tags.isEmpty) return;
+      final first = !_tagsRead;
+      _tagsRead = true;
+      if (_searchTags.tags.isEmpty && tags.tags.isEmpty) {
+        if (first && _view == HistoryView.tags) setState(() {});
+        return;
+      }
+      if (onlyIfChanged && tags.sameLinksAs(_searchTags)) return;
       void update() {
         _searchTags = tags;
         _selectedSearchTags = _selectedSearchTags.intersection({
           for (final tag in tags.tags) tag.id,
         });
+        // The tag was deleted or merged into another one.
+        if (_tagId != null &&
+            _tagId != untaggedHistoryTagId &&
+            tags.tags.every((tag) => tag.id != _tagId)) {
+          _tagId = null;
+        }
       }
 
       if (rebuild) {
@@ -1364,27 +1593,76 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _applySearchQuery('', null);
       return;
     }
-    _searchDebounce = Timer(const Duration(milliseconds: 200), () async {
-      String? postKey;
-      if (isHistorySearchLink(value.trim())) {
-        try {
-          postKey = await (await HistoryDb.instance()).findSavedPostKeyByLink(
-            value.trim(),
-          );
-        } catch (error) {
-          DevLog.write('HIST', 'resolve history search link: $error');
-        }
-      }
-      if (mounted && _searchOpen && revision == _searchRevision) {
-        _applySearchQuery(value, postKey);
-      }
-    });
+    _searchDebounce = Timer(
+      const Duration(milliseconds: 200),
+      () => unawaited(_runSearch(value, revision)),
+    );
   }
 
-  void _applySearchQuery(String query, String? postKey) {
+  Future<void> _runSearch(String value, int revision) async {
+    bool current() => mounted && _searchOpen && revision == _searchRevision;
+    if (!current()) return;
+    // Only for the log line, which waits for it. The results do not.
+    final online = NetworkStatus.instance.hasNetwork();
+    final input = classifyHistoryInput(value);
+    // A word is searched at once. A post with this very ID is added on top.
+    if (!input.exact) _applySearchQuery(value, null);
+    var lookup = const HistoryPostLookup(kind: HistoryLookupKind.text);
+    if (input.mayNamePost) {
+      try {
+        lookup = await lookupHistoryPost(
+          value,
+          await HistoryDb.instance(),
+          resolve: widget.shortLinkResolver,
+          onResolving: (lookup) {
+            if (current()) _applySearchQuery(value, lookup);
+          },
+        );
+      } catch (error) {
+        // The message of a database error repeats the searched value.
+        DevLog.write('HIST', 'search lookup failed: ${error.runtimeType}');
+      }
+      if (!current()) return;
+      if (input.exact || lookup.records.isNotEmpty || lookup.removed) {
+        _applySearchQuery(value, lookup);
+      }
+    }
+    final results = _filtered.length;
+    unawaited(
+      online.then((online) => logHistorySearch(lookup, results, online: online)),
+    );
+  }
+
+  /// Reads the searched post again after a change. A short link is not opened
+  /// a second time.
+  Future<void> _refreshLookup() async {
+    final lookup = _lookup;
+    final revision = _searchRevision;
+    if (lookup == null || lookup.resolving) return;
+    try {
+      final fresh = await lookupHistoryPost(
+        _query,
+        await HistoryDb.instance(),
+        online: false,
+      );
+      if (!mounted || revision != _searchRevision || _lookup != lookup) return;
+      if (fresh.issue != null) return;
+      for (final record in fresh.records) {
+        final state = _recordStates[record.postId];
+        if (state != null && !state.value.sameContent(record)) {
+          state.value = record;
+        }
+      }
+      _lookup = fresh;
+    } catch (error) {
+      DevLog.write('HIST', 'search lookup failed: ${error.runtimeType}');
+    }
+  }
+
+  void _applySearchQuery(String query, HistoryPostLookup? lookup) {
     setState(() {
       _query = query;
-      _searchedPostKey = postKey;
+      _lookup = lookup;
       _cachedSearchResults = null;
     });
     _afterPositionKeyChange();
@@ -1398,7 +1676,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     _query = '';
     _searchScope = HistorySearchScope.all;
     _selectedSearchTags = const {};
-    _searchedPostKey = null;
+    _lookup = null;
     _cachedSearchResults = null;
     _searchIndex = null;
     _indexedRecords = null;
@@ -1410,12 +1688,203 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       _platform = 'all';
       _backupFilter = BackupStatusFilter.all;
       _showDeleted = false;
+      _onlyFavorites = false;
       _author = null;
+      _tagId = null;
       _searchOpen = false;
       _resetSearch();
     });
     unawaited(_reload());
     _afterPositionKeyChange();
+  }
+
+  // ------------------------------------------------------------ post jumps
+
+  int _jumpRevision = 0;
+
+  /// While the list jumps to a post: the rows around it, and the height the
+  /// others are given. The list lays out every row it passes in one frame, so
+  /// real ones would hold it up for as long as hundreds of rows take to build.
+  ({Set<String> real, double height})? _jumpRows;
+
+  /// Shows one post in the post view and highlights it (v1.20 build 218).
+  /// Filters and the search are only cleared when they hide it. A post that is
+  /// deleted or unknown opens the search for its ID instead.
+  /// Says how it ended, for the log: `ok`, `not_found` (the search opened),
+  /// `selecting` (the selection was kept) or `cancelled` (a later jump, or the
+  /// page went away).
+  Future<String> showPost(String platform, String postId) async {
+    final jump = ++_jumpRevision;
+    final postKey = DriveBackupCoordinator.postKey(platform, postId);
+    bool shown() => _filtered.any((record) => record.postKey == postKey);
+    var record = _loadedRecord(postKey);
+    if (record == null) {
+      // The page may not have read the post yet.
+      await _reload();
+      if (!mounted || jump != _jumpRevision) return 'cancelled';
+      _structuralTimer?.cancel();
+      _flushStructuralRecords();
+      record = _loadedRecord(postKey);
+    }
+    if (_selectionMode) {
+      if (_view == HistoryView.posts && record != null && shown()) {
+        return _revealPost(record, jump);
+      }
+      _showJumpHint('请先退出多选，再查看该帖子');
+      return 'selecting';
+    }
+    if (record == null || record.isDeleted) {
+      _searchPostId(postId);
+      _showJumpHint('帖子已删除或不在当前列表中');
+      return 'not_found';
+    }
+    if (_view != HistoryView.posts) {
+      _rememberScrollNow();
+      _beginModeSwitch(HistoryView.posts);
+      setState(() => _view = HistoryView.posts);
+      _updateItemCount();
+    }
+    if (!shown()) {
+      _clearFilters();
+      _showJumpHint('已清除筛选以显示该帖子');
+    }
+    return _revealPost(record, jump);
+  }
+
+  void _showJumpHint(String text) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(text)));
+
+  void _searchPostId(String postId) {
+    _rememberScrollNow();
+    if (_view != HistoryView.posts) _beginModeSwitch(HistoryView.posts);
+    setState(() {
+      _view = HistoryView.posts;
+      _searchOpen = true;
+      // Nobody is typing here.
+      _focusSearch = false;
+      _resetSearch();
+      _searchController.text = postId;
+    });
+    unawaited(_refreshSearchTags());
+    _afterPositionKeyChange();
+    _updateItemCount();
+    _searchInputChanged(postId);
+  }
+
+  /// Scrolls to [record] and highlights it.
+  ///
+  /// Only the cards near the viewport and the first one of each group exist,
+  /// so the place of any other post is not known. It is estimated from the
+  /// nearest cards before and after it. Every jump builds nearer ones, until
+  /// the card itself exists and can be placed exactly.
+  Future<String> _revealPost(HistoryRecord record, int jump) async {
+    try {
+      await _scrollToPost(record, jump);
+      return mounted && jump == _jumpRevision ? 'ok' : 'cancelled';
+    } finally {
+      if (mounted && jump == _jumpRevision && _jumpRows != null) {
+        setState(() => _jumpRows = null);
+      }
+    }
+  }
+
+  Future<void> _scrollToPost(HistoryRecord record, int jump) async {
+    final target = _postKey(record);
+    var placed = false;
+    for (var frame = 0; frame < 60 && !placed; frame++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || jump != _jumpRevision || _view != HistoryView.posts) {
+        return;
+      }
+      if (_loading ||
+          _pendingScroll != null ||
+          !_activeAttached ||
+          !_activeController.position.hasContentDimensions) {
+        continue;
+      }
+      final order = {
+        for (final (index, post) in [
+          for (final group in _groupPosts(_filtered)) ...group.posts,
+        ].indexed)
+          _postKey(post): index,
+      };
+      final wanted = order[target];
+      if (wanted == null) return;
+      final position = _activeController.position;
+      final viewport = position.viewportDimension;
+      // Below the pinned date, with a part of the post before it in view.
+      final margin = viewport * 0.15;
+      double? topOf(String key) => _anchorTarget(
+        _PendingScroll(offset: 0, anchorKey: key, anchorDelta: margin),
+      );
+      final exact = topOf(target);
+      double destination;
+      if (exact != null) {
+        destination = exact;
+      } else {
+        var before = (index: 0, top: 0.0);
+        var after = (index: order.length, top: position.maxScrollExtent);
+        for (final MapEntry(:key, value: index) in order.entries) {
+          final nearer = index < wanted
+              ? index >= before.index
+              : index < after.index;
+          if (!nearer || !_anchors.containsKey(key)) continue;
+          final top = topOf(key);
+          if (top == null) continue;
+          if (index < wanted) {
+            before = (index: index, top: top);
+          } else {
+            after = (index: index, top: top);
+          }
+        }
+        destination =
+            before.top +
+            (after.top - before.top) *
+                (wanted - before.index) /
+                (after.index - before.index);
+        // The estimate is where the list already is, and the card is still
+        // missing: it is just outside, in the other column.
+        if ((destination - position.pixels).abs() <= 1) {
+          destination += frame.isEven ? viewport / 2 : -viewport / 2;
+        }
+      }
+      destination = destination.clamp(0.0, position.maxScrollExtent);
+      placed = exact != null && (position.pixels - destination).abs() <= 1;
+      if (placed) break;
+      if (_jumpRows == null &&
+          (_searchOpen || _layout == HistoryLayout.list) &&
+          (destination - position.pixels).abs() > viewport * 2) {
+        final height = _builtRowHeight(order.keys);
+        if (height != null) {
+          final around = (viewport / height).ceil() + 2;
+          setState(() {
+            _jumpRows = (
+              real: {
+                for (final MapEntry(:key, value: index) in order.entries)
+                  if ((index - wanted).abs() <= around) key,
+              },
+              height: height,
+            );
+          });
+        }
+      }
+      _activeController.jumpTo(destination);
+    }
+    if (!placed) return;
+    _scrollMemory.remember(_positionKey, _activeController.position.pixels);
+    _updateScrollMetrics();
+    _highlight({record.postId});
+  }
+
+  double? _builtRowHeight(Iterable<String> keys) {
+    for (final key in keys) {
+      final box = _anchors[key]?.currentContext?.findRenderObject();
+      if (box is RenderBox && box.hasSize && box.size.height > 0) {
+        return box.size.height;
+      }
+    }
+    return null;
   }
 
   // ------------------------------------------------------- scroll positions
@@ -1427,13 +1896,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     view: _view.name,
     author: _author,
     platform: _platform,
-    backup: _backupFilter.name,
+    backup: _onlyFavorites ? '${_backupFilter.name}|fav' : _backupFilter.name,
     query: _selectedSearchTags.isEmpty && _searchScope == HistorySearchScope.all
         ? _query
         : '$_query|${_searchScope.name}|${(_selectedSearchTags.toList()..sort()).join(",")}',
     sort: _sort.name,
     creatorSort: _creatorSort.name,
     creatorSortDescending: _creatorSortDescending,
+    tag: _tagId,
+    tagSort: '${_tagSort.name}${_tagSortDescending ? '-' : '+'}',
   );
 
   ScrollController get _activeController =>
@@ -1511,11 +1982,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   void _consumePendingNewPosts() {
     if (_pendingNewPostIds.isEmpty) return;
+    final posts = Set<String>.from(_pendingNewPostIds);
+    _pendingNewPostIds.clear();
+    _highlight(posts);
+  }
+
+  void _highlight(Set<String> postIds) {
     _highlightTimer?.cancel();
-    setState(() {
-      _highlightedPostIds = Set<String>.from(_pendingNewPostIds);
-      _pendingNewPostIds.clear();
-    });
+    setState(() => _highlightedPostIds = postIds);
     _highlightTimer = Timer(const Duration(milliseconds: 1500), () {
       if (!mounted) return;
       setState(() {
@@ -1616,7 +2090,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     // user gets there.
     final start = offset < viewportHeight ? offset : viewportHeight;
     final diagnostics = ThumbnailDiagnostics.instance;
-    final preloadSize = _view == HistoryView.creators
+    final preloadSize =
+        _view == HistoryView.creators || _view == HistoryView.tags
         ? LocalThumbnailTiers.small
         : LocalThumbnailTiers.medium;
     // Only the slots the first screen will show count towards cache_hit —
@@ -1683,6 +2158,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           }
           if (keys.length >= 12) break;
         }
+      case HistoryView.tags:
+        for (final ref in _tagCovers().take(12)) {
+          final key = _mediaSlotKey(ref.record, ref.itemIndex);
+          if (key != null) keys.add(key);
+        }
     }
     return keys;
   }
@@ -1741,6 +2221,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             await addMedia(ref.record, ref.itemIndex);
           }
           if (assets.length >= 12) break;
+        }
+      case HistoryView.tags:
+        for (final ref in _tagCovers().take(12)) {
+          await addMedia(ref.record, ref.itemIndex);
         }
     }
     return assets;
@@ -1954,7 +2438,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   String? _visibleScrollMonth() {
-    if (_view == HistoryView.creators) return null;
+    if (_view == HistoryView.creators || _view == HistoryView.tags) {
+      return null;
+    }
     final key = _captureAnchor()?.key;
     final date = _anchorDates[key];
     final record = _records
@@ -1979,8 +2465,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   String _postKey(HistoryRecord r) => 'p${r.id}';
   String _mediaKey(HistoryRecord r, int itemIndex) => 'm${r.id}:$itemIndex';
 
+  /// A search row wraps its text anew beside the checkbox and gets another
+  /// height. Holds the first row where it is; other rows keep their height.
+  void _holdSearchRows() {
+    if (!_searchOpen || _view != HistoryView.posts || !_activeAttached) return;
+    final anchor = _captureAnchor();
+    if (anchor == null) return;
+    _scheduleScroll(
+      _activeOffset,
+      anchorKey: anchor.key,
+      anchorDelta: anchor.top,
+    );
+  }
+
   void _enterSelection(String key) {
     HapticFeedback.mediumImpact();
+    _holdSearchRows();
     setState(() {
       _selectionMode = true;
       _selected
@@ -2100,6 +2600,22 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     }
     if (targetRecords.isEmpty || fileCount == 0 || !mounted) return;
 
+    var favoriteFiles = 0;
+    try {
+      final favorites = await (await HistoryDb.instance()).favoritePostKeys();
+      for (final r in targetRecords) {
+        if (!favorites.contains(r.postKey)) continue;
+        final items = onlyItemIndicesByRecordId?[r.id ?? 0] ?? onlyItemIndices;
+        favoriteFiles += _freeableEstimateForRecord(
+          r,
+          onlyItemIndices: items,
+        ).fileCount;
+      }
+    } catch (error) {
+      DevLog.write('FREE', 'read favourites: ${error.runtimeType}');
+    }
+    if (!mounted) return;
+
     String? partialNotice;
     if (totalSelectedPostCount != null &&
         totalSelectedPostCount > targetRecords.length) {
@@ -2115,6 +2631,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       fileCount: fileCount,
       estimatedBytes: estimatedBytes,
       partialNotice: partialNotice,
+      favoriteFiles: favoriteFiles,
       onlyItemIndices: onlyItemIndices,
       runner:
           (
@@ -2221,6 +2738,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   }
 
   void _exitSelection() {
+    _holdSearchRows();
     setState(() {
       _selectionMode = false;
       _selectionPanelOverlap = 0;
@@ -2249,7 +2767,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   /// The set of all selectable keys in the current view.
   Set<String> get _allKeys {
     if (_view == HistoryView.posts) {
-      return {for (final r in _filtered) _postKey(r)};
+      return {
+        for (final r in _filtered)
+          if (_canSelect(r)) _postKey(r),
+      };
     }
     if (_view == HistoryView.all) {
       final keys = <String>{};
@@ -2450,6 +2971,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               ),
             ),
           );
+        } else if (e is ParseFailure && e.code == ParseErrorCode.network) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text('网络不可用，已使用本地记录打开预览'),
+              action: SnackBarAction(
+                label: '重试',
+                onPressed: () {
+                  if (mounted) unawaited(_reparse(record));
+                },
+              ),
+            ),
+          );
         }
         return;
       }
@@ -2506,7 +3039,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
     try {
       final record0 = record;
-      final effectiveFiles = _showDeleted
+      final showDeleted = _showsDeletedOf(record);
+      final effectiveFiles = showDeleted
           ? record0.visibleFilesWithDeleted
           : record0.visibleFiles;
       final targetFiles = highlightItemIndex != null
@@ -2515,7 +3049,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 .toList()
           : effectiveFiles;
       final browsingDeleted =
-          _showDeleted &&
+          showDeleted &&
           (record0.isDeleted || targetFiles.any(isDeletedHistoryFile));
       final post = record0.toPost();
       // Everything the browser may show: present files **and** the ones the
@@ -2676,7 +3210,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               if (fresh == null) return null;
               final rebuilt = await savedBrowserItems(
                 record: fresh,
-                files: _showDeleted
+                files: showDeleted
                     ? fresh.visibleFilesWithDeleted
                     : fresh.visibleFiles,
                 post: fresh.toPost(),
@@ -3104,11 +3638,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     bool preserveFilesAsDeleted = false,
   }) async {
     try {
-      await deleteHistoryRecords(
-        db,
-        records,
-        preserveFilesAsDeleted: preserveFilesAsDeleted,
-      );
+      _deletingRecords = true;
+      try {
+        await deleteHistoryRecords(
+          db,
+          records,
+          preserveFilesAsDeleted: preserveFilesAsDeleted,
+        );
+      } finally {
+        _deletingRecords = false;
+      }
       if (mounted) {
         final committedAt = DateTime.now();
         final ids = records.map((record) => record.id).whereType<int>().toSet();
@@ -3136,10 +3675,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
       return true;
     } catch (_) {
-      if (mounted)
+      if (mounted) {
+        // Some of the posts may be gone already.
+        unawaited(_reload());
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('删除未完成，请重试')));
+      }
       return false;
     }
   }
@@ -3245,11 +3787,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     final searchGroups = <_MediaGroup>[];
     for (final r in records) {
       final start = all.length;
-      final sourceFiles = _showDeleted
+      final sourceFiles = _showsDeletedOf(r)
           ? r.catalogFilesWithDeleted
           : r.catalogFiles;
       for (final entry in pairSavedMedia(sourceFiles)) {
-        if (!_mediaEntryMatchesBackupFilter(r, entry)) continue;
+        if (!_isExactHit(r) &&
+            !_mediaEntryMatchesBackupFilter(r, entry)) {
+          continue;
+        }
         all.add(HistThumbRef(r, entry.itemIndex));
       }
       if (_searchOpen && all.length > start) {
@@ -3347,6 +3892,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    _builtDay = DateUtils.dateOnly(DateTime.now());
     final style = SelectionBarStyleController.current;
     final legacy = style == SelectionBarStyle.legacy;
     final preserveFilters = !_selectionMode || !legacy;
@@ -3398,19 +3944,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               : _appBar(),
           body: Column(
             children: [
+              if (FrameTimingLog.instance.probe.value != RasterProbe.normal)
+                _probeNotice(),
               if (!_searchOpen) ...[
                 _permissionBanners(),
                 _videoBackfillHintBanner(),
               ],
-              if (preserveFilters)
-                ExcludeSemantics(
-                  excluding: _selectionMode,
-                  child: IgnorePointer(
-                    ignoring: _selectionMode,
-                    child: Column(
+              if (preserveFilters) ...[
+                if (_searchOpen) _inertWhileSelecting(_searchField()),
+                // The two queue buttons in this row keep working.
+                _viewSwitcher(),
+                _inertWhileSelecting(
+                  Column(
                       children: [
-                        if (_searchOpen) _searchField(),
-                        _viewSwitcher(),
                         if (!_searchOpen)
                           ValueListenableBuilder<UnfinishedDownloads>(
                             valueListenable: DownloadManager.instance.unfinishedDownloads,
@@ -3431,9 +3977,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                           ),
                         _activeFilterBar(),
                       ],
-                    ),
                   ),
                 ),
+              ],
               Expanded(
                 child: Stack(
                   key: _selectionViewportKey,
@@ -3659,6 +4205,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         if (!_searchOpen)
           if (_view == HistoryView.creators)
             _creatorSortMenu()
+          else if (_view == HistoryView.tags)
+            _tagSortMenu()
           else
             _sortMenu(),
         if (_view == HistoryView.posts && !_searchOpen)
@@ -3708,7 +4256,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         style: const TextStyle(fontWeight: FontWeight.w600),
       ),
       actions: [
-        if (_view != HistoryView.creators)
+        if (_view != HistoryView.creators && _view != HistoryView.tags)
           TextButton(
             onPressed: _selectAll,
             child: Text(allSelected ? '取消全选' : '全选'),
@@ -3788,6 +4336,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       }
     }
 
+    final postIndices = selectionPostIndices(
+      targets.map((target) => target.record.postKey),
+    );
+    final allFavorite =
+        postIndices.isNotEmpty &&
+        postIndices.every(
+          (i) => _searchTags.isFavorite(targets[i].record.postKey),
+        );
     final model = HistorySelectionModel.fromIndices(
       totalSelectedCount: targets.length,
       postMode: _view != HistoryView.all,
@@ -3798,9 +4354,14 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       downloadIndices: downloadIndices,
       redownloadIndices: redownloadIndices,
       recoverDeletedIndices: recoverDeletedIndices,
-      tagPostIndices: selectionPostIndices(
-        targets.map((target) => target.record.postKey),
-      ),
+      tagPostIndices: postIndices,
+      favoriteIndices: allFavorite
+          ? postIndices
+          : [
+              for (final i in postIndices)
+                if (!_searchTags.isFavorite(targets[i].record.postKey)) i,
+            ],
+      allFavorite: allFavorite,
     );
 
     void dispatch(HistorySelectionActionKind kind, List<int> indices) {
@@ -3838,7 +4399,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         moreActions: [
           ...historySelectionMoreActionsFromModel(model),
           for (final item in model.allActions)
-            if (item.kind == HistorySelectionActionKind.tag)
+            if (item.kind == HistorySelectionActionKind.tag ||
+                item.kind == HistorySelectionActionKind.favorite)
               HistorySelectionAction.fromModelItem(item),
         ],
         onAction: (action) => dispatch(action.kind, action.targetIndices),
@@ -3859,6 +4421,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       if (!records.contains(target.record)) records.add(target.record);
     }
     final totalPosts = _view != HistoryView.all ? totalSelectedCount : null;
+    // Read before the selection ends: the button said which of the two it does.
+    final markFavorite = !records.every(
+      (record) => _searchTags.isFavorite(record.postKey),
+    );
     _exitSelection();
     switch (kind) {
       case HistorySelectionActionKind.download:
@@ -3955,6 +4521,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         for (final record in records) {
           await _recoverRecord(record);
         }
+      case HistorySelectionActionKind.favorite:
+        await changeFavorite(context, {
+          for (final record in records) record.postKey,
+        }, favorite: markFavorite);
       case HistorySelectionActionKind.tag:
         await TagBatchSheet.show(context, records);
       case HistorySelectionActionKind.delete:
@@ -4054,51 +4624,9 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     });
     await _settings?.save();
 
-    final progressText = ValueNotifier<String>('准备中…');
     if (!mounted) return;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('正在补写来源信息'),
-        content: ValueListenableBuilder<String>(
-          valueListenable: progressText,
-          builder: (_, value, _) => Text(value),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-        ],
-      ),
-    );
-
-    try {
-      final result = await HistoryBackfillService.instance.backfill(
-        onProgress: (current, total, filename) {
-          progressText.value = '$current / $total\n$filename';
-        },
-      );
-
-      if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已完成：${result.success} 写入，${result.authRequired} 需要授权，${result.skipped} 跳过',
-          ),
-        ),
-      );
-      await _reload();
-    } catch (e) {
-      if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('写入失败：$e')));
-    }
+    await runBackfillWithProgress(context);
+    if (mounted) await _reload();
   }
 
   /// Starts the `[ModeSwitch]` measurement of a switch to [next] (v1.11 batch
@@ -4112,12 +4640,81 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) => probe.firstFrame());
   }
 
+  /// Filters would change the list under the selection, so they are shown but
+  /// do nothing until the selection ends.
+  Widget _inertWhileSelecting(Widget child) => ExcludeSemantics(
+    excluding: _selectionMode,
+    child: IgnorePointer(ignoring: _selectionMode, child: child),
+  );
+
   Widget _viewSwitcher() {
     final segments = <(HistoryView, String)>[
       (HistoryView.posts, _searchOpen ? '帖子列表' : '帖子'),
       (HistoryView.all, _searchOpen ? '图片视频' : '全部'),
-      if (!_searchOpen) (HistoryView.creators, '创作者'),
+      if (!_searchOpen) ...[
+        (HistoryView.creators, '创作者'),
+        (HistoryView.tags, '标签'),
+      ],
     ];
+    final switcher = _inertWhileSelecting(Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: SecondaryBg.beige(context),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        children: [
+          for (final (view, label) in segments)
+            GestureDetector(
+              key: ValueKey('view_switcher_${view.name}'),
+              onTap: () {
+                if (_view == view) return;
+                // Remember the position of the view being left, and
+                // start the one being entered where it was left
+                // (v1.11 batch 3).
+                _rememberScrollNow();
+                _beginModeSwitch(view);
+                setState(() {
+                  _view = view;
+                  _selected.clear();
+                  _selectionMode = false;
+                  if (view == HistoryView.tags) _tagId = null;
+                });
+                widget.onSelectionModeChanged?.call(false);
+                _persistPrefs();
+                _updateItemCount();
+                _scheduleScroll(
+                  _scrollMemory.offsetFor(_positionKey) ?? 0,
+                );
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 150),
+                padding: EdgeInsets.symmetric(
+                  // Four segments and the queue buttons fit a 360 dp
+                  // screen up to a font scale of 1.3.
+                  horizontal: _searchOpen ? 14 : 8,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: _view == view
+                      ? Theme.of(context).cardColor
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: _view == view
+                        ? FontWeight.w600
+                        : FontWeight.normal,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    ));
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: Row(
@@ -4137,63 +4734,15 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                 ),
               ),
             ),
-          Container(
-            padding: const EdgeInsets.all(3),
-            decoration: BoxDecoration(
-              color: SecondaryBg.beige(context),
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Row(
-              children: [
-                for (final (view, label) in segments)
-                  GestureDetector(
-                    key: ValueKey('view_switcher_${view.name}'),
-                    onTap: () {
-                      if (_view == view) return;
-                      // Remember the position of the view being left, and
-                      // start the one being entered where it was left
-                      // (v1.11 batch 3).
-                      _rememberScrollNow();
-                      _beginModeSwitch(view);
-                      setState(() {
-                        _view = view;
-                        _selected.clear();
-                        _selectionMode = false;
-                      });
-                      widget.onSelectionModeChanged?.call(false);
-                      _persistPrefs();
-                      _scheduleScroll(
-                        _scrollMemory.offsetFor(_positionKey) ?? 0,
-                      );
-                    },
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 150),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _view == view
-                            ? Theme.of(context).cardColor
-                            : Colors.transparent,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: _view == view
-                              ? FontWeight.w600
-                              : FontWeight.normal,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+          if (_searchOpen) switcher,
           if (!_searchOpen) ...[
-            const Spacer(),
+            // Larger fonts shrink the switcher instead of cutting it off.
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: FittedBox(fit: BoxFit.scaleDown, child: switcher),
+              ),
+            ),
             _uploadQueueButton(),
             _queueButton(),
           ],
@@ -4215,6 +4764,18 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _afterPositionKeyChange();
           },
         ),
+      if (_tagId case final id?)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_tag'),
+          prefix: id == untaggedHistoryTagId ? null : '标签：',
+          label: _tagName(id),
+          suffix: ' · ${_filtered.length} 个帖子',
+          onClear: () {
+            setState(() => _tagId = null);
+            _afterPositionKeyChange();
+            _updateItemCount();
+          },
+        ),
       if (_platform != 'all')
         HistoryFilterTag(
           key: const ValueKey('filter_tag_platform'),
@@ -4234,6 +4795,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             _afterPositionKeyChange();
           },
         ),
+      if (_onlyFavorites)
+        HistoryFilterTag(
+          key: const ValueKey('filter_tag_favorites'),
+          label: '只看收藏',
+          onClear: _toggleOnlyFavorites,
+        ),
       if (_showDeleted)
         HistoryFilterTag(
           key: const ValueKey('filter_tag_deleted'),
@@ -4249,12 +4816,35 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return HistoryFilterBar(tags: tags);
   }
 
+  void _toggleOnlyFavorites() {
+    setState(() => _onlyFavorites = !_onlyFavorites);
+    if (_onlyFavorites) unawaited(_refreshSearchTags());
+    _afterPositionKeyChange();
+    _updateItemCount();
+  }
+
+  final Set<String> _changingFavorites = {};
+
+  Future<void> _toggleFavorite(HistoryRecord record) async {
+    if (!_changingFavorites.add(record.postKey)) return;
+    try {
+      await changeFavorite(context, {
+        record.postKey,
+      }, favorite: !_searchTags.isFavorite(record.postKey));
+      if (mounted) await _refreshSearchTags(onlyIfChanged: true);
+    } finally {
+      _changingFavorites.remove(record.postKey);
+    }
+  }
+
   void _toggleSearch() {
     setState(() {
       _searchOpen = !_searchOpen;
+      _focusSearch = true;
       if (!_searchOpen) {
         _resetSearch();
-      } else if (_view == HistoryView.creators) {
+      } else if (_view == HistoryView.creators ||
+          _view == HistoryView.tags) {
         _view = HistoryView.posts;
       }
     });
@@ -4292,12 +4882,12 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         height: 42,
                         child: TextField(
                           controller: _searchController,
-                          autofocus: true,
+                          autofocus: _focusSearch,
                           onChanged: _searchInputChanged,
                           style: const TextStyle(fontSize: 13),
                           textAlignVertical: TextAlignVertical.center,
                           decoration: InputDecoration(
-                            hintText: '标题、正文、作者、标签、话题、文件名',
+                            hintText: '标题、正文、标签、链接、帖子 ID',
                             hintStyle: TextStyle(
                               fontSize: 13,
                               color: colors.onSurfaceVariant,
@@ -4355,13 +4945,13 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           selectedTags: _selectedSearchTags,
           onScope: (scope) {
             _searchScope = scope;
-            _applySearchQuery(_query, _searchedPostKey);
+            _applySearchQuery(_query, _lookup);
           },
           onTag: (id) {
             final ids = {..._selectedSearchTags};
             if (!ids.add(id)) ids.remove(id);
             _selectedSearchTags = ids;
-            _applySearchQuery(_query, _searchedPostKey);
+            _applySearchQuery(_query, _lookup);
           },
           onManage: () async {
             await TagManagementPage.open(context);
@@ -4439,6 +5029,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           _afterPositionKeyChange();
           return;
         }
+        if (v == '__toggle_favorites__') {
+          _toggleOnlyFavorites();
+          return;
+        }
         if (v is BackupStatusFilter && v != _backupFilter) {
           setState(() => _backupFilter = v);
           _afterPositionKeyChange();
@@ -4451,6 +5045,26 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             child: Text(f == _backupFilter ? '${f.label}（当前）' : f.label),
           ),
         const PopupMenuDivider(),
+        PopupMenuItem<Object>(
+          key: const ValueKey('toggle_only_favorites'),
+          value: '__toggle_favorites__',
+          child: Semantics(
+            checked: _onlyFavorites,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 28,
+                  child: Center(
+                    child: FavoriteStar(favorite: _onlyFavorites, size: 20),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(_onlyFavorites ? '只看收藏（当前）' : '只看收藏'),
+              ],
+            ),
+          ),
+        ),
         PopupMenuItem<Object>(
           key: const ValueKey('toggle_show_deleted'),
           value: '__toggle_deleted__',
@@ -4481,7 +5095,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
       ],
       child: _toolbarButtonInner(
         icon: Icons.cloud_outlined,
-        active: _backupFilter != BackupStatusFilter.all || _showDeleted,
+        active:
+            _backupFilter != BackupStatusFilter.all ||
+            _showDeleted ||
+            _onlyFavorites,
       ),
     );
   }
@@ -4555,36 +5172,52 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return local ? FileStatus.found : null;
   }
 
-  Widget _wrapDeletedCard(HistoryRecord record, Widget card) {
-    return _withDeletedBadge(record, card);
+  /// Whether [_withDeletedBadge] puts a badge into the bottom right corner.
+  bool _hasCornerBadge(HistoryRecord record) =>
+      !record.isDeleted &&
+      (partialCloudOnlyItemCount(record) > 0 ||
+          (_showsDeletedOf(record) &&
+              record.files.any(isDeletedHistoryFile)));
+
+  Widget _wrapDeletedCard(
+    HistoryRecord record,
+    Widget card, {
+    bool badges = true,
+  }) {
+    return _withDeletedBadge(record, card, badges: badges);
   }
 
-  Widget _withDeletedBadge(HistoryRecord record, Widget card) {
-    final deletedFileCount = record.files.where(isDeletedHistoryFile).length;
-    final showDeletedBadge = _showDeleted && deletedFileCount > 0;
-    final cloudOnlyCount = partialCloudOnlyItemCount(record);
-    if (!record.isDeleted && !showDeletedBadge && cloudOnlyCount == 0) {
-      return card;
-    }
-    if (!record.isDeleted) {
-      Widget buildOverlayBadge(Key key, String text) => Container(
-        key: key,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.65),
-          borderRadius: BorderRadius.circular(12),
+  /// What the badges of a post that is only partly on the phone say.
+  List<Widget> _partialBadges(HistoryRecord record) {
+    if (record.isDeleted) return const [];
+    final deleted = _showsDeletedOf(record)
+        ? record.files.where(isDeletedHistoryFile).length
+        : 0;
+    final cloudOnly = partialCloudOnlyItemCount(record);
+    return [
+      if (cloudOnly > 0)
+        PartialFilesBadge(
+          key: Key('cloud_only_files_badge_${record.postId}'),
+          text: '含 $cloudOnly 项仅在云端',
         ),
-        child: Text(
-          text,
-          style: const TextStyle(
-            color: Colors.white70,
-            fontSize: 10,
-            fontWeight: FontWeight.w500,
-          ),
+      if (deleted > 0)
+        PartialFilesBadge(
+          key: Key('deleted_files_badge_${record.postId}'),
+          text: '含 $deleted 个已删除',
         ),
-      );
+    ];
+  }
 
-      return Stack(
+  /// [badges]: false when the card places its [_partialBadges] itself.
+  Widget _withDeletedBadge(
+    HistoryRecord record,
+    Widget card, {
+    bool badges = true,
+  }) {
+    if (!record.isDeleted) {
+      final partial = badges ? _partialBadges(record) : const <Widget>[];
+      if (partial.isEmpty) return card;
+      final marked = Stack(
         children: [
           card,
           Positioned(
@@ -4594,75 +5227,108 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (cloudOnlyCount > 0)
-                    buildOverlayBadge(
-                      Key('cloud_only_files_badge_${record.postId}'),
-                      '含 $cloudOnlyCount 项仅在云端',
-                    ),
-                  if (cloudOnlyCount > 0 && showDeletedBadge)
-                    const SizedBox(height: 4),
-                  if (showDeletedBadge)
-                    buildOverlayBadge(
-                      Key('deleted_files_badge_${record.postId}'),
-                      '含 $deletedFileCount 个已删除',
-                    ),
-                ],
+                spacing: 4,
+                children: partial,
               ),
             ),
           ),
         ],
       );
+      return _isExactHit(record) && record.files.any(isDeletedHistoryFile)
+          ? _withDeletedActions(record, marked)
+          : marked;
     }
-    final restoreLabel = DriveBackupCoordinator.instance.restoreActionLabel(
-      record,
-    );
-    final canRecover = restoreLabel == null && _canRecoverRecord(record);
+    if (_searchOpen) return _withDeletedActions(record, card);
     return Stack(
       children: [
         Opacity(opacity: 0.55, child: card),
         if (record.id != null)
-          Positioned(
-            right: 8,
-            bottom: 8,
-            child: Material(
-              color: canRecover
-                  ? Theme.of(context).colorScheme.primaryContainer
-                  : Theme.of(context).colorScheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(14),
-              elevation: 2,
-              child: InkWell(
-                key: Key('unhide_post_${record.postId}'),
-                borderRadius: BorderRadius.circular(14),
-                onTap: restoreLabel != null
-                    ? null
-                    : canRecover
-                    ? () => _recoverRecord(record)
-                    : () {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('本机和云端均无文件，无法找回')),
-                        );
-                      },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    restoreLabel ?? (canRecover ? '找回' : '无法找回'),
+          Positioned(right: 8, bottom: 8, child: _recoverButton(record)),
+      ],
+    );
+  }
+
+  /// A search result with deleted files says so below the card, where nothing
+  /// covers the text, and offers to get the files again.
+  Widget _withDeletedActions(HistoryRecord record, Widget card) {
+    final redownload = widget.onRedownloadPost;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (record.isDeleted) Opacity(opacity: 0.55, child: card) else card,
+        if (!_selectionMode)
+          Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              children: [
+                if (record.isDeleted) ...[
+                  Text(
+                    '已删除',
+                    key: Key('search_deleted_${record.postId}'),
                     style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: canRecover
-                          ? Theme.of(context).colorScheme.onPrimaryContainer
-                          : Theme.of(context).disabledColor,
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
+                  if (record.id != null) _recoverButton(record),
+                ],
+                TextButton(
+                  key: Key('search_redownload_${record.postId}'),
+                  onPressed: redownload == null
+                      ? null
+                      : () => redownload(record.postUrl),
+                  child: const Text('重新下载'),
                 ),
-              ),
+              ],
             ),
           ),
       ],
+    );
+  }
+
+  Widget _recoverButton(HistoryRecord record) {
+    final restoreLabel = DriveBackupCoordinator.instance.restoreActionLabel(
+      record,
+    );
+    final canRecover = restoreLabel == null && _canRecoverRecord(record);
+    return Material(
+      color: canRecover
+          ? Theme.of(context).colorScheme.primaryContainer
+          : Theme.of(context).colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(14),
+      elevation: 2,
+      child: InkWell(
+        key: Key('unhide_post_${record.postId}'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: restoreLabel != null
+            ? null
+            : canRecover
+            ? () => _recoverRecord(record)
+            : () {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('本机和云端均无文件，无法找回')),
+                );
+              },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 4,
+          ),
+          child: Text(
+            restoreLabel ?? (canRecover ? '找回' : '无法找回'),
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: canRecover
+                  ? Theme.of(context).colorScheme.onPrimaryContainer
+                  : Theme.of(context).disabledColor,
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -4724,6 +5390,42 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
               child: Text(
                 '${label(mode)} · ${descending ? '降序' : '升序'}'
                 '${_creatorSort == mode && _creatorSortDescending == descending ? ' （当前）' : ''}',
+              ),
+            ),
+      ],
+      child: _toolbarButtonInner(icon: Icons.swap_vert, active: !atDefault),
+    );
+  }
+
+  /// 标签 sort menu, shaped like the creators' one.
+  Widget _tagSortMenu() {
+    String label(TagSort mode) => switch (mode) {
+      TagSort.recentlyUsed => '最近使用',
+      TagSort.postCount => '帖子数',
+      TagSort.name => '名称',
+    };
+    final atDefault =
+        _tagSort == TagSortState.defaults.mode &&
+        _tagSortDescending == TagSortState.defaults.descending;
+    return PopupMenuButton<TagSortState>(
+      key: const ValueKey('tag-sort-menu'),
+      tooltip: '标签排序',
+      onSelected: (value) {
+        setState(() {
+          _tagSort = value.mode;
+          _tagSortDescending = value.descending;
+        });
+        _persistPrefs();
+        _afterPositionKeyChange();
+      },
+      itemBuilder: (_) => [
+        for (final mode in TagSort.values)
+          for (final descending in const [true, false])
+            PopupMenuItem<TagSortState>(
+              value: TagSortState(mode: mode, descending: descending),
+              child: Text(
+                '${label(mode)} · ${descending ? '降序' : '升序'}'
+                '${_tagSort == mode && _tagSortDescending == descending ? ' （当前）' : ''}',
               ),
             ),
       ],
@@ -4806,7 +5508,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     return _modeSubtrees[view]!;
   }
 
-  Widget _buildModeView(HistoryView view) {
+  Widget _buildModeView(HistoryView view) =>
+      FrameTimingLog.instance.work('grid_build', () => _buildGridOf(view));
+
+  Widget _buildGridOf(HistoryView view) {
     FrameTimingLog.instance.gridBuilt();
     final controller = _modeScroll.putIfAbsent(
       view,
@@ -4819,6 +5524,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             : _postsList(controller),
       HistoryView.all => _allWaterfall(controller),
       HistoryView.creators => _creators(controller),
+      HistoryView.tags => _tags(controller),
     };
     return HistoryFastScrollbar(
       controller: controller,
@@ -4932,7 +5638,64 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  /// The searched link or ID names no saved post.
+  Widget _emptyLookup(HistoryPostLookup lookup) {
+    if (lookup.resolving) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 12,
+          children: [CircularProgressIndicator(), Text('正在识别短链接…')],
+        ),
+      );
+    }
+    final link = lookup.link;
+    final parse = widget.onRedownloadPost;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 12,
+        children: [
+          Icon(
+            lookup.issue == HistoryLookupIssue.offline
+                ? Icons.wifi_off
+                : Icons.search_off,
+            size: 64,
+            color: AppTokens.textSecondary,
+          ),
+          Text(switch (lookup.issue) {
+            HistoryLookupIssue.offline => '需要联网才能识别短链接',
+            HistoryLookupIssue.unresolved => '短链接暂时无法识别',
+            null => lookup.removed ? '这个帖子的记录已彻底删除' : '没有保存过这个帖子',
+          }),
+          Wrap(
+            spacing: 8,
+            children: [
+              if (lookup.issue != null)
+                OutlinedButton(
+                  onPressed: () => _searchInputChanged(_query),
+                  child: const Text('重试'),
+                ),
+              if (link != null &&
+                  parse != null &&
+                  lookup.issue != HistoryLookupIssue.offline)
+                FilledButton(
+                  onPressed: () => parse(link),
+                  child: const Text('解析这个链接'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _emptyFiltered() {
+    if (_lookup case final lookup?
+        when lookup.link != null ||
+            ((lookup.exactId || lookup.removed) && _searchResults.isEmpty)) {
+      return _emptyLookup(lookup);
+    }
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -5069,11 +5832,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                             WaterfallPostCard(
                                               key: ValueKey('wf-${record.id}'),
                                               record: record,
-                                              tagCount:
-                                                  _searchTags
-                                                      .byPost[record.postKey]
-                                                      ?.length ??
-                                                  0,
+                                              partialBadges: _partialBadges(
+                                                record,
+                                              ),
+                                              tagCount: _searchTags
+                                                  .shownTags(record.postKey)
+                                                  .length,
+                                              favorite: _searchTags.isFavorite(
+                                                record.postKey,
+                                              ),
+                                              onToggleFavorite: record.isDeleted
+                                                  ? null
+                                                  : () =>
+                                                        _toggleFavorite(record),
                                               showDeleted: _showDeleted,
                                               selectionMode: _selectionMode,
                                               selected: _selected.contains(key),
@@ -5123,6 +5894,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                                               onToggleSelect: () =>
                                                   _toggleSelection(key),
                                             ),
+                                            badges: false,
                                           );
                                         },
                                       ),
@@ -5162,172 +5934,17 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                   sliver: SliverList(
                     delegate: SliverChildBuilderDelegate((context, index) {
                       final record = groups[gi].posts[index];
-                      final key = _postKey(record);
-                      return _wrapFirstRow(
-                        gi == 0 && index == 0,
-                        _anchored(
-                          key,
+                      if (_jumpRows case final rows?
+                          when !rows.real.contains(_postKey(record))) {
+                        return _anchored(
+                          _postKey(record),
                           record.createdAt,
-                          _highlightWrapper(
-                            record.postId,
-                            Padding(
-                              padding: EdgeInsets.only(
-                                bottom: _searchOpen ? 8 : 12,
-                              ),
-                              child: Dismissible(
-                                key: ValueKey('row-${record.id}'),
-                                direction: _selectionMode
-                                    ? DismissDirection.none
-                                    : DismissDirection.endToStart,
-                                background: Container(
-                                  alignment: Alignment.centerRight,
-                                  padding: const EdgeInsets.only(right: 20),
-                                  decoration: BoxDecoration(
-                                    color: AppTokens.primary,
-                                    borderRadius: BorderRadius.circular(
-                                      AppTokens.cardRadius,
-                                    ),
-                                  ),
-                                  child: const Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.delete_outline,
-                                        color: Colors.white,
-                                      ),
-                                      SizedBox(width: 6),
-                                      Text(
-                                        '删除',
-                                        style: TextStyle(color: Colors.white),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                confirmDismiss: (_) async {
-                                  await _deleteRecords([record]);
-                                  return false;
-                                },
-                                child: ValueListenableBuilder<DriveBackupState>(
-                                  valueListenable: DriveBackupCoordinator
-                                      .instance
-                                      .postStateListenable(
-                                        record.platform,
-                                        record.postId,
-                                      ),
-                                  builder: (context, driveState, _) =>
-                                      // Same as the waterfall: this row follows its own
-                                      // record and download notifiers (v1.15 build 139).
-                                      ValueListenableBuilder<HistoryRecord>(
-                                        valueListenable: _recordStateOf(record),
-                                        builder: (context, record, _) =>
-                                            ValueListenableBuilder<
-                                              _DownloadCardState
-                                            >(
-                                              valueListenable: _downloadStateOf(
-                                                record.postId,
-                                              ),
-                                              builder: (context, dl, _) {
-                                                final effectiveDriveState =
-                                                    resolveCardDriveState(
-                                                      record,
-                                                      driveState,
-                                                    );
-                                                DriveBackupCoordinator.instance
-                                                    .noteCardBuild(
-                                                      record.platform,
-                                                      record.postId,
-                                                      effectiveDriveState,
-                                                    );
-                                                return _wrapDeletedCard(
-                                                  record,
-                                                  ListPostRow(
-                                                    record: record,
-                                                    tagCount:
-                                                        _searchTags
-                                                            .byPost[record
-                                                                .postKey]
-                                                            ?.length ??
-                                                        0,
-                                                    searchMatches: _searchOpen
-                                                        ? _searchResults[record
-                                                                      .postKey]
-                                                                  ?.matches ??
-                                                              const []
-                                                        : null,
-                                                    searchTags:
-                                                        _searchTags
-                                                            .byPost[record
-                                                            .postKey] ??
-                                                        const [],
-                                                    showDeleted: _showDeleted,
-                                                    selectionMode:
-                                                        _selectionMode,
-                                                    selected: _selected
-                                                        .contains(key),
-                                                    driveBackupState:
-                                                        effectiveDriveState,
-                                                    downloadProgress:
-                                                        dl.progress ??
-                                                        (_recordFailed(record)
-                                                            ? 0
-                                                            : null),
-                                                    downloadPaused: dl.paused,
-                                                    downloadUserPaused:
-                                                        dl.userPaused,
-                                                    downloadStatusText:
-                                                        dl.statusText,
-                                                    downloadStalled: dl.stalled,
-                                                    downloadFailed:
-                                                        dl.failed ||
-                                                        _recordFailed(record),
-                                                    downloadIsFinishing:
-                                                        dl.isFinishing,
-                                                    downloadSavingPhase:
-                                                        dl.savingPhase,
-                                                    downloadFailureReason:
-                                                        dl.failureReason ??
-                                                        record.downloadError,
-                                                    downloadTransferState:
-                                                        dl.transferState,
-                                                    downloadTotalKnown:
-                                                        dl.totalKnown,
-                                                    onToggleDownload:
-                                                        _recordFailed(record)
-                                                        ? () => _reparse(record)
-                                                        : !dl.supportsPause &&
-                                                              !dl.failed
-                                                        ? null
-                                                        : () => _toggleDownload(
-                                                            record.postId,
-                                                          ),
-                                                    onTapQueue:
-                                                        _openDownloadQueue,
-                                                    onCancelDownload: () =>
-                                                        _cancelDownload(
-                                                          record.postId,
-                                                        ),
-                                                    onTap: () =>
-                                                        _openRecord(record),
-                                                    onLongPress: () =>
-                                                        _enterSelection(key),
-                                                    onToggleSelect: () =>
-                                                        _toggleSelection(key),
-                                                    onReparse: () =>
-                                                        _reparse(record),
-                                                    onOpenOriginal: () =>
-                                                        _openOriginal(
-                                                          record.postUrl,
-                                                        ),
-                                                  ),
-                                                );
-                                              },
-                                            ),
-                                      ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
+                          SizedBox(height: rows.height),
+                        );
+                      }
+                      return _postListRow(
+                        record,
+                        first: gi == 0 && index == 0,
                       );
                     }, childCount: groups[gi].posts.length),
                   ),
@@ -5340,9 +5957,206 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     );
   }
 
+  /// A post that only the search by link or ID shows is not in the loaded
+  /// list, and the selection works on that list.
+  bool _canSelect(HistoryRecord record) =>
+      _view == HistoryView.posts &&
+      (!_isExactHit(record) || _loadedRecord(record.postKey) != null);
+
+  Widget _postListRow(HistoryRecord record, {required bool first}) {
+    final key = _postKey(record);
+    final selectable = _canSelect(record);
+    return _wrapFirstRow(
+      first,
+      _anchored(
+        key,
+        record.createdAt,
+        _highlightWrapper(
+          record.postId,
+          Padding(
+            padding: EdgeInsets.only(
+              bottom: _searchOpen ? 8 : 12,
+            ),
+            child: Dismissible(
+              key: ValueKey('row-${record.id}'),
+              direction: _selectionMode || !selectable
+                  ? DismissDirection.none
+                  : DismissDirection.endToStart,
+              background: Container(
+                alignment: Alignment.centerRight,
+                padding: const EdgeInsets.only(right: 20),
+                decoration: BoxDecoration(
+                  color: AppTokens.primary,
+                  borderRadius: BorderRadius.circular(
+                    AppTokens.cardRadius,
+                  ),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.delete_outline,
+                      color: Colors.white,
+                    ),
+                    SizedBox(width: 6),
+                    Text(
+                      '删除',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              confirmDismiss: (_) async {
+                await _deleteRecords([record]);
+                return false;
+              },
+              child: ValueListenableBuilder<DriveBackupState>(
+                valueListenable: DriveBackupCoordinator
+                    .instance
+                    .postStateListenable(
+                      record.platform,
+                      record.postId,
+                    ),
+                builder: (context, driveState, _) =>
+                    // Same as the waterfall: this row follows its own
+                    // record and download notifiers (v1.15 build 139).
+                    ValueListenableBuilder<HistoryRecord>(
+                      valueListenable: _recordStateOf(record),
+                      builder: (context, record, _) =>
+                          ValueListenableBuilder<
+                            _DownloadCardState
+                          >(
+                            valueListenable: _downloadStateOf(
+                              record.postId,
+                            ),
+                            builder: (context, dl, _) {
+                              final effectiveDriveState =
+                                  resolveCardDriveState(
+                                    record,
+                                    driveState,
+                                  );
+                              DriveBackupCoordinator.instance
+                                  .noteCardBuild(
+                                    record.platform,
+                                    record.postId,
+                                    effectiveDriveState,
+                                  );
+                              return _wrapDeletedCard(
+                                record,
+                                ListPostRow(
+                                  record: record,
+                                  tagCount: _searchTags
+                                      .shownTags(
+                                        record.postKey,
+                                      )
+                                      .length,
+                                  favorite: _searchTags
+                                      .isFavorite(
+                                        record.postKey,
+                                      ),
+                                  onToggleFavorite:
+                                      record.isDeleted
+                                      ? null
+                                      : () => _toggleFavorite(
+                                          record,
+                                        ),
+                                  cornerBadge:
+                                      _hasCornerBadge(record),
+                                  searchMatches: _searchOpen
+                                      ? _searchResults[record
+                                                    .postKey]
+                                                ?.matches ??
+                                            const []
+                                      : null,
+                                  searchTags:
+                                      _searchTags
+                                          .byPost[record
+                                          .postKey] ??
+                                      const [],
+                                  showDeleted: _showsDeletedOf(
+                                                      record,
+                                                    ),
+                                  selectionMode:
+                                      _selectionMode,
+                                  selected: _selected
+                                      .contains(key),
+                                  driveBackupState:
+                                      effectiveDriveState,
+                                  downloadProgress:
+                                      dl.progress ??
+                                      (_recordFailed(record)
+                                          ? 0
+                                          : null),
+                                  downloadPaused: dl.paused,
+                                  downloadUserPaused:
+                                      dl.userPaused,
+                                  downloadStatusText:
+                                      dl.statusText,
+                                  downloadStalled: dl.stalled,
+                                  downloadFailed:
+                                      dl.failed ||
+                                      _recordFailed(record),
+                                  downloadIsFinishing:
+                                      dl.isFinishing,
+                                  downloadSavingPhase:
+                                      dl.savingPhase,
+                                  downloadFailureReason:
+                                      dl.failureReason ??
+                                      record.downloadError,
+                                  downloadTransferState:
+                                      dl.transferState,
+                                  downloadTotalKnown:
+                                      dl.totalKnown,
+                                  onToggleDownload:
+                                      _recordFailed(record)
+                                      ? () => _reparse(record)
+                                      : !dl.supportsPause &&
+                                            !dl.failed
+                                      ? null
+                                      : () => _toggleDownload(
+                                          record.postId,
+                                        ),
+                                  onTapQueue:
+                                      _openDownloadQueue,
+                                  onCancelDownload: () =>
+                                      _cancelDownload(
+                                        record.postId,
+                                      ),
+                                  onTap: () =>
+                                      _openRecord(record),
+                                  onLongPress: selectable
+                                      ? () => _enterSelection(key)
+                                      : null,
+                                  onToggleSelect: selectable
+                                      ? () => _toggleSelection(key)
+                                      : null,
+                                  onReparse: () =>
+                                      _reparse(record),
+                                  onOpenOriginal: () =>
+                                      _openOriginal(
+                                        record.postUrl,
+                                      ),
+                                ),
+                              );
+                            },
+                          ),
+                    ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _allWaterfall(ScrollController controller) {
     final groups = _groupMedia(_filtered);
-    if (groups.isEmpty) return _emptyFiltered();
+    // A deleted post may have no picture left, but it was saved.
+    final deletedHits = [
+      for (final record in _exactHits)
+        if (record.isDeleted) record,
+    ];
+    if (groups.isEmpty && deletedHits.isEmpty) return _emptyFiltered();
     return _refreshWrapper(
       KeyedSubtree(
         key: _scrollContainerKey,
@@ -5351,6 +6165,16 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           key: const PageStorageKey<String>('history_scroll_all'),
           slivers: [
             const SliverToBoxAdapter(child: SizedBox(height: 8)),
+            for (final record in deletedHits)
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                sliver: SliverToBoxAdapter(
+                  child: _postListRow(
+                    record,
+                    first: record == deletedHits.first,
+                  ),
+                ),
+              ),
             for (var gi = 0; gi < groups.length; gi++)
               if (_searchOpen) ...[
                 SliverToBoxAdapter(child: _mediaSearchHeading(groups[gi])),
@@ -5365,7 +6189,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                         ),
                     itemCount: groups[gi].media.length,
                     itemBuilder: (_, index) =>
-                        _historyMediaCard(groups[gi], index, gi == 0),
+                        _historyMediaCard(
+                          groups[gi],
+                          index,
+                          gi == 0 && deletedHits.isEmpty,
+                        ),
                   ),
                 ),
               ] else
@@ -5388,7 +6216,11 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                       );
                     },
                     itemBuilder: (_, index) =>
-                        _historyMediaCard(groups[gi], index, gi == 0),
+                        _historyMediaCard(
+                          groups[gi],
+                          index,
+                          gi == 0 && deletedHits.isEmpty,
+                        ),
                   ),
                 ),
             _selectionFooter(96),
@@ -5435,9 +6267,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         .toList();
     final isDeletedItem =
         ref.record.isDeleted || itemFiles.any(isDeletedHistoryFile);
+    final showDeleted = _showsDeletedOf(ref.record);
     final locator = GalleryLocatorService.instance;
     final canRecoverItem =
-        _showDeleted &&
+        showDeleted &&
         isDeletedItem &&
         itemFiles.any((f) {
           final localPresent = locator.hasAccess
@@ -5469,9 +6302,10 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             itemIndex: ref.itemIndex,
             selectionMode: _selectionMode,
             selected: _selected.contains(key),
-            isDeleted: _showDeleted && isDeletedItem,
+            favorite: _searchTags.isFavorite(ref.record.postKey),
+            isDeleted: showDeleted && isDeletedItem,
             canRecover: canRecoverItem,
-            onRecover: (_showDeleted && isDeletedItem && ref.record.id != null)
+            onRecover: (showDeleted && isDeletedItem && ref.record.id != null)
                 ? () async {
                     await _recoverFiles(ref.record, itemFiles);
                   }
@@ -5528,6 +6362,126 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
                     });
                     _afterPositionKeyChange();
                   },
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  String _tagName(int id) => id == untaggedHistoryTagId
+      ? '未加标签'
+      : _searchTags.tags.where((tag) => tag.id == id).firstOrNull?.name ?? '';
+
+  /// Groups [records] when they or their tags changed. A large list is grouped
+  /// in the background, and the cards on screen stay until that is done.
+  void _updateTagGroups(List<HistoryRecord> records) {
+    if (identical(_searchTags, _tagGroupTags) &&
+        listEquals(records, _tagGroupRecords)) {
+      return;
+    }
+    _tagGroupRecords = records;
+    _tagGroupTags = _searchTags;
+    final revision = ++_tagGroupRevision;
+    final input = TagGroupInput.of(records, _searchTags);
+    if (!groupsTagsInBackground(records.length)) {
+      _tagGroups = (records: records, groups: groupPostsByTag(input));
+      return;
+    }
+    unawaited(() async {
+      List<TagGroup> groups;
+      try {
+        groups = await groupPostsByTagInBackground(input);
+      } catch (error) {
+        DevLog.write('HIST', 'group tags: ${error.runtimeType}');
+        groups = groupPostsByTag(input);
+      }
+      if (!mounted || revision != _tagGroupRevision) return;
+      setState(() => _tagGroups = (records: records, groups: groups));
+    }());
+  }
+
+  List<TagGroup> _sortedTagGroups() => sortTagGroups(
+    _tagGroups?.groups ?? const [],
+    _searchTags,
+    mode: _tagSort,
+    descending: _tagSortDescending,
+  );
+
+  /// One picture per post, newest post first. A post without a file keeps its
+  /// cell, with the placeholder of a missing picture.
+  List<HistThumbRef> _tagThumbs(TagGroup group) => [
+    for (final index in group.covers)
+      if (_tagGroups!.records[index] case final record)
+        HistThumbRef(
+          record,
+          (_showDeleted ? record.catalogFilesWithDeleted : record.catalogFiles)
+                  .firstOrNull
+                  ?.itemIndex ??
+              0,
+        ),
+  ];
+
+  Iterable<HistThumbRef> _tagCovers() =>
+      _sortedTagGroups().expand(_tagThumbs);
+
+  Widget _tags(ScrollController controller) {
+    if (_tagsRead) _updateTagGroups(_filtered);
+    if (_tagGroups == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final groups = _sortedTagGroups();
+    final tags = {for (final tag in _searchTags.tags) tag.id: tag};
+    return _refreshWrapper(
+      KeyedSubtree(
+        key: _scrollContainerKey,
+        child: GridView.builder(
+          controller: controller,
+          key: const PageStorageKey<String>('history_scroll_tags'),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 16,
+            childAspectRatio: 0.72,
+          ),
+          itemCount: groups.length,
+          itemBuilder: (context, index) {
+            final group = groups[index];
+            final tag = tags[group.tagId];
+            return _wrapFirstRow(
+              index == 0,
+              _anchored(
+                't:${group.tagId}',
+                DateTime.fromMillisecondsSinceEpoch(tag?.lastUsedAt ?? 0),
+                TagCard(
+                  key: ValueKey('tag_card_${group.tagId}'),
+                  name: _tagName(group.tagId),
+                  postCount: group.postCount,
+                  thumbs: _tagThumbs(group),
+                  favorite: tag?.isFavorite ?? false,
+                  untagged: tag == null,
+                  showDeleted: _showDeleted,
+                  onTap: () {
+                    _rememberScrollNow();
+                    setState(() {
+                      _beginModeSwitch(HistoryView.posts);
+                      _view = HistoryView.posts;
+                      _tagId = group.tagId;
+                    });
+                    _afterPositionKeyChange();
+                    _updateItemCount();
+                  },
+                  onLongPress: tag == null
+                      ? null
+                      : () async {
+                          HapticFeedback.mediumImpact();
+                          final db = await HistoryDb.instance();
+                          if (!context.mounted) return;
+                          await showTagActions(context, db, _searchTags, tag);
+                        },
                 ),
               ),
             );
@@ -5850,7 +6804,7 @@ class VideoBackfillHintBanner extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              '为已保存的视频补写来源信息',
+              '为已保存的图片和视频补写来源信息',
               style: TextStyle(color: Colors.blue.shade900, fontSize: 13),
             ),
           ),

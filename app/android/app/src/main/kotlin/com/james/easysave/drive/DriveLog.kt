@@ -37,6 +37,20 @@ object DriveLog {
         }
     }
 
+    /** A line of the log that is also kept with the key events. Counts and short hashes only. */
+    fun event(message: String) {
+        d(message)
+        try {
+            NativeLog.event(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Upload records that are gone for good, so their files are no longer counted. */
+    fun jobsRemoved(count: Int, reason: String, post: String? = null) {
+        if (count > 0) event("[DRIVE] jobs_removed ${post?.let { "post=${shortHash(it)} " }.orEmpty()}count=$count reason=$reason")
+    }
+
     fun w(message: String) {
         try {
             Log.w(TAG, LogSanitizer.scrub(message, preserveDigests = true))
@@ -104,6 +118,9 @@ object DriveLog {
     fun reconcile(mode: String, checked: Int, missing: Int, requeued: Int, ms: Long) {
         d("[DRIVE] reconcile mode=$mode checked=$checked missing=$missing requeued=$requeued ms=$ms")
     }
+
+    /** Missing backups that left the queue because their file or post was deleted. */
+    fun missingHidden(count: Int) = event("[DRIVE] missing_hidden count=$count reason=post_deleted")
 
     /// build 110: full two-way baseline result line. `drive_listed` is what the
     /// Drive listing returned, `adopted` are Drive-only files re-registered as

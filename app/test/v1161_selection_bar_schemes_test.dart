@@ -17,6 +17,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _mediaChannel = MethodChannel('easysave/media');
 const _driveChannel = MethodChannel('easysave/drive');
 const _driveEventChannel = MethodChannel('easysave/drive/events');
@@ -756,9 +758,22 @@ void main() {
         });
 
         await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+        await pumpUntilUi(
+          tester,
+          description: 'the lost post is shown',
+          ready: () => find.text('丢失帖子B').evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester, steps: 12);
 
         await tester.longPress(find.text('丢失帖子B'));
+        await pumpUntilUi(
+          tester,
+          description: 'the selection bar is shown',
+          ready: () =>
+              find.byType(AdaptiveIconSelectionBar).evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester, steps: 6);
 
         expect(find.byType(AdaptiveIconSelectionBar), findsOneWidget);
@@ -778,9 +793,21 @@ void main() {
         await tester.pump();
         expect(find.text('已选 2 项'), findsOneWidget);
         await tester.tap(find.byKey(const Key('selection_action_delete')));
+        await pumpUntilUi(
+          tester,
+          description: 'the confirmation is open',
+          ready: () => find.text('删除 2 条记录？').evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester, steps: 6);
         expect(find.text('删除 2 条记录？'), findsOneWidget);
         await tester.tap(find.text('取消'));
+        await pumpUntilUi(
+          tester,
+          description: 'the confirmation is closed',
+          ready: () => find.text('删除 2 条记录？').evaluate().isEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester, steps: 6);
         expect(find.text('删除 2 条记录？'), findsNothing);
         expect(tester.takeException(), isNull);

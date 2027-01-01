@@ -21,6 +21,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 const _heights = {'a': 180.0, 'b': 120.0, 'c': 150.0, 'd': 90.0, 'e': 160.0};
 
 Widget _host(List<String> ids, {String label = ''}) => MaterialApp(
@@ -208,6 +210,12 @@ void main() {
     }
 
     await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+    await pumpUntilUi(
+      tester,
+      description: 'all five posts are shown',
+      ready: () => cards().length == 5,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle();
     final initial = rects();
     expect(initial.keys.toSet(), {'a', 'b', 'c', 'd', 'e'});
@@ -219,6 +227,12 @@ void main() {
       await db.upsert(_record('e', anchor, files: 2), userSave: true);
     });
     HostBridge.historyRevision.value++;
+    await pumpUntilUi(
+      tester,
+      description: 'the re-saved post joins the first date group',
+      ready: () => find.byType(LazyMasonrySliver).evaluate().length == 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle();
 
     final byId = rects();

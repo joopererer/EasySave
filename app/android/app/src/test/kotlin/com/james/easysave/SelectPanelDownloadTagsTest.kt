@@ -45,7 +45,7 @@ class SelectPanelDownloadTagsTest {
             assertEquals("添加标签", (bar.getChildAt(0) as TextView).text.toString())
             val strip = bar.getChildAt(1) as HorizontalScrollView
             val row = strip.getChildAt(0) as LinearLayout
-            assertEquals(8, row.childCount)
+            assertEquals(9, row.childCount)
             row.getChildAt(7).performClick()
             row.getChildAt(2).performClick()
             row.getChildAt(0).performClick()

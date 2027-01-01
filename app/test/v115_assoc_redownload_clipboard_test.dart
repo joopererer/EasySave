@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:easysave/core/dev_log.dart';
 import 'package:easysave/core/models.dart';
+import 'package:easysave/pages/history_page.dart';
 import 'package:easysave/pages/main_shell.dart';
 import 'package:easysave/services/clipboard_guard.dart';
 import 'package:easysave/services/download_claims.dart';
@@ -19,6 +20,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/pump_until_ui.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -457,6 +460,19 @@ void main() {
         ],
       );
       await tester.runAsync(() async {
+        // Without a saved post the welcome dialog covers the tabs, and the
+        // saved page never opens.
+        final db = await HistoryDb.instance();
+        await db.upsert(
+          HistoryRecord(
+            platform: 'xhs',
+            postId: 'saved_page_1',
+            postUrl: 'https://www.xiaohongshu.com/explore/saved_page_1',
+            title: 'Saved Page Post',
+            fileCount: 1,
+            createdAt: DateTime(2026, 12, 3),
+          ),
+        );
         final prefs = await SharedPreferences.getInstance();
         await prefs.setStringList('easysave_batches', [bubbleBatch.batchId]);
         await prefs.setString(
@@ -468,8 +484,26 @@ void main() {
       });
 
       await tester.pumpWidget(const MaterialApp(home: MainShell()));
+      await pumpUntilUi(
+        tester,
+        description: 'the shell is open',
+        ready: () => find.text('已保存').evaluate().isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settleUi(tester);
-      await tester.tap(find.text('已保存'), warnIfMissed: false);
+      await tester.tap(find.text('已保存'));
+      await pumpUntilUi(
+        tester,
+        description: 'the saved page is open and shows its post',
+        ready: () => find
+            .descendant(
+              of: find.byType(HistoryPage),
+              matching: find.text('Saved Page Post'),
+            )
+            .evaluate()
+            .isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settleUi(tester);
 
       // Now place the bubble-downloading short link into the clipboard and return to app.
@@ -477,8 +511,15 @@ void main() {
       DevLog.resetRecentForTesting();
       await tester.runAsync(() async {
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        await Future<void>.delayed(const Duration(milliseconds: 120));
       });
+      await pumpUntilUi(
+        tester,
+        description: 'the clipboard check is logged',
+        ready: () => DevLog.recentLines(
+              200,
+            ).any((l) => l.contains('[CLIP] skip reason=inQueue')),
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settleUi(tester);
 
       // Must NOT show the clipboard prompt over HistoryPage.

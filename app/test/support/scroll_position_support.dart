@@ -13,6 +13,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'pump_until_ui.dart';
+
 const int scrollPostCount = 40;
 const String _png =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
@@ -100,6 +102,12 @@ Future<HistoryPageState> pumpHistory(
 
   final key = GlobalKey<HistoryPageState>();
   await tester.pumpWidget(MaterialApp(home: HistoryPage(key: key)));
+  await pumpUntilUi(
+    tester,
+    description: 'all posts are read',
+    ready: () => key.currentState!.recordCountForTesting == count,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await settle(tester);
   return key.currentState!;
 }

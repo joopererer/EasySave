@@ -179,6 +179,8 @@ class Build204Test {
             val sched = scheduler(store, pending = { false })
             finishMedia(sched)
             until("json") { sched.post()?.state == DriveJobState.DONE }
+            // The scheduler shows the result before it has stored it.
+            sched.awaitActorIdle()
             store.upsertJob(sched.post()!!.copy(state = DriveJobState.QUEUED))
             // The new process does not know what the task waited for.
             val restarted = scheduler(store)

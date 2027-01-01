@@ -239,6 +239,9 @@ String autoFreeKinds(Iterable<({bool live, bool video})> items) {
   ].join(' · ');
 }
 
+/// The post is a favourite, which automatic release never touches.
+const autoFreeFavorite = 'favorite';
+
 /// Why a release left a group on the phone.
 String autoFreeSkipText(String? code) => switch (code) {
   'user_cancelled' => '你在系统确认中选择了取消',
@@ -251,7 +254,9 @@ String autoFreeSkipText(String? code) => switch (code) {
   'not_found_in_album' => '相册中未找到该文件',
   'album_unknown' => '无法确认相册状态',
   'not_backed_up' => '尚未备份到 Google Drive',
+  'pending_check' => '正在与云端文件核对，完成后可释放',
   'backup_changed' => '内容或备份在确认后有变化',
+  autoFreeFavorite => '已收藏，自动释放会跳过',
   'rule_changed' ||
   'account_changed' ||
   'disconnected' ||
@@ -325,6 +330,8 @@ class AutoFreeService {
     Future<List<DriveFileMetadata>> Function(List<String>)? metadataLoader,
     Future<MediaMd5Result> Function(String)? md5Loader,
     Future<({int width, int height})?> Function(String)? frameLoader,
+    Future<void> Function(List<Map<String, String>>, Set<String>)?
+    mismatchRecorder,
     int Function()? clock,
   }) : _authLoader = authLoader ?? DrivePrototypeService.getAuthState,
        _backupEnabled = backupEnabled ?? _defaultBackupEnabled,
@@ -335,6 +342,8 @@ class AutoFreeService {
        _metadataLoader = metadataLoader ?? DriveUploadService.verifyDriveFiles,
        _md5Loader = md5Loader ?? DriveUploadService.computeMediaMd5,
        _frameLoader = frameLoader ?? DriveUploadService.mediaFrame,
+       _mismatchRecorder =
+           mismatchRecorder ?? DriveUploadService.recordMismatches,
        _clock = clock ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   static final instance = AutoFreeService();
@@ -347,6 +356,11 @@ class AutoFreeService {
   final Future<List<DriveFileMetadata>> Function(List<String>) _metadataLoader;
   final Future<MediaMd5Result> Function(String) _md5Loader;
   final Future<({int width, int height})?> Function(String) _frameLoader;
+  final Future<void> Function(
+    List<Map<String, String>> files,
+    Set<String> clearedGroups,
+  )
+  _mismatchRecorder;
   final int Function() _clock;
   bool _scanning = false;
 
@@ -441,6 +455,7 @@ class AutoFreeService {
     final records = await db.getByIds({
       for (final row in rows) row['record_id'] as int,
     });
+    final favorites = await db.favoritePostKeys();
     final items = <({HistoryRecord record, FreeSpaceCandidateItem item})>[];
     final blocked = <AutoFreeBlockedItem>[];
     final assets = <Map<String, Object?>>[];
@@ -448,6 +463,7 @@ class AutoFreeService {
       final record = records[group.first['record_id']];
       final index = group.first['item_index'] as int;
       if (record == null || record.isDeleted) continue;
+      if (favorites.contains(record.postKey)) continue;
       final files = [
         for (final file in record.files)
           if (file.itemIndex == index && file.status == FileStatus.found) file,
@@ -586,6 +602,7 @@ class AutoFreeService {
       stage = 'precondition';
       _mismatches.clear();
       _gaps.clear();
+      _different.clear();
       final live = only == null ? _onPost : null;
       _frames.clear();
       final db = historyDb ?? await HistoryDb.instance();
@@ -607,6 +624,7 @@ class AutoFreeService {
       final now = nowMs ?? _clock();
       stage = 'candidates';
       final marks = await db.autoFreeBlocked(account);
+      final favorites = await db.favoritePostKeys();
       final jobs = await _snapshotLoader();
       final byAsset = {for (final job in jobs) job.assetId: job};
       final activePosts = await _activePostLoader();
@@ -641,7 +659,11 @@ class AutoFreeService {
       final blockedRows = <Map<String, Object?>>[];
       final cleared = <String>{};
       // The uploader left these alone, because Drive has another version.
-      blocked.addAll(await _differing(db, jobs, only));
+      blocked.addAll([
+        for (final item in await _differing(db, jobs, only))
+          if (!favorites.contains(item.record.postKey)) item,
+      ]);
+      _different.removeWhere((group, _) => favorites.contains(group.split('#').first));
       // A limited check starts somewhere else each time, so posts that keep
       // failing cannot use up every run.
       final posts = candidates?.posts ?? const [];
@@ -654,7 +676,8 @@ class AutoFreeService {
           return const AutoFreeScanResult.invalidated('cancelled');
         }
         final record = post.record;
-        if (activePosts.contains(record.postKey) ||
+        if (favorites.contains(record.postKey) ||
+            activePosts.contains(record.postKey) ||
             record.files.any(
               (file) => restoring(
                 DriveBackupCoordinator.assetIdForFile(record, file),
@@ -703,12 +726,33 @@ class AutoFreeService {
               dependencies.any(
                 (j) =>
                     j.state != DriveBackupState.done ||
+                    j.needsCheck ||
                     (j.driveFileId?.isEmpty ?? true),
               )) {
             continue;
           }
           void block(String reason) {
             blocked.add((record: record, item: item, reason: reason));
+            final asset = media.keys.first;
+            _different.update(
+              groupKey,
+              (read) => (
+                asset: read.asset,
+                driveFileId: read.driveFileId,
+                type: read.type,
+                reason: reason,
+                time: read.time,
+                source: read.source,
+              ),
+              ifAbsent: () => (
+                asset: asset,
+                driveFileId: byAsset[asset]!.driveFileId ?? '',
+                type: _typeOf(media[asset]!),
+                reason: reason,
+                time: 'cached',
+                source: 'cached',
+              ),
+            );
             for (final entry in media.entries) {
               blockedRows.add({
                 'group_key': groupKey,
@@ -944,6 +988,18 @@ class AutoFreeService {
       if (only == null) {
         await db.recordAutoFreeScan(account, rule.revision, _clock());
         await db.clearAutoFreeBlocked(account, cleared);
+        await _mismatchRecorder([
+          for (final entry in _different.entries)
+            {
+              'assetId': entry.value.asset,
+              'driveFileId': entry.value.driveFileId,
+              'postKey': entry.key.split('#').first,
+              'type': entry.value.type,
+              'reason': entry.value.reason,
+              'time': entry.value.time,
+              'source': entry.value.source,
+            },
+        ], cleared);
       }
       // A simulated clock must not leave candidates that are not due.
       final runId = nowMs != null || only != null
@@ -993,6 +1049,23 @@ class AutoFreeService {
       file?.size ??
       (job.expectedSize > 0 ? job.expectedSize : job.uploadedBytes);
 
+  /// The file of each blocked group, for the log. `cached` where this check did
+  /// not read it.
+  final _different =
+      <
+        String,
+        ({
+          String asset,
+          String driveFileId,
+          String type,
+          String reason,
+          String time,
+          String source,
+        })
+      >{};
+
+  static String _typeOf(HistoryFile file) => file.isImage ? 'image' : 'video';
+
   /// Files that differ from their backup, by kind, for the log of a check.
   final _mismatches = <String, int>{};
 
@@ -1028,6 +1101,7 @@ class AutoFreeService {
     Map<int, Set<String>>? only,
   ) async {
     final reasons = <String, String>{};
+    final sources = <String, DriveUploadJobStatus>{};
     for (final job in jobs) {
       if (job.state != DriveBackupState.skipped ||
           driveDiffersText(job.reason) == null) {
@@ -1036,8 +1110,10 @@ class AutoFreeService {
       final group = '${job.platform}:${job.postId}#${job.itemIndex}';
       if (job.role == 'xmp') {
         reasons.putIfAbsent(group, () => 'sidecar_differs');
+        sources.putIfAbsent(group, () => job);
       } else {
         reasons[group] = job.reason!;
+        sources[group] = job;
       }
     }
     if (reasons.isEmpty) return const [];
@@ -1057,6 +1133,19 @@ class AutoFreeService {
               file,
         ];
         if (files.isEmpty) continue;
+        final job = sources[group]!;
+        _different[group] = (
+          asset: job.assetId,
+          driveFileId: job.driveFileId ?? '',
+          type: job.role == 'xmp'
+              ? 'xmp'
+              : job.mimeType.startsWith('video/')
+              ? 'video'
+              : 'image',
+          reason: reason,
+          time: 'cached',
+          source: 'cached',
+        );
         result.add((
           record: record,
           item: _itemOf(index, files),
@@ -1141,7 +1230,24 @@ class AutoFreeService {
               : local.md5?.toLowerCase() != cloudMd5
               ? 'local_md5'
               : null;
-          if (differs != null) {
+          if (differs != null &&
+              !(size > cloudSize &&
+                  await DriveUploadService.sameAsBackup(
+                    file.mediaId!,
+                    md5: cloudMd5,
+                    size: cloudSize,
+                  ))) {
+            _different[job.assetId.substring(
+              0,
+              job.assetId.lastIndexOf(':'),
+            )] = (
+              asset: job.assetId,
+              driveFileId: job.driveFileId!,
+              type: _typeOf(file),
+              reason: differs,
+              time: _modified(local, meta),
+              source: _provenance(local, file).replaceFirst('source_', ''),
+            );
             _mismatches.update(
               '$differs/${_modified(local, meta)}/${_provenance(local, file)}',
               (n) => n + 1,

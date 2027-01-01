@@ -177,6 +177,7 @@ class HostService : Service() {
     private var rebuildAfterRelease = false
     private var parseStartedForActiveRequest = false
     private var panelView: SelectPanelView? = null
+    val isPanelShown: Boolean get() = panelView != null
     private var panelHostActivity: android.app.Activity? = null
     private val pending = ArrayDeque<Map<String, Any?>>()
     private val handler = Handler(Looper.getMainLooper())
@@ -463,7 +464,9 @@ class HostService : Service() {
                         val title = args?.get("postTitle") as? String
                         val label = args?.get("aiLabel") as? Map<*, *>
                         val recent = args?.get("recentTags") as? List<*>
-                        if (recent.isNullOrEmpty()) {
+                        if (args?.get("tagsOnly") == true) {
+                            showSelectPanel(items, stickyPreview, postUrl, title, label, recent.orEmpty(), tagsOnly = true)
+                        } else if (recent.isNullOrEmpty()) {
                             showSelectPanel(items, stickyPreview, postUrl, title, label)
                         } else {
                             showSelectPanel(items, stickyPreview, postUrl, title, label, recent)
@@ -511,7 +514,7 @@ class HostService : Service() {
         showSelectPanel(items, stickyPreview, postUrl, postTitle, aiLabel, emptyList<Any>())
 
     private fun showSelectPanel(items: List<Any?>, stickyPreview: Boolean, postUrl: String?,
-        postTitle: String?, aiLabel: Map<*, *>?, recentTags: List<*>) {
+        postTitle: String?, aiLabel: Map<*, *>?, recentTags: List<*>, tagsOnly: Boolean = false) {
         handler.post {
             removePanelViewOnly()
             try {
@@ -607,7 +610,7 @@ class HostService : Service() {
                 panelView = panel
                 panel.setPostMetadata(postTitle, aiLabel)
                 panel.setRecentTags(orderedRecentTags(recentTags))
-                panel.setItems(items)
+                if (tagsOnly) panel.showTagsOnly() else panel.setItems(items)
             } catch (e: Exception) {
                 NativeLog.e(TAG, "showSelectPanel failed: $e")
                 unmountSelectPanel()

@@ -14,6 +14,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -453,6 +455,9 @@ void main() {
     for (var i = 0; i < 15; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
+    // The page counts the tags. Left on the stopped test clock, that open
+    // outlives the test and fails it once the test takes ten seconds.
+    await waitForHistoryCatalogTransactions(tester);
 
     await tester.scrollUntilVisible(
       find.byKey(const Key('restore_dryrun_tile')),
@@ -626,7 +631,8 @@ void main() {
     );
 
     await coordinator.ensureInitialized();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // The event is taken in and answered within these turns: no timer follows.
+    await pumpEventQueue();
     expect(snapshots, 1);
     coordinator.dispose();
   });

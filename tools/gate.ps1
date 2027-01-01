@@ -32,8 +32,8 @@ $steps = @(
     @{ Name = 'candidate'; Dir = 'extension'; Limit = 600; Command = 'npm run build:candidate' }
     @{ Name = 'extbuild'; Dir = 'extension'; Limit = 600; Command = 'npm run build' }
     @{ Name = 'analyze'; Dir = 'app'; Limit = 600; Command = 'flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings' }
-    # 900 s: decided by James on 2026-12-24.
-    @{ Name = 'flutter'; Dir = 'app'; Limit = 900; Command = 'flutter test --no-pub --file-reporter "json:{out}/flutter.json"' }
+    # 1800 s: decided by James on 2026-12-29, other work often runs meanwhile.
+    @{ Name = 'flutter'; Dir = 'app'; Limit = 1800; Command = 'flutter test --no-pub --file-reporter "json:{out}/flutter.json"' }
     @{ Name = 'android'; Dir = 'app/android'; Limit = 600; Command = '.\gradlew.bat :app:testDebugUnitTest --rerun' }
     @{ Name = 'apk'; Dir = 'app'; Limit = 600; Command = 'flutter build apk --debug --no-pub' }
 )
@@ -51,6 +51,24 @@ function Stop-Leftover([datetime]$since) {
         Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue
         "leftover stopped name=$($item.Name) pid=$($item.ProcessId)"
     }
+}
+
+# An idle Gradle daemon keeps up to several GB for hours, which slows down the
+# Flutter tests. This ends every daemon of this Gradle version and home.
+function Stop-GradleDaemon([string]$log) {
+    $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec)
+    $info.Arguments = "/d /s /c `".\gradlew.bat --stop >> `"$log`" 2>&1 < nul`""
+    $info.WorkingDirectory = Join-Path $repo 'app/android'
+    $info.UseShellExecute = $false
+    $process = [Diagnostics.Process]::Start($info)
+    if ($process.WaitForExit(60000)) { return "exit=$($process.ExitCode)" }
+    $process.Kill($true)
+    'TIMEOUT'
+}
+
+function Get-FreeMemory {
+    $free = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+    $free.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
 }
 
 # Changes when a tracked or a new file does.
@@ -75,6 +93,7 @@ foreach ($round in 1..$Rounds) {
         Write-Host $text
     }
     Write-Host "round=$round fingerprint=$start"
+    Write-Summary "free_memory_gb at=start value=$(Get-FreeMemory)"
     foreach ($step in $steps) {
         $command = $step.Command.Replace('{out}', $out.Replace('\', '/'))
         $log = Join-Path $out "$($step.Name).log"
@@ -101,11 +120,18 @@ foreach ($round in 1..$Rounds) {
             Write-Summary "delete_database_timeouts=$($warnings.Count)"
             $warnings | ForEach-Object { Write-Summary "  $_" }
         }
+        # The next round starts with tests that need the memory.
+        if ($step.Name -in 'android', 'apk') {
+            $stopped = Stop-GradleDaemon (Join-Path $out 'gradle_stop.log')
+            Write-Summary "gradle_stop after=$($step.Name) $stopped"
+        }
         if ($result -ne 'exit=0') {
+            Write-Summary "free_memory_gb at=end value=$(Get-FreeMemory)"
             Write-Summary "STOPPED, see $log"
             exit 1
         }
     }
+    Write-Summary "free_memory_gb at=end value=$(Get-FreeMemory)"
     if ((Get-Fingerprint) -ne $start) {
         Write-Summary 'STOPPED, files changed during the gates'
         exit 1

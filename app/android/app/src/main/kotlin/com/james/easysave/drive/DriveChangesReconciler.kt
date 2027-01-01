@@ -38,7 +38,19 @@ internal fun DriveUploadJob.differing(reason: String, remote: DriveApiClient.Dri
     uploadSuccessFileId = null,
     uploadSuccessMd5 = null,
     uploadSuccessSize = null,
+    needsCheck = false,
 )
+
+/** This missing backup as one of a deleted file, or of a file that is back; null when nothing changes. */
+internal fun DriveUploadJob.withDeletedMissing(deleted: Boolean): DriveUploadJob? {
+    if (state != DriveJobState.CLOUD_MISSING || kind != DriveUploadJob.KIND_MEDIA) return null
+    return when {
+        // One the user took off the queue keeps its reason: an undo must not bring it back.
+        deleted -> if (queueHidden) null else copy(reason = DriveUploadJob.DELETED_MISSING, queueHidden = true)
+        reason == DriveUploadJob.DELETED_MISSING -> copy(reason = "cloud_missing", queueHidden = false)
+        else -> null
+    }
+}
 
 /**
  * Facts about one locally known media file, resolved from the native history
@@ -90,9 +102,34 @@ interface ReconcileJobSink {
     /** Ends the comparison of a record that came back from Drive: backed up, or [reason] it differs. */
     fun settleCheck(checked: DriveUploadJob, reason: String?) = Unit
 
+    /**
+     * Ends the comparison of an old backup ([DriveUploadJob.needsCheck]). The
+     * same content only clears the mark; other content is marked and nothing else.
+     */
+    fun settleLegacy(checked: DriveUploadJob, reason: String?) = Unit
+
     /** Marks a finished job as different from Drive (see [DriveUploadJob.DIFFERS]). Never queues it. */
     fun markDiffers(assetId: String, reason: String, remote: DriveApiClient.DriveRemoteMedia): DriveUploadJob? =
         markJobState(assetId, DriveJobState.SKIPPED, reason, remote.fileId)
+
+    /**
+     * A missing file is on Drive again: backed up, or [reason] it does not count
+     * as such. Never queues it. [deleted] ones stay out of the queue. A sink that
+     * does not know [DriveUploadJob.UNVERIFIED] only takes over the state.
+     */
+    fun markRestored(
+        assetId: String,
+        remote: DriveApiClient.DriveRemoteMedia,
+        reason: String?,
+        deleted: Boolean,
+    ): DriveUploadJob? = if (reason == null || reason == DriveUploadJob.UNVERIFIED) {
+        markJobState(assetId, DriveJobState.DONE, "restored", remote.fileId)
+    } else {
+        markDiffers(assetId, reason, remote)
+    }
+
+    /** Hides missing backups of deleted files, or shows them again. Returns how many changed. */
+    fun setDeletedMissing(assetIds: Collection<String>, deleted: Boolean): Int = 0
 }
 
 /**
@@ -185,8 +222,10 @@ class DriveChangesReconciler(
          * upgrade runs one full baseline regardless of the normal throttle.
          * 2 = build 110 (two-way baseline + `removed` handling).
          * 3 = build 111 (history_db-first matching + orphan reason split).
+         * 4 = build 220 (restored files, missing backups of deleted posts).
+         * 5 = build 222 (changes that the restore page had read first).
          */
-        const val RECONCILE_EPOCH = 3L
+        const val RECONCILE_EPOCH = 5L
 
         private val DONE_STATES = setOf(DriveJobState.DONE, DriveJobState.SKIPPED)
 
@@ -203,6 +242,7 @@ class DriveChangesReconciler(
         ): Map<String, String> {
             val actions = linkedMapOf<String, String>()
             var requeued = 0
+            val deleted = mutableListOf<String>()
             val auto = autoBackup()
             for (job in missing) {
                 if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) {
@@ -210,10 +250,11 @@ class DriveChangesReconciler(
                         scheduler.markJobState(
                             job.assetId,
                             DriveJobState.CLOUD_MISSING,
-                            reason = "local_deleted_cloud_missing",
+                            reason = DriveUploadJob.DELETED_MISSING,
                             driveFileId = null,
                         )
                     }
+                    deleted.add(job.assetId)
                     actions[job.assetId] = "marked"
                     continue
                 }
@@ -246,8 +287,16 @@ class DriveChangesReconciler(
                     actions[job.assetId] = "marked"
                 }
             }
+            hideDeleted(deleted, scheduler)
             if (requeued > 0) scheduler.kick()
             return actions
+        }
+
+        private fun hideDeleted(assetIds: Collection<String>, scheduler: ReconcileJobSink): Int {
+            if (assetIds.isEmpty()) return 0
+            val hidden = scheduler.setDeletedMissing(assetIds, true)
+            if (hidden > 0) DriveLog.missingHidden(hidden)
+            return hidden
         }
     }
 
@@ -268,6 +317,13 @@ class DriveChangesReconciler(
         if (!force && !upgradeBaseline && last > 0L && start - last < MIN_INTERVAL_MS) {
             return ReconcileResult(mode = "skipped", checked = 0, missing = 0, requeued = 0)
         }
+        // The marker is about to move on. A catalog of an older version, which had
+        // no marker of its own, still has to read what changed since this one.
+        if (!token.isNullOrBlank() && prefs.getString(DriveCatalogSyncer.PREF_PAGE_TOKEN) == null &&
+            prefs.getLong(DriveCatalogSyncer.PREF_CATALOG_CACHE_SEEDED, 0L) == 1L
+        ) {
+            prefs.putString(DriveCatalogSyncer.PREF_PAGE_TOKEN, token)
+        }
         val result = if (upgradeBaseline || token.isNullOrBlank()) {
             runBaseline(start)
         } else {
@@ -286,6 +342,9 @@ class DriveChangesReconciler(
     }
 
     private suspend fun runBaseline(start: Long): ReconcileResult {
+        DriveLog.event("[DRIVE] full_reconcile start")
+        // Before the listing: what changes meanwhile is then read by the next check.
+        val newToken = api.getStartPageToken(tokenProvider)
         val remote = api.listMediaFilesBaseline(tokenProvider)
         val media = remote.filter { it.kind == DriveUploadJob.KIND_MEDIA && !it.trashed }
         val remoteByKey = media.associateBy { it.assetId }
@@ -353,17 +412,28 @@ class DriveChangesReconciler(
 
         // A cloud-missing file that is back in the Drive listing (restored from
         // the trash) counts as backed up again.
+        var restored = 0
+        var restoredDiffering = 0
         for (job in jobs.filter { it.kind == DriveUploadJob.KIND_MEDIA && it.state == DriveJobState.CLOUD_MISSING }) {
-            val r = remoteByKey[job.assetId] ?: continue
-            if (r.trashed) continue
-            if (markIfDifferent(job, copiesByKey.getValue(job.assetId))) {
+            val back = restore(job, copiesByKey[job.assetId] ?: continue) ?: continue
+            restored++
+            if (back.differs) {
                 differing++
-                continue
+                restoredDiffering++
             }
-            scheduler.markJobState(job.assetId, DriveJobState.DONE, reason = "restored", driveFileId = r.fileId)
         }
+        logRestored("baseline", restored, restoredDiffering)
+        // Missing backups of posts that were deleted before or after the loss.
+        val leftOver = jobStore.getAllJobs().filter {
+            it.kind == DriveUploadJob.KIND_MEDIA && it.state == DriveJobState.CLOUD_MISSING
+        }
+        val hiddenBefore = jobs.filter { it.queueHidden }.mapTo(HashSet()) { it.assetId }
+        hideDeleted(leftOver.filter { !it.queueHidden && isDeleted(it) }.map { it.assetId }, scheduler)
+        // An older version kept the mark after an undo.
+        val back = leftOver.filter { it.reason == DriveUploadJob.DELETED_MISSING && !isDeleted(it) }
+        if (back.isNotEmpty()) scheduler.setDeletedMissing(back.map { it.assetId }, false)
+        val hidden = leftOver.count { it.assetId !in hiddenBefore && jobStore.getJob(it.assetId)?.queueHidden == true }
 
-        val newToken = api.getStartPageToken(tokenProvider)
         if (!newToken.isNullOrBlank()) {
             prefs.putString(PREF_START_PAGE_TOKEN, newToken)
         }
@@ -401,6 +471,8 @@ class DriveChangesReconciler(
             orphanBadAssetId = orphanBadAssetId,
         )
         if (differing > 0) DriveLog.d("[DRIVE] reconcile_differs mode=baseline count=$differing")
+        val checked = jobs.count { it.kind == DriveUploadJob.KIND_MEDIA }
+        DriveLog.event("[DRIVE] full_reconcile done checked=$checked restored=$restored hidden=$hidden ms=$ms")
         // Every baseline re-runs the posts JSON backfill (idempotent: post jobs
         // de-duplicate by postKey and are the lowest priority in the queue).
         enqueuePostJsonForBackedUpPosts("backfill")
@@ -429,6 +501,8 @@ class DriveChangesReconciler(
             .associateBy { it.driveFileId!! }
         val toMissing = mutableListOf<DriveUploadJob>()
         var differing = 0
+        var restored = 0
+        var restoredDiffering = 0
         val affectedPosts = LinkedHashSet<Pair<String, String>>()
 
         val cache = if (catalogCache != null &&
@@ -440,7 +514,10 @@ class DriveChangesReconciler(
         }
         val now = nowMs()
 
-        for (change in page.changes) {
+        // Only the last state of a file counts. An earlier one, such as the trash
+        // it was restored from, must not queue anything.
+        val latest = page.changes.associateBy { it.fileId }
+        for (change in latest.values) {
             if (change.file?.kind == "thumb") continue
             if (cache != null) {
                 val rf = change.file
@@ -491,6 +568,10 @@ class DriveChangesReconciler(
                 continue
             }
             val nowMissing = change.removed || change.trashed
+            if (nowMissing && isReplacedCopy(change, job, latest)) {
+                DriveLog.change(job.assetId, change.removed, change.trashed, true, "other_copy")
+                continue
+            }
             if (nowMissing) {
                 if (job.state in DONE_STATES) {
                     toMissing.add(job)
@@ -500,10 +581,23 @@ class DriveChangesReconciler(
                 DriveLog.change(job.assetId, change.removed, change.trashed, true, "missing")
                 continue
             }
+            // Present again (restored from the trash, or re-uploaded elsewhere).
+            if (job.state == DriveJobState.CLOUD_MISSING && change.file != null) {
+                val back = restore(job, listOf(change.file))
+                if (back?.differs == true) {
+                    differing++
+                    restoredDiffering++
+                }
+                if (back != null) {
+                    restored++
+                    affectedPosts.add(job.platform to job.postId)
+                }
+                DriveLog.change(job.assetId, change.removed, change.trashed, true, if (back?.differs == true) "differs" else "ok")
+                continue
+            }
             // Another copy of the asset may change; the job is about its own file.
             if (change.file != null &&
-                (job.state == DriveJobState.CLOUD_MISSING ||
-                    job.state == DriveJobState.DONE && job.driveFileId == change.file.fileId) &&
+                job.state == DriveJobState.DONE && job.driveFileId == change.file.fileId &&
                 markIfDifferent(job, listOf(change.file))
             ) {
                 differing++
@@ -511,22 +605,14 @@ class DriveChangesReconciler(
                 DriveLog.change(job.assetId, change.removed, change.trashed, true, "differs")
                 continue
             }
-            // Present again (restored from the trash, or re-uploaded elsewhere).
-            if (job.state == DriveJobState.CLOUD_MISSING) {
-                scheduler.markJobState(
-                    job.assetId,
-                    DriveJobState.DONE,
-                    reason = "restored",
-                    driveFileId = change.file?.fileId ?: job.driveFileId,
-                )
-                affectedPosts.add(job.platform to job.postId)
-            }
             DriveLog.change(job.assetId, change.removed, change.trashed, true, "ok")
         }
 
+        logRestored("changes", restored, restoredDiffering)
         val requeued = processMissing(toMissing)
         if (affectedPosts.isNotEmpty()) {
-            postJsonEnqueue?.invoke(affectedPosts.toList(), "content_changed")
+            // Its files, not the post: what is on Drive decides which ones are listed.
+            postJsonEnqueue?.invoke(affectedPosts.toList(), "cloud_state_changed")
         }
 
         val newToken = page.newStartPageToken
@@ -546,6 +632,19 @@ class DriveChangesReconciler(
         )
     }
 
+    /**
+     * The asset was deleted and saved again: [change] is about its former file,
+     * which says nothing about the file [job] names. That one has its own change.
+     */
+    private fun isReplacedCopy(
+        change: DriveApiClient.DriveChange,
+        job: DriveUploadJob,
+        latest: Map<String, DriveApiClient.DriveChange>,
+    ): Boolean {
+        val own = job.driveFileId?.takeIf { it.isNotBlank() && it != change.fileId } ?: return false
+        return own in latest || jobStore.getJob("delete:${job.assetId}") != null
+    }
+
     /** What a record that came back from Drive counts as until the file on the phone was read. */
     private fun compared(job: DriveUploadJob, copies: List<DriveApiClient.DriveRemoteMedia>): DriveUploadJob {
         val local = resolveLocal(job) ?: return job
@@ -563,13 +662,70 @@ class DriveChangesReconciler(
         null
     }
 
+    private fun isDeleted(job: DriveUploadJob): Boolean =
+        job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true
+
+    /**
+     * Ends the missing state of [job]: its Drive [copies] are there again. They
+     * count as its backup only when their content is known to be the same.
+     */
+    private suspend fun restore(job: DriveUploadJob, copies: List<DriveApiClient.DriveRemoteMedia>): DriveUploadJob? {
+        val local = resolveLocal(job)?.takeIf(::readable)
+        val same = copies.firstOrNull {
+            !job.md5.isNullOrBlank() && it.md5Checksum.equals(job.md5, ignoreCase = true)
+        } ?: local?.let { sameCopy(it, copies) }
+        val reason = when {
+            same != null -> null
+            local == null && (job.md5.isNullOrBlank() || copies.all { it.md5Checksum.isNullOrBlank() }) ->
+                DriveUploadJob.UNVERIFIED
+            else -> differenceOf(local?.size ?: job.expectedSize, copies)
+        }
+        val back = scheduler.markRestored(
+            job.assetId, same ?: copies.maxBy { it.size }, reason, isDeleted(job),
+        ) ?: return null
+        DriveLog.d("[DRIVE] restored asset=${DriveLog.shortHash(job.assetId)} result=${if (reason == null) "ok" else "differs"}")
+        return back
+    }
+
+    private fun logRestored(mode: String, count: Int, differing: Int) {
+        if (count > 0) DriveLog.event("[DRIVE] restored_total mode=$mode ok=${count - differing} differs=$differing")
+    }
+
+    private fun readable(local: ResolvedDriveSource): Boolean = try {
+        local.source.openInputStream(0L).close()
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    /** The one of [copies] with the content of the file on the phone. */
+    private suspend fun sameCopy(
+        local: ResolvedDriveSource,
+        copies: List<DriveApiClient.DriveRemoteMedia>,
+    ): DriveApiClient.DriveRemoteMedia? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val sameSize = copies.filter { it.size == local.size }
+        val md5 = if (sameSize.isEmpty()) null else try {
+            driveSourceMd5(local.source)
+        } catch (_: java.io.IOException) {
+            null
+        }
+        sameSize.firstOrNull { it.md5Checksum.isNullOrBlank() || it.md5Checksum.equals(md5, ignoreCase = true) }
+            ?: copies.firstOrNull { sameAsBackup(local.source, local.size, it.md5Checksum, it.size, jobStore) }
+    }
+
+    private fun differenceOf(size: Long, copies: List<DriveApiClient.DriveRemoteMedia>): String = when {
+        copies.any { it.size == size } -> DriveUploadJob.LOCAL_MD5
+        size < copies.maxOf { it.size } -> DriveUploadJob.LOCAL_SMALLER
+        else -> DriveUploadJob.LOCAL_LARGER
+    }
+
     /**
      * Marks [job] when none of the Drive [copies] is the backed-up content.
      * A record that disagrees is checked against the local file first: records
      * of older versions may have a size that was never updated.
      */
     private suspend fun markIfDifferent(job: DriveUploadJob, copies: List<DriveApiClient.DriveRemoteMedia>): Boolean {
-        if (job.localDeletedAt != null || isLocalDeleted?.invoke(job) == true) return false
+        if (isDeleted(job)) return false
         val asRecorded = copies.any {
             if (!it.md5Checksum.isNullOrBlank() && !job.md5.isNullOrBlank()) {
                 it.md5Checksum.equals(job.md5, ignoreCase = true)
@@ -581,22 +737,8 @@ class DriveChangesReconciler(
         val local = resolveLocal(job)
         val size = local?.size ?: job.expectedSize
         if (size <= 0) return false
-        val sameSize = copies.filter { it.size == size }
-        if (local != null && sameSize.isNotEmpty()) {
-            val md5 = try {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { driveSourceMd5(local.source) }
-            } catch (_: java.io.IOException) {
-                null
-            }
-            if (sameSize.any { it.md5Checksum.isNullOrBlank() || it.md5Checksum.equals(md5, ignoreCase = true) }) return false
-        }
-        val largest = copies.maxBy { it.size }
-        val reason = when {
-            sameSize.isNotEmpty() -> DriveUploadJob.LOCAL_MD5
-            size < largest.size -> DriveUploadJob.LOCAL_SMALLER
-            else -> DriveUploadJob.LOCAL_LARGER
-        }
-        return scheduler.markDiffers(job.assetId, reason, largest) != null
+        if (local != null && sameCopy(local, copies) != null) return false
+        return scheduler.markDiffers(job.assetId, differenceOf(size, copies), copies.maxBy { it.size }) != null
     }
 
     /**

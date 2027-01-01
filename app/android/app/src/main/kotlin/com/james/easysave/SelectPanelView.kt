@@ -85,6 +85,8 @@ class SelectPanelView(
     companion object {
         const val TAG = "V16SEL"
         private const val COLS = 3
+        /** The same limit as historyTagLimit on the Dart side. */
+        private const val POST_TAG_LIMIT = 20
         private const val TARGET_PX = 300
     }
 
@@ -295,18 +297,24 @@ class SelectPanelView(
         }
     }
 
+    /** Shows [tags] in one row, and all of them in several rows on request. */
     fun setRecentTags(tags: List<*>) {
         val sheet = downloadBtn.parent as LinearLayout
-        val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         val density = resources.displayMetrics.density
-        val seen = mutableSetOf<Long>()
-        for (raw in tags.take(8)) {
+        val chips = linkedMapOf<Long, TextView>()
+        val linkedTags = mutableSetOf<Long>()
+        var favoriteTag: Long? = null
+        for (raw in tags) {
             val item = raw as? Map<*, *> ?: continue
             val id = (item["id"] as? Number)?.toLong() ?: continue
             val name = item["name"] as? String ?: continue
-            if (id <= 0 || name.isBlank() || !seen.add(id)) continue
+            // The favourite tag may not exist yet; its id is then not positive.
+            val favorite = item["favorite"] == true
+            if ((id <= 0 && !favorite) || name.isBlank() || id in chips) continue
             val linked = item["linked"] == true
-            val chip = TextView(context).apply {
+            if (favorite) favoriteTag = id
+            if (linked) linkedTags.add(id)
+            chips[id] = TextView(context).apply {
                 textSize = 13f
                 gravity = Gravity.CENTER
                 setPadding(dp(11), 0, dp(11), 0)
@@ -314,7 +322,7 @@ class SelectPanelView(
                 fun refresh() {
                     val checked = linked || id in pickedTags
                     isSelected = checked
-                    text = name
+                    text = if (favorite) "⭐ $name" else name
                     compoundDrawablePadding = dp(6)
                     setCompoundDrawablesRelative(if (checked) tagCheckmark() else null, null, null, null)
                     contentDescription = if (linked) "$name，已添加" else name
@@ -334,19 +342,67 @@ class SelectPanelView(
                 refresh()
                 if (!linked) setOnClickListener {
                     if (finished) return@setOnClickListener
-                    if (!pickedTags.add(id)) pickedTags.remove(id)
+                    if (!pickedTags.remove(id)) {
+                        if (linkedTags.size + pickedTags.size >= POST_TAG_LIMIT) {
+                            android.widget.Toast.makeText(context,
+                                "每个帖子最多 $POST_TAG_LIMIT 个标签", android.widget.Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        pickedTags.add(id)
+                    }
                     refresh()
                 }
             }
-            row.addView(chip, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
-                if (row.childCount > 0) marginStart = dp(8)
-            })
         }
-        if (row.childCount == 0) return
+        if (chips.isEmpty()) return
+        val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        fun fillRow(order: List<Long>) {
+            for (id in order) row.addView(chips.getValue(id),
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)).apply {
+                    if (row.childCount > 0) marginStart = dp(8)
+                })
+        }
+        fillRow(chips.keys.toList())
         val strip = TagScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
-            contentDescription = "最近使用的标签"
+            contentDescription = "标签"
             addView(row)
+        }
+        val flow = TagFlowLayout(context, dp(8)).apply { isClickable = true }
+        val list = TagListView(context, minOf(dp(160), resources.displayMetrics.heightPixels / 4)).apply {
+            visibility = View.GONE
+            addView(flow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        val toggle = TextView(context).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFA98BF5.toInt())
+            setPaddingRelative(dp(10), 0, 0, 0)
+            fun label(expanded: Boolean) {
+                text = if (expanded) "收起" else "全部"
+                contentDescription = if (expanded) "收起标签" else "展开全部标签"
+            }
+            label(false)
+            setOnClickListener {
+                val expand = list.visibility != View.VISIBLE
+                row.removeAllViews()
+                flow.removeAllViews()
+                if (expand) {
+                    for (chip in chips.values) flow.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)))
+                    list.scrollTo(0, 0)
+                } else {
+                    // What was picked further down stays in sight.
+                    fillRow(chips.keys.sortedBy {
+                        if (it == favoriteTag) 0 else if (it in linkedTags) 1 else if (it in pickedTags) 2 else 3
+                    })
+                    strip.scrollTo(0, 0)
+                }
+                if (list.parent == null) sheet.addView(list, sheet.indexOfChild(downloadBtn),
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+                list.visibility = if (expand) View.VISIBLE else View.GONE
+                strip.visibility = if (expand) View.INVISIBLE else View.VISIBLE
+                label(expand)
+            }
         }
         val tagBar = LinearLayout(context).apply {
             // Consume taps missed by the chips before they reach the dismiss backdrop.
@@ -360,9 +416,65 @@ class SelectPanelView(
                 setPaddingRelative(0, 0, dp(8), 0)
             })
             addView(strip, LinearLayout.LayoutParams(0, dp(30), 1f))
+            addView(toggle, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(30)))
         }
         sheet.addView(tagBar, sheet.indexOfChild(downloadBtn),
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(30)).apply { topMargin = dp(8) })
+        expandTags = {
+            if (list.visibility != View.VISIBLE) toggle.performClick()
+            list.maxHeight = resources.displayMetrics.heightPixels / 2
+            tagBar.visibility = View.GONE
+        }
+    }
+
+    private var expandTags: (() -> Unit)? = null
+
+    /**
+     * Long press on 全部下载: only the tags, all of them in rows. Everything is
+     * downloaded on confirmation; cancelling or a tap outside does nothing.
+     */
+    fun showTagsOnly() {
+        val sheet = downloadBtn.parent as LinearLayout
+        expandTags?.invoke()
+        val title = postTitleView.parent as View
+        for (i in 0 until sheet.childCount) {
+            val child = sheet.getChildAt(i)
+            if (i > 0 && child !== title && child !is TagListView && child !== downloadBtn) {
+                child.visibility = View.GONE
+            }
+        }
+        // A tap between the chips stays in the sheet.
+        sheet.isClickable = true
+        sheet.addView(TextView(context).apply {
+            text = "选择要加上的标签，确认后下载全部内容"
+            setTextColor(0x99FFFFFF.toInt())
+            textSize = 13f
+            setPadding(0, 0, 0, dp(4))
+        }, sheet.indexOfChild(title) + 1)
+        val buttons = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val place = downloadBtn.layoutParams
+        val at = sheet.indexOfChild(downloadBtn)
+        sheet.removeView(downloadBtn)
+        buttons.addView(TextView(context).apply {
+            text = "取消"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            background = GradientDrawable().apply {
+                cornerRadius = dp(25).toFloat()
+                setStroke(dp(1), 0x66FFFFFF)
+            }
+            setOnClickListener { finish(null) }
+        }, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        downloadBtn.text = "开始下载"
+        downloadBtn.isEnabled = true
+        downloadBtn.setOnClickListener { finish(emptyList()) }
+        buttons.addView(downloadBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 2f).apply {
+            marginStart = dp(10)
+        })
+        sheet.addView(buttons, at, place)
+        sheet.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        requestFocus()
     }
 
     private lateinit var downloadBtn: TextView
@@ -2239,10 +2351,63 @@ internal fun videoFitScale(
     )
 }
 
+/** Tags the post has already come first; the order is kept otherwise. */
 internal fun orderedRecentTags(tags: List<*>) =
-    tags.take(8).sortedByDescending { (it as? Map<*, *>)?.get("linked") == true }
+    tags.sortedBy {
+        val tag = it as? Map<*, *>
+        if (tag?.get("favorite") == true) 0 else if (tag?.get("linked") == true) 1 else 2
+    }
 
 private val PANEL_BACKGROUND = 0xFF1C1B1A.toInt()
+
+/** Places the tags in rows, from start to end. */
+internal class TagFlowLayout(context: Context, private val gap: Int) : android.view.ViewGroup(context) {
+    private fun place(width: Int, put: (View, Int, Int) -> Unit): Int {
+        var x = 0
+        var y = 0
+        var line = 0
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (x > 0 && x + child.measuredWidth > width) {
+                x = 0
+                y += line + gap
+                line = 0
+            }
+            put(child, x, y)
+            x += child.measuredWidth + gap
+            line = maxOf(line, child.measuredHeight)
+        }
+        return y + line
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            child.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST),
+                MeasureSpec.makeMeasureSpec(child.layoutParams.height, MeasureSpec.EXACTLY))
+        }
+        setMeasuredDimension(width, place(width) { _, _, _ -> })
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        place(r - l) { child, x, y ->
+            child.layout(x, y, x + child.measuredWidth, y + child.measuredHeight)
+        }
+    }
+}
+
+/** Scrolls once the tags need more than [maxHeight]. */
+internal class TagListView(context: Context, maxHeight: Int) : ScrollView(context) {
+    var maxHeight = maxHeight
+        set(value) {
+            field = value
+            requestLayout()
+        }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = super.onMeasure(
+        widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
+}
 
 internal class TagScrollView(context: android.content.Context) : android.widget.HorizontalScrollView(context) {
     private val unit = resources.displayMetrics.density

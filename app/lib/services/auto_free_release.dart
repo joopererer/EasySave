@@ -298,6 +298,18 @@ class AutoFreeRelease {
       }
     }
 
+    // The last look before the system is asked: a post may have become a
+    // favourite after the list was shown, or while Drive was answering.
+    final favorites = await db.favoritePostKeys();
+    if (favorites.isNotEmpty) {
+      for (final asset in frozen) {
+        final group = asset['group_key'] as String;
+        if (favorites.contains(group.substring(0, group.lastIndexOf('#')))) {
+          skipped[group] = autoFreeFavorite;
+        }
+      }
+    }
+
     final going = [
       for (final asset in frozen)
         if (!skipped.containsKey(asset['group_key'])) asset,

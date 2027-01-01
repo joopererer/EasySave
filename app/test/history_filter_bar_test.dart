@@ -15,6 +15,8 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _StubImageProvider extends ImageProvider<_StubImageProvider> {
   _StubImageProvider(this.id);
   final String id;
@@ -196,6 +198,14 @@ void main() {
         });
 
         await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+        await pumpUntilUi(
+          tester,
+          description: 'the post is read',
+          ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting > 0,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester);
 
         // No filter bar initially.
@@ -203,10 +213,23 @@ void main() {
 
         // Switch to Creators and pick the creator.
         await tester.tap(find.byKey(const ValueKey('view_switcher_creators')));
+        await pumpUntilUi(
+          tester,
+          description: 'the creator is shown',
+          ready: () => find.text('1 帖 · 0 项').evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester);
         expect(find.text('1 帖 · 0 项'), findsOneWidget);
 
         await tester.tap(find.byType(CreatorCard).first);
+        await pumpUntilUi(
+          tester,
+          description: 'the creator filter is shown',
+          ready: () =>
+              find.byKey(const ValueKey('filter_tag_author')).evaluate().isNotEmpty,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         await _settle(tester);
 
         // Verify filter bar sits BELOW the view switcher & queue buttons row.
@@ -242,6 +265,13 @@ void main() {
             of: find.byKey(const ValueKey('filter_tag_author')),
             matching: find.byIcon(Icons.close),
           ),
+        );
+        await pumpUntilUi(
+          tester,
+          description: 'the creator filter is gone',
+          ready: () =>
+              find.byKey(const ValueKey('filter_tag_author')).evaluate().isEmpty,
+          frameDuration: const Duration(milliseconds: 20),
         );
         await _settle(tester);
         expect(find.byKey(const ValueKey('filter_tag_author')), findsNothing);

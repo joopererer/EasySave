@@ -6,6 +6,9 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.io.RandomAccessFile
 import java.io.File
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.Executors
 
@@ -15,6 +18,9 @@ internal object NativeLog {
     @Volatile private var appContext: Context? = null
     private val startTimeMs = System.currentTimeMillis()
     private const val fileName = "v16dl.log"
+    // The prefix puts it with the other logs in the storage page.
+    private const val eventsName = "v16dl.log.events"
+    private const val EVENTS_LIMIT = 64 * 1024
     fun init(context: Context) {
         appContext = context.applicationContext
     }
@@ -40,10 +46,22 @@ internal object NativeLog {
                 val writer = NativeLogFileWriter(File(context.filesDir, fileName))
                 when (call.method) {
                     "append" -> writer.append(call.arguments as String)
+                    // The key events stay: they are few, limited in size, and
+                    // cannot be written again.
                     "clear" -> writer.clear()
                     "export" -> {
                         val target = context.getExternalFilesDir(null)?.let { File(it, fileName) }
-                        result.success(target?.let { writer.export(it) })
+                        result.success(
+                            target?.let {
+                                writer.export(
+                                    it,
+                                    listOf(
+                                        "key events" to File(context.filesDir, eventsName),
+                                        "previous log" to File(context.filesDir, "$fileName.1"),
+                                    ),
+                                )
+                            },
+                        )
                         return@execute
                     }
                     else -> { result.notImplemented(); return@execute }
@@ -62,6 +80,19 @@ internal object NativeLog {
         write(Log.WARN, tag, message, error)
     fun e(tag: String, message: String, error: Throwable? = null) =
         write(Log.ERROR, tag, message, error)
+
+    /**
+     * Keeps a rare but important event in a small file of its own, where the
+     * ordinary lines cannot push it out. Counts and short hashes only.
+     */
+    fun event(tag: String, message: String) {
+        val context = appContext ?: return
+        val at = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+        val line = "$at ${LogSanitizer.scrub("[$tag] $message", preserveDigests = true)}"
+        disk.execute {
+            runCatching { NativeLogFileWriter(File(context.filesDir, eventsName)).appendCapped(line, EVENTS_LIMIT) }
+        }
+    }
 
     private fun write(priority: Int, tag: String, message: String, error: Throwable? = null) {
         val line = LogSanitizer.scrub("[$tag] $message", preserveDigests = true)
@@ -92,8 +123,7 @@ internal class NativeLogFileWriter(
 
     fun append(line: String) {
         locked {
-            val bytes = (line.trimEnd('\r', '\n').replace("\r", "\\r").replace("\n", "\\n") + "\n")
-                .toByteArray(Charsets.UTF_8)
+            val bytes = record(line)
             if (file.exists() && file.length() + bytes.size > 1024 * 1024) {
                 val backup = File("${file.path}.1")
                 if (backup.exists()) check(backup.delete())
@@ -109,15 +139,48 @@ internal class NativeLogFileWriter(
         }
     }
 
+    /** Appends to a file of at most [limit] bytes. The oldest lines make room. */
+    fun appendCapped(line: String, limit: Int) {
+        locked {
+            val bytes = record(line)
+            if (file.exists() && file.length() + bytes.size > limit) {
+                // Half stays, so that not every line rewrites the file.
+                val room = minOf(limit / 2, limit - bytes.size)
+                val kept = ArrayDeque<ByteArray>()
+                var size = 0
+                for (old in file.readLines().asReversed()) {
+                    val oldBytes = record(old)
+                    if (size + oldBytes.size > room) break
+                    kept.addFirst(oldBytes)
+                    size += oldBytes.size
+                }
+                val next = File("${file.path}.tmp")
+                next.outputStream().use { output -> kept.forEach(output::write) }
+                if (file.exists()) check(file.delete())
+                check(next.renameTo(file))
+            }
+            file.appendBytes(bytes)
+        }
+    }
+
+    /** One line, whatever [line] contains. */
+    private fun record(line: String): ByteArray =
+        (line.trimEnd('\r', '\n').replace("\r", "\\r").replace("\n", "\\n") + "\n").toByteArray(Charsets.UTF_8)
+
     fun clear() = locked {
         file.delete()
         File("${file.path}.1").delete()
     }
 
-    fun export(target: File): String? = locked {
-        if (!file.exists()) null else {
+    /** Copies the log to [target], after the files in [before], each under its title. */
+    fun export(target: File, before: List<Pair<String, File>> = emptyList()): String? = locked {
+        val parts = (before + ("current log" to file)).filter { it.second.exists() }
+        if (parts.isEmpty()) null else {
             target.bufferedWriter().use { writer ->
-                file.forEachLine { writer.appendLine(LogSanitizer.scrub(it, preserveDigests = true)) }
+                for ((title, part) in parts) {
+                    if (before.isNotEmpty()) writer.appendLine("===== $title =====")
+                    part.forEachLine { writer.appendLine(LogSanitizer.scrub(it, preserveDigests = true)) }
+                }
             }
             target.path
         }

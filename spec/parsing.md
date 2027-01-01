@@ -37,6 +37,7 @@ a partial or empty success.
 | `INVALID_PAGE` | 页面内容无法识别，可能已改版 | `retry` → [重试] + [复制诊断信息] |
 | `UNSUPPORTED_URL` | 不支持的链接，请粘贴小红书/Instagram/X 帖子链接 | `repaste` → [重新粘贴]（聚焦输入框） |
 | `TIMEOUT` | 网络超时，请检查网络后重试 | `retry` → [重试] |
+| `NETWORK`（仅 App，由 App 判断，parser 不返回） | 网络不可用，请检查网络连接 | `retry` → [重试] |
 
 **Blocked-page判定.** XHS: an anonymous fetch returns the generic shell whose `__INITIAL_STATE__` holds only global `appSettings` and no `noteDetailMap[<id>]` entry for the requested note, even though the note id may appear in links/meta — this is authenticated-only content, so the expected code is LOGIN_REQUIRED. Instagram: an anonymous fetch returns the logged-out shell (`PolarisLoggedOut*` route, `CurrentUserInitialData` with `USER_ID` 0) with no product object matching the shortcode-derived media id — likewise LOGIN_REQUIRED. X: an anonymous fetch returning a `TweetTombstone` with viewer/age restrictions or sensitive content returns LOGIN_REQUIRED. Only pages showing an explicit captcha/challenge interstitial use BLOCKED.
 

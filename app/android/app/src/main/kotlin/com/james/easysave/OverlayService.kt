@@ -62,6 +62,7 @@ class OverlayService : Service() {
         private const val NOTIF_ID = 9012
         private const val SIZE_DP = 54
         private const val HIDE_OFFSET_DP = 21
+        internal const val TAG_HINT_SHOWN = "flutter.bubbleTagHintShown"
 
         /// Broadcast when the bubble is closed/shown; MainActivity forwards it
         /// to Dart so the settings toggle stays correct while the app is open.
@@ -538,12 +539,23 @@ class OverlayService : Service() {
             val cx = bcx + radius * cos(deg).toFloat()
             val cy = bcy + radius * sin(deg).toFloat()
             val item = makeItem(items[i].second, items[i].third) { onMenuAction(items[i].first) }
+            if (items[i].first == "all") {
+                // The system vibrates for a long press that was handled.
+                item.setOnLongClickListener {
+                    onMenuAction("all_tags")
+                    true
+                }
+                item.contentDescription = "全部下载，长按可先选标签"
+            }
             val lp = FrameLayout.LayoutParams(dp(72), dp(78)).apply {
                 leftMargin = (cx - dp(36)).roundToInt().coerceIn(bounds.left, (bounds.right - dp(72)).coerceAtLeast(bounds.left))
                 topMargin = (cy - dp(39)).roundToInt().coerceIn(bounds.top, (bounds.bottom - dp(78)).coerceAtLeast(bounds.top))
             }
             root.addView(item, lp)
         }
+
+        val hint = tagHint(bcy > (bounds.top + bounds.bottom) / 2f, bounds.top, bounds.bottom)
+        if (hint != null) root.addView(hint.first, hint.second)
 
         menu = root
         val params = WindowManager.LayoutParams(
@@ -558,9 +570,38 @@ class OverlayService : Service() {
         }
         try {
             wm?.addView(root, params)
+            if (hint != null) {
+                getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+                    .edit().putBoolean(TAG_HINT_SHOWN, true).apply()
+            }
         } catch (e: Exception) {
             NativeLog.e(TAG, "menu addView failed: $e")
         }
+    }
+
+    /** Told once, on the side of the screen away from the menu. */
+    private fun tagHint(atTop: Boolean, top: Int, bottom: Int): Pair<View, FrameLayout.LayoutParams>? {
+        val prefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+        if (prefs.getBoolean(TAG_HINT_SHOWN, false)) return null
+        val view = TextView(this).apply {
+            text = "长按“全部下载”可先选标签"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(0xF2262524.toInt())
+                setStroke(dp(1), 0x40FFFFFF)
+            }
+        }
+        val place = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            (if (atTop) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL,
+        ).apply {
+            if (atTop) topMargin = top + dp(96)
+            else bottomMargin = (resources.displayMetrics.heightPixels - bottom).coerceAtLeast(0) + dp(96)
+        }
+        return view to place
     }
 
     private fun makeItem(label: String, iconRes: Int, onTap: () -> Unit): View {
@@ -608,6 +649,7 @@ class OverlayService : Service() {
         if (text.isNullOrBlank()) return
         when (key) {
             "all" -> HostService.submitText(this, text, "all", "bubble")
+            "all_tags" -> HostService.submitText(this, text, "all_tags", "bubble")
             "select" -> HostService.submitText(this, text, "select", "bubble")
             "caption" -> HostService.submitText(this, text, "caption", "bubble")
             "open" -> openAppToPreview(text)

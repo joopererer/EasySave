@@ -19,6 +19,8 @@ import 'package:easysave/services/gallery_locator_service.dart';
 import 'package:easysave/services/history_db.dart';
 import 'package:easysave/widgets/history_cards.dart';
 
+import 'support/pump_until_ui.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -117,6 +119,14 @@ void main() {
         const MaterialApp(
           home: HistoryPage(),
         ),
+      );
+      await pumpUntilUi(
+        tester,
+        description: 'the posts are read',
+        ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting > 0,
+        frameDuration: const Duration(milliseconds: 20),
       );
       await settle();
 
@@ -238,6 +248,14 @@ void main() {
         tester.view.devicePixelRatio = 1.0;
 
         await tester.pumpWidget(const MaterialApp(home: HistoryPage()));
+        await pumpUntilUi(
+          tester,
+          description: 'the posts are read',
+          ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting > 0,
+          frameDuration: const Duration(milliseconds: 20),
+        );
         for (var i = 0; i < 10; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
@@ -328,6 +346,14 @@ void main() {
           home: HistoryPage(),
         ),
       );
+      await pumpUntilUi(
+        tester,
+        description: 'the posts are read',
+        ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting > 0,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle();
 
       final scrollableFinder = mainScrollable();
@@ -400,6 +426,14 @@ void main() {
             child: HistoryPage(),
           ),
         ),
+      );
+      await pumpUntilUi(
+        tester,
+        description: 'the posts are read',
+        ready: () => tester
+            .state<HistoryPageState>(find.byType(HistoryPage))
+            .recordCountForTesting > 0,
+        frameDuration: const Duration(milliseconds: 20),
       );
       await settle();
 

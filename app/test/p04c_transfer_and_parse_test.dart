@@ -19,6 +19,8 @@ import 'package:easysave/services/transfer_client.dart';
 import 'package:easysave/widgets/download_sheet.dart';
 import 'package:easysave/widgets/history_cards.dart';
 
+import 'support/pump_until_ui.dart';
+
 class _P04cFakeTransferClient extends TransferClient {
   final StreamController<TransferEvent> controller =
       StreamController<TransferEvent>.broadcast();
@@ -293,6 +295,8 @@ void main() {
         DownloadManager.owner = DownloadBatch.sourceMain;
         await dm.reconcile();
         await dm.reconcileFutureForTesting;
+        // A chance for a confirmation at the start. Today none comes: the next
+        // step makes it, so this always runs to its end.
         for (var i = 0; i < 40 && fakeClient.acked.isEmpty; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 50));
         }
@@ -477,7 +481,8 @@ void main() {
         expect(find.textContaining('下载中 42% · 0/1 项'), findsOneWidget);
 
         // Expand batch tile to verify item row
-        await tester.tap(find.text('Post pct1'));
+        expect(find.text('Post pct1'), findsOneWidget);
+        await tester.tap(find.byTooltip('展开'));
         await tester.pumpAndSettle();
         expect(find.text('下载中 42%'), findsOneWidget);
 
@@ -631,12 +636,16 @@ void main() {
         unawaited(
           parserA.parse('https://www.xiaohongshu.com/explore/hang'),
         );
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await waitFor(
+          () => hangCalls == 1,
+          description: 'the first parse has started',
+        );
         expect(hangCalls, 1);
 
         unawaited(
           parserA.parse('https://www.xiaohongshu.com/explore/hang'),
         );
+        // Nothing reports a parse that was not started again.
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(hangCalls, 1);
 

@@ -12,6 +12,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:http/http.dart' as http;
 
 import '../core/dev_log.dart';
+import '../core/error_copy.dart';
 import '../core/models.dart';
 import 'auth.dart'
     show
@@ -24,6 +25,7 @@ import 'auth.dart'
 import 'ai_label_log.dart';
 import 'history_db.dart';
 import 'links.dart';
+import 'network_status.dart';
 import 'site_registry.dart';
 import 'parser_hooks.dart';
 export 'parser_hooks.dart';
@@ -51,6 +53,39 @@ class ParseOutcome {
   /// user but never cached: the next parse (after login) must not reuse it.
   final bool degraded;
 }
+
+ParseFailure _networkFailure() => ParseFailure(
+  ParseErrorCode.network,
+  errorCopyFor(ParseErrorCode.network).message,
+);
+
+/// Whether a main frame [error] means that the site could not be reached.
+///
+/// The page is the browser's own error page then. A parser would only see a
+/// page without a post and report a missing login.
+@visibleForTesting
+bool isNetworkPageError(WebResourceError error) =>
+    const {
+      'HOST_LOOKUP',
+      'CANNOT_CONNECT_TO_HOST',
+      'TIMEOUT',
+      'IO',
+      'FAILED_SSL_HANDSHAKE',
+      'PROXY_AUTHENTICATION',
+      'NOT_CONNECTED_TO_INTERNET',
+      'NETWORK_CONNECTION_LOST',
+      'CANNOT_LOAD_FROM_NETWORK',
+      'SERVER_UNREACHABLE',
+      'CONNECTION_ABORTED',
+      'RESET',
+      'SECURE_CONNECTION_FAILED',
+      'DATA_NOT_ALLOWED',
+      'INTERNATIONAL_ROAMING_OFF',
+    }.contains('${error.type}') ||
+    // Android has no type for a few of them, such as a changed network.
+    RegExp(
+      r'ERR_(NETWORK|INTERNET|CONNECTION|NAME|ADDRESS|PROXY|TUNNEL|TIMED_OUT)',
+    ).hasMatch(error.description);
 
 /// Polling tolerates transient document replacement; parsing supplies the final error.
 Future<void> waitForParserState(
@@ -561,6 +596,14 @@ Future<ParseOutcome> _parsePostOutcomeUncached(
   if (preSite == null) {
     throw ParseFailure(ParseErrorCode.unsupportedUrl, '无法识别链接');
   }
+  // Saved answers were looked up before; from here on the site is needed.
+  if (!await NetworkStatus.instance.hasNetwork()) {
+    DevLog.write(
+      'ParseWebView',
+      'event=failure source=$source site=${preSite.id} condition=offline code=NETWORK',
+    );
+    throw _networkFailure();
+  }
   final budget = Duration(milliseconds: preSite.load['timeoutMs'] as int);
   final watch = Stopwatch()..start();
   Duration remaining() => Duration(
@@ -640,6 +683,9 @@ Future<ParseOutcome> _parsePostOutcomeUncached(
     );
   } on TimeoutException {
     throw ParseFailure(ParseErrorCode.timeout, '加载页面超时，请重试');
+  } catch (error) {
+    if (isNetworkError(error)) throw _networkFailure();
+    rethrow;
   }
 }
 
@@ -1018,7 +1064,11 @@ Future<ParseOutcome?> _sessionEntryRetry(
   try {
     return await _run(hooks, entryUrl, source: source, entryPage: true);
   } on ParseFailure catch (e) {
-    if (_sessionDefinitiveCodes.contains(e.code)) rethrow;
+    // The guest answer asks for a login, which is not what went wrong here.
+    if (_sessionDefinitiveCodes.contains(e.code) ||
+        e.code == ParseErrorCode.network) {
+      rethrow;
+    }
     return null;
   } catch (_) {
     return null;
@@ -1182,6 +1232,8 @@ Future<ParseOutcome> _run(
     'event=start source=$source site=${hooks.site.id} hasQuery=${target?.hasQuery == true ? 1 : 0}${entryPage ? ' entry=session_page' : ''}',
   );
   final loaded = Completer<InAppWebViewController>();
+  // A load may fail before anything waits for it.
+  loaded.future.ignore();
   var navigated = false;
   var loads = 0;
   var mainNavigations = 0;
@@ -1363,7 +1415,11 @@ Future<ParseOutcome> _run(
             'ParseWebView',
             'event=mainFrameError source=$source site=${hooks.site.id} type=${error.type}',
           );
-          loaded.complete(controller);
+          if (isNetworkPageError(error)) {
+            loaded.completeError(_networkFailure());
+          } else {
+            loaded.complete(controller);
+          }
         }
       },
       onReceivedHttpError: (controller, request, response) {
@@ -1443,6 +1499,8 @@ Future<ParseOutcome> _run(
         ? error.code
         : error is TimeoutException
         ? 'TIMEOUT'
+        : isNetworkError(error)
+        ? ParseErrorCode.network
         : 'UNEXPECTED';
     final safeCode = RegExp(r'^[A-Z_]{1,40}$').hasMatch(code) ? code : 'OTHER';
     DevLog.write(

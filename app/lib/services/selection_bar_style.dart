@@ -30,7 +30,7 @@ String selectionBarStyleDescription(SelectionBarStyle style) => switch (style) {
   SelectionBarStyle.legacy => '保留现行 4 个文字胶囊按钮 + 更多菜单',
   SelectionBarStyle.a => '固定 5 个图标和短名 + 更多菜单',
   SelectionBarStyle.b => '仅显示可用操作，最多 5 个，超出进更多',
-  SelectionBarStyle.c => '2×4 网格浮层',
+  SelectionBarStyle.c => '两行网格浮层',
   SelectionBarStyle.d => '竖向列表浮层，显示可用数',
 };
 

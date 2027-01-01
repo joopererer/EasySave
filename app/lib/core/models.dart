@@ -22,6 +22,8 @@ abstract final class ParseErrorCode {
   static const tokenRequired = 'TOKEN_REQUIRED';
   static const unsupportedUrl = 'UNSUPPORTED_URL';
   static const timeout = 'TIMEOUT';
+  /// The site could not be reached. Reported by the App, never by a parser.
+  static const network = 'NETWORK';
   static const regionRestricted = 'REGION_RESTRICTED';
 }
 

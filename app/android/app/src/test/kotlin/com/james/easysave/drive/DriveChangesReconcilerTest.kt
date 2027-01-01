@@ -191,8 +191,8 @@ class DriveChangesReconcilerTest {
     }
 
     private fun enqueueBaseline(filesJson: String, startToken: String = "tok_new") {
-        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[$filesJson]}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("""{"startPageToken":"$startToken"}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[$filesJson]}""").build())
     }
 
     @Test
@@ -338,8 +338,8 @@ class DriveChangesReconcilerTest {
         prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "stale")
         // changes.list returns 410 (invalid page token) -> re-baseline.
         server.enqueue(MockResponse.Builder().code(410).body("""{"error":{"code":410}}""").build())
-        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
         server.enqueue(MockResponse.Builder().code(200).body("""{"startPageToken":"tok_rebuilt"}""").build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"files":[]}""").build())
 
         val res = reconciler().reconcile(force = false)
 
@@ -599,6 +599,8 @@ class DriveChangesReconcilerTest {
     @Test
     fun `changes restore from trash flips cloud_missing back to done`() = runBlocking {
         seedJob("xhs:p1#1:main", "101", state = DriveJobState.CLOUD_MISSING)
+        // The recorded MD5 is the one of the file on Drive.
+        jobStore.upsertJob(jobStore.getJob("xhs:p1#1:main")!!.copy(md5 = "md5_drive"))
         prefs.putLong(DriveChangesReconciler.PREF_EPOCH, DriveChangesReconciler.RECONCILE_EPOCH)
         prefs.putString(DriveChangesReconciler.PREF_START_PAGE_TOKEN, "tok_0")
         server.enqueue(

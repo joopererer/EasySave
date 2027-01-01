@@ -29,9 +29,11 @@ class DriveAdoptionCheck(
     suspend fun run(): Boolean {
         if (!running.tryLock()) return false
         try {
-            val waiting = store.getAllJobs().filter { it.unchecked }
+            val all = store.getAllJobs()
+            val recognised = recognise(all)
+            val waiting = all.filter { it.unchecked && !it.awaitsCopy }
                 .sortedBy { it.mimeType.startsWith("video/") }
-            if (waiting.isEmpty()) return false
+            if (waiting.isEmpty()) return recognised > 0
             val start = System.currentTimeMillis()
             var same = 0
             var differs = 0
@@ -53,7 +55,7 @@ class DriveAdoptionCheck(
                 }
                 val bySize = job.comparedBySize(local.size)
                 val reason = if (bySize.differs) {
-                    bySize.reason
+                    bySize.reason.takeUnless { sameAsBackup(local.source, local.size, job.md5, job.expectedSize, store) }
                 } else {
                     val known = local.modifiedAt?.let { store.localMd5(job.mediaId, local.size, it) }
                     val md5 = known ?: try {
@@ -81,6 +83,20 @@ class DriveAdoptionCheck(
             running.unlock()
         }
     }
+
+    /** Files marked as larger than their backup that only got source information of this app. */
+    private fun recognise(jobs: List<DriveUploadJob>): Int {
+        val larger = jobs.filter { it.differs && it.reason == DriveUploadJob.LOCAL_LARGER }
+        var same = 0
+        for (job in larger) {
+            val local = resolve(job.mediaId) ?: continue
+            if (!sameAsBackup(local.source, local.size, job.md5, job.expectedSize, store)) continue
+            sink.settleCheck(job, null)
+            same++
+        }
+        if (same > 0) DriveLog.d("[DRIVE] adoption_check recognised=$same of=${larger.size}")
+        return same
+    }
 }
 
 /**
@@ -98,7 +114,7 @@ internal fun DriveUploadJob.comparedBySize(localSize: Long): DriveUploadJob = wh
 }
 
 internal fun DriveUploadJob.settled(reason: String?): DriveUploadJob = if (reason == null) {
-    copy(state = DriveJobState.DONE, reason = "adopted", queueHidden = true)
+    copy(state = DriveJobState.DONE, reason = "adopted", queueHidden = true, needsCheck = false)
 } else {
-    copy(state = DriveJobState.SKIPPED, reason = reason, queueHidden = false)
+    copy(state = DriveJobState.SKIPPED, reason = reason, queueHidden = false, needsCheck = false)
 }

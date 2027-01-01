@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/pump_until_ui.dart';
 import 'support/scroll_position_support.dart';
 
 const _count = 120;
@@ -99,10 +100,12 @@ Future<HistoryPageState> _open(WidgetTester tester) async {
   });
   final key = GlobalKey<HistoryPageState>();
   await tester.pumpWidget(MaterialApp(home: HistoryPage(key: key)));
-  for (var i = 0; i < 40; i++) {
-    await settle(tester, frames: 1);
-    if (key.currentState!.recordCountForTesting == _count) break;
-  }
+  await pumpUntilUi(
+    tester,
+    description: 'all posts are read',
+    ready: () => key.currentState!.recordCountForTesting == _count,
+    frameDuration: const Duration(milliseconds: 20),
+  );
   await settle(tester);
   expect(key.currentState!.recordCountForTesting, _count);
   return key.currentState!;
@@ -384,6 +387,16 @@ void main() {
       });
       HostBridge.historyRevision.value++;
       unawaited(page.reload());
+      await pumpUntilUi(
+        tester,
+        description: 'the new posts are read and announced',
+        ready: () => page.recordCountForTesting == _count + 2 * (round + 1) &&
+          find
+              .textContaining('${2 * (round + 1)} 条新内容')
+              .evaluate()
+              .isNotEmpty,
+        frameDuration: const Duration(milliseconds: 20),
+      );
       await settle(tester, frames: 40);
       expect(page.recordCountForTesting, _count + 2 * (round + 1));
       final after = page.itemPlacementForTesting(key);
@@ -466,6 +479,12 @@ void main() {
       );
     });
     unawaited(page.reload());
+    await pumpUntilUi(
+      tester,
+      description: 'the learned size changes the first group',
+      ready: () => (_groupHeights(tester).first - heights.first).abs() > 1,
+      frameDuration: const Duration(milliseconds: 20),
+    );
     await settle(tester, frames: 40);
     expect(_groupHeights(tester).first, isNot(closeTo(heights.first, 1)));
     expect(page.itemPlacementForTesting(key)!.$1, closeTo(before.$1, 1));

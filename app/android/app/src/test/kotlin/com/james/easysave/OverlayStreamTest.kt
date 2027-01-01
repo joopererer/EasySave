@@ -112,6 +112,7 @@ class OverlayStreamTest {
         }
     }
 
+    /** For what must not happen: nothing reports a request that is not sent. */
     private fun rest(millis: Long = 300) {
         val end = System.currentTimeMillis() + millis
         while (System.currentTimeMillis() < end) step()

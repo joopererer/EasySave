@@ -10,6 +10,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/foreground_checks.dart';
 import '../core/error_copy.dart';
 import '../core/dev_log.dart';
 import '../core/models.dart';
@@ -179,8 +180,10 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       // Reload history first so the clipboard dedupe sees records that were
       // downloaded in the background (tile / bubble) while we were away.
-      _reloadRecent().whenComplete(() {
-        if (mounted) unawaited(_checkClipboard());
+      ForegroundChecks.run(this, () {
+        _reloadRecent().whenComplete(() {
+          if (mounted) unawaited(_checkClipboard());
+        });
       });
     }
   }
@@ -188,6 +191,7 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ForegroundChecks.drop(this);
     GalleryLocatorService.instance.removeListener(_onHistoryChanged);
     HostBridge.historyRevision.removeListener(_onHistoryChanged);
     _historyDb?.removeListener(_onHistoryChanged);
@@ -1090,6 +1094,8 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
   }
 
   bool _shouldOfferLoginForUnclassifiedError(String code, String url) {
+    // A login cannot help while the site is out of reach.
+    if (code == ParseErrorCode.network) return false;
     final platform = platformFromUrl(url);
     if (platform == null || !const {'xhs', 'instagram', 'x'}.contains(platform)) {
       return false;
@@ -1454,6 +1460,18 @@ class ParsePageState extends State<ParsePage> with WidgetsBindingObserver {
                   if (loggedIn == true && mounted) {
                     await _reparseRecord(record);
                   }
+                },
+              ),
+            ),
+          );
+        } else if (e is ParseFailure && e.code == ParseErrorCode.network) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text('网络不可用，已使用本地记录打开预览'),
+              action: SnackBarAction(
+                label: '重试',
+                onPressed: () {
+                  if (mounted) unawaited(_reparseRecord(record));
                 },
               ),
             ),

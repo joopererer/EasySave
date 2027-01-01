@@ -309,6 +309,7 @@ void main() {
       identity: 'instagram:visible:0:thumb',
     );
     final speculative = cache.prefetch(post(2, 'priority'));
+    // The queue polls inside: nothing reports a request it holds back.
     await Future<void>.delayed(const Duration(milliseconds: 25));
     expect(started, ['/synthetic.png']);
     visible.complete(http.Response.bytes(png, 200));
